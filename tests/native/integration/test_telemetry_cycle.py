@@ -1,5 +1,4 @@
 from __future__ import annotations
-import errno
 import json
 from hashlib import sha512
 import os
@@ -16,7 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from Crypto.PublicKey import ECC
 from Crypto.Signature import eddsa
-from tests.native.build import ROOT, compile_program, compile_service
+from tests.loopback import accept_loop, held_refusing_ports
+from tests.native.build import ROOT, compile_program, compile_service, header_define
 from tests.processes import kill_acp_fixture_groups, kill_group
 
 # Hang guards only. Under ASan on shared hosted macOS runners, process startup
@@ -38,7 +38,15 @@ def first_exec(binary, *args):
     subprocess.run([str(binary), *args], capture_output=True, env={}, timeout=HANG_TIMEOUT)
 
 @pytest.fixture(scope='module')
-def rig(tmp_path_factory):
+def probe_ports():
+    # Probe ports nothing listens on, held for the module so a connect is
+    # refused and no other worker takes them (tests/loopback.py).
+    with held_refusing_ports(2) as ports:
+        yield ports
+
+
+@pytest.fixture(scope='module')
+def rig(tmp_path_factory, probe_ports):
     root = tmp_path_factory.mktemp('telemetry-integration')
     key = ECC.construct(curve='Ed25519', seed=bytes(range(32)))
     signer = eddsa.new(key, 'rfc8032')
@@ -60,12 +68,20 @@ def rig(tmp_path_factory):
             # Read the mode before the call is recorded: a test that changes it
             # once it sees this call changes only the next one.
             mode = state['mode']
-            state['calls'].append(('POST', self.path))
             raw = self.rfile.read(int(self.headers['Content-Length']))
             payload = json.loads(raw)
             state['payloads'].append(payload)
             state['raw'].append(raw)
+            # Last, so a test that sees this call also sees its payload.
+            state['calls'].append(('POST', self.path))
+            # A test's step to take while the device waits for this answer.
+            if state.get('before_answer'): state['before_answer']()
             if mode == 'http_error': return self.answer(b'{"DEBUG":true}', 500)
+            if mode == 'http_error_once':
+                # The server's own switch: a daemon retrying within a second
+                # must not race the test thread.
+                state['mode'] = 'false'
+                return self.answer(b'{"DEBUG":true}', 500)
             if mode == 'malformed': return self.answer(b'{"DEBUG":true}junk')
             if mode == 'oversized': return self.answer(b' ' * 6000)
             if mode == 'legacy': return self.answer(b'{"ok":true,"accepted":1}')
@@ -114,11 +130,7 @@ def rig(tmp_path_factory):
     public = key.public_key().export_key(format='raw')
     (root / 'work').mkdir()
     (root / 'work/keep.txt').write_text('unrelated runtime file')
-    closed_ports = []
-    for _ in range(2):
-        with socket.socket() as probe_port:
-            probe_port.bind(('127.0.0.1', 0))
-            closed_ports.append(probe_port.getsockname()[1])
+    closed_ports = probe_ports
     config = root / 'test_config.h'
     config.write_text('\n'.join([
         f'#define HEARTBEAT_ENDPOINT "{base}/v1/router-heartbeats"',
@@ -131,10 +143,12 @@ def rig(tmp_path_factory):
         # The host's monotonic clock counts from its own boot, days ago: arm
         # only on the boot heartbeat, as a device does in its first minutes.
         '#define TC_ARM_AFTER_SECONDS 2000000000L',
+        # Daemons send their boot heartbeat at once unless a test holds it.
+        '#ifndef TC_BOOT_HOLD_SECONDS', '#define TC_BOOT_HOLD_SECONDS 0', '#endif',
         # The loopback probes must not depend on the host's own sshd or SMB
         # server: ports nothing listens on.
-        f'#define TC_HEALTH_SSH_PORT {closed_ports[0]}',
-        f'#define TC_HEALTH_SMB_PORT {closed_ports[1]}',
+        '#ifndef TC_HEALTH_SSH_PORT', f'#define TC_HEALTH_SSH_PORT {closed_ports[0]}', '#endif',
+        '#ifndef TC_HEALTH_SMB_PORT', f'#define TC_HEALTH_SMB_PORT {closed_ports[1]}', '#endif',
         f'#define TC_ACP_PATH "{acp}"',
         f'#define TC_TELEMETRY_WORK_ROOT "{root}/work"',
         f'#define HEARTBEAT_FLASH_CONFIG_PATH "{root}/config"',
@@ -330,6 +344,154 @@ def test_idle_daemon_exits_when_device_config_disables_telemetry(cycle, rig):
         process.communicate(timeout=HANG_TIMEOUT)
 
 
+@pytest.mark.parametrize('args,expected', [(['--daemon'], 0), (['--report', 'stuck:smbd:biowait:400'], 1)])
+def test_an_opt_out_during_a_collection_sends_nothing(cycle, rig, acp_calls, tmp_path, args, expected):
+    # Telemetry is turned off while the attempt's acp collection runs: the
+    # heartbeat is not sent. The daemon exits 0 at its next check; a report
+    # fails, as one started with telemetry off does.
+    _, state, _, binary, env = cycle
+    root, _, _ = rig
+    hold = tmp_path / 'hold'
+    hold.touch()
+    env = {**env, 'TC_TEST_ACP_CALLS': str(acp_calls), 'TC_TEST_ACP_KEY': 'syAP', 'TC_TEST_ACP_MODE': 'hold',
+           'TC_TEST_ACP_HOLD': str(hold)}
+    process = subprocess.Popen(telemetry_command(binary, *args), env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+    try:
+        wait_until(lambda: any(line.split()[0] == 'syAP' for line in recorded_collectors(acp_calls)))
+        (root / 'config').write_text('TELEMETRY=false\n')
+        hold.unlink()
+        assert process.wait(timeout=HANG_TIMEOUT) == expected
+    finally:
+        if process.poll() is None: process.terminate()
+        _, stderr = process.communicate(timeout=HANG_TIMEOUT)
+    assert state['calls'] == []
+    assert 'telemetry: turned off; heartbeat not sent' in stderr
+
+
+@pytest.fixture(scope='module')
+def held_collector(rig):
+    # A boot hold that outlasts any test.
+    return collector_with(rig[0], 'service-held', '-DTC_BOOT_HOLD_SECONDS=1000000')
+
+
+def test_a_held_boot_heartbeat_blocks_nothing_else(cycle, rig, held_collector, tmp_path):
+    # The hold is the daemon's own: it reads no acp and posts nothing, while
+    # the same binary's --report (the manager's) delivers at once, and the
+    # daemon still leaves promptly on opt-out or SIGTERM.
+    _, state, _, binary, env = cycle
+    root, _, _ = rig
+    held_calls, report_calls = tmp_path / 'held-acp-calls', tmp_path / 'report-acp-calls'
+    held = {**env, 'TC_TEST_ACP_CALLS': str(held_calls)}
+    stale = root / 'work/debug'
+
+    def in_loop():
+        # Housekeeping runs through the hold; once it has removed a stale
+        # download the daemon is in its loop, signal handlers set.
+        return not stale.exists() and process.poll() is None
+
+    stale.write_bytes(b'stale')
+    process = subprocess.Popen(telemetry_command(held_collector, '--daemon'), env=held, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+    try:
+        wait_until(in_loop)
+        result = subprocess.run(telemetry_command(held_collector, '--report', 'bufstall:resolved:5'),
+                                env={**env, 'TC_TEST_ACP_CALLS': str(report_calls)}, capture_output=True,
+                                timeout=HANG_TIMEOUT)
+        assert result.returncode == 0, result.stderr
+        assert [p['reason'] for p in state['payloads']] == ['bufstall:resolved:5'] and recorded_collectors(report_calls)
+        assert process.poll() is None and not recorded_collectors(held_calls)
+        (root / 'config').write_text('TELEMETRY=false\n')
+        assert process.wait(timeout=HANG_TIMEOUT) == 0
+    finally:
+        if process.poll() is None: process.terminate()
+        process.communicate(timeout=HANG_TIMEOUT)
+    (root / 'config').write_text("TC_DEPLOY_RELEASE_TAG='test-release'\n")
+    stale.write_bytes(b'stale')
+    process = subprocess.Popen(telemetry_command(held_collector, '--daemon'), env=held, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+    try:
+        wait_until(in_loop)
+        process.terminate()
+        # The loop sleeps a second at a time; SIGTERM ends the sleep.
+        assert process.wait(timeout=5) == 0
+    finally:
+        if process.poll() is None: process.kill()
+        process.communicate(timeout=HANG_TIMEOUT)
+    assert len(state['calls']) == 1 and not recorded_collectors(held_calls)
+
+
+@pytest.fixture(scope='module')
+def probe_listener(rig):
+    # An sshd stand-in on a held port (refused on ::1, tests/loopback.py):
+    # it records each connection's arrival and answers with a banner. Two
+    # collectors aim their SSH probe at it: one whose boot hold outlasts any
+    # test, one held a second.
+    arrivals = []
+
+    def banner(conn):
+        arrivals.append(time.monotonic())
+        with conn:
+            try:
+                conn.sendall(b'SSH-2.0-OpenSSH_test\r\n')
+                conn.settimeout(HANG_TIMEOUT)
+                while conn.recv(4096):
+                    pass
+            except OSError:
+                pass
+    with held_refusing_ports(1) as [port]:
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(('127.0.0.1', port))
+        listener.listen(8)
+        stop = accept_loop(listener, banner)
+        define = f'-DTC_HEALTH_SSH_PORT={port}'
+        try:
+            held = collector_with(rig[0], 'service-held-probe', '-DTC_BOOT_HOLD_SECONDS=1000000', define)
+            short = collector_with(rig[0], 'service-hold1-probe', '-DTC_BOOT_HOLD_SECONDS=1', define)
+            yield held, short, arrivals
+        finally:
+            stop()
+
+
+def test_the_first_probe_round_waits_for_the_boot_hold(cycle, rig, probe_listener, tmp_path):
+    # At daemon start smbd is often not listening yet, so the first round
+    # waits out the hold the boot heartbeat waits. The loop probes before
+    # it cleans up, so once housekeeping has run the daemon would already
+    # have probed had it probed at start.
+    _, state, _, _, env = cycle
+    root, _, _ = rig
+    held, short, arrivals = probe_listener
+    env, table = health_fixtures(tmp_path, env)
+    table(40)  # a roomy table, so a round may run
+    stale = root / 'work/debug'
+    stale.write_bytes(b'stale')
+    arrivals.clear()
+    process = subprocess.Popen(telemetry_command(held, '--daemon'), env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+    try:
+        wait_until(lambda: not stale.exists() or process.poll() is not None)
+        assert process.poll() is None and arrivals == [] and state['payloads'] == []
+    finally:
+        process.terminate()
+        process.communicate(timeout=HANG_TIMEOUT)
+    # Held a second: the round runs when the hold ends, just before the
+    # boot heartbeat, which carries its results.
+    started = time.monotonic()
+    process = subprocess.Popen(telemetry_command(short, '--daemon'), env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+    try:
+        wait_until(lambda: state['payloads'] or process.poll() is not None)
+        assert process.poll() is None
+        [boot] = state['payloads']
+        assert boot['reason'] == 'boot' and len(arrivals) == 1 and arrivals[0] >= started
+        probes = boot['health']['probes']
+        assert probes['ssh4']['last'] == 'ok' and probes['smb4']['last'] == 'absent'
+    finally:
+        process.terminate()
+        process.communicate(timeout=HANG_TIMEOUT)
+
+
 def test_opt_out_keeps_local_cleanup_available(cycle, rig):
     _, state, _, binary, env = cycle
     root, _, _ = rig
@@ -476,19 +638,47 @@ def test_debug_crash_is_reaped_and_cleaned(cycle):
     assert marker.read_text().startswith('executed\n')
 
 
-def test_daemon_retries_an_undelivered_boot_heartbeat(cycle):
+def serial_reads(calls):
+    # One per collection: sySN is its first key.
+    return [line for line in recorded_collectors(calls) if line.split()[0] == 'sySN' and line.split()[2] == 'parent']
+
+
+def test_daemon_retries_an_undelivered_boot_heartbeat(cycle, acp_calls):
     # Right after boot DNS is often not ready. An undelivered heartbeat must
-    # retry soon, still labelled boot, and stop once one is delivered.
+    # retry soon, still labelled boot, and stop once one is delivered. acp
+    # answered every key, so the retry sends the same facts without forking
+    # acp again.
     _, state, _, binary, env = cycle
-    state['mode'] = 'http_error'
-    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    state['mode'] = 'http_error_once'
+    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env={**env, 'TC_TEST_ACP_CALLS': str(acp_calls)},
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        wait_until(lambda: len(state['calls']) == 1)
-        state['mode'] = 'false'
         wait_until(lambda: len(state['calls']) == 2)
-        time.sleep(3)
-        assert len(state['calls']) == 2
         assert [p['reason'] for p in state['payloads']] == ['boot', 'boot']
+        assert len(serial_reads(acp_calls)) == 1
+        assert state['payloads'][0]['router_id'] == state['payloads'][1]['router_id'] == 'C86TEST0SN01'
+        # One heartbeat, one id: the server keeps the latest attempt, which
+        # may replace a first one it stored without the answer getting back.
+        assert state['payloads'][0]['heartbeat_id'] == state['payloads'][1]['heartbeat_id']
+    finally:
+        process.terminate(); process.communicate(timeout=HANG_TIMEOUT)
+
+
+def test_daemon_retry_reads_acp_again_after_an_incomplete_collection(cycle, acp_calls):
+    # The boot collection loses waMA (output too long for acp to accept) and
+    # the POST fails: the retry collects again, and carries the address.
+    _, state, _, binary, env = cycle
+    state['mode'] = 'http_error_once'
+    process = subprocess.Popen(telemetry_command(binary, '--daemon'),
+                               env={**env, 'TC_TEST_ACP_CALLS': str(acp_calls), 'TC_TEST_ACP_KEY': 'waMA',
+                                    'TC_TEST_ACP_MODE': 'countdown', 'TC_TEST_ACP_VALUE': 'x' * 4096,
+                                    'TC_TEST_ACP_UNTIL': '1', 'TC_TEST_ACP_LATER': '80:EA:96:E6:58:68'},
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        wait_until(lambda: len(state['calls']) == 2)
+        assert [p['reason'] for p in state['payloads']] == ['boot', 'boot']
+        assert len(serial_reads(acp_calls)) == 2 and len(wama_reads(acp_calls)) == 2
+        assert state['payloads'][1]['mac'] == REAL_MAC
     finally:
         process.terminate(); process.communicate(timeout=HANG_TIMEOUT)
 
@@ -523,6 +713,7 @@ def test_daemon_sends_one_extra_heartbeat_when_the_process_table_nears_full(cycl
         wait_until(lambda: len(state['calls']) == 2)
         extra = state['payloads'][1]
         assert extra['reason'] == 'resource_high'
+        assert extra['heartbeat_id'] != state['payloads'][0]['heartbeat_id']
         assert extra['health']['triggers'] == ['procs']
         assert extra['health']['procs_first_high']['n'] == 85
         assert extra['health']['maxproc'] == 90
@@ -538,6 +729,109 @@ def test_daemon_sends_one_extra_heartbeat_when_the_process_table_nears_full(cycl
         files = state['payloads'][2]
         assert files['reason'] == 'resource_high' and files['health']['triggers'] == ['files']
         assert 'procs' not in files['health']['news']
+    finally:
+        process.terminate(); process.communicate(timeout=HANG_TIMEOUT)
+
+
+def test_a_failed_extra_heartbeat_retries_with_its_triggers_and_id(cycle, tmp_path):
+    # The server answered 500: nothing was stored, so the retry must carry
+    # the same events (they are cleared only once one is delivered), under
+    # the same id, with the failure on record.
+    _, state, _, binary, env = cycle
+    env, table = health_fixtures(tmp_path, env)
+    table(40)
+    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        wait_until(lambda: len(state['calls']) == 1)
+        state['mode'] = 'http_error_once'
+        table(85)
+        wait_until(lambda: len(state['calls']) == 3)
+        first, retry = state['payloads'][1:3]
+        assert first['reason'] == retry['reason'] == 'resource_high'
+        assert first['health']['triggers'] == retry['health']['triggers'] == ['procs']
+        assert first['heartbeat_id'] == retry['heartbeat_id'] != state['payloads'][0]['heartbeat_id']
+        assert retry['delivery']['failed'] == 1 and retry['delivery']['classes']['server'] == 1
+    finally:
+        process.terminate(); process.communicate(timeout=HANG_TIMEOUT)
+
+
+def test_a_held_workspace_keeps_a_failed_heartbeats_id_events_and_record(cycle, rig, tmp_path):
+    # An attempt that finds the workspace lock held (busy) builds no payload
+    # and is not counted: the attempt after the lock is free is the same
+    # heartbeat as the failed one before it, with its id, events and record.
+    import fcntl
+    _, state, _, binary, env = cycle
+    root, _, _ = rig
+    env, table = health_fixtures(tmp_path, env)
+    table(40)
+    held, fd = threading.Event(), os.open(root / 'work', os.O_RDONLY)
+
+    def hold_once_free():
+        # Blocks until the daemon's cycle lets go, then holds the lock, so
+        # every retry after the failed attempt finds it busy.
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        held.set()
+
+    def start_holding():
+        state['before_answer'] = None
+        threading.Thread(target=hold_once_free, daemon=True).start()
+    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        wait_until(lambda: len(state['calls']) == 1)
+        # The server starts the holder while it handles the failing POST,
+        # with the daemon's lock still held: no race with the retry.
+        state['before_answer'] = start_holding
+        state['mode'] = 'http_error_once'
+        table(85)
+        wait_until(held.is_set)
+        # Retries come a second apart in this build (TC_HEARTBEAT_RETRY_SECONDS
+        # and TC_CLEANUP_INTERVAL_SECONDS are 1): five seconds of busy ones.
+        time.sleep(5)
+        assert len(state['calls']) == 2
+        os.close(fd)
+        fd = -1
+        wait_until(lambda: len(state['calls']) == 3)
+        first, retry = state['payloads'][1:3]
+        assert first['reason'] == retry['reason'] == 'resource_high'
+        assert first['heartbeat_id'] == retry['heartbeat_id'] != state['payloads'][0]['heartbeat_id']
+        assert first['health']['triggers'] == retry['health']['triggers'] == ['procs']
+        assert retry['delivery']['failed'] == 1 and retry['delivery']['classes']['server'] == 1
+    finally:
+        if fd >= 0: os.close(fd)
+        process.terminate(); process.communicate(timeout=HANG_TIMEOUT)
+
+
+def test_a_full_table_in_the_kernel_messages_alone_asks_for_a_heartbeat(cycle, tmp_path):
+    # Every sample finds the process table roomy, but the kernel logged that
+    # it filled between two samples (a burst shorter than one): that line
+    # alone asks for an extra heartbeat. Lines already in the buffer at the
+    # daemon's first read only mark at_start.
+    _, state, _, binary, env = cycle
+    env, table = health_fixtures(tmp_path, env)
+    kmsg = tmp_path / 'kmsg'
+
+    def write_kmsg(text):
+        (tmp_path / '.kmsg.new').write_text(text)
+        (tmp_path / '.kmsg.new').rename(kmsg)
+    old = 'boot\nfile: table is full\n' + 'wl0: deauth reason 2\n' * 50
+    write_kmsg(old)
+    env = {**env, 'TC_TEST_KMSG': str(kmsg)}
+    table(40)
+    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        wait_until(lambda: len(state['calls']) == 1)
+        boot = state['payloads'][0]['health']
+        assert state['payloads'][0]['reason'] == 'boot' and boot['triggers'] == [] and boot['news'] == []
+        assert boot['kmsg']['file_full'] == {'first': None, 'last': None, 'n': 0, 'at_start': True}
+        assert boot['kmsg']['proc_full'] is None
+        write_kmsg(old + 'proc: table is full\n' + 'wl0: deauth reason 2\n' * 3)
+        wait_until(lambda: len(state['calls']) == 2)
+        extra = state['payloads'][1]
+        assert extra['reason'] == 'resource_high' and extra['health']['triggers'] == ['kmsg']
+        proc_full = extra['health']['kmsg']['proc_full']
+        assert proc_full['n'] == 1 and not proc_full['at_start'] and proc_full['first'] == proc_full['last']
+        assert extra['health']['kmsg']['file_full']['n'] == 0
+        assert extra['health']['procs']['n'] == 40 and extra['health']['procs_high_events'] == 0
     finally:
         process.terminate(); process.communicate(timeout=HANG_TIMEOUT)
 
@@ -560,11 +854,12 @@ def test_extra_heartbeat_is_delivered_with_no_fork_once_the_table_is_full(cycle,
         boot = state['payloads'][0]
         assert boot['router_id'] == 'C86TEST0SN01' and 'plan_age_sec' not in boot
         reads_at_boot = calls.read_text()
-        fork_fail.write_text(str(errno.EAGAIN))
+        fork_fail.touch()
         table(85)
         wait_until(lambda: len(state['calls']) == 2)
         extra = state['payloads'][1]
         assert extra['reason'] == 'resource_high'
+        assert extra['heartbeat_id'] != state['payloads'][0]['heartbeat_id']
         assert extra['router_id'] == 'C86TEST0SN01' and extra['device_model'] == 'TimeCapsule8,119'
         assert extra['plan_error'] == boot['plan_error'] and extra['plan_age_sec'] >= 0
         assert extra['health']['fork_failures'] == {'eagain': 0, 'enomem': 0, 'other': 0}
@@ -599,6 +894,7 @@ def test_payload_survives_a_kernel_that_refuses_every_fork(cycle):
 def test_no_probe_round_within_two_of_the_process_limit(cycle, tmp_path):
     # At 88 of 90 the probe's own sshd or smbd child could take a slot a
     # client needs: the round is skipped and counted. At 85 it still runs.
+    # Without a table it is skipped too.
     _, state, _, binary, env = cycle
     env, table = health_fixtures(tmp_path, env)
     table(88)
@@ -613,6 +909,13 @@ def test_no_probe_round_within_two_of_the_process_limit(cycle, tmp_path):
                             text=True, timeout=HANG_TIMEOUT)
     health = json.loads(result.stdout)['health']
     assert health['probe_rounds_skipped'] == 0 and health['probes']['ssh4']['last'] == 'absent'
+    # A table that could not be read says nothing about room: no round.
+    unread = {k: v for k, v in env.items() if k != 'TC_TEST_PROCS'}
+    result = subprocess.run(telemetry_command(binary, '--print-payload', 'probe'), env=unread, capture_output=True,
+                            text=True, timeout=HANG_TIMEOUT)
+    health = json.loads(result.stdout)['health']
+    assert health['procs'] is None and health['probe_rounds_skipped'] == 1
+    assert all(probe['last'] == 'none' for probe in health['probes'].values())
 
 
 def test_a_table_high_from_boot_is_reported_once_the_boot_heartbeat_is_in(cycle, tmp_path):
@@ -686,13 +989,16 @@ def production_collector(rig):
     return rig[1]
 
 
-def collector_with_acp_deadline(root, name, seconds):
+def collector_with(root, name, *defines):
     binary = compile_service(root / name,
-                             flags=['-include', str(root / 'test_config.h'),
-                                    f'-DTC_ACP_TIMEOUT_SECONDS={seconds}', '-I', str(ROOT / 'build/native')],
+                             flags=['-include', str(root / 'test_config.h'), *defines, '-I', str(ROOT / 'build/native')],
                              exclude=['iflist.c'], extra_sources=[ROOT / 'tests/native/integration/iflist_fixture.c'])
     first_exec(binary)
     return binary
+
+
+def collector_with_acp_deadline(root, name, seconds):
+    return collector_with(root, name, f'-DTC_ACP_TIMEOUT_SECONDS={seconds}')
 
 
 @pytest.fixture(scope='module')
@@ -976,9 +1282,125 @@ def test_router_id_falls_back_to_the_hardware_address_without_a_hash(cycle):
     assert run('false', TC_TEST_ACP_NO_SERIAL='1').returncode == 0
     payload = state['payloads'][0]
     assert payload['router_id'] == 'mac-02:00:00:00:00:01' and payload['mac'] == '02:00:00:00:00:01'
-    result = run('false', TC_TEST_ACP_NO_SERIAL='1', TC_TEST_IFLIST='failed')
+    result = run('false', TC_TEST_ACP_NO_SERIAL='1', TC_TEST_IFLIST='failed', TC_TEST_ACP_KEY='waMA',
+                 TC_TEST_ACP_MODE='empty')
     assert result.returncode == 1 and 'no router serial or hardware address' in result.stderr
     assert len(state['calls']) == 1
+
+
+PLACEHOLDER = '00:01:02:03:04:05'
+REAL_MAC = '80:ea:96:e6:58:68'
+
+
+def wama_reads(calls):
+    return [line for line in recorded_collectors(calls) if line.split()[0] == 'waMA' and line.split()[2] == 'parent']
+
+
+def test_mac_comes_from_wama_over_the_interface_table(cycle, tmp_path):
+    # Apple's own answer names the device, whatever the lowest interface holds.
+    run, state, *_ = cycle
+    table = tmp_path / 'mac'
+    table.write_text('e8:8d:28:58:f1:5c\n')
+    assert run('false', TC_TEST_IFLIST='mac_file', TC_TEST_IFLIST_MAC=str(table), TC_TEST_ACP_KEY='waMA',
+               TC_TEST_ACP_MODE='value', TC_TEST_ACP_VALUE='80:EA:96:E6:58:68').returncode == 0
+    assert state['payloads'][0]['mac'] == REAL_MAC
+
+
+def test_a_placeholder_is_never_sent_and_never_names_the_router(cycle, tmp_path):
+    # Every unit of a model boots with the same placeholder: with no serial
+    # and no waMA, a placeholder table leaves nothing to name the router by.
+    run, state, *_ = cycle
+    table = tmp_path / 'mac'
+    table.write_text(PLACEHOLDER + '\n')
+    placeholder = {'TC_TEST_IFLIST': 'mac_file', 'TC_TEST_IFLIST_MAC': str(table), 'TC_TEST_ACP_KEY': 'waMA',
+                   'TC_TEST_ACP_MODE': 'value', 'TC_TEST_ACP_VALUE': PLACEHOLDER}
+    assert run('false', **placeholder).returncode == 0
+    assert state['payloads'][0]['router_id'] == 'C86TEST0SN01' and state['payloads'][0]['mac'] is None
+    result = run('false', TC_TEST_ACP_NO_SERIAL='1', **placeholder)
+    assert result.returncode == 1 and 'no router serial or hardware address' in result.stderr
+    assert len(state['calls']) == 1
+
+
+def test_daemon_without_a_serial_retries_until_wama_is_real(cycle, acp_calls, tmp_path):
+    # No serial, and waMA and the table hold the placeholder: nothing names
+    # the router, so the boot heartbeat fails acp_unavailable, and each retry
+    # collects again, waMA included, until it answers the real address.
+    _, state, _, binary, env = cycle
+    iflist = tmp_path / 'mac'
+    iflist.write_text(PLACEHOLDER + '\n')
+    env = {**env, 'TC_TEST_ACP_CALLS': str(acp_calls), 'TC_TEST_ACP_NO_SERIAL': '1', 'TC_TEST_ACP_KEY': 'waMA',
+           'TC_TEST_ACP_MODE': 'countdown', 'TC_TEST_ACP_VALUE': PLACEHOLDER, 'TC_TEST_ACP_UNTIL': '2',
+           'TC_TEST_ACP_LATER': '80:EA:96:E6:58:68', 'TC_TEST_IFLIST': 'mac_file', 'TC_TEST_IFLIST_MAC': str(iflist)}
+    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+    try:
+        wait_until(lambda: len(state['calls']) == 1)
+        boot = state['payloads'][0]
+        assert boot['reason'] == 'boot' and boot['router_id'] == f'mac-{REAL_MAC}' and boot['mac'] == REAL_MAC
+        assert boot['delivery']['failed'] == 2 and boot['delivery']['classes']['acp_unavailable'] == 2
+        assert len(wama_reads(acp_calls)) == 3
+    finally:
+        process.terminate()
+        _, stderr = process.communicate(timeout=HANG_TIMEOUT)
+    assert f'hardware address {REAL_MAC} from ACP waMA' in stderr
+
+
+def test_a_device_short_of_processes_with_no_identity_stays_on_the_local_schedule(cycle, acp_calls, tmp_path):
+    # No serial and a placeholder table, and every fork refused from the
+    # start: no acp read works, so nothing names the router. Facts that name
+    # no router are never kept, so every retry tries acp again and fails for
+    # want of processes (local_resource), never acp_unavailable on kept
+    # facts, which would grow the network back-off. Once forks work, the
+    # retry reads acp and goes out under waMA.
+    _, state, _, binary, env = cycle
+    iflist = tmp_path / 'mac'
+    iflist.write_text(PLACEHOLDER + '\n')
+    fork_fail = tmp_path / 'fork-fail'
+    fork_fail.touch()
+    log = tmp_path / 'stderr'
+    env = {**env, 'TC_TEST_ACP_CALLS': str(acp_calls), 'TC_TEST_ACP_NO_SERIAL': '1', 'TC_TEST_ACP_KEY': 'waMA',
+           'TC_TEST_ACP_MODE': 'value', 'TC_TEST_ACP_VALUE': '80:EA:96:E6:58:68', 'TC_TEST_IFLIST': 'mac_file',
+           'TC_TEST_IFLIST_MAC': str(iflist), 'TC_TEST_FORK_FAIL': str(fork_fail)}
+    with open(log, 'w') as stderr:
+        process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE,
+                                   stderr=stderr)
+    try:
+        wait_until(lambda: log.read_text().count('no router serial or hardware address') >= 3)
+        assert state['calls'] == [] and recorded_collectors(acp_calls) == []
+        fork_fail.unlink()
+        wait_until(lambda: len(state['calls']) == 1)
+        boot = state['payloads'][0]
+        assert boot['reason'] == 'boot' and boot['router_id'] == f'mac-{REAL_MAC}'
+        classes = boot['delivery']['classes']
+        assert boot['delivery']['failed'] >= 3 and classes['local_resource'] == boot['delivery']['failed']
+        assert classes['acp_unavailable'] == 0
+        assert wama_reads(acp_calls)
+    finally:
+        process.terminate(); process.communicate(timeout=HANG_TIMEOUT)
+
+
+def test_daemon_without_a_serial_waits_for_a_real_table_address(cycle, acp_calls, tmp_path):
+    # No serial and no waMA: the boot heartbeat retries while the table holds
+    # the placeholder, and goes under the real address once boot sets it.
+    _, state, _, binary, env = cycle
+    iflist = tmp_path / 'mac'
+    iflist.write_text(PLACEHOLDER + '\n')
+    env = {**env, 'TC_TEST_ACP_CALLS': str(acp_calls), 'TC_TEST_ACP_NO_SERIAL': '1', 'TC_TEST_ACP_KEY': 'waMA',
+           'TC_TEST_ACP_MODE': 'empty', 'TC_TEST_IFLIST': 'mac_file', 'TC_TEST_IFLIST_MAC': str(iflist)}
+    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+    try:
+        # A third attempt has begun, so two have been refused for want of a
+        # router ID (the third may still read the real address below).
+        wait_until(lambda: sum(line.split()[0] == 'sySN' for line in recorded_collectors(acp_calls)) >= 3)
+        assert state['calls'] == []
+        iflist.write_text(REAL_MAC + '\n')
+        wait_until(lambda: len(state['calls']) == 1)
+        boot = state['payloads'][0]
+        assert boot['reason'] == 'boot' and boot['router_id'] == f'mac-{REAL_MAC}' and boot['mac'] == REAL_MAC
+        assert boot['delivery']['failed'] >= 2 and boot['delivery']['classes']['acp_unavailable'] == boot['delivery']['failed']
+    finally:
+        process.terminate(); process.communicate(timeout=HANG_TIMEOUT)
 
 
 def test_print_payload_uses_current_schema_without_posting(cycle):
@@ -1074,29 +1496,30 @@ def test_heartbeat_reports_only_links_with_a_role_or_service_address(cycle):
 
 def test_largest_possible_heartbeat_still_fits(cycle, rig):
     """Every field the device can make long, at the limit of its escape
-    buffer in payload.c, at once: model and name (255 bytes that escape to
-    510), the release tag likewise, plan_error with ten-digit kernel totals,
+    buffer in payload.c, at once: serial (the router ID), model, name and
+    syAP (255 bytes that escape to 510), the release tag likewise,
+    plan_error with ten-digit kernel totals,
     and TC_MAX_LINKS links whose 15-byte names escape byte for byte. Sizes are
     the bytes that went over the wire. An oversized payload sends nothing."""
     run, state, *_ = cycle
     root, *_ = rig
     (root / 'config').write_text("TC_DEPLOY_RELEASE_TAG='" + '\\' * 255 + "'\n")
     result = run('false', TC_TEST_PLAN_MODE='bridge', TC_TEST_IFLIST='worst', TC_TEST_ACP_MODE='value',
-                 TC_TEST_ACP_KEY='syAM,syNm', TC_TEST_ACP_VALUE='"' * 255)
+                 TC_TEST_ACP_KEY='sySN,syAM,syNm,syAP', TC_TEST_ACP_VALUE='"' * 255)
     assert result.returncode == 0, result.stderr
     payload, raw = state['payloads'][-1], state['raw'][-1]
     assert payload['device_model'] == payload['device_name'] == '"' * 255
+    assert payload['router_id'] == payload['device_syap'] == '"' * 255
     assert payload['deploy_release_tag'] == '\\' * 255
     assert payload['plan_error'] == 'iflist-links'
     assert payload['iflist_links'] == payload['iflist_addrs'] == 4294967295
     assert [link['name'] for link in payload['links']] == ['\x01' * 15] * 32
     assert all(link['families'] == ['ipv4'] for link in payload['links'])
     # The old 4096-byte buffer could not have held it; the new one has room.
-    assert 4096 < len(raw) < 16384 // 2
+    assert 4096 < len(raw) < header_define('telemetry/telemetry.h', 'HEARTBEAT_MAX_JSON')
     # Everything before the delivery record and health stays within the
     # budget payload.c checks at compile time.
-    header = (ROOT / 'build/native/telemetry/telemetry.h').read_text()
-    base_max = int(re.search(r'#define TC_PAYLOAD_BASE_MAX (\d+)', header)[1])
+    base_max = header_define('telemetry/telemetry.h', 'TC_PAYLOAD_BASE_MAX')
     raw_bytes = raw if isinstance(raw, bytes) else raw.encode()
     assert raw_bytes.index(b',"delivery":') + 2 <= base_max
 

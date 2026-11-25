@@ -1,23 +1,11 @@
 #include "telemetry.h"
 #include "planner.h"
+#include "entropy.h"
 
 int telemetry_nonce(char out[33]) {
     unsigned char bytes[16];
-    size_t off = 0, i;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd < 0) return -1;
-    while (off < sizeof(bytes)) {
-        ssize_t n = read(fd, bytes + off, sizeof(bytes) - off);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            int error = n < 0 ? errno : EIO;
-            close(fd);
-            errno = error;
-            return -1;
-        }
-        off += (size_t)n;
-    }
-    close(fd);
+    size_t i;
+    if (tc_random_bytes(bytes, sizeof(bytes))) return -1;
     for (i = 0; i < sizeof(bytes); i++) snprintf(out + 2 * i, 3, "%02x", bytes[i]);
     return 0;
 }
@@ -37,22 +25,27 @@ int telemetry_cycle(const char *reason, int lock_fd, struct tc_payload_context *
         return 1;
     }
     if (telemetry_payload(payload, sizeof(payload), reason, nonce, ctx, &built)) {
-        /* A child that could not start ranks above the failure it led to. */
-        *outcome = built.local_resource && built.failure > TC_OUTCOME_LOCAL_RESOURCE ? TC_OUTCOME_LOCAL_RESOURCE
-                                                                                    : built.failure;
-        return 1;
-    }
-    if (telemetry_stop) {
+        *outcome = built.failure;
+    } else if (telemetry_stop) {
         *outcome = TC_OUTCOME_CANCELLED;
-        return 1;
+    } else if (!telemetry_enabled()) {
+        /* Turned off while the payload was built (an acp collection can
+         * take a minute): the last moment before anything leaves the
+         * device. The daemon then exits at its next check, and a report
+         * fails, as one started with telemetry off does. */
+        fputs("telemetry: turned off; heartbeat not sent\n", stderr);
+        *outcome = TC_OUTCOME_CANCELLED;
+    } else if (telemetry_http(HEARTBEAT_ENDPOINT, payload, body, sizeof(body), &len, &posted)) {
+        *outcome = posted;
+        fputs("telemetry: POST failed\n", stderr);
+    } else {
+        /* The server has the heartbeat; later response or debug-job
+         * failures must not resend it. */
+        *outcome = TC_OUTCOME_DELIVERED;
     }
-    if (telemetry_http(HEARTBEAT_ENDPOINT, payload, body, sizeof(body), &len, &posted)) {
-        *outcome = built.local_resource && posted > TC_OUTCOME_LOCAL_RESOURCE ? TC_OUTCOME_LOCAL_RESOURCE : posted;
-        fputs("telemetry: POST failed\n", stderr); return 1;
-    }
-    /* The server has the heartbeat; later response or debug-job failures
-     * must not resend it. */
-    *outcome = TC_OUTCOME_DELIVERED;
+    /* A child that could not start ranks above the failure it led to. */
+    if (built.local_resource && *outcome > TC_OUTCOME_LOCAL_RESOURCE) *outcome = TC_OUTCOME_LOCAL_RESOURCE;
+    if (*outcome != TC_OUTCOME_DELIVERED) return 1;
     /* A report owns no debug workspace and must remain safe to kill. Its
      * success is the POST itself, regardless of the server's debug reply. */
     if (lock_fd < 0) return 0;

@@ -12,7 +12,7 @@
 #define HEARTBEAT_MAX_FIELD 256
 /* json_escape refuses a field longer than its buffer in payload.c, so those
  * buffers bound the payload before the delivery record and health: about
- * 4 KB of fields at their limits, ~0.4 KB of v2 fields and TC_MAX_LINKS
+ * 5 KB of fields at their limits, ~0.4 KB of v2 fields and TC_MAX_LINKS
  * links of up to ~160 bytes with fully escaped names, at most
  * TC_PAYLOAD_BASE_MAX (test_largest_possible_heartbeat_still_fits). The
  * delivery record adds at most TC_DELIVERY_JSON_MAX and the health object
@@ -48,8 +48,8 @@
 #define TC_DEBUG_MAX 1048576
 #define TC_SIGNATURE_MAX 512
 #define TC_INTERVAL_SECONDS 43200
-/* An undelivered heartbeat (usually DNS not ready yet right after boot)
- * retries after this delay, doubling up to TC_INTERVAL_SECONDS. */
+/* The first retry of an undelivered heartbeat (usually DNS not ready yet
+ * right after boot); planner.h has how later ones back off and their caps. */
 #ifndef TC_HEARTBEAT_RETRY_SECONDS
 #define TC_HEARTBEAT_RETRY_SECONDS 60
 #endif
@@ -61,14 +61,26 @@ struct telemetry_response { int debug; char signature[129]; };
 extern volatile sig_atomic_t telemetry_stop;
 int telemetry_enabled(void);
 /* How a heartbeat attempt ended, for the retry rules. One attempt that meets
- * several failures reports the first in this order: delivered, cancelled,
- * busy, local_resource, acp_unavailable, network, server. */
+ * several failures (building the payload, then the request) reports the
+ * first in this order: delivered, cancelled, busy, local_resource,
+ * acp_unavailable, network, server. Within the request (telemetry_http), the
+ * failures of the name lookup and of each address rank differently: server,
+ * then local_resource, then network, since a server that answered at all
+ * shows the network works. */
 enum tc_outcome {
     TC_OUTCOME_DELIVERED, TC_OUTCOME_CANCELLED, TC_OUTCOME_BUSY, TC_OUTCOME_LOCAL_RESOURCE,
     TC_OUTCOME_ACP_UNAVAILABLE, TC_OUTCOME_NETWORK, TC_OUTCOME_SERVER
 };
 
 struct tc_heartbeat_facts;
+/* Which acp facts a heartbeat may keep instead of reading acp
+ * (tc_heartbeat_facts_reusable): ones under max_age seconds old and, with
+ * complete_only, from a complete collection. A zeroed one ({0, 0}) always
+ * reads, as one-shot modes do; TC_FACTS_FOREVER keeps any it has. With
+ * nothing collected yet a heartbeat reads whatever this says. The planner
+ * picks one per attempt (planner.h's table). */
+struct tc_facts_reuse { long max_age; int complete_only; };
+#define TC_FACTS_FOREVER LONG_MAX
 /* What building a payload found: failure is why it failed (cancelled,
  * acp_unavailable when there is no identity, server when it does not fit);
  * local_resource that an acp child could not start for want of resources
@@ -78,19 +90,36 @@ struct tc_payload_result { enum tc_outcome failure; int local_resource; };
  * "delivery": how long and why a device could not report. since is a
  * monotonic time from this process, 0 for none. */
 struct tc_delivery { unsigned failed; long since; unsigned local_resource, acp_unavailable, network, server; };
-/* What a payload is built from: the facts this process keeps, whether to
- * read acp afresh (heartbeat_facts.h; otherwise acp runs only if nothing was
- * ever read), and the delivery record (NULL: none). */
+/* A heartbeat's id, kept from its first attempt until it is delivered, so
+ * every retry of one heartbeat carries one id and the server keeps the
+ * latest attempt (it may have stored an earlier one whose answer never
+ * came back). Two states: none (id empty), or pending for one reason and
+ * router ID. telemetry_payload builds an id when there is none or the
+ * reason or router ID changed (a scheduled retry that became resource_high
+ * is another heartbeat; the server ignores an id under another router);
+ * the daemon clears it once a heartbeat is delivered. */
+struct tc_heartbeat_ident {
+    char id[72];
+    char reason[64];
+    char router_id[HEARTBEAT_MAX_FIELD + 8];
+};
+static inline void tc_heartbeat_ident_clear(struct tc_heartbeat_ident *ident) { ident->id[0] = '\0'; }
+/* What a payload is built from: the facts this process keeps, which of them
+ * it may keep (struct tc_facts_reuse), the delivery record (NULL: none) and the
+ * pending heartbeat id (NULL: a new id each time, as one-shot modes send). */
 struct tc_health;
 struct tc_payload_context {
     struct tc_heartbeat_facts *facts;
-    int refresh;
+    struct tc_facts_reuse reuse;
     const struct tc_delivery *delivery;
+    struct tc_heartbeat_ident *ident;
     struct tc_health *health;  /* NULL: no health object */
-    /* Set by telemetry_payload: the health events the payload carried
-     * (health.h); the caller clears them once it is delivered. */
-    unsigned health_token;
-    int health_sent;
+    /* The attempt record: what this attempt's payload carried, the health
+     * events among them (health.h), which the daemon marks reported once
+     * the heartbeat is delivered. telemetry_payload clears it and fills it
+     * in; the daemon clears it when it plans an attempt, so an attempt that
+     * never builds a payload (workspace busy, no nonce) carries nothing. */
+    struct tc_payload_sent { int health; unsigned health_token; } sent;
 };
 int telemetry_payload(char *json, size_t cap, const char *reason, const char *nonce,
                       struct tc_payload_context *ctx, struct tc_payload_result *result);
@@ -103,8 +132,10 @@ int telemetry_authorized(const struct telemetry_response *response, const char *
 #endif
 /* The status line and headers http.c reads before the body. */
 #define TC_HTTP_HEADER_MAX 4096
-/* The buffer telemetry_http needs for a body of at most limit bytes. */
-#define TC_HTTP_BUFFER(limit) (TC_HTTP_HEADER_MAX + (limit) + 1)
+/* The buffer telemetry_http needs for a body of at most limit bytes: the
+ * head, the body, one byte more (so a full buffer is always a body past
+ * limit) and the NUL. */
+#define TC_HTTP_BUFFER(limit) (TC_HTTP_HEADER_MAX + (limit) + 2)
 /* GET (payload NULL) or POST url into buf (cap bytes: TC_HTTP_BUFFER of the
  * largest body accepted). 0 with the body at buf (NUL-terminated, *len
  * bytes), or -1; *outcome says which (http.c). */

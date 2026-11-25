@@ -68,6 +68,10 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "ignore_term")) signal(SIGTERM, SIG_IGN);
     record(argv[2], "parent");
     if (!strcmp(mode, "crash")) { kill(getpid(), SIGKILL); return 93; }
+    /* Answers normally once the file named by TC_TEST_ACP_HOLD is gone, so a
+     * test can act while a collection is under way. */
+    if (!strcmp(mode, "hold"))
+        while (!access(getenv("TC_TEST_ACP_HOLD"), F_OK)) usleep(10000);
     if (!strcmp(mode, "inspect_fds")) {
         for (i = 3; i < 64; i++) if (fcntl(i, F_GETFD) >= 0) return 94;
     }
@@ -84,6 +88,23 @@ int main(int argc, char **argv) {
         if (!text) return 95;
         fputs(text, stdout);
         if (!getenv("TC_TEST_ACP_NO_NEWLINE")) putchar('\n');
+        return 0;
+    }
+    /* The first TC_TEST_ACP_UNTIL reads of the key answer TC_TEST_ACP_VALUE,
+     * later ones TC_TEST_ACP_LATER: an address boot has not set yet. */
+    if (!strcmp(mode, "countdown")) {
+        char line[256], seen[16], role[16];
+        long pid;
+        double at;
+        int reads = 0;
+        FILE *calls = fopen(getenv("TC_TEST_ACP_CALLS"), "r");
+        if (!calls) return 95;
+        while (fgets(line, sizeof(line), calls))
+            if (sscanf(line, "%15s %ld %15s %lf", seen, &pid, role, &at) == 4 && !strcmp(seen, argv[2]) &&
+                !strcmp(role, "parent"))
+                reads++;
+        fclose(calls);
+        puts(getenv(reads <= atoi(getenv("TC_TEST_ACP_UNTIL")) ? "TC_TEST_ACP_VALUE" : "TC_TEST_ACP_LATER"));
         return 0;
     }
     if (!strcmp(mode, "nul")) {

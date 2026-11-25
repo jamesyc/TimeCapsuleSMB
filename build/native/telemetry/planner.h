@@ -12,10 +12,48 @@
  * scheduled one is due, or (after boot) while health requests one and the
  * extra spacing has passed. It is allowed once retry_at has passed. Its
  * reason is "boot" until the boot heartbeat is in, then "resource_high" when
- * the extra one is wanted, else "scheduled". Boot and scheduled heartbeats
- * read acp afresh, and so does an extra one once acp has gone unread for
- * TC_INTERVAL_SECONDS (next_refresh); none does right after a local
- * failure.
+ * the extra one is wanted, else "scheduled".
+ *
+ * Which acp facts it may keep instead of reading acp (tc_attempt.facts,
+ * struct tc_facts_reuse: a maximum age, and whether only a complete
+ * collection counts) follows from last_failure, the latest counted failure
+ * since a delivery, and the kind:
+ *
+ *   last failure      boot, scheduled         resource_high
+ *   none              read                    under 12 h
+ *   acp_unavailable   read                    read
+ *   network, server   under 1 h, complete     under 12 h
+ *   local_resource    any                     any
+ *
+ *   read             {0, 0}: a heartbeat on its own schedule reads afresh.
+ *   acp_unavailable  the facts it kept name no router, so keeping them
+ *                    fails the same way, whatever the kind.
+ *   1 h, complete    {TC_FACTS_REUSE_SECONDS, 1}: acp is not what failed
+ *                    (the POST, the server's answer, the nonce or building
+ *                    the payload did), so a complete collection under an
+ *                    hour old serves the retry instead of forking acp for
+ *                    every retry of an outage; an outage that outlasts it
+ *                    reads again on its next retry.
+ *   12 h             {TC_INTERVAL_SECONDS, 0}: resource_high usually means
+ *                    the device is short of processes, so it forks no acp
+ *                    while the last collection, complete or not, is under
+ *                    the interval old. Every delivered heartbeat restarts
+ *                    the schedule, so without the limit a chronic health
+ *                    event's extras would keep the boot-time identity and
+ *                    plan forever.
+ *   any              {TC_FACTS_FOREVER, 0}: a device short of processes
+ *                    forks no acp child while it has facts that name a
+ *                    router; with none it still tries once per retry.
+ * Ages count from the last collection, whichever attempt made it, so the
+ * planner keeps no clock of its own for them.
+ *
+ * retry_at starts at hold_until: the daemon holds its boot heartbeat
+ * TC_BOOT_HOLD_SECONDS from its start. Early in boot ACPd's waMA holds a
+ * placeholder and the network is often not up yet; a minute later the one
+ * collection the boot heartbeat makes usually finds the hardware address
+ * and its first POST goes through. The hold is not a failure: nothing is counted, and health
+ * events noted meanwhile go out with the boot heartbeat. A restart that is
+ * not a boot waits too; a minute does not matter there.
  *
  * After an attempt:
  *   delivered        clear every retry and the failure record; the next
@@ -35,20 +73,38 @@
  *   acp_unavailable,
  *   network, server  back off: TC_HEARTBEAT_RETRY_SECONDS doubling, at most
  *                    the extra spacing while health requests a heartbeat,
- *                    else TC_INTERVAL_SECONDS
+ *                    and never more than TC_PLANNER_NET_RETRY_MAX_SECONDS, so
+ *                    a health event that comes during a long outage waits at
+ *                    most that long once the network is back.
+ * Facts that name no router are never kept, whatever the row says
+ * (tc_heartbeat_facts_reusable), so every attempt after one reads acp
+ * again: a device short of processes whose last read lost its identity
+ * stays local_resource and on the local schedule, instead of failing
+ * acp_unavailable on kept facts and growing the network back-off.
+ * Every counted failure sets last_failure; delivery clears it; busy and
+ * cancelled leave it.
  * The two back-offs keep their own counters: a local failure does not reset
  * the network delay, any other failure ends the local run. Every failure but
  * busy and cancelled is counted, by kind, until a heartbeat is delivered;
  * the heartbeat carries the count ("delivery"). Health crossings count only
  * once armed: after the boot heartbeat, or TC_ARM_AFTER_SECONDS of uptime
  * when the server cannot be reached. */
+#ifndef TC_FACTS_REUSE_SECONDS
+#define TC_FACTS_REUSE_SECONDS 3600
+#endif
 #define TC_PLANNER_LOCAL_RETRIES 10
 #define TC_PLANNER_LOCAL_LATER_SECONDS 300
+#ifndef TC_PLANNER_NET_RETRY_MAX_SECONDS
+#define TC_PLANNER_NET_RETRY_MAX_SECONDS 21600
+#endif
 #ifndef TC_EXTRA_SPACING_SECONDS
 #define TC_EXTRA_SPACING_SECONDS 3600
 #endif
 #define TC_EXTRA_SPACING_MAX_SECONDS 43200
 #define TC_EXTRA_QUIET_SECONDS 86400
+#ifndef TC_BOOT_HOLD_SECONDS
+#define TC_BOOT_HOLD_SECONDS 60
+#endif
 #ifndef TC_ARM_AFTER_SECONDS
 #define TC_ARM_AFTER_SECONDS 900
 #endif
@@ -57,23 +113,21 @@ enum tc_attempt_kind { TC_ATTEMPT_NONE, TC_ATTEMPT_BOOT, TC_ATTEMPT_SCHEDULED, T
 struct tc_attempt {
     enum tc_attempt_kind kind;
     const char *reason;
-    int refresh; /* read acp afresh */
+    struct tc_facts_reuse facts;
 };
 
-#define TC_OUTCOME_COUNT (TC_OUTCOME_SERVER + 1)
 struct tc_planner {
-    int boot_sent, last_local;
+    int boot_sent;
+    enum tc_outcome last_failure; /* the latest counted failure since a delivery; DELIVERED: none */
     long next_scheduled, retry_at, net_delay;
-    long next_refresh; /* an extra heartbeat reads acp again from here */
     unsigned local_count;
     long spacing, next_extra_at, last_extra_at; /* last_extra_at < 0: none yet */
     long arm_after;
-    unsigned failed;                    /* failed attempts since the last delivered one */
-    long failed_since;                  /* when the first of them failed, or 0 */
-    unsigned failed_by[TC_OUTCOME_COUNT];
+    struct tc_delivery delivery; /* the counted failures since the last delivery; every payload sends it */
 };
 
-void planner_init(struct tc_planner *p, long arm_after);
+/* hold_until: no attempt before it (0: none). */
+void planner_init(struct tc_planner *p, long arm_after, long hold_until);
 struct tc_attempt planner_next(const struct tc_planner *p, long now, int requests);
 /* requests: health still requests a heartbeat (it sets the back-off's cap). */
 void planner_finished(struct tc_planner *p, long now, const struct tc_attempt *a, enum tc_outcome outcome,

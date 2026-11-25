@@ -62,12 +62,11 @@ def test_iflist_parses_device_layout_fixture(fixture):
     assert manifest["rtm_version"] == {"netbsd4le-bridge": 3, "netbsd6-bridge": 4}[fixture]
     # The device's own address without ACP: on both captures it is the one
     # ACP reported as waMA (sanitized to 02:00:00:00:00:01), on the first
-    # Ethernet port. Every interface but lo0 calls itself Ethernet (type 6).
+    # Ethernet port.
     waMA = next(k for k, v in manifest["sanitization"]["mac_map"].items() if v == "02:00:00:00:00:01")
     assert waMA in ("80:ea:96:e6:58:68", "e8:8d:28:58:f1:5c")
     assert [f for kind, f in rows if kind == "device"] == [{"mac": "02:00:00:00:00:01"}]
     assert links[0]["index"] == "1" and links[0]["mac"] == "02:00:00:00:00:01"
-    assert {l["type"] for l in links if l["name"] != "lo0"} == {"6"}
 
 
 def test_iflist_layout_independence_sdk_header():
@@ -97,6 +96,30 @@ def test_device_mac_is_the_lowest_index_hardware_address():
     assert [f for kind, f in rows if kind == "device"] == [{"mac": "e8:8d:28:58:f1:5c"}]
 
 
+def test_only_a_six_byte_link_address_is_a_mac():
+    # A tunnel with no link-layer address and an 8-byte EUI-64 come first;
+    # neither is kept as a MAC, and the port's is the device's.
+    rows = parse_kv_lines(run_case("iflist_parse", "--odd-lladdr"))
+    links = {f["name"]: f for kind, f in rows if kind == "link"}
+    assert "mac" not in links["gif0"] and "mac" not in links["fw0"]
+    assert links["bcmeth0"]["mac"] == "80:ea:96:e6:58:68"
+    assert [f for kind, f in rows if kind == "device"] == [{"mac": "80:ea:96:e6:58:68"}]
+
+
+@pytest.mark.parametrize("case,port,placeholder", [
+    ("--placeholder", "bcmeth0", "00:01:02:03:04:05"),   # NetBSD 6
+    ("--placeholder4", "mgi0", "00:0a:aa:bb:cc:dd"),     # NetBSD 4
+])
+def test_no_device_mac_while_the_port_has_the_boot_placeholder(case, port, placeholder):
+    # The placeholder is parsed as the link's address, but it is not the
+    # device's (addr.c's own list, not a test copy), and the helper does not
+    # fall back to bridge1's random one.
+    rows = parse_kv_lines(run_case("iflist_parse", case))
+    links = {f["name"]: f for kind, f in rows if kind == "link"}
+    assert links[port]["mac"] == placeholder and links["bridge1"]["mac"] == "ac:de:48:99:7c:35"
+    assert [f for kind, f in rows if kind == "device"] == [{"mac": "none"}]
+
+
 def test_device_mac_none_without_an_ethernet_address():
     rows = parse_kv_lines(run_case("iflist_parse", "--unnamed"))
     assert [f for kind, f in rows if kind == "device"] == [{"mac": "none"}]
@@ -105,7 +128,7 @@ def test_device_mac_none_without_an_ethernet_address():
 def test_iflist_link_without_sockaddr_dl_stays_unnamed():
     rows = parse_kv_lines(run_case("iflist_parse", "--unnamed"))
     links = [f for kind, f in rows if kind == "link"]
-    assert links == [{"name": "", "index": "4", "flags": "0x8843", "type": "0"}]
+    assert links == [{"name": "", "index": "4", "flags": "0x8843"}]
     addrs = [f for kind, f in rows if kind == "addr"]
     assert addrs[0]["owner"] == "4" and addrs[0]["addr"] == "10.0.0.4"
 
