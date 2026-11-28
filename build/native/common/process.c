@@ -39,8 +39,24 @@ static int own_group(void) {
     return -1;
 }
 
+/* A duplex lifetime: a socketpair instead of the pipe, so the child can
+ * also answer on its stdin (linechan.h). The parent's end does not block. */
+static int duplex_setup(int fds[2]) {
+    int flags;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds))
+        return -1;
+    flags = fcntl(fds[1], F_GETFL);
+    if (flags < 0 || fcntl(fds[1], F_SETFL, flags | O_NONBLOCK) || fcntl(fds[0], F_SETFD, FD_CLOEXEC) ||
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC)) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    return 0;
+}
+
 static int spawn(struct tc_child *child, tc_child_fn function, void *data, const char *log, void *capture,
-                  size_t capacity, long long deadline, int nested) {
+                  size_t capacity, long long deadline, int nested, int duplex) {
     int life[2], output[2] = {-1, -1};
     pid_t pid;
     sigset_t stops, old;
@@ -50,7 +66,7 @@ static int spawn(struct tc_child *child, tc_child_fn function, void *data, const
         return -1;
     }
 #endif
-    if (pipe_setup(life, 0))
+    if (duplex ? duplex_setup(life) : pipe_setup(life, 0))
         return -1;
     if (capacity && pipe_setup(output, 1)) {
         close(life[0]);
@@ -116,7 +132,10 @@ static int spawn(struct tc_child *child, tc_child_fn function, void *data, const
 
 int tc_child_fork(struct tc_child *child, tc_child_fn function, void *data, const char *log, void *capture,
                   size_t capacity, long long deadline) {
-    return spawn(child, function, data, log, capture, capacity, deadline, 0);
+    return spawn(child, function, data, log, capture, capacity, deadline, 0, 0);
+}
+int tc_child_fork_duplex(struct tc_child *child, tc_child_fn function, void *data, const char *log) {
+    return spawn(child, function, data, log, NULL, 0, 0, 0, 1);
 }
 
 static int execute(void *data) {
@@ -129,7 +148,7 @@ int tc_child_exec(struct tc_child *child, char *const argv[], const char *log) {
     return tc_child_fork(child, execute, (void *)argv, log, NULL, 0, 0);
 }
 int tc_command_exec(struct tc_child *child, char *const argv[], void *out, size_t capacity) {
-    return spawn(child, execute, (void *)argv, NULL, out, capacity, 0, 1);
+    return spawn(child, execute, (void *)argv, NULL, out, capacity, 0, 1, 0);
 }
 
 void tc_child_prepare(const struct tc_child *child, fd_set *reads, int *maxfd, long long *deadline) {

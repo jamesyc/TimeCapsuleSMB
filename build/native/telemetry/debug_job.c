@@ -71,7 +71,12 @@ int telemetry_debug_job(const char *reason, int lock_fd) {
     }
     if (child == 0) {
         char descriptor[32];
-        int flags = fcntl(lock_fd, F_GETFD);
+        int flags = fcntl(lock_fd, F_GETFD), null_fd = open("/dev/null", O_RDONLY);
+        /* The daemon's stdin is the manager's report channel (linechan.h):
+         * the debug program must neither read a handed report off it nor
+         * keep it open after the daemon exits. */
+        if (null_fd < 0 || dup2(null_fd, STDIN_FILENO) < 0) _exit(126);
+        if (null_fd > STDERR_FILENO) close(null_fd);
         /* Keep ownership across exec and parent death. The debug program must
          * retain this FD (and pass it to any detached worker) until work ends.
          * FD flags are per-process; the parent's copy stays CLOEXEC. */

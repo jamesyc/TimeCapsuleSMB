@@ -21,7 +21,6 @@ from tests.executables import write_executable
 from tests.loopback import has_ipv6_loopback
 from tests.native.build import compile_service, header_define
 from tests.processes import signal_if_ours
-from tests.timing import hang_guard
 from timecapsulesmb.device import probe
 from timecapsulesmb.services.deploy import render_payload_checksums
 
@@ -47,10 +46,6 @@ TIMINGS=dict(
     # Outlasts test_buffer_stall_raises_wakes_in_process_and_restores_after_the_stall's
     # second episode, which must not be reported again.
     TC_BUFSTALL_REPORT_MS=8000,  # device 1 hour after delivery
-    TC_BUFSTALL_REPORT_RETRY_MS=1000, # device 60 s after failure
-    # Outlasts a report a test holds in flight: about 1.5 s idle, past 5 s
-    # under full-suite load, when the kill requeues it early.
-    TC_BUFSTALL_REPORT_TIMEOUT_MS=15000, # device 180 s
     TC_STUCK_MS=1000,            # device 120 s
     TC_STUCK_REPORT_MS=3000,     # device 300 s
     # A role that exits waits this, doubled per exit; repeated damage tests
@@ -114,8 +109,7 @@ def stopped(sig,frame):
     sys.exit(0)
 signal.signal(signal.SIGTERM,stopped)
 # Like a Samba worker stuck in the kernel: ignores SIGTERM and its parent's exit.
-stuck=((role=='smbd' and (Path(os.environ['TC_TEST_ROOT'])/'smbd-ignore-term').exists()) or
-       (role=='telemetry' and '--report' in sys.argv and (Path(os.environ['TC_TEST_ROOT'])/'telemetry-hang').exists()))
+stuck=role=='smbd' and (Path(os.environ['TC_TEST_ROOT'])/'smbd-ignore-term').exists()
 if stuck:signal.signal(signal.SIGTERM,signal.SIG_IGN)
 signal.signal(signal.SIGHUP,lambda sig,frame:event('reload'))
 # Like the program exiting on its own with some status: the next start exits
@@ -126,6 +120,9 @@ own=Path(os.environ['TC_TEST_ROOT'])/f'{role}-exit-status'
 if own.exists():
     status=int(own.read_text());own.unlink();event('start');sys.exit(status)
 event('start')
+# A diskd that dies before it is listed, so no probe can answer it and
+# reset the manager's backoff.
+if role=='diskd' and (Path(os.environ['TC_TEST_ROOT'])/'diskd-fail').exists():sys.exit(7)
 if role=='diskd':
     # The process table the manager reads in place of the kernel's
     # (proctable.h); dropped once this PID is gone.
@@ -135,13 +132,33 @@ if role=='diskd':
     (procs/f'.diskd-{os.getpid()}.new').write_text(
         f'live {os.getpid()} {os.getppid()} {os.getpgrp()} 3 0x80 0 0 select diskd {command}\\n')
     os.replace(procs/f'.diskd-{os.getpid()}.new',procs/f'diskd-{os.getpid()}')
-if role=='telemetry' and '--report' in sys.argv and not stuck:
-    root=Path(os.environ['TC_TEST_ROOT'])
-    while (root/'report-hold').exists():time.sleep(.05)
-    status=int((root/'report-exit').read_text()) if (root/'report-exit').exists() else 0
-    event('report-done',status=status)
-    sys.exit(status)
-if role=='diskd' and (Path(os.environ['TC_TEST_ROOT'])/'diskd-fail').exists():sys.exit(7)
+if role=='telemetry' and '--daemon' in sys.argv:
+    # The daemon's report channel, its stdin (linechan.h): each report the
+    # manager hands over is recorded, then answered "delivered" (report-hold
+    # delays that, like a POST retrying through an outage). A nonzero
+    # report-exit makes the daemon exit with that status instead, the
+    # report unanswered, as a daemon that dies does; report-answer-exit
+    # makes it exit right after it answers, and report-bogus makes it write
+    # lines that answer nothing first.
+    root=Path(os.environ['TC_TEST_ROOT']);pending=b''
+    while True:
+        if not select.select([0],[],[],0.1)[0]:continue
+        data=os.read(0,128)
+        if not data:event('eof');break
+        pending+=data
+        while b'\\n' in pending:
+            line,pending=pending.split(b'\\n',1)
+            word,token,reason=line.decode().split(' ',2)
+            event('report',reason=reason,token=token)
+            # Lines that answer nothing the manager handed, before the real answer.
+            if (root/'report-bogus').exists():os.write(0,b'delivered ffffffffffffffff\\nnot a line\\n')
+            while (root/'report-hold').exists():time.sleep(.05)
+            status=int((root/'report-exit').read_text()) if (root/'report-exit').exists() else 0
+            event('report-done',status=status,reason=reason,token=token)
+            if status:sys.exit(status)
+            os.write(0,f'delivered {token}\\n'.encode())
+            if (root/'report-answer-exit').exists():sys.exit(3)
+    sys.exit(0)
 if role=='diskd':
     root=Path(os.environ['TC_TEST_ROOT'])
     if (root/'mounts-after-diskd').exists():
@@ -303,8 +320,8 @@ def manager(manager_tools):
     for name in ('claim-status','claim-counts','bad-mast','bad-name','bad-auth','name','slow-mast','no-listener','no-ipv6','diskd-absent','diskd-fail','record-acp','fail-claim','record-audit','record-fstat','smbd-hold','hold-activation',
                  'mounts-after-diskd','diskd-probe-hold','diskd-probe-ignore-term','diskd-reply','missing-rpc','probe-fail','stock-diskd',
                  'diskd-lifetime','mast-hold','no-acpd',
-                 'bufcache','bufcache.writes','bufcache.wakes','bufcache.tmp','bufcache.new','fork-fail','smbd-ignore-term','telemetry-hang',
-                 'report-hold','report-exit','titles','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status'):
+                 'bufcache','bufcache.writes','bufcache.wakes','bufcache.tmp','bufcache.new','fork-fail','smbd-ignore-term',
+                 'report-hold','report-exit','report-answer-exit','report-bogus','report-short','report-invalid','titles','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status'):
         (root/name).unlink(missing_ok=True)
     (root/'wake').mkdir(exist_ok=True)
     (root/'procs').mkdir()
@@ -344,6 +361,8 @@ def manager(manager_tools):
                  'TC_TEST_KERN':str(root/'kern'),
                  'TC_TEST_PROCS':str(root/'procs'),
                  'TC_TEST_FORK_FAIL':str(root/'fork-fail'),
+                 'TC_TEST_REPORT_SHORT_WRITE':str(root/'report-short'),
+                 'TC_TEST_REPORT_INVALID':str(root/'report-invalid'),
                  # ACPd's listener for the acpd reads after a TERM: port 1,
                  # which nothing listens on, unless a test runs a fake.
                  'TC_TEST_ACPD_PORT':os.environ.get('TC_TEST_ACPD_PORT','1')})
@@ -1532,9 +1551,10 @@ def verdict_reports(events):
 
 
 def verdict_outcomes(events):
-    """Exit status of each finished verdict report, in order."""
+    """How each verdict report the daemon finished ended, in order: 0
+    delivered, else the status the daemon exited with."""
     return [e['status'] for e in events() if e['role']=='telemetry' and e['kind']=='report-done'
-            and e['args'][2].startswith(('payload:','rsync:'))]
+            and e['reason'].startswith(('payload:','rsync:'))]
 
 
 def test_a_verdict_that_changes_is_reported_again(manager,monkeypatch,tmp_path):
@@ -1620,12 +1640,11 @@ def test_a_full_once_report_list_sends_no_new_report(manager,monkeypatch,tmp_pat
 
 
 def test_once_reports_waiting_or_in_flight_fill_the_list(manager,monkeypatch,tmp_path):
-    # One of payload:damaged and rsync:unreadable is in flight and the other
+    # One of payload:damaged and rsync:unreadable is handed and the other
     # waits behind it when the payload verdict changes: those two take both
     # places (ONCE_REPORTS is 2 here), so payload:unreadable is not sent,
     # though none is delivered yet. Counting only delivered ones sent it with
-    # no place left to record it. A held report that times out goes back to
-    # the queue and is sent again: still waiting, so still counted.
+    # no place left to record it.
     root,start,events,wait,_,_=manager
     payload=root/'dk2/.samba4'
     good=deploy_checksum(root,rsync=True)
@@ -1672,9 +1691,131 @@ def test_a_payload_verdict_is_reported_once_per_manager(manager,monkeypatch,faul
         damage(root/'dk2/.samba4/smbd',good)
     start()
     wait(lambda rows:verdict_reports(events)==[reason],20)
-    until(root,lambda:stage_retries(root)==[500,1500],20)
-    time.sleep(2)
+    # The report waits for the telemetry daemon, which can come after the
+    # third retry: these are the retries' first waits, however many ran.
+    until(root,lambda:stage_retries(root)[:2]==[500,1500],20)
+    stuck_marker(root,events,wait)
     assert verdict_reports(events)==[reason]
+
+
+def test_a_short_write_restarts_telemetry_and_the_report_goes_to_the_next_daemon(manager,monkeypatch):
+    # Half a line reached the daemon: the stream is out of step, so the
+    # manager restarts telemetry, and the next daemon gets the whole line.
+    root,start,events,wait,_,_=manager
+    deploy_checksum(root,rsync=True)
+    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    (root/'report-short').touch()
+    monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
+    start()
+    wait_log(root,'manager: telemetry report channel out of step; restarting telemetry',30)
+    (root/'report-short').unlink()
+    wait(lambda rows:verdict_outcomes(events)==[0],30)
+    # The half line was never a report to the daemon that got it.
+    assert verdict_reports(events)==['rsync:unreadable']
+    assert sum(e['role']=='telemetry' and e['kind']=='start' for e in events())>=2
+
+
+def test_a_report_with_an_invalid_reason_is_dropped_not_handed(manager,monkeypatch):
+    # No reason the manager makes is invalid; a bug that made one must not
+    # jam the queue: it is dropped with a line in the log. The verdict,
+    # never delivered, is queued again once reasons are valid.
+    root,start,events,wait,_,_=manager
+    deploy_checksum(root,rsync=True)
+    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    (root/'report-invalid').touch()
+    monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
+    start()
+    wait_log(root,'manager: dropping report with an invalid reason: rsync:unreadable x',30)
+    assert reports(events)==[]
+    (root/'report-invalid').unlink()
+    wait(lambda rows:verdict_outcomes(events)==[0],30)
+    assert verdict_reports(events)==['rsync:unreadable']
+
+
+def test_a_report_waits_for_a_daemon_that_cannot_start_and_keeps_its_token(manager,monkeypatch):
+    # The daemon dies with the report handed and cannot be started again
+    # while fork fails: the report waits, then goes to the next daemon under
+    # its token, so the server keeps one row for both.
+    root,start,events,wait,_,_=manager
+    deploy_checksum(root,rsync=True)
+    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    (root/'report-exit').write_text('1')
+    monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
+    # Held until fork fails, so no daemon can replace it at once.
+    (root/'report-hold').touch()
+    start()
+    wait(lambda rows:verdict_reports(events),30)
+    (root/'fork-fail').touch()
+    (root/'report-hold').unlink()
+    wait(lambda rows:verdict_outcomes(events)==[1],30)
+    (root/'report-exit').unlink()
+    wait_log(root,'manager: telemetry exited; retry in ')
+    assert len(reports(events))==1
+    (root/'fork-fail').unlink()
+    wait(lambda rows:0 in verdict_outcomes(events),30)
+    tokens=[t for reason,t in zip(reports(events),report_tokens(events)) if reason=='rsync:unreadable']
+    assert len(tokens)==2 and len(set(tokens))==1
+
+
+def stuck_marker(root,events,wait,pid=9001):
+    """A stuck-process report made now and waited for: the next report the
+    manager hands over. A report waiting ahead of it would be handed first."""
+    sleepers(root,(pid,pid,0,LSSLEEP,0,400,0,'biowait','marker'))
+    wait(lambda rows:any(r.startswith('stuck:marker:') for r in reports(events)),30)
+    sleepers(root)
+
+
+def test_an_answer_written_before_the_daemon_exits_is_read_before_the_reap(manager,monkeypatch):
+    # The daemon answers and exits at once: the manager reads the answer at
+    # the start of its next pass, before the reap closes the channel, so the
+    # report is delivered once and not handed to the next daemon.
+    root,start,events,wait,_,_=manager
+    deploy_checksum(root,rsync=True)
+    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    (root/'report-answer-exit').touch()
+    monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
+    start()
+    wait(lambda rows:verdict_outcomes(events)==[0],30)
+    wait(lambda rows:sum(e['role']=='telemetry' and e['kind']=='start' for e in rows)>=2,30)
+    (root/'report-answer-exit').unlink()
+    stuck_marker(root,events,wait)
+    assert verdict_reports(events)==['rsync:unreadable']
+
+
+def test_lines_that_answer_no_handed_report_are_logged_once_and_ignored(manager,monkeypatch):
+    root,start,events,wait,_,_=manager
+    deploy_checksum(root,rsync=True)
+    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    (root/'report-bogus').touch()
+    monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
+    start()
+    wait(lambda rows:verdict_outcomes(events)==[0],30)
+    stuck_marker(root,events,wait)
+    # The real answer still ended the report: it was not handed again.
+    assert verdict_reports(events)==['rsync:unreadable']
+    assert runtime_log(root).count('telemetry sent a line that answers no handed report')==1
+
+
+def test_telemetry_off_ends_a_handed_report_and_its_token(manager,monkeypatch):
+    root,start,events,wait,_,_=manager
+    deploy_checksum(root,rsync=True)
+    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
+    # The daemon holds the report (a POST retrying) while telemetry goes off.
+    (root/'report-hold').touch()
+    process=start()
+    wait(lambda rows:verdict_reports(events),30)
+    first=report_tokens(events)[0]
+    (root/'config').write_text('TELEMETRY=0\nRSYNC_ENABLED=1\n');process.send_signal(signal.SIGHUP)
+    # The daemon is stopped with it unanswered: dropped with its token.
+    wait(lambda rows:any(e['role']=='telemetry' and e['kind']=='stop' for e in rows))
+    (root/'report-hold').unlink()
+    assert verdict_outcomes(events)==[]
+    # On again: the verdict, never delivered, is a new report.
+    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n');process.send_signal(signal.SIGHUP)
+    wait(lambda rows:0 in verdict_outcomes(events),30)
+    assert verdict_reports(events)==['rsync:unreadable']*2
+    assert report_tokens(events)[1]!=first
 
 
 def test_a_failed_verdict_report_is_sent_again_until_delivered(manager,monkeypatch):
@@ -1684,13 +1825,17 @@ def test_a_failed_verdict_report_is_sent_again_until_delivered(manager,monkeypat
     (root/'report-exit').write_text('1')
     monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
     start()
-    # Each failed send is retried TC_BUFSTALL_REPORT_RETRY_MS later.
+    # Each daemon that exits with it unanswered is replaced, and the report
+    # handed to the next one.
     wait(lambda rows:verdict_outcomes(events)[:2]==[1,1],30)
     assert set(verdict_reports(events))=={'rsync:unreadable'}
     (root/'report-exit').unlink()
     wait(lambda rows:0 in verdict_outcomes(events),30)
-    # Delivered: never sent again, though the verdict stays in the title.
-    time.sleep(5*TIMINGS['TC_BUFSTALL_REPORT_RETRY_MS']/1000)
+    # Every try, the delivered one too, is one heartbeat: one token.
+    assert len({t for reason,t in zip(reports(events),report_tokens(events)) if reason=='rsync:unreadable'})==1
+    # Delivered: never sent again, though the verdict stays in the title. A
+    # later report is the next one handed; the verdict's would come first.
+    stuck_marker(root,events,wait)
     outcomes=verdict_outcomes(events)
     assert outcomes==[1]*(len(outcomes)-1)+[0]
     assert len(verdict_reports(events))==len(outcomes)
@@ -3077,7 +3222,14 @@ def until(root,predicate,timeout=30):
 
 
 def reports(events):
-    return [e['args'][2] for e in events() if e['role']=='telemetry' and e['kind']=='start' and '--report' in e['args']]
+    """Each report handed to a telemetry daemon, in order: one per hand-off
+    (the daemon's own retries are its own)."""
+    return [e['reason'] for e in events() if e['role']=='telemetry' and e['kind']=='report']
+
+
+def report_tokens(events):
+    """Each hand-off's token."""
+    return [e['token'] for e in events() if e['role']=='telemetry' and e['kind']=='report']
 
 
 def report_matches(events,outcome):
@@ -3131,20 +3283,22 @@ def test_buffer_stall_recovers_while_every_fork_fails(manager):
     until(root,lambda:lowater_writes(root)==[RAISED_LOWATER,APPLE_LOWATER])
     # Detection, raise, wake and restore never started a process.
     assert len(starts())==before
-    # The report waits for fork to work again, then goes out once.
-    time.sleep(1.5)
-    assert reports(events)==[]
-    (root/'fork-fail').unlink()
+    # Nor does the report: it goes to the daemon already running.
     wait(report_matches(events,'resolved'))
+    assert len(starts())==before
 
 
 def test_unsent_reports_are_merged_into_the_worst_outcome_and_longest_wait(manager):
     root,start,events,wait,_,_=manager
     (root/'config').write_text('TELEMETRY=1\n')
     kernel(root)
-    start();wait(started('smbd'))
+    start();wait(started('smbd'));wait(started('telemetry'))
+    # No daemon to hand reports to: it exits and cannot start again.
     (root/'fork-fail').touch()
-    # A resolved episode, then a capped one, both while reports cannot start.
+    daemon=next(e['pid'] for e in events() if e['role']=='telemetry' and e['kind']=='start')
+    os.kill(daemon,signal.SIGTERM)
+    wait_log(root,'manager: telemetry exited; retry in ')
+    # A resolved episode, then a capped one, both with no daemon.
     kernel(root,(4242,'getnewbuf'))
     until(root,lambda:lowater_writes(root)==[RAISED_LOWATER])
     kernel(root,lowater=RAISED_LOWATER)
@@ -3159,31 +3313,36 @@ def test_unsent_reports_are_merged_into_the_worst_outcome_and_longest_wait(manag
     assert reports(events)==[f'bufstall:capped:{longest}']
 
 
-def test_hung_report_is_killed_at_stop(manager):
+def test_a_stop_with_a_report_handed_waits_only_for_the_daemon(manager):
+    # The daemon holds a report (a POST retrying) when the manager stops:
+    # TERM ends the daemon, the report is dropped, and the manager exits.
     root,start,events,wait,_,_=manager
     (root/'config').write_text('TELEMETRY=1\n')
-    (root/'telemetry-hang').touch()
+    (root/'report-hold').touch()
     kernel(root)
     process=start();wait(started('smbd'))
     kernel(root,(4242,'getnewbuf'))
     until(root,lambda:lowater_writes(root)==[RAISED_LOWATER])
     kernel(root,lowater=RAISED_LOWATER)
     wait(report_matches(events,'resolved'))
-    pid=next(e['pid'] for e in events() if e['role']=='telemetry' and '--report' in e['args'])
-    # It ignores SIGTERM and its parent's exit; the manager kills it.
     process.terminate();process.wait(timeout=30)
-    with pytest.raises(ProcessLookupError):os.kill(pid,0)
+    assert any(e['role']=='telemetry' and e['kind']=='stop' for e in events())
+    assert not any(e['kind']=='report-done' for e in events())
 
 
-@pytest.mark.parametrize('status', [0, 1, 75])
+@pytest.mark.parametrize('status', [0, 1])
 def test_report_completion_preserves_new_episodes_and_retries_failed_snapshot(manager, status):
+    # The daemon holds the report while another episode ends. Delivered
+    # (0): that episode is a report of its own, after the cool-down. The
+    # daemon exited instead (1): the next daemon gets the report merged
+    # with that episode, under the same token.
     root,start,events,wait,_,_=manager
     (root/'config').write_text('TELEMETRY=1\n')
     (root/'report-hold').touch()
     (root/'report-exit').write_text(str(status))
     kernel(root)
     start();wait(started('smbd'))
-    # The older, worse episode stays in flight while a resolved one ends.
+    # The older, worse episode stays handed while a resolved one ends.
     kernel(root,(4242,'getnewbuf'),bufmem=RAISED_LOWATER)
     until(root,lambda:'cannot help' in stderr(root))
     kernel(root)
@@ -3198,41 +3357,63 @@ def test_report_completion_preserves_new_episodes_and_retries_failed_snapshot(ma
     wait(lambda rows:any(e['kind']=='report-done' for e in rows))
     (root/'report-exit').unlink()
     wait(lambda rows:len(reports(events))==2,timeout=35)
-    sent=[e for e in events() if e['kind']=='start' and '--report' in e['args']]
+    sent=[e for e in events() if e['kind']=='report']
     done=next(e for e in events() if e['kind']=='report-done')
     delay=sent[1]['at']-done['at']
+    tokens=report_tokens(events)
     if status==0:
+        # Delivered: the episode that ended meanwhile is a report of its own.
         assert reports(events)[1].startswith('bufstall:resolved:')
+        assert tokens[1]!=tokens[0]
         assert delay>=TIMINGS['TC_BUFSTALL_REPORT_MS']/1000
     else:
+        # The daemon died with it: the next one gets the merged episodes as
+        # the same report, one token, so the same heartbeat id whatever its
+        # reason became, with no cool-down.
         assert reports(events)[1].startswith('bufstall:capped:')
         assert int(reports(events)[1].split(':')[-1])>=int(first.split(':')[-1])
-        assert delay>=TIMINGS['TC_BUFSTALL_REPORT_RETRY_MS']/1000
+        assert tokens[1]==tokens[0] and sent[1]['pid']!=sent[0]['pid']
         assert delay<TIMINGS['TC_BUFSTALL_REPORT_MS']/1000
 
 
-def test_timed_out_report_is_retried_without_another_episode(manager):
+def test_a_held_report_is_not_handed_again_while_its_daemon_lives(manager):
+    # The daemon holds the report (a POST retrying through an outage): no
+    # timeout, and nothing is handed again. A second copy would wait in the
+    # socket and be read once the daemon answers, ahead of the next report.
     root,start,events,wait,_,_=manager
     (root/'config').write_text('TELEMETRY=1\n')
-    (root/'telemetry-hang').touch()
+    (root/'report-hold').touch()
     kernel(root)
     start();wait(started('smbd'))
     kernel(root,(4242,'getnewbuf'))
     until(root,lambda:lowater_writes(root)==[RAISED_LOWATER])
     kernel(root,lowater=RAISED_LOWATER)
     wait(report_matches(events,'resolved'))
-    first=next(e for e in events() if e['kind']=='start' and '--report' in e['args'])
-    # Only the first child hangs. The timeout must kill it and retain its report.
-    (root/'telemetry-hang').unlink()
-    # The report timeout, a TERM-ignoring child's grace and SIGKILL retry,
-    # then the retry delay, a manager pass and the next child's start.
-    wait(lambda rows:len(reports(events))==2,timeout=hang_guard(
-        TIMINGS['TC_BUFSTALL_REPORT_TIMEOUT_MS'],TIMINGS['TC_CHILD_GRACE_MS'],1000,
-        TIMINGS['TC_BUFSTALL_REPORT_RETRY_MS'],TIMINGS['TC_MANAGER_PASS_MS'],600))
-    assert reports(events)[0]==reports(events)[1]
-    with pytest.raises(ProcessLookupError):os.kill(first['pid'],0)
-    second=[e for e in events() if e['kind']=='start' and '--report' in e['args']][1]
-    assert second['at']-first['at']>=TIMINGS['TC_BUFSTALL_REPORT_TIMEOUT_MS']/1000
+    (root/'report-hold').unlink()
+    wait(lambda rows:[e['status'] for e in rows if e['kind']=='report-done']==[0])
+    stuck_marker(root,events,wait)
+    assert [r for r in reports(events) if r.startswith('bufstall:')]==[reports(events)[0]]
+
+
+def test_a_daemon_that_dies_holding_a_report_hands_it_to_the_next_under_its_token(manager):
+    root,start,events,wait,_,_=manager
+    (root/'config').write_text('TELEMETRY=1\n')
+    (root/'report-hold').touch()
+    kernel(root)
+    start();wait(started('smbd'))
+    kernel(root,(4242,'getnewbuf'))
+    until(root,lambda:lowater_writes(root)==[RAISED_LOWATER])
+    kernel(root,lowater=RAISED_LOWATER)
+    wait(report_matches(events,'resolved'))
+    first=next(e for e in events() if e['kind']=='report')
+    os.kill(first['pid'],signal.SIGKILL)
+    wait(lambda rows:len(reports(events))==2)
+    second=[e for e in events() if e['kind']=='report'][1]
+    assert second['pid']!=first['pid'] and second['reason']==first['reason']
+    tokens=report_tokens(events)
+    assert tokens[0]==tokens[1] and re.fullmatch(r'[0-9a-f]{16}',tokens[0])
+    (root/'report-hold').unlink()
+    wait(lambda rows:[e['status'] for e in rows if e['kind']=='report-done']==[0])
 
 
 def test_failed_wake_is_logged_once(manager):
@@ -3513,9 +3694,13 @@ def test_failed_stuck_report_is_retried_and_keeps_its_order(manager):
     first_cleared=next(i for i,reason in enumerate(sent) if reason.startswith('stuck-cleared'))
     assert all(reason.startswith('stuck:smbd:biowait:') for reason in sent[:first_cleared])
     assert first_cleared>=2
+    # Every try of the stuck report carries its token; the cleared one is a
+    # report of its own.
+    tokens=[t for reason,t in zip(reports(events),report_tokens(events)) if reason.startswith('stuck')]
+    assert len(set(tokens[:first_cleared]))==1 and tokens[first_cleared] not in tokens[:first_cleared]
 
 
-def test_buffer_stall_and_stuck_reports_share_the_report_job(manager):
+def test_buffer_stall_and_stuck_reports_are_handed_one_at_a_time(manager):
     root,start,events,wait,_,_=manager
     (root/'config').write_text('TELEMETRY=1\n')
     kernel(root)
@@ -3527,11 +3712,42 @@ def test_buffer_stall_and_stuck_reports_share_the_report_job(manager):
     sleepers(root)
     wait(lambda rows:any(r.startswith('bufstall:') for r in reports(events)) and
                      any(r.startswith('stuck-cleared:') for r in reports(events)))
-    starts=[e for e in events() if e['role']=='telemetry' and e['kind']=='start' and '--report' in e['args']]
+    starts=[e for e in events() if e['role']=='telemetry' and e['kind']=='report']
     dones=[e for e in events() if e['role']=='telemetry' and e['kind']=='report-done']
-    # One at a time: each report finished before the next started.
+    # One at a time: each report finished before the next was handed over.
     for later,earlier in zip(starts[1:],dones):
         assert later['at']>=earlier['at']
+
+
+def test_failing_buffer_stall_and_stuck_reports_each_keep_their_token(manager):
+    # One report is handed at a time: the buffer-stall report, first when
+    # both wait, is handed to each daemon that replaces one that died with
+    # it, as itself, while the stuck report waits at the queue's front; once
+    # it is delivered the stuck report goes, under its own token.
+    root,start,events,wait,_,_=manager
+    (root/'config').write_text('TELEMETRY=1\n')
+    (root/'report-exit').write_text('1')
+    kernel(root)
+    start();wait(started('smbd'))
+    sleepers(root,(4242,4242,0,LSSLEEP,0,400,0,'getnewbu','smbd'))
+    until(root,lambda:lowater_writes(root)==[RAISED_LOWATER])
+    kernel(root,lowater=RAISED_LOWATER)
+    sleepers(root)
+    wait(lambda rows:sum(r.startswith('bufstall:') for r in reports(events))>=2,30)
+    # The stuck report may go once before the stall is found; from the first
+    # buffer-stall hand-off on, that report holds the one place.
+    sent=reports(events)
+    first=next(i for i,reason in enumerate(sent) if reason.startswith('bufstall:'))
+    assert not any(reason.startswith('stuck:') for reason in sent[first:])
+    (root/'report-exit').unlink()
+    delivered=lambda prefix,rows:any(e['kind']=='report-done' and e['status']==0 and e['reason'].startswith(prefix)
+                                     for e in rows)
+    wait(lambda rows:delivered('bufstall:',rows) and delivered('stuck:',rows),30)
+    sent=list(zip(reports(events),report_tokens(events)))
+    bufstall={t for reason,t in sent if reason.startswith('bufstall:')}
+    stuck={t for reason,t in sent if reason.startswith('stuck:')}
+    assert len({reason for reason,_ in sent if reason.startswith('bufstall:')})==1
+    assert len(bufstall)==1 and len(stuck)==1 and bufstall!=stuck
 
 
 
@@ -3561,8 +3777,8 @@ def test_stuck_report_waits_for_a_buffer_stall_to_end(manager):
     start();wait(started('smbd'))
     kernel(root,(5000,'getnewbuf'))
     until(root,lambda:lowater_writes(root)==[RAISED_LOWATER])
-    # Stuck long enough to report at once, but a report would start a
-    # process during the buffer stall.
+    # Stuck long enough to report at once, but no report goes to the daemon
+    # while the buffer cache is stalled.
     sleepers(root,(6001,6001,0,LSSLEEP,0,400,0,'biowait','smbd'))
     until(root,lambda:'stuck: pid 6001' in stderr(root))
     time.sleep(1.5)

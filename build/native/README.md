@@ -155,7 +155,8 @@ implementation `.c` files.
 
 The manager owns foreground Samba in a separate process group and waits for the
 whole group before replacing executables or clearing locks. Anonymous stdin
-pipes carry parent lifetime to managed roles. Setup work runs in bounded child
+pipes carry parent lifetime to managed roles; telemetry's is a socketpair that
+also carries the manager's reports (see "Telemetry protocol"). Setup work runs in bounded child
 jobs so slow disks do not block supervision. Singleton ownership uses a lock on
 the existing service executable, without a new PID or status file.
 
@@ -184,15 +185,16 @@ draining the cache for long. A process that stays stalled 60 s into a raise
 restored and the raise is tried again 60 s later. A cache already at its
 high-water mark is logged once and rechecked every 60 s. A higher low-water
 mark found at start, or a restore the kernel refused, is restored on the next
-sample. When an episode ends, one `telemetry --report` heartbeat (at most one
-successful report an hour, killed if it outlasts 180 s or the manager stops) reports
-`bufstall:<outcome>:<longest wait in s>`, with outcome `resolved`, `stuck`,
-`capped` or `failed`; episodes that end before a report can start are merged
-into their worst outcome and longest wait. The in-flight report is retained
-until delivery; failed starts, failed POSTs and timeouts retry after 60 s.
-Episodes ending during a report stay pending; a failed report merges back into
-them. These snapshots live only in the manager, so a restart loses pending
-reports. A lost HTTP response can cause a duplicate on retry. A permanent raise (PR 353) was
+sample. When an episode ends, one heartbeat (at most one delivered an hour)
+reports `bufstall:<outcome>:<longest wait in s>`, with outcome `resolved`,
+`stuck`, `capped` or `failed`; episodes that end before the report goes to
+telemetry are merged into their worst outcome and longest wait. The manager
+hands each report to the telemetry daemon, which sends it and retries it until
+it is delivered (see "Telemetry protocol"). Episodes that end while one is
+handed make the next report; a daemon that exits with it unanswered hands it
+back, merged with them, to the next daemon under the same token. These
+snapshots live only in the manager, so a restart loses pending reports. A
+permanent raise (PR 353) was
 rejected: any low-water mark above `vm.bufmem` stops the pagedaemon from
 draining the cache.
 
@@ -595,6 +597,8 @@ State machines in the telemetry process, each documented beside its code:
 
 - heartbeat planning and which acp facts a heartbeat keeps: the top of `planner.h`
 - one attempt, from planned to finished: `heartbeat_finished`, `main.c`
+- the report the manager handed over: `struct tc_report_slot`, `main.c`
+- the manager's side of the hand-off: `pump_reports`, `service/manager.c`
 - the pending heartbeat id: `struct tc_heartbeat_ident`, `telemetry.h`
 - health events and peaks: `health.h`
 - probe phases: `probe_track`, `health.c`
@@ -653,7 +657,12 @@ headers is. A heartbeat keeps one id from its first attempt until it is delivere
 retries by the planner included, and the server keeps one row per id: a later
 attempt (higher `uptime_sec`) replaces a row whose answer never reached the device,
 so what the device noted between the attempts is not lost. A new reason or router ID
-starts a new id. The resolver asks
+starts a new id, and any delivered heartbeat ends the pending one (a delivered
+manager report restarts the schedule, so the heartbeat it outranked is not
+retried). A manager report's id is made from its token instead, so every daemon
+that sends one report sends one id, under a new reason too: a buffer-stall report
+handed to a new daemon after the last one exited carries the episodes that ended
+meanwhile. The resolver asks
 each `resolv.conf` nameserver for A and AAAA (127.0.0.1 only when the file does not
 exist or names no usable server; a link-local one needs its scope, `%bridge0` or
 `%3`, mapped through the interface table), on NetBSD libc's schedule: two rounds over the
@@ -683,19 +692,29 @@ a device whose IPv6 does not reach the server can still get there over IPv4.
 The daemon keeps every decision in one `struct telemetry_daemon` (`main.c`):
 
 - `planner.c`: one machine for the boot heartbeat (held 60 s from the daemon's
-  start; one-shot modes such as the manager's `--report` never wait), the
+  start; `--once` never waits), the report the manager handed over, the
   scheduled one every 12 hours, and the extra `resource_high` one health requests (spaced 1, 2, 4, 8,
-  then 12 hours, back to 1 after a quiet day). Failures back off by kind: a local
+  then 12 hours, back to 1 after a quiet day), in that order when several are
+  wanted; each daemon start sends its boot heartbeat before any report. Failures back off by kind: a local
   failure (no process, descriptor or memory) retries every minute ten times, then
   every five minutes; network, server and missing identity double from a minute, up to
-  six hours.
+  six hours. What waits caps that wait when the next attempt is planned, counted
+  from the failure: while health requests a heartbeat, at most the extra spacing;
+  while a report is held, at most 10 minutes. A request or report that comes
+  during a long back-off so shortens it at once. A report keeps facts as
+  resource_high does.
   A boot or scheduled retry after a network or server failure sends the facts
   it has, without forking acp, while they come from a complete collection
   under an hour old; an extra one keeps any facts under 12 hours old, counted
   from the last collection, so a chronic health event still reads acp twice a
   day; a local failure keeps whatever it has; a missing identity always reads
   again. Out of descriptors or memory while taking the workspace lock or the
-  nonce counts as local. Any delivered heartbeat restarts the 12-hour schedule.
+  nonce counts as local. A workspace whose lock is held elsewhere (a debug
+  worker still running, a manual `--once`) or that cannot be cleaned is no
+  failure: the heartbeat goes without the lock and so without the debug job,
+  logged once per run. Debug authorization comes with every heartbeat of an
+  allowed router, so the next heartbeat that has the lock runs it. Any
+  delivered heartbeat restarts the 12-hour schedule.
   The top of `planner.h` has the transition table and the facts table.
 - `health.c`, `health_read.c`, `health_json.c`: readers take a sample every 15 s
   (`sysctl` only: process table, files, memory, mbufs, the kernel message buffer)
@@ -766,22 +785,40 @@ fit goes as null and its events wait. `procs_peak`, `procs_first_high`, the file
 `peak` and `mem.min_free` cover the time since the last delivered heartbeat, which
 reported the ones before.
 
+The manager's own heartbeats (stuck processes, buffer stalls, a disk that
+will not mount, a payload or rsync verdict, a slow copy, a lock-directory
+reset, diskd) go through the daemon. Its stdin is a socketpair (lifetime as
+for every role, and a channel, `common/linechan.h`): the manager writes
+`report <token> <reason>`, one report at a time, and the daemon answers
+`delivered <token>` once the report's POST is delivered. The daemon sends the
+report as a heartbeat of its own, under the manager's reason and an id made
+from the token, so every daemon that sends one report sends one id and the
+server keeps one row; it takes no workspace lock and runs no debug job for
+it. It keeps the report through failed tries, on its planner's back-off.
+Neither side selects on the socket: the manager reads it first in each pass
+and once more when it reaps the daemon, so an answer written just before an
+exit is read; the daemon reads it at the start of each pass and while an acp
+collection waits, and keeps what it reads. A daemon that crashes with the
+report unanswered leaves it to the manager, which hands it to the next daemon
+under the same token; an answer lost between the manager's read and the reap,
+or to a stop, costs one more POST under that id. Telemetry turned off drops
+the report and its token, and a manager that stops keeps nothing (its reports
+live only in the manager). A report's row carries the daemon's health and
+delivery record, and its delivery resets them, so the server reads both from
+every row, not only scheduled ones. The manager hands
+nothing while the buffer cache is stalled. A second report, or a line that
+is no report, is a bug: the daemon logs it once and ignores it. The debug job
+gets `/dev/null` on stdin, not the channel.
+
 `--once [reason]` performs one cycle; `--print-payload [reason]` only prints.
-`--report [reason]` posts only, without downloading or executing debug jobs.
-One-shot modes take one sample and one probe round first. A device build checks
-at compile time that a one-shot heartbeat's worst case (acp budget, probe round,
-HTTP deadline, 30 s spare) fits the manager's report limit
-(`common/report_deadline.h`). `--report` neither locks nor cleans the debug
-workspace, so a running signed job does not block it. Exit zero acknowledges a
-successful POST; opt-out, cancellation and transport failure return nonzero.
-Opt-out is read again just before the POST, so turning telemetry off while an
-attempt collects sends nothing (the daemon then exits). The
-bounded HTTP response is discarded, including any debug request. Managed reports
-keep their collectors in their own process group so timeout or shutdown can stop
-the whole report safely. `--cleanup` removes stale debug files without collecting
+Both take one sample and one probe round first. Opt-out is read again just
+before the POST, so turning telemetry off while an attempt collects sends
+nothing (the daemon then exits). The bounded HTTP response is discarded,
+including any debug request, except that `--once` and a daemon heartbeat
+with the workspace lock run the debug job it authorizes. `--cleanup` removes stale debug files without collecting
 or posting telemetry. An existing cycle or inherited debug lock causes `--once` and
-`--cleanup` to exit 75. Cleanup errors return 1 and prevent a new cycle from
-starting.
+`--cleanup` to exit 75. Cleanup errors return 1 and prevent a `--once` cycle from
+starting; the daemon's heartbeats go on without the debug job.
 
 The POST to `/v1/router-heartbeats` uses schema version 2 and preserves the
 original device fields. It adds `target_lane` (`6`, `4le`, `4be`) and `debug_nonce` (16 random

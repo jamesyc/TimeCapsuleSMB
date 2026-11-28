@@ -18,6 +18,11 @@ typedef int (*tc_child_fn)(void *);
 int tc_child_fork(struct tc_child *, tc_child_fn, void *, const char *log, void *capture, size_t capacity,
                   long long deadline);
 int tc_child_exec(struct tc_child *, char *const argv[], const char *log);
+/* As tc_child_fork with no capture, but the lifetime is a socketpair: the
+ * child's stdin can answer, and lifetime is the parent's end of the
+ * conversation (linechan.h), non-blocking. Whoever closes lifetime sets it
+ * to -1. */
+int tc_child_fork_duplex(struct tc_child *, tc_child_fn, void *, const char *log);
 /* A utility belongs to its enclosing job group; only its direct PID is reaped
  * here. The outer supervisor keeps the group until every descendant exits. */
 int tc_command_exec(struct tc_child *, char *const argv[], void *, size_t);

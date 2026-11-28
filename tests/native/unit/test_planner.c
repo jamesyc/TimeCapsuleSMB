@@ -3,7 +3,7 @@
 #include <assert.h>
 
 static struct tc_attempt next(struct tc_planner *p, long now, int requests) {
-    return planner_next(p, now, requests);
+    return planner_next(p, now, requests, 0);
 }
 
 /* Which facts an attempt may keep: the cells of planner.h's table, each
@@ -18,13 +18,16 @@ static int same(struct tc_facts_reuse a, struct tc_facts_reuse b) {
     return a.max_age == b.max_age && a.complete_only == b.complete_only;
 }
 
+/* requests is what was asked when the attempt was planned; the planner
+ * learns nothing from it afterwards (planner_due takes what waits then). */
 static void finish(struct tc_planner *p, long now, const struct tc_attempt *a, enum tc_outcome outcome, int requests) {
-    planner_finished(p, now, a, outcome, requests);
+    (void)requests;
+    planner_finished(p, now, a, outcome);
 }
 
 /* Runs the attempt due at now with the given outcome; returns its kind. */
 static enum tc_attempt_kind run(struct tc_planner *p, long now, int requests, enum tc_outcome outcome) {
-    struct tc_attempt a = planner_next(p, now, requests);
+    struct tc_attempt a = planner_next(p, now, requests, 0);
     if (a.kind != TC_ATTEMPT_NONE) finish(p, now, &a, outcome, requests);
     return a.kind;
 }
@@ -32,6 +35,7 @@ static enum tc_attempt_kind run(struct tc_planner *p, long now, int requests, en
 static void boot_and_schedule(void) {
     struct tc_planner p;
     struct tc_attempt a;
+    long t = 0;
     planner_init(&p, 900, 0);
     /* The first heartbeat is the boot one, due at once, read afresh. */
     a = next(&p, 100, 0);
@@ -39,33 +43,33 @@ static void boot_and_schedule(void) {
     /* An undelivered boot heartbeat retries with doubling delays and stays
      * a boot heartbeat. */
     assert(run(&p, 100, 0, TC_OUTCOME_NETWORK) == TC_ATTEMPT_BOOT);
-    assert(!p.boot_sent && p.retry_at == 100 + TC_HEARTBEAT_RETRY_SECONDS);
+    assert(!p.boot_sent && planner_due(&p, 0, 0) == 100 + TC_HEARTBEAT_RETRY_SECONDS);
     assert(next(&p, 100 + TC_HEARTBEAT_RETRY_SECONDS - 1, 0).kind == TC_ATTEMPT_NONE);
     assert(next(&p, 100 + TC_HEARTBEAT_RETRY_SECONDS, 0).kind == TC_ATTEMPT_BOOT);
     run(&p, 200, 0, TC_OUTCOME_SERVER);
-    assert(p.retry_at == 200 + 2 * TC_HEARTBEAT_RETRY_SECONDS);
+    assert(planner_due(&p, 0, 0) == 200 + 2 * TC_HEARTBEAT_RETRY_SECONDS);
     run(&p, 400, 0, TC_OUTCOME_NETWORK);
-    assert(p.retry_at == 400 + 4 * TC_HEARTBEAT_RETRY_SECONDS);
-    /* The back-off stops at six hours, half the normal interval, so a
-     * health event during a long outage waits at most that long. */
+    assert(planner_due(&p, 0, 0) == 400 + 4 * TC_HEARTBEAT_RETRY_SECONDS);
+    /* The back-off stops at six hours, half the normal interval. */
     for (int i = 0; i < 40; i++) {
-        p.retry_at = 0;
-        run(&p, 1000, 0, TC_OUTCOME_NETWORK);
+        t = planner_due(&p, 0, 0);
+        assert(run(&p, t, 0, TC_OUTCOME_NETWORK) == TC_ATTEMPT_BOOT);
     }
     assert(TC_PLANNER_NET_RETRY_MAX_SECONDS == 6 * 3600 && TC_PLANNER_NET_RETRY_MAX_SECONDS < TC_INTERVAL_SECONDS);
-    assert(p.net_delay == TC_PLANNER_NET_RETRY_MAX_SECONDS && p.retry_at == 1000 + TC_PLANNER_NET_RETRY_MAX_SECONDS);
+    assert(p.net_delay == TC_PLANNER_NET_RETRY_MAX_SECONDS && planner_due(&p, 0, 0) == t + TC_PLANNER_NET_RETRY_MAX_SECONDS);
     assert(p.delivery.failed == 43 && p.delivery.since == 100 && p.delivery.network == 42);
     /* Delivery marks boot sent, clears the back-off and the failure record,
      * and returns to the normal interval. */
-    p.retry_at = 0;
-    assert(run(&p, 5000, 0, TC_OUTCOME_DELIVERED) == TC_ATTEMPT_BOOT);
-    assert(p.boot_sent && p.retry_at == 0 && p.net_delay == 0 && !p.delivery.failed && !p.delivery.since);
-    assert(next(&p, 5000 + TC_INTERVAL_SECONDS - 1, 0).kind == TC_ATTEMPT_NONE);
-    a = next(&p, 5000 + TC_INTERVAL_SECONDS, 0);
+    t = planner_due(&p, 0, 0);
+    assert(run(&p, t, 0, TC_OUTCOME_DELIVERED) == TC_ATTEMPT_BOOT);
+    assert(p.boot_sent && planner_due(&p, 0, 0) == 0 && p.net_delay == 0 && !p.delivery.failed && !p.delivery.since);
+    assert(next(&p, t + TC_INTERVAL_SECONDS - 1, 0).kind == TC_ATTEMPT_NONE);
+    a = next(&p, t + TC_INTERVAL_SECONDS, 0);
     assert(a.kind == TC_ATTEMPT_SCHEDULED && !strcmp(a.reason, "scheduled") && same(a.facts, READ));
     /* A later failed scheduled heartbeat starts the back-off from the base. */
-    run(&p, 50000, 0, TC_OUTCOME_NETWORK);
-    assert(p.boot_sent && p.retry_at == 50000 + TC_HEARTBEAT_RETRY_SECONDS);
+    t += TC_INTERVAL_SECONDS;
+    run(&p, t, 0, TC_OUTCOME_NETWORK);
+    assert(p.boot_sent && planner_due(&p, 0, 0) == t + TC_HEARTBEAT_RETRY_SECONDS);
 }
 
 static void local_failures(void) {
@@ -81,19 +85,21 @@ static void local_failures(void) {
         a = next(&p, now, 0);
         assert(a.kind == TC_ATTEMPT_SCHEDULED && same(a.facts, i == 1 ? READ : ANY));
         finish(&p, now, &a, TC_OUTCOME_LOCAL_RESOURCE, 0);
-        assert(p.retry_at == now + (i <= TC_PLANNER_LOCAL_RETRIES ? TC_HEARTBEAT_RETRY_SECONDS
-                                                                 : TC_PLANNER_LOCAL_LATER_SECONDS));
+        assert(planner_due(&p, 0, 0) == now + (i <= TC_PLANNER_LOCAL_RETRIES ? TC_HEARTBEAT_RETRY_SECONDS
+                                                                         : TC_PLANNER_LOCAL_LATER_SECONDS));
+        /* A request does not shorten the local schedule. */
+        assert(planner_due(&p, 1, 0) == planner_due(&p, 0, 0));
     }
     assert(p.delivery.local_resource == TC_PLANNER_LOCAL_RETRIES + 2 && p.net_delay == 0);
     /* A delivery ends the run: the next local failure retries in a minute
      * again, not at the later rate. */
     {
         struct tc_planner q = p;
-        long now = q.retry_at;
+        long now = planner_due(&q, 0, 0);
         assert(run(&q, now, 0, TC_OUTCOME_DELIVERED) == TC_ATTEMPT_SCHEDULED && q.local_count == 0);
         now += TC_INTERVAL_SECONDS;
         assert(run(&q, now, 0, TC_OUTCOME_LOCAL_RESOURCE) == TC_ATTEMPT_SCHEDULED);
-        assert(q.retry_at == now + TC_HEARTBEAT_RETRY_SECONDS && q.local_count == 1);
+        assert(planner_due(&q, 0, 0) == now + TC_HEARTBEAT_RETRY_SECONDS && q.local_count == 1);
     }
     /* A network failure ends the local run (and reads afresh again) without
      * borrowing its count; the next local failure starts at a minute. */
@@ -101,23 +107,16 @@ static void local_failures(void) {
     assert(p.local_count == 0 && p.net_delay == TC_HEARTBEAT_RETRY_SECONDS && p.last_failure != TC_OUTCOME_LOCAL_RESOURCE);
     assert(same(next(&p, 100000 + TC_HEARTBEAT_RETRY_SECONDS, 0).facts, OUTAGE));
     run(&p, 100100, 0, TC_OUTCOME_LOCAL_RESOURCE);
-    assert(p.retry_at == 100100 + TC_HEARTBEAT_RETRY_SECONDS && p.local_count == 1);
+    assert(planner_due(&p, 0, 0) == 100100 + TC_HEARTBEAT_RETRY_SECONDS && p.local_count == 1);
     /* ... and a local failure leaves the network delay where it was. */
     run(&p, 100200, 0, TC_OUTCOME_NETWORK);
     assert(p.net_delay == 2 * TC_HEARTBEAT_RETRY_SECONDS && p.local_count == 0);
 }
 
-static void busy_and_cancelled(void) {
+static void cancelled_changes_nothing(void) {
     struct tc_planner p;
     planner_init(&p, 900, 0);
     run(&p, 10, 0, TC_OUTCOME_NETWORK);
-    /* A held workspace lock retries soon and touches nothing else. */
-    run(&p, 100, 0, TC_OUTCOME_BUSY);
-    assert(p.retry_at == 100 + TC_CLEANUP_INTERVAL_SECONDS && p.net_delay == TC_HEARTBEAT_RETRY_SECONDS);
-    assert(p.delivery.failed == 1);
-    run(&p, 200, 0, TC_OUTCOME_NETWORK);
-    assert(p.net_delay == 2 * TC_HEARTBEAT_RETRY_SECONDS);
-    /* Cancelled: nothing changes. */
     {
         struct tc_planner before = p;
         struct tc_attempt a = {TC_ATTEMPT_BOOT, "boot", {0, 0}};
@@ -158,36 +157,124 @@ static void extra_heartbeats(void) {
     t += TC_EXTRA_QUIET_SECONDS + 5;
     assert(run(&p, t, 1, TC_OUTCOME_DELIVERED) == TC_ATTEMPT_EXTRA);
     assert(p.next_extra_at == t + TC_EXTRA_SPACING_SECONDS && p.spacing == 2 * TC_EXTRA_SPACING_SECONDS);
-    /* While requested, a network back-off is capped at the spacing. */
+    /* While requested, a network back-off waits at most the spacing after
+     * the failure, however far the delay itself has grown. */
     t += 2 * TC_EXTRA_SPACING_SECONDS;
     for (int i = 0; i < 20; i++) {
-        p.retry_at = 0;
-        run(&p, t, 1, TC_OUTCOME_NETWORK);
+        assert(run(&p, t, 1, TC_OUTCOME_NETWORK) == TC_ATTEMPT_EXTRA);
+        assert(planner_due(&p, 1, 0) - p.failed_at <= p.spacing);
+        t = planner_due(&p, 1, 0);
     }
-    assert(p.net_delay == p.spacing);
+    assert(p.net_delay == TC_PLANNER_NET_RETRY_MAX_SECONDS && planner_due(&p, 1, 0) == p.failed_at + p.spacing);
     /* Spacing past six hours (8, then 12) still retries within six. */
     p.spacing = TC_EXTRA_SPACING_MAX_SECONDS;
-    for (int i = 0; i < 5; i++) {
-        p.retry_at = 0;
-        run(&p, t, 1, TC_OUTCOME_NETWORK);
-    }
-    assert(p.net_delay == TC_PLANNER_NET_RETRY_MAX_SECONDS && p.retry_at == t + TC_PLANNER_NET_RETRY_MAX_SECONDS);
+    assert(planner_due(&p, 1, 0) == p.failed_at + TC_PLANNER_NET_RETRY_MAX_SECONDS);
     p.spacing = 2 * TC_EXTRA_SPACING_SECONDS;
-    p.net_delay = 0;
-    for (int i = 0; i < 20; i++) {
-        p.retry_at = 0;
-        run(&p, t, 1, TC_OUTCOME_NETWORK);
-    }
-    assert(p.net_delay == p.spacing);
     /* A scheduled heartbeat due while requested goes as resource_high: one
      * attempt, which also counts as the scheduled one. */
-    p.retry_at = 0;
+    t = planner_due(&p, 1, 0);
     p.next_scheduled = t;
     a = next(&p, t, 1);
     /* After network failures it still keeps facts under 12 hours old. */
     assert(a.kind == TC_ATTEMPT_EXTRA && same(a.facts, EXTRA));
     finish(&p, t, &a, TC_OUTCOME_DELIVERED, 0);
     assert(p.next_scheduled == t + TC_INTERVAL_SECONDS && next(&p, t + 1, 0).kind == TC_ATTEMPT_NONE);
+}
+
+static void what_waits_caps_the_back_off_when_planned(void) {
+    /* Scheduled heartbeats fail until the back-off is six hours. A health
+     * request that comes during the wait is capped from the failure by the
+     * spacing then, not by what waited when the failure happened. */
+    struct tc_planner p;
+    struct tc_attempt a;
+    long t = TC_INTERVAL_SECONDS, failed;
+    planner_init(&p, 900, 0);
+    run(&p, 0, 0, TC_OUTCOME_DELIVERED);
+    while (p.net_delay < TC_PLANNER_NET_RETRY_MAX_SECONDS) {
+        assert(run(&p, t, 0, TC_OUTCOME_NETWORK) == TC_ATTEMPT_SCHEDULED);
+        t = planner_due(&p, 0, 0);
+    }
+    failed = p.failed_at;
+    assert(planner_due(&p, 0, 0) == failed + TC_PLANNER_NET_RETRY_MAX_SECONDS);
+    assert(next(&p, failed + 5 * 3600, 0).kind == TC_ATTEMPT_NONE);
+    /* Five hours in, an hour past the cap: it goes at once. */
+    a = next(&p, failed + 5 * 3600, 1);
+    assert(a.kind == TC_ATTEMPT_EXTRA && same(a.facts, EXTRA));
+    /* Ten minutes in, it waits until an hour after the failure. */
+    assert(planner_due(&p, 1, 0) == failed + TC_EXTRA_SPACING_SECONDS);
+    assert(next(&p, failed + 600, 1).kind == TC_ATTEMPT_NONE);
+    assert(next(&p, failed + TC_EXTRA_SPACING_SECONDS, 1).kind == TC_ATTEMPT_EXTRA);
+    /* With the request gone the wait is six hours again; the delay itself
+     * was never cut. */
+    assert(planner_due(&p, 0, 0) == failed + TC_PLANNER_NET_RETRY_MAX_SECONDS);
+    /* A hold still holds: nothing before it, request or not. */
+    planner_init(&p, 900, 1000);
+    assert(planner_due(&p, 1, 0) == 1000 && next(&p, 999, 1).kind == TC_ATTEMPT_NONE);
+}
+
+static void reports(void) {
+    /* A report the manager handed over: wanted alone, after the boot
+     * heartbeat and before everything else, keeping facts as resource_high
+     * does, with its own back-off cap. */
+    struct tc_planner p;
+    struct tc_attempt a;
+    long t, failed;
+    planner_init(&p, 900, 100);
+    /* The hold covers it, and each daemon start sends its boot heartbeat
+     * first. */
+    assert(planner_next(&p, 99, 1, 1).kind == TC_ATTEMPT_NONE);
+    a = planner_next(&p, 100, 1, 1);
+    assert(a.kind == TC_ATTEMPT_BOOT);
+    finish(&p, 100, &a, TC_OUTCOME_DELIVERED, 1);
+    /* Before resource_high and an overdue scheduled heartbeat; its reason
+     * is the caller's (the manager's). */
+    p.next_scheduled = 100;
+    a = planner_next(&p, 100, 1, 1);
+    assert(a.kind == TC_ATTEMPT_REPORT && a.reason == NULL && same(a.facts, EXTRA));
+    assert(planner_next(&p, 100, 1, 0).kind == TC_ATTEMPT_EXTRA);
+    /* Delivered: the schedule restarts (the report was a heartbeat), and
+     * the boot mark and the extra spacing stay as they were. */
+    finish(&p, 100, &a, TC_OUTCOME_DELIVERED, 1);
+    assert(p.boot_sent && p.next_scheduled == 100 + TC_INTERVAL_SECONDS);
+    assert(p.spacing == TC_EXTRA_SPACING_SECONDS && p.next_extra_at == 0 && p.last_extra_at == -1);
+    /* Wanted with nothing else due. */
+    assert(planner_next(&p, 101, 0, 1).kind == TC_ATTEMPT_REPORT);
+    assert(planner_next(&p, 101, 0, 0).kind == TC_ATTEMPT_NONE);
+    /* After failures it keeps facts as resource_high does. */
+    a = planner_next(&p, 101, 0, 1);
+    finish(&p, 101, &a, TC_OUTCOME_NETWORK, 0);
+    a = planner_next(&p, planner_due(&p, 0, 1), 0, 1);
+    assert(a.kind == TC_ATTEMPT_REPORT && same(a.facts, EXTRA));
+    finish(&p, planner_due(&p, 0, 1), &a, TC_OUTCOME_ACP_UNAVAILABLE, 0);
+    a = planner_next(&p, planner_due(&p, 0, 1), 0, 1);
+    assert(a.kind == TC_ATTEMPT_REPORT && same(a.facts, READ));
+    finish(&p, planner_due(&p, 0, 1), &a, TC_OUTCOME_LOCAL_RESOURCE, 0);
+    a = planner_next(&p, planner_due(&p, 0, 1), 0, 1);
+    assert(a.kind == TC_ATTEMPT_REPORT && same(a.facts, ANY));
+
+    /* Its cap: a back-off grown to six hours with nothing held, then a
+     * report handed over during it waits at most TC_REPORT_RETRY_MAX_SECONDS
+     * from the failure, the smaller cap winning over a request's. */
+    planner_init(&p, 900, 0);
+    run(&p, 0, 0, TC_OUTCOME_DELIVERED);
+    t = TC_INTERVAL_SECONDS;
+    while (p.net_delay < TC_PLANNER_NET_RETRY_MAX_SECONDS) {
+        assert(run(&p, t, 0, TC_OUTCOME_NETWORK) == TC_ATTEMPT_SCHEDULED);
+        t = planner_due(&p, 0, 0);
+    }
+    failed = p.failed_at;
+    assert(TC_REPORT_RETRY_MAX_SECONDS == 600 && TC_REPORT_RETRY_MAX_SECONDS < TC_EXTRA_SPACING_SECONDS);
+    assert(planner_due(&p, 0, 0) == failed + TC_PLANNER_NET_RETRY_MAX_SECONDS);
+    assert(planner_due(&p, 0, 1) == failed + TC_REPORT_RETRY_MAX_SECONDS);
+    assert(planner_due(&p, 1, 1) == failed + TC_REPORT_RETRY_MAX_SECONDS);
+    assert(planner_next(&p, failed + TC_REPORT_RETRY_MAX_SECONDS - 1, 0, 1).kind == TC_ATTEMPT_NONE);
+    a = planner_next(&p, failed + TC_REPORT_RETRY_MAX_SECONDS, 0, 1);
+    assert(a.kind == TC_ATTEMPT_REPORT);
+    /* Failing again, it keeps that pace; the delay itself stays at six
+     * hours for whatever comes after the report. */
+    finish(&p, failed + TC_REPORT_RETRY_MAX_SECONDS, &a, TC_OUTCOME_SERVER, 0);
+    assert(planner_due(&p, 0, 1) == failed + 2 * TC_REPORT_RETRY_MAX_SECONDS);
+    assert(planner_due(&p, 0, 0) == failed + TC_REPORT_RETRY_MAX_SECONDS + TC_PLANNER_NET_RETRY_MAX_SECONDS);
 }
 
 static void chronic_requests_still_refresh(void) {
@@ -221,13 +308,11 @@ static void failure_at_time_zero(void) {
 static void setup_failures(void) {
     /* Out of descriptors or memory before the heartbeat is built is the
      * device short of resources; anything else keeps its old meaning. */
-    assert(tc_setup_outcome(ENFILE, 1) == TC_OUTCOME_LOCAL_RESOURCE);
-    assert(tc_setup_outcome(EMFILE, 1) == TC_OUTCOME_LOCAL_RESOURCE);
-    assert(tc_setup_outcome(ENOMEM, 0) == TC_OUTCOME_LOCAL_RESOURCE);
-    assert(tc_setup_outcome(EMFILE, 0) == TC_OUTCOME_LOCAL_RESOURCE);
-    assert(tc_setup_outcome(EAGAIN, 1) == TC_OUTCOME_BUSY);
-    assert(tc_setup_outcome(EPERM, 1) == TC_OUTCOME_BUSY);
-    assert(tc_setup_outcome(ENOENT, 0) == TC_OUTCOME_SERVER);
+    assert(tc_setup_outcome(ENFILE) == TC_OUTCOME_LOCAL_RESOURCE);
+    assert(tc_setup_outcome(EMFILE) == TC_OUTCOME_LOCAL_RESOURCE);
+    assert(tc_setup_outcome(ENOMEM) == TC_OUTCOME_LOCAL_RESOURCE);
+    assert(tc_setup_outcome(EAGAIN) == TC_OUTCOME_SERVER);
+    assert(tc_setup_outcome(ENOENT) == TC_OUTCOME_SERVER);
 }
 
 static void one_attempt_per_slot(void) {
@@ -268,7 +353,7 @@ static void boot_hold(void) {
     assert(a.kind == TC_ATTEMPT_BOOT && same(a.facts, READ));
     /* A failure after it backs off from the base, as without a hold. */
     finish(&p, 100, &a, TC_OUTCOME_NETWORK, 0);
-    assert(p.retry_at == 100 + TC_HEARTBEAT_RETRY_SECONDS && p.delivery.failed == 1 && p.delivery.since == 100);
+    assert(planner_due(&p, 0, 0) == 100 + TC_HEARTBEAT_RETRY_SECONDS && p.delivery.failed == 1 && p.delivery.since == 100);
     assert(run(&p, 100 + TC_HEARTBEAT_RETRY_SECONDS, 0, TC_OUTCOME_DELIVERED) == TC_ATTEMPT_BOOT && p.boot_sent);
     /* No hold: the boot heartbeat goes at once. */
     planner_init(&p, 900, 0);
@@ -284,28 +369,25 @@ static void reuse_after_network_failures(void) {
     assert(same(a.facts, READ));
     /* Network and server failures: acp answered, so the retry may reuse. */
     finish(&p, 0, &a, TC_OUTCOME_NETWORK, 0);
-    a = next(&p, p.retry_at, 0);
+    a = next(&p, planner_due(&p, 0, 0), 0);
     assert(a.kind == TC_ATTEMPT_BOOT && same(a.facts, OUTAGE));
-    finish(&p, p.retry_at, &a, TC_OUTCOME_SERVER, 0);
-    a = next(&p, p.retry_at, 0);
+    finish(&p, planner_due(&p, 0, 0), &a, TC_OUTCOME_SERVER, 0);
+    a = next(&p, planner_due(&p, 0, 0), 0);
     assert(same(a.facts, OUTAGE));
-    /* A held lock leaves the mark: the retry after it still may reuse. */
-    finish(&p, p.retry_at, &a, TC_OUTCOME_BUSY, 0);
-    assert(same(next(&p, p.retry_at, 0).facts, OUTAGE));
     /* No router ID (acp did not answer well enough) reads afresh. */
-    a = next(&p, p.retry_at, 0);
-    finish(&p, p.retry_at, &a, TC_OUTCOME_ACP_UNAVAILABLE, 0);
-    a = next(&p, p.retry_at, 0);
+    a = next(&p, planner_due(&p, 0, 0), 0);
+    finish(&p, planner_due(&p, 0, 0), &a, TC_OUTCOME_ACP_UNAVAILABLE, 0);
+    a = next(&p, planner_due(&p, 0, 0), 0);
     assert(same(a.facts, READ));
     /* A local failure forks nothing on its retry, reuse or not. */
-    finish(&p, p.retry_at, &a, TC_OUTCOME_NETWORK, 0);
-    a = next(&p, p.retry_at, 0);
-    finish(&p, p.retry_at, &a, TC_OUTCOME_LOCAL_RESOURCE, 0);
-    a = next(&p, p.retry_at, 0);
+    finish(&p, planner_due(&p, 0, 0), &a, TC_OUTCOME_NETWORK, 0);
+    a = next(&p, planner_due(&p, 0, 0), 0);
+    finish(&p, planner_due(&p, 0, 0), &a, TC_OUTCOME_LOCAL_RESOURCE, 0);
+    a = next(&p, planner_due(&p, 0, 0), 0);
     assert(same(a.facts, ANY));
     /* Delivery clears it; the next scheduled heartbeat reads afresh. */
     finish(&p, 5000, &a, TC_OUTCOME_NETWORK, 0);
-    a = next(&p, p.retry_at, 0);
+    a = next(&p, planner_due(&p, 0, 0), 0);
     finish(&p, 6000, &a, TC_OUTCOME_DELIVERED, 0);
     a = next(&p, 6000 + TC_INTERVAL_SECONDS, 0);
     assert(a.kind == TC_ATTEMPT_SCHEDULED && same(a.facts, READ));
@@ -322,38 +404,35 @@ static void extra_after_no_router_id(void) {
     a = next(&p, 100, 1);
     assert(a.kind == TC_ATTEMPT_EXTRA && same(a.facts, EXTRA));
     finish(&p, 100, &a, TC_OUTCOME_ACP_UNAVAILABLE, 1);
-    a = next(&p, p.retry_at, 1);
+    a = next(&p, planner_due(&p, 1, 0), 1);
     assert(a.kind == TC_ATTEMPT_EXTRA && same(a.facts, READ));
     /* Once that read finds an ID and only the POST fails, the extra keeps
      * facts under the interval old again. */
-    finish(&p, p.retry_at, &a, TC_OUTCOME_NETWORK, 1);
-    a = next(&p, p.retry_at, 1);
+    finish(&p, planner_due(&p, 1, 0), &a, TC_OUTCOME_NETWORK, 1);
+    a = next(&p, planner_due(&p, 1, 0), 1);
     assert(a.kind == TC_ATTEMPT_EXTRA && same(a.facts, EXTRA));
     /* A boot heartbeat after it reads too. */
     planner_init(&p, 900, 0);
     a = next(&p, 0, 0);
     finish(&p, 0, &a, TC_OUTCOME_ACP_UNAVAILABLE, 0);
-    a = next(&p, p.retry_at, 0);
+    a = next(&p, planner_due(&p, 0, 0), 0);
     assert(a.kind == TC_ATTEMPT_BOOT && same(a.facts, READ));
 }
 
 static void delivery_record(void) {
-    /* Each counted failure lands in its class; busy and cancelled in none;
+    /* Each counted failure lands in its class; cancelled in none;
      * a delivery empties the record the next payload sends. */
     struct tc_planner p;
     static const enum tc_outcome order[] = {TC_OUTCOME_LOCAL_RESOURCE, TC_OUTCOME_ACP_UNAVAILABLE, TC_OUTCOME_NETWORK,
-                                            TC_OUTCOME_SERVER, TC_OUTCOME_BUSY, TC_OUTCOME_SERVER, TC_OUTCOME_CANCELLED};
+                                            TC_OUTCOME_SERVER, TC_OUTCOME_SERVER, TC_OUTCOME_CANCELLED};
     size_t i;
     planner_init(&p, 900, 0);
-    for (i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
-        p.retry_at = 0;
-        assert(run(&p, 500 + (long)i, 0, order[i]) == TC_ATTEMPT_BOOT);
-    }
+    for (i = 0; i < sizeof(order) / sizeof(order[0]); i++)
+        assert(run(&p, i ? planner_due(&p, 0, 0) : 500, 0, order[i]) == TC_ATTEMPT_BOOT);
     assert(p.delivery.failed == 5 && p.delivery.since == 500);
     assert(p.delivery.local_resource == 1 && p.delivery.acp_unavailable == 1 && p.delivery.network == 1 &&
            p.delivery.server == 2);
-    p.retry_at = 0;
-    assert(run(&p, 600, 0, TC_OUTCOME_DELIVERED) == TC_ATTEMPT_BOOT);
+    assert(run(&p, planner_due(&p, 0, 0), 0, TC_OUTCOME_DELIVERED) == TC_ATTEMPT_BOOT);
     {
         static const struct tc_delivery none;
         assert(!memcmp(&p.delivery, &none, sizeof(none)));
@@ -371,8 +450,10 @@ static void arming(void) {
 int main(void) {
     boot_and_schedule();
     local_failures();
-    busy_and_cancelled();
+    cancelled_changes_nothing();
     extra_heartbeats();
+    what_waits_caps_the_back_off_when_planned();
+    reports();
     one_attempt_per_slot();
     chronic_requests_still_refresh();
     setup_failures();

@@ -1,5 +1,6 @@
 #include "../common/acp.h"
 #include "../common/events.h"
+#include "../common/linechan.h"
 #include "../common/log.h"
 #include "../common/process.h"
 #include "../common/worker.h"
@@ -15,6 +16,7 @@
 #include "proctable.h"
 #include "stuck.h"
 #include "service.h"
+#include "../telemetry/entropy.h"
 #include <sys/file.h>
 #include <sys/stat.h>
 
@@ -88,15 +90,17 @@ typedef char stage_job_fits_two_payload_reads[2 * TC_PAYLOAD_READ_BUDGET_MS + 30
 #ifndef TC_DISKD_STOCK
 #define TC_DISKD_STOCK "/sbin/diskd"
 #endif
-/* Cool down after delivery; failed attempts retain the report and retry. */
+#ifdef TC_NATIVE_TEST
+/* Host tests: while the file the variable names exists. TC_TEST_REPORT_INVALID
+ * makes the next report's reason invalid; TC_TEST_REPORT_SHORT_WRITE sends
+ * half a hand-off's line, a stream out of step. */
+#define TC_TEST_FILE(variable) (getenv(variable) && !access(getenv(variable), F_OK))
+#endif
+/* A buffer-stall report's cool-down after delivery. */
 #ifndef TC_BUFSTALL_REPORT_MS
 #define TC_BUFSTALL_REPORT_MS 3600000
 #endif
-#ifndef TC_BUFSTALL_REPORT_RETRY_MS
-#define TC_BUFSTALL_REPORT_RETRY_MS 60000
-#endif
-#include "../common/report_deadline.h"
-/* Heartbeats waiting for the report job: stuck processes (each episode sends
+/* Heartbeats waiting to go to telemetry: stuck processes (each episode sends
  * at most two), lock-directory resets, and the reports sent once per manager
  * (once_prefixes), so a few cover several at once. A once-report that a full
  * queue drops is queued again later (report_once). */
@@ -122,6 +126,8 @@ struct managed {
     long long started, retry, ready_at;
     unsigned failures;
     int ready, requested_stop;
+    /* Its stdin answers (telemetry's: the report channel, linechan.h). */
+    int duplex;
     /* The unit whose RAM image this role runs (smbd, rsync), else NULL. */
     struct unit *unit;
 };
@@ -298,7 +304,6 @@ struct manager {
     int procs_valid, procs_unreadable;
     /* Buffer-cache stall recovery (bufstall.h); process-local by design. */
     struct tc_bufstall bufstall;
-    struct tc_child report_job;
     long long report_at;
     int bufstall_unreadable, bufstall_write_failed, bufstall_wake_failed;
     /* Ended episodes not yet reported, merged: worst outcome, longest wait. */
@@ -307,21 +312,32 @@ struct manager {
     /* The in-flight snapshot is separate from episodes ending during it. */
     enum tc_bufstall_outcome report_inflight_outcome;
     long long report_inflight_longest;
+    /* The pending buffer-stall report's token (pump_reports). */
+    char bufstall_token[17];
     /* Processes stuck in the kernel (stuck.h); process-local by design. */
     struct tc_stuck stuck;
     int stuck_truncated_logged;
-    /* Heartbeat reasons not yet sent, oldest first, and the one in flight
-     * (empty when the in-flight report, if any, is a buffer-stall one);
-     * queue_at: not before then, after a failed send. once_delivered: the
-     * once-reports this manager delivered. Process-local. */
+    /* Heartbeat reasons not yet sent, oldest first, and the one handed to
+     * telemetry (empty when the handed report, if any, is a buffer-stall
+     * one). once_delivered: the once-reports this manager delivered.
+     * Process-local. */
     char queue[REPORT_QUEUE][64];
     size_t queue_count;
     char queue_inflight[64];
-    long long queue_at;
     int queue_dropped;
     char once_delivered[ONCE_REPORTS][64];
     size_t once_count;
     int once_full_logged;
+    /* The token of the queue's front report, handed or waiting
+     * (pump_reports). */
+    char queue_token[17];
+    /* The report handed to the telemetry daemon (pump_reports), the daemon
+     * it went to (its start time: a later daemon can reuse the descriptor,
+     * never the time), and the lines that daemon sent (pump_channel). */
+    enum { HANDED_NONE, HANDED_QUEUE, HANDED_BUFSTALL } handed;
+    long long handed_started, channel_started;
+    struct tc_linebuf channel;
+    int channel_logged;
 };
 
 static void report_once(struct manager *m, const char *reason);
@@ -519,7 +535,8 @@ static int start_role(struct managed *role, char *const argv[], const char *log,
     struct role_launch launch = {argv, log, volume, unbounded, role->unit ? role->unit->crc32 : -1};
     if (role->child.group || now < role->retry)
         return -1;
-    if (tc_child_fork(&role->child, launch_role, &launch, MANAGER_LOG, NULL, 0, 0)) {
+    if (role->duplex ? tc_child_fork_duplex(&role->child, launch_role, &launch, MANAGER_LOG)
+                     : tc_child_fork(&role->child, launch_role, &launch, MANAGER_LOG, NULL, 0, 0)) {
         role->retry = now + JOB_RETRY_MS;
         return -1;
     }
@@ -1265,80 +1282,191 @@ static void report_verdicts(struct manager *m) {
         if (m->units[i]->slow_copy[0])
             report_once(m, m->units[i]->slow_copy);
 }
-/* Buffer-stall and stuck-process heartbeats share one report job, the one
- * step here that starts a process, so never while stopping and never during a
- * buffer stall, when the new process could itself wait for a buffer, hold the
- * report slot and keep the manager from stopping. A stuck-process report goes
- * out while the process is still stuck (that stall may end only with a power
- * cycle), unless a buffer stall is in progress. */
-static void pump_reports(struct manager *m, long long now) {
-    char reason[64];
-    char *argv[] = {TC_SERVICE_BIN, "telemetry", "--report", reason, NULL};
-    int bufstall_due;
-    if (m->report_job.group && tc_child_poll(&m->report_job, now)) {
-        int delivered = tc_child_ok(&m->report_job) && !m->report_job.stopping;
-        if (m->queue_inflight[0]) {
-            if (!delivered) {
-                /* Back to the front: reports go out in order. A queue that
-                 * filled meanwhile loses its newest. */
-                if (m->queue_count == REPORT_QUEUE)
-                    drop_report(m, m->queue[--m->queue_count]);
-                memmove(m->queue[1], m->queue[0], m->queue_count * sizeof(m->queue[0]));
-                memcpy(m->queue[0], m->queue_inflight, sizeof(m->queue_inflight));
-                m->queue_count++;
-                m->queue_at = now + TC_BUFSTALL_REPORT_RETRY_MS;
-            } else if (is_once(m->queue_inflight) && m->once_count < ONCE_REPORTS) {
-                memcpy(m->once_delivered[m->once_count++], m->queue_inflight, sizeof(m->queue_inflight));
-            }
-            m->queue_inflight[0] = 0;
-        } else if (delivered) {
-            m->report_at = now + TC_BUFSTALL_REPORT_MS;
-        } else {
-            if (m->report_outcome < m->report_inflight_outcome)
-                m->report_outcome = m->report_inflight_outcome;
-            if (m->report_longest < m->report_inflight_longest)
-                m->report_longest = m->report_inflight_longest;
-            m->report_at = now + TC_BUFSTALL_REPORT_RETRY_MS;
-        }
+/* A new report's token: 16 hex digits (tc_unique_bytes), so no report of
+ * another boot or manager has it (the server would take that one's row for
+ * a replay). */
+static void new_report_token(char *out) {
+    unsigned char bytes[8];
+    size_t i;
+    tc_unique_bytes(bytes, sizeof(bytes));
+    for (i = 0; i < sizeof(bytes); i++) snprintf(out + 2 * i, 3, "%02x", bytes[i]);
+}
+
+/* Buffer-stall and queued (stuck-process, once) heartbeats go to the
+ * telemetry daemon, one at a time, over its stdin (linechan.h): the manager
+ * starts no process for them. The daemon sends each as a heartbeat of its
+ * own, retries it with its back-off, and answers once it is delivered.
+ *
+ * The two sources, the queue's front report and the buffer-stall report
+ * (report_outcome, merged from ended episodes), go through the same states.
+ * Each has a token, the report's name on the channel and the source of its
+ * heartbeat id, so every daemon that sends one report sends one id and the
+ * server keeps one row for it (a later try replaces an earlier one):
+ *
+ *   none     -> pending  queued, or an episode ended; no token yet
+ *   pending  -> handed   gate open (below), the whole line written; token
+ *                        made if empty; queue: the front moves to
+ *                        queue_inflight; bufstall: the episodes move to
+ *                        the inflight snapshot
+ *   handed   -> none     `delivered TOKEN` from that daemon; token cleared;
+ *                        queue: once_delivered; bufstall: the next report no
+ *                        sooner than REPORT_MS
+ *   handed   -> pending  that daemon's channel is gone (EOF or a read
+ *                        error, closed by a stop or the reap, or a daemon
+ *                        started since); token kept, so the next daemon
+ *                        sends the same id; queue: back at the front (a
+ *                        full queue loses its newest); bufstall: merged
+ *                        with the episodes that ended meanwhile
+ *   any      -> none     telemetry off; tokens cleared
+ *
+ * The gate: telemetry runs and is not stopping, nothing is handed, no
+ * buffer stall is in progress (the daemon would only add work while the
+ * buffer cache is stalled), and the manager is not stopping. Episodes that
+ * end while a buffer-stall report is handed make the next report, under a
+ * new token. Only one report is ever handed, so the daemon holds one and a
+ * line always fits its socket: a short write leaves the stream out of step,
+ * and the daemon is restarted, which hands the report again. */
+static void report_delivered(struct manager *m, long long now) {
+    if (m->handed == HANDED_QUEUE) {
+        if (is_once(m->queue_inflight) && m->once_count < ONCE_REPORTS)
+            memcpy(m->once_delivered[m->once_count++], m->queue_inflight, sizeof(m->queue_inflight));
+        m->queue_inflight[0] = 0;
+        m->queue_token[0] = 0;
+    } else {
+        m->report_at = now + TC_BUFSTALL_REPORT_MS;
         m->report_inflight_outcome = TC_BUFSTALL_NO_EPISODE;
         m->report_inflight_longest = 0;
-        tc_child_close(&m->report_job);
+        m->bufstall_token[0] = 0;
     }
-    if (m->stopping || acp_stop_requested || !m->have_settings || m->report_job.group)
+    m->handed = HANDED_NONE;
+}
+static void report_returned(struct manager *m) {
+    if (m->handed == HANDED_QUEUE) {
+        /* Back to the front: reports go out in order. A queue that filled
+         * meanwhile loses its newest. */
+        if (m->queue_count == REPORT_QUEUE)
+            drop_report(m, m->queue[--m->queue_count]);
+        memmove(m->queue[1], m->queue[0], m->queue_count * sizeof(m->queue[0]));
+        memcpy(m->queue[0], m->queue_inflight, sizeof(m->queue_inflight));
+        m->queue_count++;
+        m->queue_inflight[0] = 0;
+    } else if (m->handed == HANDED_BUFSTALL) {
+        if (m->report_outcome < m->report_inflight_outcome)
+            m->report_outcome = m->report_inflight_outcome;
+        if (m->report_longest < m->report_inflight_longest)
+            m->report_longest = m->report_inflight_longest;
+        m->report_inflight_outcome = TC_BUFSTALL_NO_EPISODE;
+        m->report_inflight_longest = 0;
+    }
+    m->handed = HANDED_NONE;
+}
+/* Reads what the telemetry daemon sent, first in each pass, before the
+ * reap: an answer it wrote before it exited is read before poll_role's
+ * close discards it. One written between this read and the reap a moment
+ * later is lost; the next daemon then sends the report again under the same
+ * id, and the server replaces the row (one more POST). At EOF the
+ * descriptor is closed here (lifetime -1). EOF means the daemon exited: it
+ * never closes its stdin, and every child it starts gets another (acp and
+ * the debug job /dev/null), so no live daemon is left without a channel. */
+static void pump_channel(struct manager *m, long long now) {
+    struct tc_child *child = &m->telemetry.child;
+    char line[TC_LINE_MAX], token[TC_REPORT_TOKEN_LEN + 1];
+    int alive, got;
+    if (!child->group || child->lifetime < 0)
         return;
-    bufstall_due = m->report_outcome && !m->bufstall.outcome && now >= m->report_at;
-    if (!m->settings.config.telemetry) {
-        if (bufstall_due) {
-            m->report_outcome = TC_BUFSTALL_NO_EPISODE;
-            m->report_longest = 0;
+    if (m->channel_started != m->telemetry.started) {
+        memset(&m->channel, 0, sizeof(m->channel));
+        m->channel_started = m->telemetry.started;
+    }
+    alive = tc_linebuf_read(&m->channel, child->lifetime);
+    while ((got = tc_linebuf_line(&m->channel, line, sizeof(line))) != 0) {
+        const char *handed = m->handed == HANDED_QUEUE ? m->queue_token : m->bufstall_token;
+        if (got > 0 && tc_delivered_line(line, token) && m->handed != HANDED_NONE &&
+            m->handed_started == m->telemetry.started && !strcmp(token, handed)) {
+            report_delivered(m, now);
+        } else if (!m->channel_logged) {
+            timestamped_fprintf(stderr, "manager: telemetry sent a line that answers no handed report\n");
+            m->channel_logged = 1;
         }
+    }
+    if (alive <= 0) {
+        close(child->lifetime);
+        child->lifetime = -1;
+    }
+}
+static void pump_reports(struct manager *m, long long now) {
+    struct tc_child *child = &m->telemetry.child;
+    char reason[64], line[TC_LINE_MAX], *token;
+    int bufstall_due, sent;
+    if (m->handed != HANDED_NONE &&
+        (!child->group || child->lifetime < 0 || m->handed_started != m->telemetry.started))
+        report_returned(m);
+    if (!m->have_settings)
+        return;
+    if (!m->settings.config.telemetry) {
+        m->report_outcome = m->report_inflight_outcome = TC_BUFSTALL_NO_EPISODE;
+        m->report_longest = m->report_inflight_longest = 0;
+        m->bufstall_token[0] = 0;
         m->queue_count = 0;
+        m->queue_inflight[0] = 0;
+        m->queue_token[0] = 0;
+        m->handed = HANDED_NONE;
         return;
     }
+    if (m->stopping || acp_stop_requested || m->handed != HANDED_NONE || !child->group || child->stopping ||
+        child->lifetime < 0 || m->bufstall.outcome)
+        return;
+    bufstall_due = m->report_outcome && now >= m->report_at;
     if (bufstall_due)
         snprintf(reason, sizeof(reason), "bufstall:%s:%lld", tc_bufstall_outcome_name(m->report_outcome),
                  m->report_longest / 1000);
-    else if (m->queue_count && !m->bufstall.outcome && now >= m->queue_at)
+    else if (m->queue_count)
         snprintf(reason, sizeof(reason), "%s", m->queue[0]);
     else
         return;
-    /* --report never starts signed jobs, so its whole group may be killed
-     * after its deadline or at stop without interrupting a debug program. */
-    if (!tc_child_exec(&m->report_job, argv, TC_RAM_ROOT "/var/telemetry.log")) {
-        m->report_job.deadline = now + TC_BUFSTALL_REPORT_TIMEOUT_MS;
+    token = bufstall_due ? m->bufstall_token : m->queue_token;
+    if (!token[0]) new_report_token(token);
+#ifdef TC_NATIVE_TEST
+    if (TC_TEST_FILE("TC_TEST_REPORT_INVALID") && strlen(reason) + 3 <= sizeof(reason))
+        memcpy(reason + strlen(reason), " x", 3);
+#endif
+    if (!tc_report_format(line, sizeof(line), token, reason)) {
+        /* No reason the manager makes is invalid; a bug must not jam the
+         * queue behind it. */
+        timestamped_fprintf(stderr, "manager: dropping report with an invalid reason: %s\n", reason);
+        token[0] = 0;
         if (bufstall_due) {
-            m->report_inflight_outcome = m->report_outcome;
-            m->report_inflight_longest = m->report_longest;
             m->report_outcome = TC_BUFSTALL_NO_EPISODE;
             m->report_longest = 0;
         } else {
-            memcpy(m->queue_inflight, reason, sizeof(m->queue_inflight));
             pop_report(m);
         }
-    } else if (bufstall_due) {
-        m->report_at = now + TC_BUFSTALL_REPORT_RETRY_MS;
+        return;
+    }
+#ifdef TC_NATIVE_TEST
+    if (TC_TEST_FILE("TC_TEST_REPORT_SHORT_WRITE"))
+        sent = write(child->lifetime, line, strlen(line) / 2) > 0 ? -1 : 0;
+    else
+#endif
+        sent = tc_line_send(child->lifetime, line);
+    if (sent < 0) {
+        timestamped_fprintf(stderr, "manager: telemetry report channel out of step; restarting telemetry\n");
+        stop_role(&m->telemetry, now, 0);
+        return;
+    }
+    if (!sent)
+        return;
+    m->handed_started = m->telemetry.started;
+    if (bufstall_due) {
+        m->handed = HANDED_BUFSTALL;
+        m->report_inflight_outcome = m->report_outcome;
+        m->report_inflight_longest = m->report_longest;
+        m->report_outcome = TC_BUFSTALL_NO_EPISODE;
+        m->report_longest = 0;
     } else {
-        m->queue_at = now + TC_BUFSTALL_REPORT_RETRY_MS;
+        m->handed = HANDED_QUEUE;
+        memcpy(m->queue_inflight, reason, sizeof(m->queue_inflight));
+        pop_report(m);
     }
 }
 static const char *group_role(const struct manager *m, pid_t group) {
@@ -1349,7 +1477,7 @@ static const char *group_role(const struct manager *m, pid_t group) {
         {&m->smb.child, "smbd"},         {&m->discovery.child, "discovery"}, {&m->telemetry.child, "telemetry"},
         {&m->rsync.child, "rsync"},      {&m->diskd.child, "diskd"},         {&m->storage_job, "storage"},
         {&m->settings_job, "settings"},  {&m->samba_unit.job, "stage"},      {&m->rsync_unit.job, "stage"},
-        {&m->audit_job, "audit"},        {&m->mast_job, "inventory"},        {&m->report_job, "report"},
+        {&m->audit_job, "audit"},        {&m->mast_job, "inventory"},
     };
     size_t i;
     for (i = 0; group > 0 && i < sizeof(owners) / sizeof(owners[0]); i++)
@@ -1899,11 +2027,10 @@ static void stopping(struct manager *m, long long now) {
     tc_child_stop(&m->mast_job, now, 1);
     tc_child_stop(&m->diskd_probe, now, 1);
     tc_child_stop(&m->acpd_reads, now, 1);
-    tc_child_stop(&m->report_job, now, 1);
 }
 static int drained(struct manager *m, long long now) {
     struct tc_child *jobs[] = {&m->storage_job, &m->settings_job, &m->samba_unit.job, &m->rsync_unit.job,
-                               &m->audit_job, &m->mast_job, &m->diskd_probe, &m->acpd_reads, &m->report_job};
+                               &m->audit_job, &m->mast_job, &m->diskd_probe, &m->acpd_reads};
     size_t i;
     for (i = 0; i < sizeof(jobs) / sizeof(jobs[0]); i++) {
         if (jobs[i]->group && tc_child_poll(jobs[i], now))
@@ -1959,6 +2086,7 @@ int tc_manager_main(int argc, char **argv) {
     m->disk_work_at = m->netbios_at = -1;
     tc_acpd_quiet_init(&m->acpd_quiet);
     m->unmounted_since = -1;
+    m->telemetry.duplex = 1;
     set_manager_title(m);
     m->storage_dirty = 1;
     timestamped_fprintf(stderr, "manager: starting native supervision\n");
@@ -1969,6 +2097,8 @@ int tc_manager_main(int argc, char **argv) {
         unsigned events = tc_events_take(&m->events);
         if (events & TC_EVENT_STOP)
             m->stopping = 1;
+        /* Before the reap can close it: telemetry's last answer. */
+        pump_channel(m, now);
         poll_role(&m->smb, "smbd", now, 1);
         poll_role(&m->rsync, "rsync", now, 1);
         poll_role(&m->discovery, "discovery", now, 1);
@@ -2008,8 +2138,7 @@ int tc_manager_main(int argc, char **argv) {
         struct tc_child *children[] = {&m->smb.child,       &m->rsync.child,  &m->discovery.child,
                                        &m->telemetry.child, &m->settings_job, &m->storage_job,
                                        &m->samba_unit.job,  &m->rsync_unit.job, &m->audit_job,
-                                       &m->mast_job,        &m->diskd_probe,    &m->acpd_reads,
-                                       &m->report_job};
+                                       &m->mast_job,        &m->diskd_probe,    &m->acpd_reads};
         size_t i;
         for (i = 0; i < sizeof(children) / sizeof(children[0]); i++)
             tc_child_prepare(children[i], &reads, &maxfd, &deadline);

@@ -62,13 +62,13 @@ extern volatile sig_atomic_t telemetry_stop;
 int telemetry_enabled(void);
 /* How a heartbeat attempt ended, for the retry rules. One attempt that meets
  * several failures (building the payload, then the request) reports the
- * first in this order: delivered, cancelled, busy, local_resource,
+ * first in this order: delivered, cancelled, local_resource,
  * acp_unavailable, network, server. Within the request (telemetry_http), the
  * failures of the name lookup and of each address rank differently: server,
  * then local_resource, then network, since a server that answered at all
  * shows the network works. */
 enum tc_outcome {
-    TC_OUTCOME_DELIVERED, TC_OUTCOME_CANCELLED, TC_OUTCOME_BUSY, TC_OUTCOME_LOCAL_RESOURCE,
+    TC_OUTCOME_DELIVERED, TC_OUTCOME_CANCELLED, TC_OUTCOME_LOCAL_RESOURCE,
     TC_OUTCOME_ACP_UNAVAILABLE, TC_OUTCOME_NETWORK, TC_OUTCOME_SERVER
 };
 
@@ -106,19 +106,23 @@ struct tc_heartbeat_ident {
 static inline void tc_heartbeat_ident_clear(struct tc_heartbeat_ident *ident) { ident->id[0] = '\0'; }
 /* What a payload is built from: the facts this process keeps, which of them
  * it may keep (struct tc_facts_reuse), the delivery record (NULL: none) and the
- * pending heartbeat id (NULL: a new id each time, as one-shot modes send). */
+ * pending heartbeat id (NULL: a new id each time, as one-shot modes send,
+ * unless report_token names the manager's report, whose id comes from the
+ * token: the same in any daemon that sends it, whatever its reason). */
 struct tc_health;
 struct tc_payload_context {
     struct tc_heartbeat_facts *facts;
     struct tc_facts_reuse reuse;
     const struct tc_delivery *delivery;
     struct tc_heartbeat_ident *ident;
+    const char *report_token; /* a handed report's token (NULL: none) */
     struct tc_health *health;  /* NULL: no health object */
     /* The attempt record: what this attempt's payload carried, the health
      * events among them (health.h), which the daemon marks reported once
      * the heartbeat is delivered. telemetry_payload clears it and fills it
      * in; the daemon clears it when it plans an attempt, so an attempt that
-     * never builds a payload (workspace busy, no nonce) carries nothing. */
+     * never builds a payload (no descriptor for the lock, no nonce) carries
+     * nothing. */
     struct tc_payload_sent { int health; unsigned health_token; } sent;
 };
 int telemetry_payload(char *json, size_t cap, const char *reason, const char *nonce,

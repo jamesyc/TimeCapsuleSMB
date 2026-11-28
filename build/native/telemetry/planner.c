@@ -8,7 +8,7 @@ static const struct tc_facts_reuse reuse_any = {TC_FACTS_FOREVER, 0};
 
 void planner_init(struct tc_planner *p, long arm_after, long hold_until) {
     memset(p, 0, sizeof(*p));
-    p->retry_at = hold_until;
+    p->hold_until = hold_until;
     p->spacing = TC_EXTRA_SPACING_SECONDS;
     p->last_extra_at = -1;
     p->arm_after = arm_after;
@@ -18,14 +18,44 @@ int planner_armed(const struct tc_planner *p, long now) {
     return p->boot_sent || now >= p->arm_after;
 }
 
-struct tc_attempt planner_next(const struct tc_planner *p, long now, int requests) {
+/* The back-off after a network, server or acp failure, capped by what waits
+ * now: a heartbeat health requests waits at most the extra spacing, a
+ * manager report at most TC_REPORT_RETRY_MAX_SECONDS. The cap is taken here,
+ * not when the failure happened, so a request or report that comes during
+ * a long back-off shortens it at once. */
+static long net_wait(const struct tc_planner *p, int requests, int report) {
+    long cap = TC_PLANNER_NET_RETRY_MAX_SECONDS;
+    if (requests && p->spacing < cap) cap = p->spacing;
+    if (report && TC_REPORT_RETRY_MAX_SECONDS < cap) cap = TC_REPORT_RETRY_MAX_SECONDS;
+    return p->net_delay < cap ? p->net_delay : cap;
+}
+
+long planner_due(const struct tc_planner *p, int requests, int report) {
+    long due = p->hold_until, after;
+    if (p->last_failure == TC_OUTCOME_DELIVERED) return due;
+    if (p->last_failure == TC_OUTCOME_LOCAL_RESOURCE)
+        after = p->local_count <= TC_PLANNER_LOCAL_RETRIES ? TC_HEARTBEAT_RETRY_SECONDS : TC_PLANNER_LOCAL_LATER_SECONDS;
+    else
+        after = net_wait(p, requests, report);
+    return p->failed_at + after > due ? p->failed_at + after : due;
+}
+
+struct tc_attempt planner_next(const struct tc_planner *p, long now, int requests, int report) {
     struct tc_attempt a = {TC_ATTEMPT_NONE, NULL, {0, 0}};
     int scheduled = !p->boot_sent || now >= p->next_scheduled;
     int extra = requests && p->boot_sent && now >= p->next_extra_at;
-    if (now < p->retry_at || (!scheduled && !extra)) return a;
-    a.kind = !p->boot_sent ? TC_ATTEMPT_BOOT : extra ? TC_ATTEMPT_EXTRA : TC_ATTEMPT_SCHEDULED;
-    a.reason = a.kind == TC_ATTEMPT_BOOT ? "boot" : a.kind == TC_ATTEMPT_EXTRA ? "resource_high" : "scheduled";
-    /* planner.h's facts table, row by row. */
+    if (now < planner_due(p, requests, report) || (!scheduled && !extra && !report)) return a;
+    /* boot > report > resource_high > scheduled. */
+    a.kind = !p->boot_sent ? TC_ATTEMPT_BOOT
+             : report      ? TC_ATTEMPT_REPORT
+             : extra       ? TC_ATTEMPT_EXTRA
+                           : TC_ATTEMPT_SCHEDULED;
+    a.reason = a.kind == TC_ATTEMPT_BOOT    ? "boot"
+               : a.kind == TC_ATTEMPT_EXTRA ? "resource_high"
+               : a.kind == TC_ATTEMPT_SCHEDULED ? "scheduled"
+                                            : NULL; /* a report's reason is the manager's */
+    /* planner.h's facts table, row by row: a report keeps facts as an extra
+     * heartbeat does. */
     switch (p->last_failure) {
     case TC_OUTCOME_LOCAL_RESOURCE:
         a.facts = reuse_any;
@@ -35,18 +65,18 @@ struct tc_attempt planner_next(const struct tc_planner *p, long now, int request
         break;
     case TC_OUTCOME_NETWORK:
     case TC_OUTCOME_SERVER:
-        a.facts = a.kind == TC_ATTEMPT_EXTRA ? reuse_extra : reuse_outage;
+        a.facts = a.kind == TC_ATTEMPT_EXTRA || a.kind == TC_ATTEMPT_REPORT ? reuse_extra : reuse_outage;
         break;
     default: /* none: delivered, or nothing sent yet */
-        a.facts = a.kind == TC_ATTEMPT_EXTRA ? reuse_extra : reuse_read;
+        a.facts = a.kind == TC_ATTEMPT_EXTRA || a.kind == TC_ATTEMPT_REPORT ? reuse_extra : reuse_read;
         break;
     }
     return a;
 }
 
-enum tc_outcome tc_setup_outcome(int error, int lock) {
+enum tc_outcome tc_setup_outcome(int error) {
     if (error == EMFILE || error == ENFILE || error == ENOMEM) return TC_OUTCOME_LOCAL_RESOURCE;
-    return lock ? TC_OUTCOME_BUSY : TC_OUTCOME_SERVER;
+    return TC_OUTCOME_SERVER;
 }
 
 /* One more counted failure in the delivery record. since is 0 for none, so
@@ -60,14 +90,12 @@ static void count_failure(struct tc_delivery *d, enum tc_outcome outcome, long n
     else d->server++;
 }
 
-void planner_finished(struct tc_planner *p, long now, const struct tc_attempt *a, enum tc_outcome outcome,
-                      int requests) {
-    long cap;
+void planner_finished(struct tc_planner *p, long now, const struct tc_attempt *a, enum tc_outcome outcome) {
     switch (outcome) {
     case TC_OUTCOME_DELIVERED:
         if (a->kind == TC_ATTEMPT_BOOT) p->boot_sent = 1;
         p->next_scheduled = now + TC_INTERVAL_SECONDS;
-        p->retry_at = p->net_delay = 0;
+        p->failed_at = p->net_delay = 0;
         p->local_count = 0;
         p->last_failure = TC_OUTCOME_DELIVERED;
         memset(&p->delivery, 0, sizeof(p->delivery));
@@ -82,23 +110,17 @@ void planner_finished(struct tc_planner *p, long now, const struct tc_attempt *a
         return;
     case TC_OUTCOME_CANCELLED:
         return;
-    case TC_OUTCOME_BUSY:
-        p->retry_at = now + TC_CLEANUP_INTERVAL_SECONDS;
-        return;
     default:
         break;
     }
     count_failure(&p->delivery, outcome, now);
     p->last_failure = outcome;
+    p->failed_at = now;
     if (outcome == TC_OUTCOME_LOCAL_RESOURCE) {
         p->local_count++;
-        p->retry_at = now + (p->local_count <= TC_PLANNER_LOCAL_RETRIES ? TC_HEARTBEAT_RETRY_SECONDS
-                                                                       : TC_PLANNER_LOCAL_LATER_SECONDS);
         return;
     }
     p->local_count = 0;
-    cap = requests && p->spacing < TC_PLANNER_NET_RETRY_MAX_SECONDS ? p->spacing : TC_PLANNER_NET_RETRY_MAX_SECONDS;
     p->net_delay = p->net_delay ? p->net_delay * 2 : TC_HEARTBEAT_RETRY_SECONDS;
-    if (p->net_delay > cap) p->net_delay = cap;
-    p->retry_at = now + p->net_delay;
+    if (p->net_delay > TC_PLANNER_NET_RETRY_MAX_SECONDS) p->net_delay = TC_PLANNER_NET_RETRY_MAX_SECONDS;
 }

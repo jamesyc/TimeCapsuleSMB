@@ -8,6 +8,7 @@
 #include "planner.h"
 #include "health.h"
 #include "errclass.h"
+#include "entropy.h"
 #include "plan.h"
 #include <assert.h>
 #include <sys/utsname.h>
@@ -53,6 +54,19 @@ void trim_line(char *v) {
     memmove(v, start, strlen(start) + 1);
     n = strlen(v);
     while (n && (v[n - 1] == ' ' || v[n - 1] == '\t' || v[n - 1] == '\r' || v[n - 1] == '\n')) v[--n] = 0;
+}
+/* Nonzero: time() returns it, as two boots at the same clock would see. */
+static time_t fixed_time;
+time_t time(time_t *out) {
+    struct timeval now;
+    time_t t;
+    if (fixed_time) t = fixed_time;
+    else {
+        (void)gettimeofday(&now, NULL);
+        t = now.tv_sec;
+    }
+    if (out) *out = t;
+    return t;
 }
 int uname(struct utsname *name) {
     memset(name, 0, sizeof(*name));
@@ -239,6 +253,18 @@ static void test_heartbeat_ident(void) {
     assert(!build(&f, KEEP, json, sizeof(json), &r) && strcmp(heartbeat_id(json, again), first));
     reset();
     assert(!build(&f, KEEP, json, sizeof(json), &r) && strcmp(heartbeat_id(json, first), again));
+    /* Two boots of the same router whose daemons get the same pid and
+     * clock still send different ids: they come from each process's own
+     * entropy, not from the time and pid. */
+    fixed_time = 1700000000;
+    tc_entropy_restart();
+    reset();
+    assert(!build(&f, KEEP, json, sizeof(json), &r));
+    heartbeat_id(json, first);
+    tc_entropy_restart();
+    reset();
+    assert(!build(&f, KEEP, json, sizeof(json), &r) && strcmp(heartbeat_id(json, again), first));
+    fixed_time = 0;
     build_reason = "manual";
 }
 
@@ -505,13 +531,13 @@ static long long into_second;
 
 static int attempt_at(struct tc_planner *p, struct tc_heartbeat_facts *f, long now, int requests,
                       enum tc_outcome outcome, int line) {
-    struct tc_attempt a = planner_next(p, now, requests);
+    struct tc_attempt a = planner_next(p, now, requests, 0);
     if (a.kind == TC_ATTEMPT_NONE) fprintf(stderr, "no attempt at %ld (line %d)\n", now, line);
     struct tc_facts_round round;
     assert(a.kind != TC_ATTEMPT_NONE);
     now_ms = now * 1000LL + into_second;
     tc_heartbeat_facts_update(f, a.facts, &round);
-    planner_finished(p, now, &a, outcome, requests);
+    planner_finished(p, now, &a, outcome);
     return round.collected;
 }
 
@@ -530,14 +556,14 @@ static void test_planned_reads(void) {
      * an hour old serves the retries; an older one is read again. */
     reset(); memset(&f, 0, sizeof(f)); planner_init(&p, 900, 0);
     assert(attempt(&p, &f, 1000, 0, TC_OUTCOME_NETWORK));
-    assert(!attempt(&p, &f, p.retry_at, 0, TC_OUTCOME_SERVER));
+    assert(!attempt(&p, &f, planner_due(&p, 0, 0), 0, TC_OUTCOME_SERVER));
     assert(!attempt(&p, &f, 1000 + TC_FACTS_REUSE_SECONDS - 1, 0, TC_OUTCOME_NETWORK));
-    assert(p.retry_at > 1000 + TC_FACTS_REUSE_SECONDS);
+    assert(planner_due(&p, 0, 0) > 1000 + TC_FACTS_REUSE_SECONDS);
     incomplete_next();
-    assert(attempt(&p, &f, p.retry_at, 0, TC_OUTCOME_NETWORK) && !f.last_complete);
+    assert(attempt(&p, &f, planner_due(&p, 0, 0), 0, TC_OUTCOME_NETWORK) && !f.last_complete);
     /* An incomplete one is read again on the next retry. */
     reset();
-    assert(attempt(&p, &f, p.retry_at, 0, TC_OUTCOME_DELIVERED));
+    assert(attempt(&p, &f, planner_due(&p, 0, 0), 0, TC_OUTCOME_DELIVERED));
     /* A scheduled heartbeat reads, however fresh the facts are. */
     t = p.next_scheduled;
     assert(attempt(&p, &f, t, 0, TC_OUTCOME_DELIVERED));
@@ -550,7 +576,7 @@ static void test_planned_reads(void) {
     last_fork = p.next_scheduled - TC_INTERVAL_SECONDS;
     end = last_fork + 3 * TC_INTERVAL_SECONDS;
     for (t = last_fork + 1; t < end; t++) {
-        if (planner_next(&p, t, 1).kind == TC_ATTEMPT_NONE) continue;
+        if (planner_next(&p, t, 1, 0).kind == TC_ATTEMPT_NONE) continue;
         if (attempt(&p, &f, t, 1, TC_OUTCOME_DELIVERED)) {
             assert(t - last_fork >= TC_INTERVAL_SECONDS);
             last_fork = t;
@@ -563,22 +589,22 @@ static void test_planned_reads(void) {
     reset(); memset(&f, 0, sizeof(f)); planner_init(&p, 900, 0);
     assert(attempt(&p, &f, 1000, 0, TC_OUTCOME_DELIVERED));
     assert(!attempt(&p, &f, 1100, 1, TC_OUTCOME_NETWORK));
-    assert(!attempt(&p, &f, p.retry_at, 1, TC_OUTCOME_DELIVERED));
+    assert(!attempt(&p, &f, planner_due(&p, 1, 0), 1, TC_OUTCOME_DELIVERED));
     /* One that found no router ID reads, extra or not. */
     t = p.next_extra_at;
     assert(!attempt(&p, &f, t, 1, TC_OUTCOME_ACP_UNAVAILABLE));
-    assert(attempt(&p, &f, p.retry_at, 1, TC_OUTCOME_ACP_UNAVAILABLE));
+    assert(attempt(&p, &f, planner_due(&p, 1, 0), 1, TC_OUTCOME_ACP_UNAVAILABLE));
     /* A device short of processes forks nothing while it has facts, however
      * old or incomplete they are ... */
     reset(); memset(&f, 0, sizeof(f)); planner_init(&p, 900, 0);
     incomplete_next();
     assert(attempt(&p, &f, 1000, 0, TC_OUTCOME_LOCAL_RESOURCE));
     reset();
-    assert(!attempt(&p, &f, p.retry_at, 0, TC_OUTCOME_LOCAL_RESOURCE));
-    assert(!attempt(&p, &f, p.retry_at + 3 * TC_INTERVAL_SECONDS, 0, TC_OUTCOME_LOCAL_RESOURCE));
+    assert(!attempt(&p, &f, planner_due(&p, 0, 0), 0, TC_OUTCOME_LOCAL_RESOURCE));
+    assert(!attempt(&p, &f, planner_due(&p, 0, 0) + 3 * TC_INTERVAL_SECONDS, 0, TC_OUTCOME_LOCAL_RESOURCE));
     /* ... and still tries once with none. */
     memset(&f, 0, sizeof(f));
-    assert(attempt(&p, &f, p.retry_at, 0, TC_OUTCOME_LOCAL_RESOURCE));
+    assert(attempt(&p, &f, planner_due(&p, 0, 0), 0, TC_OUTCOME_LOCAL_RESOURCE));
     now_ms = 50000;
 }
 
@@ -596,9 +622,9 @@ static void test_extra_age_counts_from_any_collection(void) {
     incomplete_next();
     assert(attempt(&p, &f, collected, 0, TC_OUTCOME_NETWORK) && !f.last_complete);
     reset();
-    while (p.retry_at < collected + TC_INTERVAL_SECONDS)
-        assert(!attempt(&p, &f, p.retry_at, 1, TC_OUTCOME_NETWORK));
-    assert(attempt(&p, &f, p.retry_at, 1, TC_OUTCOME_DELIVERED) && f.last_complete);
+    while (planner_due(&p, 1, 0) < collected + TC_INTERVAL_SECONDS)
+        assert(!attempt(&p, &f, planner_due(&p, 1, 0), 1, TC_OUTCOME_NETWORK));
+    assert(attempt(&p, &f, planner_due(&p, 1, 0), 1, TC_OUTCOME_DELIVERED) && f.last_complete);
     now_ms = 50000;
 }
 

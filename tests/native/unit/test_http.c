@@ -105,8 +105,9 @@ int clock_gettime(clockid_t clock, struct timespec *ts) {
 
 static void stop(int sig) { (void)sig; telemetry_stop = 1; }
 
-static const char *const outcome_names[] = {"delivered", "cancelled", "busy", "local_resource",
-                                            "acp_unavailable", "network", "server"};
+/* enum tc_outcome's order (telemetry.h). */
+static const char *const outcome_names[] = {"delivered", "cancelled", "local_resource", "acp_unavailable",
+                                            "network", "server"};
 
 /* http.c's merge_failure, exposed in test builds. */
 enum tc_outcome tc_http_merge_failure(enum tc_outcome kept, enum tc_outcome got);
