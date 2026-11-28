@@ -278,6 +278,22 @@ Each saved device is identified by its AirPort MAC address (`TC_AIRPORT_MAC`). I
 
 `rc.local` starts `boot.sh` in the background so Apple's startup can continue. `boot.sh` prepares RAM directories, the diskd and wcifsnd guards, and a 6 MiB locks filesystem (`/mnt/Locks`: tmpfs on NetBSD 6, MFS on NetBSD 4). It leaves Apple's kernel settings alone and then runs `/mnt/Flash/service manager`.
 
+### The optional user hook
+
+`/mnt/Flash/rc.user` is a script of your own. When it exists and is executable, `boot.sh` starts it in the background at boot, before the manager starts. TimeCapsuleSMB never installs, changes or removes that file, so what you put there survives a deploy, an update and an uninstall. Nothing waits for it, so it cannot delay Samba.
+
+`/mnt/Flash` is persistent storage; `/etc` and `/mnt/Memory` are RAM and are rebuilt at every boot. Put what the script needs at boot time on the flash.
+
+The Apple daemons share one multi-call binary on NetBSD 4: `ACPd`, `afpserver`, `printd`, `iCloudd` and `hostapd` are the same inode. Writing into one of them writes through the shared inode and changes the others with it. Replace such a file with a rename, the way `boot.sh` does it for `ACPd`:
+
+```sh
+printf '#!/bin/sh\nexit 0\n' > /tmp/.guard.$$ && chmod 555 /tmp/.guard.$$ && mv -f /tmp/.guard.$$ /sbin/afpserver
+```
+
+A rename gives the new file its own inode; a daemon that keeps its own path keeps Apple's binary.
+
+The manager keeps Apple's `afpserver` running, so a hook that replaces it changes what the volume looks like over SMB. On a setup that does not use Apple's AFP path at all, the `stream` metadata setting (`FRUIT_METADATA_NETATALK=0` in `/mnt/Flash/tcapsulesmb.conf`) keeps the metadata with the file instead of in the `._` sidecar files.
+
 ### Native manager
 
 The [manager](build/native/service/manager.c) handles everything that repeats:
