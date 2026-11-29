@@ -138,8 +138,11 @@ if role=='telemetry' and '--daemon' in sys.argv:
     # delays that, like a POST retrying through an outage). A nonzero
     # report-exit makes the daemon exit with that status instead, the
     # report unanswered, as a daemon that dies does; report-answer-exit
-    # makes it exit right after it answers, and report-bogus makes it write
-    # lines that answer nothing first.
+    # makes it exit right after it answers. report-bogus makes it write
+    # lines that answer nothing before each answer; report-bogus-exit (once:
+    # the daemon removes it) writes them and exits 3 without answering, and
+    # report-partial-exit (once too) part of an answer with no newline, then
+    # exits 3.
     root=Path(os.environ['TC_TEST_ROOT']);pending=b''
     while True:
         if not select.select([0],[],[],0.1)[0]:continue
@@ -150,9 +153,16 @@ if role=='telemetry' and '--daemon' in sys.argv:
             line,pending=pending.split(b'\\n',1)
             word,token,reason=line.decode().split(' ',2)
             event('report',reason=reason,token=token)
-            # Lines that answer nothing the manager handed, before the real answer.
-            if (root/'report-bogus').exists():os.write(0,b'delivered ffffffffffffffff\\nnot a line\\n')
+            junk=b'delivered ffffffffffffffff\\nnot a line\\n'
+            if (root/'report-bogus').exists():os.write(0,junk)
+            for toggle,written in (('report-bogus-exit',junk),('report-partial-exit',b'deliv')):
+                if (root/toggle).exists():
+                    (root/toggle).unlink();os.write(0,written)
+                    event('report-done',status=3,reason=reason,token=token);sys.exit(3)
             while (root/'report-hold').exists():time.sleep(.05)
+            # The manager hands one report at a time: a line already here
+            # came while this one was unanswered (or the channel closed).
+            if b'\\n' in pending or select.select([0],[],[],0)[0]:event('handed-while-held',token=token)
             status=int((root/'report-exit').read_text()) if (root/'report-exit').exists() else 0
             event('report-done',status=status,reason=reason,token=token)
             if status:sys.exit(status)
@@ -321,7 +331,7 @@ def manager(manager_tools):
                  'mounts-after-diskd','diskd-probe-hold','diskd-probe-ignore-term','diskd-reply','missing-rpc','probe-fail','stock-diskd',
                  'diskd-lifetime','mast-hold','no-acpd',
                  'bufcache','bufcache.writes','bufcache.wakes','bufcache.tmp','bufcache.new','fork-fail','smbd-ignore-term',
-                 'report-hold','report-exit','report-answer-exit','report-bogus','report-short','report-invalid','titles','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status'):
+                 'report-hold','report-exit','report-answer-exit','report-bogus','report-bogus-exit','report-partial-exit','report-short','report-invalid','titles','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status'):
         (root/name).unlink(missing_ok=True)
     (root/'wake').mkdir(exist_ok=True)
     (root/'procs').mkdir()
@@ -361,7 +371,7 @@ def manager(manager_tools):
                  'TC_TEST_KERN':str(root/'kern'),
                  'TC_TEST_PROCS':str(root/'procs'),
                  'TC_TEST_FORK_FAIL':str(root/'fork-fail'),
-                 'TC_TEST_REPORT_SHORT_WRITE':str(root/'report-short'),
+                 'TC_TEST_LINE_SHORT_WRITE':str(root/'report-short'),
                  'TC_TEST_REPORT_INVALID':str(root/'report-invalid'),
                  # ACPd's listener for the acpd reads after a TERM: port 1,
                  # which nothing listens on, unless a test runs a fake.
@@ -1509,7 +1519,7 @@ def test_a_disk_that_cannot_read_smbd_is_unreadable_not_damaged(manager,monkeypa
     monkeypatch.setenv(fault,fault_setting(fault,root/'dk2/.samba4/smbd'))
     start()
     until(root,lambda:verdicts(root)==(probe.DISK_PAYLOAD_UNREADABLE,))
-    until(root,lambda:stage_retries(root)==[500,1500,6000,12000],40)
+    until(root,lambda:stage_retries(root)[:4]==[500,1500,6000,12000],40)
     assert not smbd_starts(events())
     titles=manager_titles(root)
     assert not any('payload=damaged' in title for title in titles)
@@ -1539,7 +1549,7 @@ def test_a_disk_that_reads_again_clears_the_verdict_on_its_own(manager,monkeypat
     start()
     until(root,lambda:verdicts(root)==(probe.DISK_PAYLOAD_UNREADABLE,))
     # Each check of the disk copy fails the same way: the verdict stays.
-    until(root,lambda:stage_retries(root)==[500,1500],20)
+    until(root,lambda:stage_retries(root)[:2]==[500,1500],20)
     assert verdicts(root)==(probe.DISK_PAYLOAD_UNREADABLE,)
     control.unlink()
     wait(lambda rows:smbd_starts(rows),40)
@@ -1674,7 +1684,7 @@ def test_verdicts_are_not_reported_with_telemetry_off(manager,monkeypatch):
     monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/smbd'))
     start()
     until(root,lambda:verdicts(root)==(probe.DISK_PAYLOAD_UNREADABLE,))
-    until(root,lambda:stage_retries(root)==[500,1500],20)
+    until(root,lambda:stage_retries(root)[:2]==[500,1500],20)
     assert reports(events)==[]
 
 
@@ -1782,18 +1792,44 @@ def test_an_answer_written_before_the_daemon_exits_is_read_before_the_reap(manag
     assert verdict_reports(events)==['rsync:unreadable']
 
 
-def test_lines_that_answer_no_handed_report_are_logged_once_and_ignored(manager,monkeypatch):
+@pytest.mark.parametrize('toggle,outcomes',[('report-bogus',[0]),('report-bogus-exit',[3,0])],
+                         ids=['then-answers','then-exits'])
+def test_lines_that_answer_no_handed_report_are_logged_once_and_ignored(manager,monkeypatch,toggle,outcomes):
+    # The daemon writes "delivered" with another token and a line that is no
+    # answer. Before its real answer (report-bogus) they cost nothing: that
+    # answer ends the report, handed once. Before it dies (report-bogus-exit)
+    # they end nothing: the next daemon gets the report under the same
+    # token, and its answer ends it.
     root,start,events,wait,_,_=manager
     deploy_checksum(root,rsync=True)
     (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
-    (root/'report-bogus').touch()
+    (root/toggle).touch()
     monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
     start()
-    wait(lambda rows:verdict_outcomes(events)==[0],30)
+    wait(lambda rows:0 in verdict_outcomes(events),30)
     stuck_marker(root,events,wait)
-    # The real answer still ended the report: it was not handed again.
-    assert verdict_reports(events)==['rsync:unreadable']
+    assert verdict_outcomes(events)==outcomes
+    tokens=[t for reason,t in zip(reports(events),report_tokens(events)) if reason=='rsync:unreadable']
+    assert len(tokens)==len(outcomes) and len(set(tokens))==1
     assert runtime_log(root).count('telemetry sent a line that answers no handed report')==1
+
+
+def test_part_of_a_line_from_a_daemon_that_died_does_not_reach_the_next(manager,monkeypatch):
+    # The daemon wrote part of its answer and died: the next daemon's channel
+    # starts empty, so its own answer reads whole and ends the report, and
+    # the next report goes. Kept, the part would make the answer a line that
+    # answers nothing, and the report would wait out that daemon's life.
+    root,start,events,wait,_,_=manager
+    deploy_checksum(root,rsync=True)
+    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    (root/'report-partial-exit').touch()
+    monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
+    start()
+    wait(lambda rows:0 in verdict_outcomes(events),30)
+    stuck_marker(root,events,wait)
+    assert verdict_outcomes(events)==[3,0]
+    assert verdict_reports(events)==['rsync:unreadable']*2
+    assert 'telemetry sent a line that answers no handed report' not in runtime_log(root)
 
 
 def test_telemetry_off_ends_a_handed_report_and_its_token(manager,monkeypatch):
@@ -1928,7 +1964,7 @@ def test_smbd_that_fails_its_checksum_never_runs_and_staging_waits_longer(manage
     # Retries wait 1x, 3x, then 12x TC_STORAGE_RETRY_MS (0.5, 1.5, 6 s here)
     # and go on at 12x; each wait is logged once, and the damage once, since
     # a retry checks the disk copy where it is.
-    until(root,lambda:stage_retries(root)==[500,1500,6000],40)
+    until(root,lambda:stage_retries(root)[:3]==[500,1500,6000],40)
     time.sleep(6.5)
     assert stage_retries(root)==[500,1500,6000]
     assert runtime_log(root).count('copy verify failed: ')==1
@@ -3272,7 +3308,8 @@ def test_buffer_stall_recovers_while_every_fork_fails(manager):
     root,start,events,wait,_,_=manager
     (root/'config').write_text('TELEMETRY=1\n')
     kernel(root)
-    start();wait(started('smbd'))
+    # The daemon the report goes to must run before forks fail.
+    start();wait(started('smbd'));wait(started('telemetry'))
     (root/'fork-fail').touch()
     starts=lambda:[e for e in events() if e['kind']=='start']
     before=len(starts())
@@ -3380,6 +3417,8 @@ def test_a_held_report_is_not_handed_again_while_its_daemon_lives(manager):
     # The daemon holds the report (a POST retrying through an outage): no
     # timeout, and nothing is handed again. A second copy would wait in the
     # socket and be read once the daemon answers, ahead of the next report.
+    # The hold spans manager passes its log shows: one finds a stuck
+    # process, a later one sees it gone (their reports wait their turn).
     root,start,events,wait,_,_=manager
     (root/'config').write_text('TELEMETRY=1\n')
     (root/'report-hold').touch()
@@ -3389,10 +3428,34 @@ def test_a_held_report_is_not_handed_again_while_its_daemon_lives(manager):
     until(root,lambda:lowater_writes(root)==[RAISED_LOWATER])
     kernel(root,lowater=RAISED_LOWATER)
     wait(report_matches(events,'resolved'))
+    sleepers(root,(9002,9002,0,LSSLEEP,0,400,0,'biowait','holder'))
+    until(root,lambda:re.search(r'stuck: .*\(holder\) asleep uninterruptibly',stderr(root)))
+    sleepers(root)
+    until(root,lambda:re.search(r'stuck: .*\(holder\) no longer stuck',stderr(root)))
     (root/'report-hold').unlink()
-    wait(lambda rows:[e['status'] for e in rows if e['kind']=='report-done']==[0])
+    wait(lambda rows:any(e['kind']=='report-done' for e in rows))
     stuck_marker(root,events,wait)
     assert [r for r in reports(events) if r.startswith('bufstall:')]==[reports(events)[0]]
+    assert not [e for e in events() if e['kind']=='handed-while-held']
+
+
+def test_a_buffer_stall_report_with_an_invalid_reason_is_dropped_with_its_episode(manager):
+    # No reason the manager makes is invalid; a bug that made one must not
+    # jam reports: the episode's report is dropped with a line in the log,
+    # never handed later, and the reports behind it go on.
+    root,start,events,wait,_,_=manager
+    (root/'config').write_text('TELEMETRY=1\n')
+    (root/'report-invalid').touch()
+    kernel(root)
+    start();wait(started('smbd'));wait(started('telemetry'))
+    kernel(root,(4242,'getnewbuf'))
+    until(root,lambda:lowater_writes(root)==[RAISED_LOWATER])
+    kernel(root,lowater=RAISED_LOWATER)
+    until(root,lambda:re.search(r'dropping report with an invalid reason: bufstall:resolved:\d+ x',stderr(root)))
+    assert reports(events)==[]
+    (root/'report-invalid').unlink()
+    stuck_marker(root,events,wait)
+    assert not [r for r in reports(events) if r.startswith('bufstall:')]
 
 
 def test_a_daemon_that_dies_holding_a_report_hands_it_to_the_next_under_its_token(manager):

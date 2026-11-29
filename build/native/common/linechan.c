@@ -1,4 +1,5 @@
 #include "linechan.h"
+#include "testhook.h"
 
 int tc_linebuf_read(struct tc_linebuf *b, int fd) {
     ssize_t n;
@@ -47,7 +48,11 @@ int tc_line_send(int fd, const char *line) {
     size_t length = strlen(line);
     ssize_t n;
     do {
-        n = write(fd, line, length);
+        /* No socket takes part of a line this short (BSD writes a small
+         * buffer whole or not at all, and Linux sends it as one buffer), so
+         * tests make one: half the line while the file
+         * TC_TEST_LINE_SHORT_WRITE names exists. */
+        n = write(fd, line, tc_test_file("TC_TEST_LINE_SHORT_WRITE") ? length / 2 : length);
     } while (n < 0 && errno == EINTR);
     if (n == (ssize_t)length)
         return 1;

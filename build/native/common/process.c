@@ -1,4 +1,5 @@
 #include "process.h"
+#include "testhook.h"
 #include <sys/resource.h>
 
 static int pipe_setup(int fds[2], int nonblocking_read) {

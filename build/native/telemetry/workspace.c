@@ -1,4 +1,5 @@
 #include "telemetry.h"
+#include "../common/testhook.h"
 #include <sys/file.h>
 #include <syslog.h>
 
@@ -25,6 +26,7 @@ int telemetry_lock(void) {
         errno = EPERM;
         return -1;
     }
+    if (tc_test_emfile("lock")) return -1;
     fd = open(TC_TELEMETRY_WORK_ROOT, O_RDONLY);
     if (fd < 0) return -1;
     if (fstat(fd, &opened)) goto fail;

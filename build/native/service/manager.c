@@ -3,6 +3,7 @@
 #include "../common/linechan.h"
 #include "../common/log.h"
 #include "../common/process.h"
+#include "../common/testhook.h"
 #include "../common/worker.h"
 #include "../samba/image.h"
 #include "../samba/staging.h"
@@ -89,12 +90,6 @@ typedef char stage_job_fits_two_payload_reads[2 * TC_PAYLOAD_READ_BUDGET_MS + 30
 #endif
 #ifndef TC_DISKD_STOCK
 #define TC_DISKD_STOCK "/sbin/diskd"
-#endif
-#ifdef TC_NATIVE_TEST
-/* Host tests: while the file the variable names exists. TC_TEST_REPORT_INVALID
- * makes the next report's reason invalid; TC_TEST_REPORT_SHORT_WRITE sends
- * half a hand-off's line, a stream out of step. */
-#define TC_TEST_FILE(variable) (getenv(variable) && !access(getenv(variable), F_OK))
 #endif
 /* A buffer-stall report's cool-down after delivery. */
 #ifndef TC_BUFSTALL_REPORT_MS
@@ -1427,7 +1422,8 @@ static void pump_reports(struct manager *m, long long now) {
     token = bufstall_due ? m->bufstall_token : m->queue_token;
     if (!token[0]) new_report_token(token);
 #ifdef TC_NATIVE_TEST
-    if (TC_TEST_FILE("TC_TEST_REPORT_INVALID") && strlen(reason) + 3 <= sizeof(reason))
+    /* Host tests make the reason invalid while this file exists. */
+    if (tc_test_file("TC_TEST_REPORT_INVALID") && strlen(reason) + 3 <= sizeof(reason))
         memcpy(reason + strlen(reason), " x", 3);
 #endif
     if (!tc_report_format(line, sizeof(line), token, reason)) {
@@ -1443,12 +1439,7 @@ static void pump_reports(struct manager *m, long long now) {
         }
         return;
     }
-#ifdef TC_NATIVE_TEST
-    if (TC_TEST_FILE("TC_TEST_REPORT_SHORT_WRITE"))
-        sent = write(child->lifetime, line, strlen(line) / 2) > 0 ? -1 : 0;
-    else
-#endif
-        sent = tc_line_send(child->lifetime, line);
+    sent = tc_line_send(child->lifetime, line);
     if (sent < 0) {
         timestamped_fprintf(stderr, "manager: telemetry report channel out of step; restarting telemetry\n");
         stop_role(&m->telemetry, now, 0);

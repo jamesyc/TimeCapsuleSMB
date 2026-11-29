@@ -186,22 +186,16 @@ int addr_device_mac(const struct if_table *table, unsigned char out[6]) {
     memcpy(out, table_mac, 6);
     return 0;
 }
-/* Only the worst-case heartbeat's scripted plan has links; the role names
- * are topology.c's, and every address it lists is a service address. */
+/* Only the worst-case heartbeat's scripted plan has links (role and mode
+ * names are plan_names.c's own). Its addresses are documentation ones,
+ * which addr.c takes as service addresses; the unspecified address, which
+ * addr.c refuses, is refused here too. */
 static int links_expected;
-const char *router_mode_name(enum router_mode value) { (void)value; return "unknown"; }
-const char *link_role_name(enum link_role value) {
-    assert(links_expected);
-    switch (value) {
-    case LINK_ROLE_LAN: return "lan";
-    case LINK_ROLE_WAN: return "wan";
-    case LINK_ROLE_GUEST: return "guest";
-    default: return "isolated";
-    }
-}
 int addr_is_service_address(const struct if_addr *addr) {
+    static const struct in6_addr unspecified;
     assert(links_expected);
-    return addr->family == AF_INET || addr->family == AF_INET6;
+    if (addr->family == AF_INET) return addr->v4.s_addr != 0;
+    return addr->family == AF_INET6 && memcmp(&addr->v6, &unspecified, sizeof(unspecified)) != 0;
 }
 
 static const struct tc_delivery *delivery;
@@ -777,7 +771,13 @@ static void test_worst_case_heartbeat(void) {
         link->role = LINK_ROLE_ISOLATED;
         link->addr_count = 2;
         link->addrs[0].family = AF_INET;
+        link->addrs[0].v4.s_addr = htonl(0xc0000201u + (unsigned)i); /* 192.0.2.1 on */
         link->addrs[1].family = AF_INET6;
+        link->addrs[1].v6.s6_addr[0] = 0x20; /* 2001:db8::1 on */
+        link->addrs[1].v6.s6_addr[1] = 0x01;
+        link->addrs[1].v6.s6_addr[2] = 0x0d;
+        link->addrs[1].v6.s6_addr[3] = 0xb8;
+        link->addrs[1].v6.s6_addr[15] = (unsigned char)(i + 1);
     }
     memset(&f, 0, sizeof(f));
     reset();

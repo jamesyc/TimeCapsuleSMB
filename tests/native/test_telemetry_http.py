@@ -467,12 +467,14 @@ def rig(tmp_path_factory):
     native = ROOT / "build/native"
     def build(path, deadline_ms, connect_ms=CONNECT_MS, dns_retrans_ms=DNS_RETRANS_MS):
         # test_http.c supplies acp_monotonic_ms (a clock the script moves on).
+        # dns_retrans_ms None keeps the device's value (dns.h).
+        retrans = () if dns_retrans_ms is None else (f"-DTC_DNS_RETRANS_MS={dns_retrans_ms}",)
         compile_modules(path, ("native/telemetry/http.c", "native/telemetry/dns.c", "native/telemetry/errclass.c",
-                               "native/telemetry/entropy.c", "native/vendor/tweetnacl.c", "native/vendor/random.c"),
+                               "native/telemetry/entropy.c", "native/common/testhook.c", "native/vendor/tweetnacl.c",
+                               "native/vendor/random.c"),
                         flags=("-I", str(native / "telemetry"), "-I", str(native / "common"), "-I", str(native),
                                f"-DTC_HTTP_DEADLINE_MS={deadline_ms}", f"-DTC_HTTP_CONNECT_MS={connect_ms}",
-                               f"-DTC_HTTP_ADDRESS_MS={ADDRESS_MS}",
-                               f"-DTC_DNS_RETRANS_MS={dns_retrans_ms}", f"-DTC_DNS_PORT={dns4.port}",
+                               f"-DTC_HTTP_ADDRESS_MS={ADDRESS_MS}", *retrans, f"-DTC_DNS_PORT={dns4.port}",
                                f'-DTC_RESOLV_CONF="{resolv}"'),
                         extra_sources=(ROOT / "tests/native/unit/test_http.c",))
         return path
@@ -489,7 +491,7 @@ def rig(tmp_path_factory):
         if server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
     yield {"binary": binary, "long_binary": long_binary, "wide_binary": wide_binary, "state": state, "port": http4.server_address[1], "resolv": resolv,
-           "dns4": dns4, "dns6": dns6}
+           "dns4": dns4, "dns6": dns6, "build": build}
     for server in (http4, http6):
         if server:
             server.shutdown()
@@ -1740,16 +1742,26 @@ def test_failures_across_addresses_rank_server_then_local_resource_then_network(
     assert (result.returncode, result.stdout) == (0, "ok\n"), result.stdout + result.stderr
 
 
-def test_each_nameserver_gets_its_share_of_a_round_as_res_send_gives_it(rig):
+@pytest.mark.parametrize("device,want", [
+    # The test builds' 1.5 s, then 3 s: the 1 s floor sets most later
+    # servers' time.
+    (False, {(0, 0, 1): 1500, (1, 0, 1): 3000,
+             (0, 0, 2): 1500, (0, 1, 2): 1000, (1, 0, 2): 3000, (1, 1, 2): 1500,
+             (0, 0, 3): 1500, (0, 1, 3): 1000, (0, 2, 3): 1000,
+             (1, 0, 3): 3000, (1, 1, 3): 1000, (1, 2, 3): 1000}),
+    # The device's 5 s, then 10 s (dns.h's numbers): every share shows,
+    # in milliseconds where libc counts whole seconds.
+    (True, {(0, 0, 1): 5000, (1, 0, 1): 10000,
+            (0, 0, 2): 5000, (0, 1, 2): 2500, (1, 0, 2): 10000, (1, 1, 2): 5000,
+            (0, 0, 3): 5000, (0, 1, 3): 1666, (0, 2, 3): 1666,
+            (1, 0, 3): 10000, (1, 1, 3): 3333, (1, 2, 3): 3333}),
+], ids=["test-build", "device"])
+def test_each_nameserver_gets_its_share_of_a_round_as_res_send_gives_it(rig, tmp_path, device, want):
     # libc's res_send: the first server in the list gets the round's whole
-    # time (1.5 s, then 3 s in this build), every later one that time
-    # divided by the number of servers, never under 1 s. Keyed by (round,
-    # index, servers).
-    want = {(0, 0, 1): 1500, (1, 0, 1): 3000,
-            (0, 0, 2): 1500, (0, 1, 2): 1000, (1, 0, 2): 3000, (1, 1, 2): 1500,
-            (0, 0, 3): 1500, (0, 1, 3): 1000, (0, 2, 3): 1000,
-            (1, 0, 3): 3000, (1, 1, 3): 1000, (1, 2, 3): 1000}
-    result = subprocess.run([str(rig["binary"]), "schedule"], capture_output=True, text=True, timeout=20)
+    # time, every later one that time divided by the number of servers,
+    # never under 1 s. Keyed by (round, index, servers).
+    binary = rig["build"](tmp_path / "http-device", DEADLINE_MS, dns_retrans_ms=None) if device else rig["binary"]
+    result = subprocess.run([str(binary), "schedule"], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
     got = {tuple(map(int, line.split()[:3])): int(line.split()[3]) for line in result.stdout.splitlines()}
     assert got == want

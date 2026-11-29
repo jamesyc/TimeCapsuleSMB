@@ -42,16 +42,11 @@ int tc_socket_open(int family, int type, enum tc_errno_class *class);
 #ifdef TC_NATIVE_TEST
 /* Host tests set the counters directly, e.g. all at their largest. */
 void tc_failure_counts_set(const struct tc_failure_counts *in);
-/* Host tests stand in for a device out of mbufs: the call named by
- * TC_TEST_ENOBUFS fails with ENOBUFS: "connect" or "send" for DNS and
- * HTTP, "probe-send" or "probe-recv" for the health probes. */
-int tc_test_enobufs(const char *call);
 /* The descriptor limit tc_socket_open checks: FD_SETSIZE, or
  * TC_TEST_FD_SETSIZE, since the host tests' descriptor limit is below
  * macOS's FD_SETSIZE and no real descriptor reaches it. */
 int tc_fd_setsize(void);
 #else
-#define tc_test_enobufs(call) 0
 #define tc_fd_setsize() FD_SETSIZE
 #endif
 #endif

@@ -5,6 +5,7 @@
 #include "heartbeat_facts.h"
 #include "planner.h"
 #include "health.h"
+#include "../common/testhook.h"
 volatile sig_atomic_t telemetry_stop = 0;
 static int parent_fd = -1;
 /* A report the manager handed over (linechan.h), held until it is
@@ -84,7 +85,18 @@ static void parent_lines(struct telemetry_daemon *d) {
     }
 }
 
-static int collect_cancelled(void) { return telemetry_stop || !parent_read(&daemon_state); }
+/* An acp collection's cancel check: TERM, or the manager gone, which stops
+ * the daemon as TERM does: the attempt the collection serves is cut short
+ * and not sent (its acp keys would read as an ACP that fails), and nothing
+ * is left to answer. What it reads waits in the line buffer for the next
+ * pass. */
+static int collect_cancelled(void) {
+    size_t before = daemon_state.parent.used;
+    if (!telemetry_stop && !parent_read(&daemon_state)) telemetry_stop = 1;
+    if (telemetry_stop) return 1;
+    if (daemon_state.parent.used != before) tc_test_trace("read the manager's lines during a collection");
+    return 0;
+}
 static void stop(int sig) { (void)sig; telemetry_stop = 1; acp_stop_requested = 1; }
 /* Scheduling runs on the monotonic clock. NTP steps the wall clock after
  * boot; a backward step would otherwise postpone heartbeats by its size. */
@@ -179,9 +191,11 @@ static void heartbeat_finished(struct telemetry_daemon *d, const struct tc_paylo
         tc_heartbeat_ident_clear(&d->ident);
         if (attempt->kind == TC_ATTEMPT_REPORT) {
             char line[TC_LINE_MAX];
-            /* A manager gone during the attempt (seen by the collection's
-             * cancel check) needs no answer; the daemon exits next pass. */
-            if (parent_fd >= 0 && !d->parent_gone &&
+            /* A manager gone during the attempt needs no answer. The read
+             * sees one that died while the POST ran, which would otherwise
+             * read here as a channel that cannot be written (one seen by
+             * the collection's cancel check stopped the attempt). */
+            if (parent_fd >= 0 && parent_read(d) &&
                 (!tc_delivered_format(line, sizeof(line), d->report.token) || tc_line_send(parent_fd, line) != 1)) {
                 fputs("telemetry: cannot answer the manager; stopping\n", stderr);
                 telemetry_stop = 1;

@@ -1,5 +1,6 @@
 #include "health.h"
 #include "../common/acp.h"
+#include "../common/testhook.h"
 #if defined(__NetBSD__) && !defined(TC_NATIVE_TEST)
 #include <sys/param.h>
 #include <sys/sysctl.h>

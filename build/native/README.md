@@ -823,20 +823,24 @@ its own heartbeats, goes once the job exits: a debug program with long work
 should leave it to a detached worker (`TC_DEBUG_LOCK_FD`, below). A daemon
 that exits while its job runs is not started again until the job's process
 group ends (telemetry's jobs are never killed), and the manager keeps its
-reports until then.
-Neither side selects on the socket: the manager reads it first in each pass,
-before it reaps the daemon, so an answer written before an exit is read; the daemon reads it at the start of each pass and while an acp
+reports until then. Neither side selects on the socket: the manager reads it
+first in each pass, before it reaps the daemon, so an answer written before an
+exit is read; the daemon reads it at the start of each pass and while an acp
 collection waits, and keeps what it reads. A daemon that crashes with the
 report unanswered leaves it to the manager, which hands it to the next daemon
 under the same token; an answer lost between the manager's read and the reap,
 or to a stop, costs one more POST under that id. Telemetry turned off drops
 the report and its token, and a manager that stops keeps nothing (its reports
-live only in the manager). A report's row carries the daemon's health and
-delivery record, and its delivery resets them, so the server reads both from
-every row, not only scheduled ones. The manager hands
-nothing while the buffer cache is stalled. A second report, or a line that
-is no report, is a bug: the daemon logs it once and ignores it. The debug job
-gets `/dev/null` on stdin, not the channel.
+live only in the manager). A daemon whose channel closes (the manager died)
+exits at the start of its next pass. An acp collection that sees the close
+first stops as on TERM, and its heartbeat is not sent, since keys cut short
+would read as an ACP that fails; a POST already under way finishes, and a
+report it delivers goes unanswered. A report's row carries the daemon's health
+and delivery record, and its delivery resets them, so the server reads both
+from every row, not only scheduled ones. The manager hands nothing while the
+buffer cache is stalled. A second report, or a line that is no report, is a
+bug: the daemon logs it once and ignores it. The debug job gets `/dev/null` on
+stdin, not the channel.
 
 `--once [reason]` performs one cycle; `--print-payload [reason]` only prints.
 Both take one sample and one probe round first. Opt-out is read again just

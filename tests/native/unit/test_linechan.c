@@ -99,6 +99,26 @@ static void sends(void) {
     close(fds[0]);
 }
 
+/* Part of a line: -1, the stream out of step. No real socket does it for a
+ * line this short, so TC_TEST_LINE_SHORT_WRITE makes one take half. */
+static void partial_send(const char *toggle) {
+    int fds[2];
+    char buffer[64];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    nonblocking(fds[0]);
+    assert(setenv("TC_TEST_LINE_SHORT_WRITE", toggle, 1) == 0);
+    close(open(toggle, O_WRONLY | O_CREAT, 0600));
+    assert(tc_line_send(fds[0], "delivered 0123456789abcdef\n") == -1);
+    assert(read(fds[1], buffer, sizeof(buffer)) == 13 && !memcmp(buffer, "delivered 012", 13));
+    /* The toggle gone, a whole line goes again. */
+    assert(unlink(toggle) == 0);
+    assert(tc_line_send(fds[0], "delivered 0123456789abcdef\n") == 1);
+    assert(read(fds[1], buffer, sizeof(buffer)) == 27);
+    unsetenv("TC_TEST_LINE_SHORT_WRITE");
+    close(fds[0]);
+    close(fds[1]);
+}
+
 /* Formats a line and parses it back as the other end would (without its
  * newline): 1 when both agree on the token and reason. */
 static int round_trip(const char *token, const char *reason) {
@@ -147,9 +167,11 @@ static void messages(void) {
     assert(!tc_delivered_line("report fedcba9876543210 x", token));
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    assert(argc == 2); /* a path for the short-write toggle */
     assembly();
     sends();
+    partial_send(argv[1]);
     messages();
     return 0;
 }

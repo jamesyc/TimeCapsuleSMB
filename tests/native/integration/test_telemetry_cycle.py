@@ -23,6 +23,8 @@ from tests.processes import kill_acp_fixture_groups, kill_group
 # alone can take seconds; tests with real deadlines assert elapsed time
 # themselves.
 HANG_TIMEOUT = 20
+# How long the daemon waits for one acp key (acp.h) in the rig's build.
+ACP_TIMEOUT_SECONDS = header_define('common/acp.h', 'TC_ACP_TIMEOUT_SECONDS')
 # The rig's first spacing between extra resource heartbeats, in seconds.
 HEALTH_SPACING = 3
 
@@ -244,12 +246,56 @@ def test_running_debug_survives_stop_and_excludes_another_cycle(cycle, tmp_path)
         process.communicate(timeout=HANG_TIMEOUT)
 
 
+def test_a_daemon_beside_a_running_signed_job_leaves_it_and_its_files_alone(cycle, rig, tmp_path):
+    # A --once run's verified debug job is running: it holds the workspace
+    # lock and owns the files there. A daemon started meanwhile sends its
+    # boot heartbeat without the lock, cannot run housekeeping, and delivers
+    # a handed report, which never takes the lock; none of it touches the
+    # job, its executable or a file it owns, and no reply's debug request is
+    # acted on.
+    _, state, marker, binary, env = cycle
+    root, _, _ = rig
+    state['mode'] = 'true'
+    finish = tmp_path / 'finish'
+    job = subprocess.Popen(telemetry_command(binary, '--once'), env={**env, 'TC_TEST_FINISH': str(finish)},
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = manager = None
+    try:
+        wait_until(debug_started(marker))
+        before = marker.read_bytes()
+        debug = (root / 'work/debug').read_bytes()
+        # The job removed its signature before it ran: this one is its own
+        # file now, which no cleanup may take while the job holds the lock.
+        signature = root / 'work/debug.sig'
+        signature.write_bytes(b'owned by the running job')
+        process, manager = daemon_with_channel(binary, env)
+        wait_until(lambda: len(state['calls']) == 4)
+        hand(manager, TOKEN, 'diskd:inspect:relaunch_wait')
+        assert answers(manager) == [f'delivered {TOKEN}']
+        stderr = stop_daemon(process, manager)
+        process = None
+        assert job.poll() is None and marker.read_bytes() == before
+        assert (root / 'work/debug').read_bytes() == debug
+        assert signature.read_bytes() == b'owned by the running job'
+        assert state['calls'] == [('POST', '/v1/router-heartbeats'), ('GET', '/downloads/bin/debug6'),
+                                  ('GET', '/downloads/bin/debug6.sig'), ('POST', '/v1/router-heartbeats'),
+                                  ('POST', '/v1/router-heartbeats')]
+        assert [p['reason'] for p in state['payloads']] == ['manual', 'boot', 'diskd:inspect:relaunch_wait']
+        assert stderr.count('workspace held elsewhere or not cleanable; sending heartbeats without the debug job') == 1
+    finally:
+        if process: stop_daemon(process, manager)
+        finish.touch()
+        job.communicate(timeout=HANG_TIMEOUT)
+
+
 def daemon_with_channel(binary, env):
     # The daemon as the manager starts it: stdin one end of a socketpair,
-    # the report channel (linechan.h); the test keeps the other end.
+    # the report channel (linechan.h), and the leader of its own process
+    # group, so its acp collections stay in that group and read the channel
+    # while they wait (main.c); the test keeps the other end.
     manager, child = socket.socketpair()
     process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdin=child, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True)
+                               stderr=subprocess.PIPE, text=True, start_new_session=True)
     child.close()
     manager.settimeout(HANG_TIMEOUT)
     return process, manager
@@ -283,6 +329,9 @@ def stop_daemon(process, manager):
     manager.close()
     if process.poll() is None: process.terminate()
     _, stderr = process.communicate(timeout=HANG_TIMEOUT)
+    # Whatever the daemon left in its group (a fake acp that outlived it).
+    try: os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError: pass
     return stderr
 
 
@@ -363,23 +412,104 @@ def test_a_second_report_or_a_malformed_line_is_ignored_and_logged_once(cycle):
     assert stderr.count('ignoring a line from the manager that hands no report') == 1
 
 
+def held_collection(acp_calls, hold, env):
+    # The boot heartbeat's acp collection waits at syAP until hold is gone.
+    return {**env, 'TC_TEST_ACP_CALLS': str(acp_calls), 'TC_TEST_ACP_KEY': 'syAP', 'TC_TEST_ACP_MODE': 'hold',
+            'TC_TEST_ACP_HOLD': str(hold)}
+
+
+def collecting(acp_calls):
+    return lambda: any(line.split()[0] == 'syAP' for line in recorded_collectors(acp_calls))
+
+
 def test_report_lines_that_arrive_during_an_acp_collection_are_kept(cycle, acp_calls, tmp_path):
     # The collection's cancel check reads the channel too: it keeps what it
-    # reads for the next pass rather than discarding it.
+    # reads for the next pass rather than discarding it. The line is handed
+    # and read while the collection still waits, so only that read can
+    # have taken it.
     _, state, _, binary, env = cycle
-    hold = tmp_path / 'hold'
+    hold, trace = tmp_path / 'hold', tmp_path / 'trace'
     hold.touch()
-    env = {**env, 'TC_TEST_ACP_CALLS': str(acp_calls), 'TC_TEST_ACP_KEY': 'syAP', 'TC_TEST_ACP_MODE': 'hold',
-           'TC_TEST_ACP_HOLD': str(hold)}
-    process, manager = daemon_with_channel(binary, env)
+    process, manager = daemon_with_channel(binary, {**held_collection(acp_calls, hold, env),
+                                                    'TC_TEST_TRACE': str(trace)})
     try:
-        wait_until(lambda: any(line.split()[0] == 'syAP' for line in recorded_collectors(acp_calls)))
+        wait_until(collecting(acp_calls))
         hand(manager, TOKEN, 'slow_copy:smbd:45')
+        wait_until(lambda: trace.exists() and "read the manager's lines during a collection" in trace.read_text())
+        assert state['calls'] == []
         hold.unlink()
         assert answers(manager) == [f'delivered {TOKEN}']
         assert [p['reason'] for p in state['payloads']] == ['boot', 'slow_copy:smbd:45']
     finally:
         stop_daemon(process, manager)
+
+
+def test_the_manager_gone_during_an_acp_collection_stops_it_and_the_daemon(cycle, acp_calls, tmp_path):
+    # The manager's end closes while the boot heartbeat's collection waits
+    # on acp (a manager that died: one that stops the daemon sends TERM
+    # too): the collection's cancel check sees the end of the channel and
+    # stops as on TERM. The acp child is stopped, and the heartbeat, whose
+    # acp keys were cut short, is not sent: it would read as a device whose
+    # ACP fails. The daemon exits without waiting for the collection, which
+    # would take the held key's whole timeout.
+    _, state, _, binary, env = cycle
+    hold = tmp_path / 'hold'
+    hold.touch()
+    process, manager = daemon_with_channel(binary, held_collection(acp_calls, hold, env))
+    try:
+        wait_until(collecting(acp_calls))
+        started = time.monotonic()
+        manager.close()
+        process.wait(timeout=HANG_TIMEOUT)
+        assert time.monotonic() - started < ACP_TIMEOUT_SECONDS
+        assert_collectors_stopped(acp_calls)
+        assert state['calls'] == []
+    finally:
+        stop_daemon(process, manager)
+
+
+def test_a_manager_gone_while_a_report_posts_gets_no_answer(cycle):
+    # The manager's end closes while the server answers a handed report's
+    # POST: the report is delivered, the daemon sees the closed channel
+    # before it answers and does not write to it, then exits at its next
+    # pass. A write would fail and be logged as a channel it cannot answer.
+    _, state, _, binary, env = cycle
+    process, manager = daemon_with_channel(binary, env)
+
+    def manager_dies():
+        state['before_answer'] = None
+        manager.close()
+    try:
+        wait_until(lambda: len(state['calls']) == 1)
+        state['before_answer'] = manager_dies
+        hand(manager, TOKEN, 'diskd:inspect:relaunch_wait')
+        process.wait(timeout=HANG_TIMEOUT)
+    finally:
+        stderr = stop_daemon(process, manager)
+    assert [p['reason'] for p in state['payloads']] == ['boot', 'diskd:inspect:relaunch_wait']
+    assert 'cannot answer the manager' not in stderr
+
+
+def test_a_daemon_that_cannot_answer_a_delivered_report_stops(cycle, tmp_path):
+    # The answer goes in one write. Part of one leaves the channel out of
+    # step, so the daemon stops; the report went once, under its token's id.
+    # (The manager's side, handing it to the next daemon under the same
+    # token, is in test_manager.py.)
+    _, state, _, binary, env = cycle
+    short = tmp_path / 'short'
+    short.touch()
+    process, manager = daemon_with_channel(binary, {**env, 'TC_TEST_LINE_SHORT_WRITE': str(short)})
+    try:
+        wait_until(lambda: len(state['calls']) == 1)
+        hand(manager, TOKEN, 'diskd:inspect:relaunch_wait')
+        process.wait(timeout=HANG_TIMEOUT)
+        written = manager.recv(4096)
+    finally:
+        stderr = stop_daemon(process, manager)
+    assert written == f'delivered {TOKEN}\n'.encode()[:13]
+    assert [p['reason'] for p in state['payloads']] == ['boot', 'diskd:inspect:relaunch_wait']
+    assert state['payloads'][1]['heartbeat_id'] == report_id('C86TEST0SN01', TOKEN)
+    assert 'telemetry: cannot answer the manager; stopping' in stderr
 
 
 def test_a_report_keeps_recent_facts_and_ignores_the_workspace_lock(cycle, rig, acp_calls):
@@ -919,7 +1049,9 @@ def test_a_held_workspace_does_not_hold_back_a_heartbeat(cycle, rig, tmp_path):
     # Another process holds the workspace lock (a debug worker still
     # running, a manual --once): the daemon's retry of a failed heartbeat
     # goes anyway, without the lock and so without the debug job its reply
-    # authorizes, as the same heartbeat: its id, events and record.
+    # authorizes, as the same heartbeat: its id, events and record. A report
+    # handed after it shows the retry's cycle ended with no download: the
+    # daemon does one thing at a time, so a debug job would come first.
     import fcntl
     _, state, marker, binary, env = cycle
     root, _, _ = rig
@@ -936,8 +1068,7 @@ def test_a_held_workspace_does_not_hold_back_a_heartbeat(cycle, rig, tmp_path):
     def start_holding():
         state['before_answer'] = None
         threading.Thread(target=hold_once_free, daemon=True).start()
-    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True)
+    process, manager = daemon_with_channel(binary, env)
     try:
         wait_until(lambda: len(state['calls']) == 1)
         # The server starts the holder while it handles the failing POST,
@@ -953,35 +1084,62 @@ def test_a_held_workspace_does_not_hold_back_a_heartbeat(cycle, rig, tmp_path):
         assert first['heartbeat_id'] == retry['heartbeat_id'] != state['payloads'][0]['heartbeat_id']
         assert first['health']['triggers'] == retry['health']['triggers'] == ['procs']
         assert retry['delivery']['failed'] == 1 and retry['delivery']['classes']['server'] == 1
+        hand(manager, TOKEN, 'diskd:inspect:relaunch_wait')
+        assert answers(manager) == [f'delivered {TOKEN}']
     finally:
         if fd >= 0: os.close(fd)
-        process.terminate()
-        _, stderr = process.communicate(timeout=HANG_TIMEOUT)
+        stderr = stop_daemon(process, manager)
     # No download: the debug job needs the lock.
-    assert [call[0] for call in state['calls']] == ['POST', 'POST', 'POST'] and not marker.exists()
+    assert [call[0] for call in state['calls']] == ['POST'] * 4 and not marker.exists()
     assert stderr.count('workspace held elsewhere or not cleanable; sending heartbeats without the debug job') == 1
 
 
 def test_a_workspace_that_cannot_be_cleaned_does_not_silence_the_daemon(cycle, rig):
     # A directory where the debug download goes: housekeeping cannot clean
-    # it, so no debug job can run, but heartbeats still go.
+    # it, so no debug job can run, but heartbeats still go. The boot
+    # heartbeat's reply authorizes the debug job; a report handed after it
+    # shows that cycle ended without one.
     _, state, marker, binary, env = cycle
     root, _, _ = rig
     state['mode'] = 'true'
     directory = root / 'work/debug'
     directory.mkdir()
     (directory / 'file').write_text('preserve')
-    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True)
+    process, manager = daemon_with_channel(binary, env)
     try:
         wait_until(lambda: len(state['calls']) == 1)
+        hand(manager, TOKEN, 'diskd:inspect:relaunch_wait')
+        assert answers(manager) == [f'delivered {TOKEN}']
+    finally:
+        stderr = stop_daemon(process, manager)
+        (directory / 'file').unlink(); directory.rmdir()
+    assert state['calls'] == [('POST', '/v1/router-heartbeats')] * 2
+    assert [p['reason'] for p in state['payloads']] == ['boot', 'diskd:inspect:relaunch_wait']
+    assert 'cannot remove' in stderr and 'sending heartbeats without the debug job' in stderr
+    assert not marker.exists()
+
+
+def test_a_workspace_lock_short_of_descriptors_is_a_local_failure_that_sends_nothing(cycle):
+    # The lock cannot be opened for want of descriptors (EMFILE), twice: the
+    # device's own shortage, so those boot attempts fail as local_resource
+    # and post nothing, where a lock held elsewhere would send without it.
+    # The third has its lock: the boot heartbeat goes, carrying both
+    # failures, and runs the debug job its reply authorizes.
+    _, state, marker, binary, env = cycle
+    state['mode'] = 'true'
+    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env={**env, 'TC_TEST_EMFILE': 'lock:2'},
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_until(debug_started(marker))
     finally:
         process.terminate()
         _, stderr = process.communicate(timeout=HANG_TIMEOUT)
-        (directory / 'file').unlink(); directory.rmdir()
-    assert state['calls'] == [('POST', '/v1/router-heartbeats')] and state['payloads'][0]['reason'] == 'boot'
-    assert 'cannot remove' in stderr and 'sending heartbeats without the debug job' in stderr
-    assert not marker.exists()
+    assert state['calls'] == [('POST', '/v1/router-heartbeats'), ('GET', '/downloads/bin/debug6'),
+                              ('GET', '/downloads/bin/debug6.sig')]
+    boot = state['payloads'][0]
+    assert boot['reason'] == 'boot'
+    assert boot['delivery']['failed'] == 2 and boot['delivery']['classes']['local_resource'] == 2
+    assert 'without the debug job' not in stderr
 
 
 def test_a_full_table_in_the_kernel_messages_alone_asks_for_a_heartbeat(cycle, tmp_path):

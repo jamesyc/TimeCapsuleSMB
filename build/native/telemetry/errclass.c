@@ -56,13 +56,6 @@ void tc_failure_counts_set(const struct tc_failure_counts *in) {
     counts = *in;
 }
 
-int tc_test_enobufs(const char *call) {
-    const char *which = getenv("TC_TEST_ENOBUFS");
-    if (!which || strcmp(which, call)) return 0;
-    errno = ENOBUFS;
-    return 1;
-}
-
 int tc_fd_setsize(void) {
     const char *limit = getenv("TC_TEST_FD_SETSIZE");
     return limit ? atoi(limit) : FD_SETSIZE;

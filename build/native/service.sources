@@ -34,6 +34,7 @@ native/common/facts.c
 native/common/identity.c
 native/common/iflist.c
 native/common/linechan.c
+native/common/testhook.c
 native/common/log.c
 native/common/loop.c
 native/common/parent.c
@@ -48,6 +49,7 @@ native/samba/kernel.c
 native/common/plan.c
 native/common/policy.c
 native/common/topology.c
+native/common/plan_names.c
 native/storage/settle.c
 native/samba/staging.c
 native/samba/image.c

@@ -2,6 +2,7 @@
 #include "../common/acp.h"
 #include "telemetry.h"
 #include "errclass.h"
+#include "../common/testhook.h"
 #include "entropy.h"
 #include "../common/iflist.h"
 

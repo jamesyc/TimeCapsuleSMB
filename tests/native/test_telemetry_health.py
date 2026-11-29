@@ -39,7 +39,7 @@ def ports():
 def build_health(path, ports, answer_ms):
     native = ROOT / "build/native"
     compile_modules(path, ["native/telemetry/health.c", "native/telemetry/health_read.c",
-                           "native/telemetry/health_json.c", "native/telemetry/errclass.c",
+                           "native/telemetry/health_json.c", "native/telemetry/errclass.c", "native/common/testhook.c",
                            "native/service/proctable.c", "native/common/acp.c"],
                     flags=("-I", str(native / "telemetry"), "-I", str(native),
                            f"-DTC_HEALTH_SSH_PORT={ports['ssh']}", f"-DTC_HEALTH_SMB_PORT={ports['smb']}",

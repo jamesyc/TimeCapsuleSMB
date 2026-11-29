@@ -2,6 +2,7 @@
 #include "../common/acp.h"
 #include "dns.h"
 #include "errclass.h"
+#include "../common/testhook.h"
 
 /* An HTTP/1.0 client for the heartbeat POST and the debug downloads, so
  * telemetry needs no fork to report: when the process table is full, curl

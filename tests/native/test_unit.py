@@ -17,7 +17,7 @@ def test_line_channel(tmp_path):
     output = tmp_path / 'linechan'
     compile_modules(output, ('native/common/linechan.c',), flags=('-I', str(native)),
                     extra_sources=(Path(__file__).parent / 'unit/test_linechan.c',))
-    run = subprocess.run([str(output)], capture_output=True, text=True, timeout=5)
+    run = subprocess.run([str(output), str(tmp_path / 'short-write')], capture_output=True, text=True, timeout=5)
     assert run.returncode == 0, run.stderr
 
 
@@ -45,12 +45,12 @@ def test_payload_device_boundary(tmp_path):
     native = ROOT / 'build/native'
     output = tmp_path / 'payload'
     # acp, the plan builder and the interface table are scripted in
-    # test_payload.c; the payload, its heartbeat facts and the planner are the
-    # shipped code.
+    # test_payload.c; the payload, its heartbeat facts, the planner and the
+    # role and mode names are the shipped code.
     compile_modules(output, ('native/telemetry/payload.c', 'native/telemetry/heartbeat_facts.c',
                              'native/telemetry/planner.c', 'native/telemetry/entropy.c',
                              'native/telemetry/errclass.c', 'native/telemetry/health.c', 'native/telemetry/health_json.c',
-                             'native/vendor/tweetnacl.c', 'native/vendor/random.c'),
+                             'native/common/plan_names.c', 'native/vendor/tweetnacl.c', 'native/vendor/random.c'),
                     flags=('-I', str(native / 'telemetry'), '-I', str(native / 'common')),
                     extra_sources=(Path(__file__).parent / 'unit/test_payload.c',))
     run = subprocess.run([str(output)], capture_output=True, text=True, timeout=5)

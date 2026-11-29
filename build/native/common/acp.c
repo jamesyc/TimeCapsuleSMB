@@ -1,4 +1,5 @@
 #include "acp.h"
+#include "testhook.h"
 #include <syslog.h>
 #include <limits.h>
 
