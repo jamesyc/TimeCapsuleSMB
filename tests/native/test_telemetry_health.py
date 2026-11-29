@@ -74,12 +74,13 @@ def test_worst_case_health_fits_its_budget_and_escapes_names(binary):
     assert health["kmsg"]["proc_full"] == {"first": 2147483647, "last": 2147483647, "n": 4294967295,
                                            "at_start": True}
     assert health["probe_rounds_skipped"] == 4294967295 and health["acp_budget_exhausted"] == 4294967295
-    assert health["acp_timeouts"] == health["acp_empty"] == 4294967295
+    assert health["acp_timeouts"] == health["acp_empty"] == health["acp_skipped"] == 4294967295
     assert health["fork_failures"] == {"eagain": 4294967295, "enomem": 4294967295, "other": 4294967295}
     assert set(health["socket_failures"].values()) == {4294967295}
-    assert len(health["news"]) == 11 and len(health["triggers"]) == 11 and "acp_empty" in health["news"]
-    assert health["probes"]["ssh4"]["last"] == "timeout"
+    assert len(health["news"]) == 10 and len(health["triggers"]) == 10 and "acp_empty" in health["news"]
+    assert health["probes"]["ssh4"]["last"] == "down" and health["probes"]["ssh4"]["errno"] == -2147483648
     assert {"refused", "timeout", "down"} <= set(health["probes"]["ssh4"])
+    assert "mbuf" not in health
 
 
 def sample(binary, tmp_path, table, counters, kmsg=None):
@@ -116,7 +117,7 @@ TABLE = "\n".join([
 
 def test_sample_reads_the_table_counters_and_kernel_messages(binary, tmp_path):
     health = sample(binary, tmp_path, TABLE,
-                    "maxproc 90\nmaxfiles 1000\nfiles 120\nfree 500\npagesize 4096\nmbuf_drops 0\n"
+                    "maxproc 90\nmaxfiles 1000\nfiles 120\nfree 500\npagesize 4096\n"
                     "fds.80 40\nfds.50 25\nfds.60 5\n", kmsg="boot\n")
     procs = health["procs"]
     assert procs["n"] == 11 and procs["system"] == 1 and procs["zombie"] == 1
@@ -150,6 +151,76 @@ def test_messages_present_at_the_first_read_are_marked_not_triggers(binary, tmp_
     health = sample(binary, tmp_path, TABLE, "maxproc 90\n", kmsg="old\nproc: table is full\n")
     assert health["kmsg"]["proc_full"] == {"first": None, "last": None, "n": 0, "at_start": True}
     assert health["news"] == [] and health["triggers"] == []
+
+
+def samples(binary, tmp_path, buffers):
+    """One reader sample per kernel buffer in buffers (bytes), in turn."""
+    procs = tmp_path / "procs"
+    procs.mkdir(exist_ok=True)
+    (procs / "table").write_text(TABLE)
+    (tmp_path / "counters").write_text("maxproc 90\n")
+    paths = []
+    for index, data in enumerate(buffers):
+        path = tmp_path / f"kmsg{index}"
+        path.write_bytes(data)
+        paths.append(str(path))
+    env = {"TC_TEST_PROCS": str(procs), "TC_TEST_HEALTH": str(tmp_path / "counters")}
+    run = subprocess.run([str(binary), "samples", *paths], capture_output=True, text=True, timeout=10, env=env)
+    assert run.returncode == 0, run.stderr
+    return json.loads(run.stdout)["health"]
+
+
+# NetBSD 4's message buffer: until the ring first wraps, the part after the
+# write pointer is still zero bytes, and the read returns it first.
+RING = 4080
+
+
+def unwrapped(text):
+    return b"\0" * (RING - len(text)) + text
+
+
+@pytest.mark.parametrize("second", [b"boot\nproc: table is full\n", b"boot\nproc: table\0 is full\n"],
+                         ids=["leading-zeros", "zero-inside-a-line"])
+def test_zero_bytes_in_the_kernel_buffer_are_dropped_before_the_scan(binary, tmp_path, second):
+    # The ring is read whole, zeros and all: the reader drops every zero
+    # byte, so bytes counts only text, and a message logged after the first
+    # read is found in the text without them, as a new sighting that asks
+    # for a heartbeat.
+    health = samples(binary, tmp_path, [unwrapped(b"boot\n"), unwrapped(second)])
+    assert health["kmsg"]["bytes"] == len(b"boot\nproc: table is full\n")
+    assert health["kmsg"]["proc_full"] == {"first": 43, "last": 43, "n": 1, "at_start": False}
+    assert "kmsg" in health["triggers"] and "kmsg" in health["news"]
+
+
+def test_a_buffer_of_only_zero_bytes_is_a_readable_empty_start(binary, tmp_path):
+    # A buffer nothing has been logged to yet is all zeros: read as empty
+    # (bytes 0), not unreadable (-1), and it is the starting point, so the
+    # first message logged after it is new rather than one that predates
+    # this process.
+    only = samples(binary, tmp_path, [b"\0" * RING])
+    assert only["kmsg"]["bytes"] == 0 and only["kmsg"]["proc_full"] is None and only["news"] == []
+    health = samples(binary, tmp_path, [b"\0" * RING, unwrapped(b"proc: table is full\n")])
+    assert health["kmsg"]["proc_full"] == {"first": 43, "last": 43, "n": 1, "at_start": False}
+    assert "kmsg" in health["triggers"]
+
+
+def test_an_unreadable_buffer_is_not_a_starting_point(binary, tmp_path):
+    # The negative of the above: no buffer at the first sample (bytes -1)
+    # leaves no starting point, so the first readable buffer is the start
+    # and a message already in it is marked, not counted.
+    missing = tmp_path / "absent"
+    procs = tmp_path / "procs"
+    procs.mkdir()
+    (procs / "table").write_text(TABLE)
+    (tmp_path / "counters").write_text("maxproc 90\n")
+    (tmp_path / "kmsg").write_bytes(unwrapped(b"proc: table is full\n"))
+    env = {"TC_TEST_PROCS": str(procs), "TC_TEST_HEALTH": str(tmp_path / "counters")}
+    run = subprocess.run([str(binary), "samples", str(missing), str(tmp_path / "kmsg")],
+                         capture_output=True, text=True, timeout=10, env=env)
+    assert run.returncode == 0, run.stderr
+    health = json.loads(run.stdout)["health"]
+    assert health["kmsg"]["proc_full"] == {"first": None, "last": None, "n": 0, "at_start": True}
+    assert health["triggers"] == []
 
 
 class ProbeServer:

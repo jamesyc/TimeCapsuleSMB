@@ -105,14 +105,6 @@ int tc_health_append_json(char *json, size_t cap, size_t used, const struct tc_h
     } else if (put(json, cap, &used, ",\"mem\":null")) {
         return -1;
     }
-    if (c->have_mbuf) {
-        if (put(json, cap, &used, ",\"mbuf\":{\"drops\":%lu", c->mbuf_drops) ||
-            put_long_or_null(json, cap, &used, "clusters_max", c->nmbclusters, c->nmbclusters > 0) ||
-            put(json, cap, &used, "}"))
-            return -1;
-    } else if (put(json, cap, &used, ",\"mbuf\":null")) {
-        return -1;
-    }
     /* bytes: -1 unreadable, 0 an empty buffer. Each pattern: null (never),
      * or when this process first and last saw it in new text and how often
      * (close, not exact: see kmsg_scan), and
@@ -133,11 +125,14 @@ int tc_health_append_json(char *json, size_t cap, size_t used, const struct tc_h
     if (put(json, cap, &used, "},\"probes\":{")) return -1;
     for (i = 0; i < TC_PROBES; i++) {
         const struct tc_probe_track *p = &h->probe[i];
+        enum tc_probe_result last = p->last;
         if (put(json, cap, &used,
                 "%s\"%s\":{\"last\":\"%s\",\"streak\":%u,\"ok\":%u,\"closed\":%u,\"silent\":%u,\"refused\":%u,"
                 "\"timeout\":%u,\"down\":%u",
-                i ? "," : "", tc_probe_names[i], tc_probe_result_names[p->last], p->streak, p->ok, p->closed,
+                i ? "," : "", tc_probe_names[i], tc_probe_result_names[last], p->streak, p->ok, p->closed,
                 p->silent, p->refused, p->timeout, p->down) ||
+            /* Why the probe's own connect failed (probe_track, health.c). */
+            (last == TC_PROBE_DOWN && put(json, cap, &used, ",\"errno\":%d", p->last_error)) ||
             put_long_or_null(json, cap, &used, "first_fail_at", p->first_fail_at, p->first_fail_at != 0) ||
             put_long_or_null(json, cap, &used, "last_fail_at", p->last_fail_at, p->first_fail_at != 0) ||
             put_long_or_null(json, cap, &used, "probed_at", p->probed_at, p->probed_at != 0) ||
@@ -149,8 +144,8 @@ int tc_health_append_json(char *json, size_t cap, size_t used, const struct tc_h
             f.fork_enomem, f.fork_other) ||
         put(json, cap, &used, ",\"socket_failures\":{\"emfile\":%u,\"enfile\":%u,\"enobufs\":%u,\"other\":%u}",
             f.socket_emfile, f.socket_enfile, f.socket_enobufs, f.socket_other) ||
-        put(json, cap, &used, ",\"acp_timeouts\":%u,\"acp_budget_exhausted\":%u,\"acp_empty\":%u", acp->timeouts,
-            acp->budget_exhausted, acp->empty) ||
+        put(json, cap, &used, ",\"acp_timeouts\":%u,\"acp_budget_exhausted\":%u,\"acp_empty\":%u,\"acp_skipped\":%u",
+            acp->timeouts, acp->budget_exhausted, acp->empty, acp->skipped) ||
         put_names(json, cap, &used, "triggers", h->pending) || put_names(json, cap, &used, "news", h->news) ||
         put(json, cap, &used, "}"))
         return -1;

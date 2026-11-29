@@ -28,6 +28,10 @@ static const unsigned char placeholder_mac[6] = {0x00, 0x01, 0x02, 0x03, 0x04, 0
 static const unsigned char other_mac[6] = {0xe8, 0x8d, 0x28, 0x58, 0xf1, 0x5c};
 static const unsigned char *table_mac = real_mac;
 static char keys_asked[512];
+/* tc_health_room_for_child's answer: 1 room, 0 a table near full, -1 a
+ * table that cannot be read (the host's default). */
+static int table_room = -1;
+int tc_health_room_for_child(void) { return table_room; }
 
 static void answer(const char *key, int status, const char *value, enum acp_abort_reason reason, int error) {
     script[script_count].key = key;
@@ -43,6 +47,7 @@ static void reset(void) {
     collections = plan_builds = built_with_history = 0;
     validated = have_mac = 1;
     table_mac = real_mac;
+    table_room = -1;
     telemetry_stop = 0;
     keys_asked[0] = 0;
 }
@@ -73,8 +78,12 @@ int uname(struct utsname *name) {
     strcpy(name->sysname, "NetBSD"); strcpy(name->release, "6.0"); strcpy(name->machine, "evbarm");
     return 0;
 }
-int read_deploy_release_tag(char *out, size_t cap) { snprintf(out, cap, "v-test"); return 0; }
-int read_uptime_seconds(long *out) { *out = 123; return 0; }
+/* The release tag from the Flash config and the uptime; the worst-case
+ * heartbeat sets both to their longest. */
+static const char *release_tag = "v-test";
+static long uptime_value = 123;
+int read_deploy_release_tag(char *out, size_t cap) { snprintf(out, cap, "%s", release_tag); return 0; }
+int read_uptime_seconds(long *out) { *out = uptime_value; return 0; }
 /* The facts' clock; test_planned_reads moves it with the planner's. */
 static long long now_ms = 50000;
 long long acp_monotonic_ms(void) { return now_ms; }
@@ -106,7 +115,7 @@ int acp_collect_run(struct acp_request *requests, size_t count, long long timeou
                 error = script[j].error;
             }
         /* ACP_STOP_EARLY, as acp.c: nothing is asked after a timeout or a
-         * child that could not start (no process, or no pipe). */
+         * child that could not start (no process, or no pipe) or run acp. */
         if (stopped) { status = ACP_ABORT; reason = ACP_REASON_SKIPPED; error = 0; }
         requests[i].status = status;
         requests[i].reason = status == ACP_ABORT ? reason : ACP_REASON_NONE;
@@ -114,7 +123,8 @@ int acp_collect_run(struct acp_request *requests, size_t count, long long timeou
         snprintf(requests[i].output, requests[i].capacity, "%s", status == ACP_OK ? value : "");
         requests[i].length = strlen(requests[i].output);
         if (status == ACP_ABORT &&
-            (reason == ACP_REASON_TIMEOUT || reason == ACP_REASON_FORK || reason == ACP_REASON_PIPE) &&
+            (reason == ACP_REASON_TIMEOUT || reason == ACP_REASON_FORK || reason == ACP_REASON_PIPE ||
+             reason == ACP_REASON_EXEC) &&
             (flags & ACP_STOP_EARLY))
             stopped = 1;
     }
@@ -135,6 +145,8 @@ void device_facts_complete(struct device_facts *facts, const struct acp_request 
 }
 /* A plan validates when every key answered and the test allows it; an
  * unvalidated one built from history keeps its age, as plan.c does. */
+/* Non-NULL: the plan every build returns (the worst-case heartbeat's). */
+static const struct device_plan *scripted_plan;
 int device_plan_build(struct device_plan *out, const struct device_facts *facts, const struct device_plan *previous,
                       const struct plan_options *options, long long now_ms) {
     size_t i;
@@ -142,6 +154,10 @@ int device_plan_build(struct device_plan *out, const struct device_facts *facts,
     assert(options->diskless == 0);
     plan_builds++;
     if (previous) built_with_history++;
+    if (scripted_plan) {
+        *out = *scripted_plan;
+        return 0;
+    }
     for (i = 0; i < ACP_KEY_COUNT; i++) if (facts->acp[i].status != ACP_OK) all = 0;
     memset(out, 0, sizeof(*out));
     out->status.validated = all && validated;
@@ -170,9 +186,23 @@ int addr_device_mac(const struct if_table *table, unsigned char out[6]) {
     memcpy(out, table_mac, 6);
     return 0;
 }
+/* Only the worst-case heartbeat's scripted plan has links; the role names
+ * are topology.c's, and every address it lists is a service address. */
+static int links_expected;
 const char *router_mode_name(enum router_mode value) { (void)value; return "unknown"; }
-const char *link_role_name(enum link_role value) { (void)value; assert(0); return ""; }
-int addr_is_service_address(const struct if_addr *addr) { (void)addr; assert(0); return 0; }
+const char *link_role_name(enum link_role value) {
+    assert(links_expected);
+    switch (value) {
+    case LINK_ROLE_LAN: return "lan";
+    case LINK_ROLE_WAN: return "wan";
+    case LINK_ROLE_GUEST: return "guest";
+    default: return "isolated";
+    }
+}
+int addr_is_service_address(const struct if_addr *addr) {
+    assert(links_expected);
+    return addr->family == AF_INET || addr->family == AF_INET6;
+}
 
 static const struct tc_delivery *delivery;
 static struct tc_heartbeat_ident *build_ident; /* the daemon's pending id, or NULL as one-shot modes */
@@ -651,6 +681,139 @@ static void test_extra_age_ignores_where_in_the_second(void) {
     now_ms = 50000;
 }
 
+/* A process table near full forks no acp child. The facts kept serve
+ * whatever their age; with none, the interface table's address names the
+ * router and the plan is built without acp (the interface table and the
+ * flash config), says acp-skipped and has no age. The skip is no failure
+ * of the attempt: its outcome is the POST's own. A table that cannot be
+ * read stops nothing. */
+static void test_full_table(void) {
+    static struct tc_heartbeat_facts f;
+    struct tc_payload_result r;
+    char json[8192];
+    memset(&f, 0, sizeof(f));
+    /* Nothing collected yet. */
+    reset();
+    table_room = 0;
+    assert(!build(&f, READ, json, sizeof(json), &r) && !r.local_resource && r.failure == TC_OUTCOME_SERVER);
+    assert(collections == 0 && plan_builds == 1 && built_with_history == 0 && f.acp.skipped == 1 && !f.have_last);
+    assert(strstr(json, "\"router_id\":\"mac-80:ea:96:e6:58:68\"") && strstr(json, "\"plan_error\":\"acp-skipped\""));
+    assert(!strstr(json, "plan_age_sec"));
+    /* Room again: it reads, though the skip built a plan. */
+    reset();
+    table_room = 1;
+    assert(!build(&f, READ, json, sizeof(json), &r) && !r.local_resource && collections == 1);
+    assert(strstr(json, "\"router_id\":\"serial123\"") && !strstr(json, "plan_error"));
+    /* Near full later, a day on: the kept facts go, however old, with
+     * their age, and no plan is built. */
+    reset();
+    table_room = 0;
+    now_ms += 86400000LL;
+    assert(!build(&f, READ, json, sizeof(json), &r) && !r.local_resource);
+    assert(collections == 0 && plan_builds == 0 && f.acp.skipped == 2);
+    assert(strstr(json, "\"router_id\":\"serial123\"") && strstr(json, "\"plan_age_sec\":86400"));
+    /* A table that cannot be read says nothing: it reads. */
+    reset();
+    assert(!build(&f, READ, json, sizeof(json), &r) && collections == 1 && f.acp.skipped == 2);
+    /* Near full with no serial and no usable address: no router ID, which
+     * fails acp_unavailable (the planner reads again next time), still
+     * forking nothing and not ranked local. */
+    memset(&f, 0, sizeof(f));
+    reset();
+    table_room = 0;
+    have_mac = 0;
+    assert(build(&f, READ, json, sizeof(json), &r) && r.failure == TC_OUTCOME_ACP_UNAVAILABLE && !r.local_resource);
+    assert(collections == 0);
+    now_ms -= 86400000LL;
+}
+
+/* The largest heartbeat before the delivery record and health, which
+ * TC_PAYLOAD_BASE_MAX bounds (telemetry.h): every field at the most its
+ * escape buffer in payload.c takes, on the device's 32-bit longs.
+ *   serial (the router ID), model, syAP and name: 255 quotes, 510 bytes
+ *     each (their buffers take 2x; a control character there overflows and
+ *     the heartbeat fails, so 2x is their worst)
+ *   release tag: 255 control characters, 6x, 1530 bytes (its buffer is 6x)
+ *   reason: 63 bytes (the manager's buffer) escaping to 191 (esc_reason)
+ *   uptime 2147483647, plan_error at the 31 bytes plan_status keeps,
+ *     starting "iflist-" so both kernel totals (4294967295) follow,
+ *     plan_stale_sec 4294967295, and plan_age_sec 4294967295 (the plan
+ *     resent without collecting)
+ *   TC_MAX_LINKS links named by 15 six-byte escapes, the longest role
+ *     ("isolated", emitted for its service addresses), IPv4 and IPv6
+ *   every v2 flag at its longest word ("false")
+ * The OS version is uname's, a few bytes on Apple's kernels. Printed as
+ * the third payload for test_unit.py to decode. */
+static void test_worst_case_heartbeat(void) {
+    static struct tc_heartbeat_facts f;
+    static struct device_plan plan;
+    static char json[HEARTBEAT_MAX_JSON];
+    static char quotes[256], controls[256], reason[64];
+    struct tc_payload_result r;
+    const char *delivery_at;
+    size_t i, base;
+    memset(quotes, '"', 255);
+    memset(controls, '\x01', 255);
+    /* 25 six-byte, 3 two-byte and 35 plain: 63 bytes, 191 escaped. */
+    memset(reason, '\x02', 25);
+    memset(reason + 25, '"', 3);
+    memset(reason + 28, 'r', 35);
+    assert(strlen(quotes) == 255 && strlen(controls) == 255 && strlen(reason) == 63);
+    memset(&plan, 0, sizeof(plan));
+    plan.mode = ROUTER_MODE_UNKNOWN;
+    plan.waNM.available = plan.waNM.value = 1;
+    plan.usbF.available = 1;
+    plan.gnRo.available = 0;
+    memcpy(plan.status.reason, "iflist-", 7);
+    memset(plan.status.reason + 7, 'x', sizeof(plan.status.reason) - 8);
+    assert(strlen(plan.status.reason) == sizeof(plan.status.reason) - 1);
+    plan.status.stale_seconds = 4294967295UL;
+    plan.kernel_link_count = plan.kernel_addr_count = 4294967295UL;
+    plan.link_count = TC_MAX_LINKS;
+    for (i = 0; i < TC_MAX_LINKS; i++) {
+        struct link_plan *link = &plan.links[i];
+        memset(link->link.name, '\x01', IFNAMSIZ - 1);
+        link->link.index = (unsigned)i + 1;
+        link->role = LINK_ROLE_ISOLATED;
+        link->addr_count = 2;
+        link->addrs[0].family = AF_INET;
+        link->addrs[1].family = AF_INET6;
+    }
+    memset(&f, 0, sizeof(f));
+    reset();
+    answer("sySN", ACP_OK, quotes, ACP_REASON_NONE, 0);
+    answer("syAP", ACP_OK, quotes, ACP_REASON_NONE, 0);
+    answer("syAM", ACP_OK, quotes, ACP_REASON_NONE, 0);
+    answer("syNm", ACP_OK, quotes, ACP_REASON_NONE, 0);
+    scripted_plan = &plan;
+    links_expected = 1;
+    release_tag = controls;
+    uptime_value = 2147483647L;
+    build_reason = reason;
+    /* Collected, then resent unchanged 4294967295 s later. */
+    assert(!build(&f, READ, json, sizeof(json), &r) && collections == 1);
+    assert(!strstr(json, "plan_age_sec"));
+    now_ms += 4294967295000LL;
+    reset();
+    assert(!build(&f, KEEP, json, sizeof(json), &r) && collections == 0);
+    now_ms -= 4294967295000LL;
+    assert(strstr(json, "\"plan_stale_sec\":4294967295") && strstr(json, "\"plan_age_sec\":4294967295"));
+    assert(strstr(json, "\"iflist_links\":4294967295,\"iflist_addrs\":4294967295"));
+    assert(strstr(json, "\"uptime_sec\":2147483647"));
+    assert(strstr(json, "\"role\":\"isolated\",\"families\":[\"ipv4\",\"ipv6\"]}]"));
+    delivery_at = strstr(json, ",\"delivery\":");
+    assert(delivery_at);
+    base = (size_t)(delivery_at - json);
+    /* As the cycle test measures it: room for the closing brace too. */
+    assert(base + 2 <= TC_PAYLOAD_BASE_MAX);
+    fputs(json, stdout);
+    scripted_plan = NULL;
+    links_expected = 0;
+    release_tag = "v-test";
+    uptime_value = 123;
+    build_reason = "manual";
+}
+
 int main(void) {
     static struct tc_heartbeat_facts f;
     struct tc_payload_result r;
@@ -832,8 +995,10 @@ int main(void) {
     test_planned_reads();
     test_extra_age_counts_from_any_collection();
     test_extra_age_ignores_where_in_the_second();
+    test_full_table();
     test_mac_sources();
     test_heartbeat_ident();
     test_health_that_does_not_fit();
+    test_worst_case_heartbeat();
     return 0;
 }

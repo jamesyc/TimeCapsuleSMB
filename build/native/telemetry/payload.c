@@ -253,7 +253,7 @@ int telemetry_payload(char *json, size_t cap, const char *reason, const char *no
     char os_version[HEARTBEAT_MAX_FIELD * 3];
     char deploy_release_tag[HEARTBEAT_MAX_FIELD] = "";
     char router_id[HEARTBEAT_MAX_FIELD + 8];
-    char heartbeat_id[96];
+    char heartbeat_id[TC_HEARTBEAT_ID_MAX]; /* as large as the pending id it is copied into */
     /* An ACP value or the router ID at its longest, every byte a quote or
      * backslash, fits its escape buffer, and TC_PAYLOAD_BASE_MAX counts
      * them. A control character escapes to six bytes and can still
@@ -351,8 +351,10 @@ int telemetry_payload(char *json, size_t cap, const char *reason, const char *no
         int written;
         if (used < 2) return 1;
         used -= 2;
+        /* A plan resent from an earlier collection says how old it is; one
+         * built without acp (a skip with nothing collected) has no age. */
         written = append_v2_fields(json, cap, used, &f->last,
-                                   round.collected ? -1 : (acp_monotonic_ms() - f->last_ms) / 1000);
+                                   round.collected || !f->have_last ? -1 : (acp_monotonic_ms() - f->last_ms) / 1000);
         if (written >= 0) written = append_delivery(json, cap, (size_t)written, ctx->delivery);
         if (written >= 0 && ctx->health) {
             /* Health is diagnostics: when it does not fit (with room left

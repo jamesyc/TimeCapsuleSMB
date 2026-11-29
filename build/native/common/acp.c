@@ -306,6 +306,11 @@ static void reap_child(struct acp_collector *c) {
             finish_key(c, ACP_ABORT, ACP_REASON_CANCELLED);
         } else if (!WIFEXITED(status) || WEXITSTATUS(status) == 126 || WEXITSTATUS(status) == 127) {
             acp_log_failure(c->requests[c->next].key, "collector setup, exec, or signal failure");
+            /* A child that started but could not run acp (exit 126: no
+             * descriptor for /dev/null, or its process group; 127: no acp
+             * binary) fails the same way for the next key. acp killed by a
+             * signal says nothing about the next key: only this one fails. */
+            if (WIFEXITED(status)) c->failed_key = 1;
             finish_key(c, ACP_ABORT, ACP_REASON_EXEC);
         } else if (WEXITSTATUS(status) != 0) {
             finish_key(c, ACP_UNAVAILABLE, ACP_REASON_NONE);

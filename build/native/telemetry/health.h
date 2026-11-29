@@ -55,7 +55,8 @@
 /* A target's last result expires after this long without a probe of it
  * (rounds skipped near a full table, or its own probe skipped): the
  * scheduled heartbeat interval, so no heartbeat carries a result older than
- * the heartbeat before it. */
+ * the heartbeat before it. Every sample checks (tc_health_sample), as does
+ * a skipped probe. */
 #ifndef TC_HEALTH_PROBE_STALE_SECONDS
 #define TC_HEALTH_PROBE_STALE_SECONDS 43200
 #endif
@@ -72,9 +73,11 @@
 #define TC_HEALTH_PROBE_ANSWER_MS 3000
 #endif
 /* A round probes IPv4 (sshd and smbd at once), then smbd over IPv6: at most
- * one probe per service in flight, so a round adds at most two processes to
- * the device's table (an sshd and an smbd child), and takes at most this
- * long. sshd is probed over IPv4 only, an exception to dual stack the
+ * one probe per service in flight. The IPv4 pair's sshd and smbd children
+ * can outlive their sockets, so a round can add three processes to the
+ * device's table at once; the IPv6 probe runs only if the table, read
+ * again, still has room (tc_health_room_for_child). A round takes at most
+ * this long. sshd is probed over IPv4 only, an exception to dual stack the
  * maintainer approved: sshd logs every probe, and ACPd keeps those lines in
  * its log (acp logm, AirPort Utility's log view), and one family shows a
  * wedged sshd as well as two. */
@@ -88,7 +91,7 @@
 /* A crossing needs this many samples in a row past the mark. */
 #define TC_HEALTH_HIGH_SAMPLES 2
 /* A probe triggers at this many counted hard failures in a row (closed,
- * refused, timeout, down), or this many counted failures of any kind
+ * refused, timeout), or this many counted failures of any kind
  * (silent included); probe_track in health.c says which count. */
 #define TC_HEALTH_PROBE_HARD_FAILURES 2
 #define TC_HEALTH_PROBE_ANY_FAILURES 3
@@ -97,15 +100,19 @@
 #define TC_HEALTH_JSON_MAX 5632
 
 /* The events, by bit. Requesting events also ask for an extra heartbeat;
- * the rest ride along: RAM and mbufs until heartbeats show what is normal
- * for them, fork, socket and acp failures (the planner's retries handle
- * those), and kernel warnings that are not a full table. */
+ * the rest ride along: RAM until heartbeats show what is normal for it,
+ * fork, socket and acp failures (the planner's retries handle those), and
+ * kernel warnings that are not a full table. A pool of mbufs or clusters
+ * at its limit is one of those warnings (kmsg pattern "limit reached"):
+ * neither kernel counts mbuf drops (kern.mbuf.stats m_drops stays 0), and
+ * m_drain also counts the pagedaemon's reclaims, ordinary memory
+ * pressure. */
 enum tc_health_event {
     TC_EV_PROCS = 1u << 0, TC_EV_FILES = 1u << 1, TC_EV_KMSG = 1u << 2, TC_EV_PROBE = 1u << 3,
-    TC_EV_KMSG_WARNING = 1u << 4, TC_EV_RAM = 1u << 5, TC_EV_MBUF = 1u << 6, TC_EV_FORK = 1u << 7,
-    TC_EV_SOCKET = 1u << 8, TC_EV_ACP_TIMEOUT = 1u << 9, TC_EV_ACP_EMPTY = 1u << 10
+    TC_EV_KMSG_WARNING = 1u << 4, TC_EV_RAM = 1u << 5, TC_EV_FORK = 1u << 6,
+    TC_EV_SOCKET = 1u << 7, TC_EV_ACP_TIMEOUT = 1u << 8, TC_EV_ACP_EMPTY = 1u << 9
 };
-#define TC_EV_COUNT 11
+#define TC_EV_COUNT 10
 #define TC_EV_REQUESTING (TC_EV_PROCS | TC_EV_FILES | TC_EV_KMSG | TC_EV_PROBE)
 
 /* ---- readings ---- */
@@ -116,10 +123,9 @@ enum tc_health_event {
 
 /* Kernel counters; -1 (or have_* 0) when the read failed. */
 struct tc_counters {
-    int maxproc, maxfiles, files, nmbclusters;
-    int have_mem, have_mbuf;
+    int maxproc, maxfiles, files;
+    int have_mem;
     long long pagesize, free, active, inactive, freetarg, anon, file, fltnoram;
-    unsigned long mbuf_drops;
 };
 struct tc_proc_group { char comm[TC_PROC_COMM]; unsigned depth, count; };
 struct tc_wait_count { char wmesg[TC_PROC_WMESG]; unsigned count; };
@@ -157,11 +163,16 @@ enum tc_probe_result {
 };
 extern const char *const tc_probe_result_names[TC_PROBE_RESULTS];
 enum { TC_PROBE_SSH4, TC_PROBE_SMB4, TC_PROBE_SMB6, TC_PROBES };
-struct tc_probe_round { enum tc_probe_result result[TC_PROBES]; };
+/* error: the connect errno of a down result, 0 for any other. */
+struct tc_probe_round { enum tc_probe_result result[TC_PROBES]; int error[TC_PROBES]; };
 
 /* Readers (health_read.c). The kmsg text stays valid until the next call. */
 void tc_health_read_sample(struct tc_reading *out, long now);
 void tc_health_read_probes(struct tc_probe_round *out);
+/* Whether the process table, read now, has room for one more child (more
+ * than TC_HEALTH_PROC_FULL_MARGIN below kern.maxproc): 1 yes, 0 no, -1 when
+ * it cannot be read. The probes need 1; an acp collection stops only at 0. */
+int tc_health_room_for_child(void);
 
 /* ---- detectors (health.c) ---- */
 struct tc_threshold { unsigned over; int high; unsigned events; };
@@ -181,6 +192,7 @@ struct tc_probe_track {
     unsigned ok, closed, silent, refused, timeout, down;
     long first_fail_at, last_fail_at; /* the current or last episode's first and latest counted failure */
     long probed_at;                   /* the latest result that was not a skip, or 0 */
+    int last_error;                   /* its errno when it was down, else 0 (tc_health_probes) */
 };
 /* One probe result: 1 when it triggers (once per episode). expected says
  * the service should be listening, so a refusal (absent) is a failure
@@ -220,8 +232,7 @@ struct tc_health {
     long min_free_at;
     struct tc_threshold procs, files;
     long long last_fltnoram;
-    unsigned long last_mbuf_drops;
-    int have_last_mem, have_last_mbuf;
+    int have_last_mem;
     struct tc_kmsg_state kmsg;
     struct tc_probe_track probe[TC_PROBES];
     unsigned probe_rounds_skipped;

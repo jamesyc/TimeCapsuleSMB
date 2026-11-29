@@ -4,6 +4,9 @@
  *   test_health sample      one reader sample from the host fixtures
  *                           (TC_TEST_PROCS, TC_TEST_HEALTH, TC_TEST_KMSG);
  *                           prints the health object
+ *   test_health samples K.. one reader sample per kernel buffer file K
+ *                           (each in turn as TC_TEST_KMSG), then prints
+ *                           the health object
  *   test_health worst       the largest health object; prints it
  *   test_health probes N    N probe rounds against the test's servers;
  *                           prints each round's results and elapsed ms
@@ -68,12 +71,25 @@ static void probe_tracks(void) {
     assert(p.phase == TC_PROBE_CONFIRMING);
     assert(tc_probe_track_step(&p, TC_PROBE_CLOSED, 1, 30) && p.phase == TC_PROBE_REPORTED);
     /* Reported: later failures count but do not trigger again. */
-    assert(!tc_probe_track_step(&p, TC_PROBE_DOWN, 1, 40) && p.streak == 3 && p.last_fail_at == 40);
+    assert(!tc_probe_track_step(&p, TC_PROBE_REFUSED, 1, 40) && p.streak == 3 && p.last_fail_at == 40);
     assert(p.phase == TC_PROBE_REPORTED);
+    /* A connect error of this kernel's own (down) is no failure of the
+     * service: it adds nothing, and the episode stays reported. */
+    assert(!tc_probe_track_step(&p, TC_PROBE_DOWN, 1, 45) && p.streak == 3 && p.last_fail_at == 40);
+    assert(p.phase == TC_PROBE_REPORTED && p.last == TC_PROBE_DOWN);
     /* Only an answer ends the episode; then it can trigger again. */
     assert(!tc_probe_track_step(&p, TC_PROBE_OK, 1, 50) && p.streak == 0 && p.phase == TC_PROBE_QUIET);
-    assert(!tc_probe_track_step(&p, TC_PROBE_DOWN, 1, 60) && tc_probe_track_step(&p, TC_PROBE_DOWN, 1, 70));
-    assert(p.closed == 2 && p.down == 3 && !p.refused && !p.timeout && p.ok == 2);
+    assert(!tc_probe_track_step(&p, TC_PROBE_REFUSED, 1, 60) && tc_probe_track_step(&p, TC_PROBE_TIMEOUT, 1, 70));
+    assert(p.closed == 2 && p.down == 1 && p.refused == 2 && p.timeout == 1 && p.ok == 2);
+    /* down after the service answered, however often: never a trigger,
+     * and it ends a confirmation like any uncounted result. */
+    memset(&p, 0, sizeof(p));
+    assert(!tc_probe_track_step(&p, TC_PROBE_OK, 1, 10));
+    assert(!tc_probe_track_step(&p, TC_PROBE_DOWN, 1, 20) && !tc_probe_track_step(&p, TC_PROBE_DOWN, 1, 30));
+    assert(!tc_probe_track_step(&p, TC_PROBE_DOWN, 1, 40) && p.down == 3 && !p.streak && !p.first_fail_at);
+    assert(!tc_probe_track_step(&p, TC_PROBE_REFUSED, 1, 50) && p.phase == TC_PROBE_CONFIRMING);
+    assert(!tc_probe_track_step(&p, TC_PROBE_DOWN, 1, 60) && p.phase == TC_PROBE_QUIET && !p.streak);
+    assert(!tc_probe_track_step(&p, TC_PROBE_REFUSED, 1, 70) && p.phase == TC_PROBE_CONFIRMING);
     /* A target that never answered (no ::1 route, a port that never
      * listened): its timeouts, connect errors and refusals are reported in
      * last and the counters, but never count, so it stays quiet for good
@@ -108,8 +124,10 @@ static void probe_tracks(void) {
     memset(&p, 0, sizeof(p));
     assert(!tc_probe_track_step(&p, TC_PROBE_CLOSED, 1, 10) && !tc_probe_track_step(&p, TC_PROBE_SILENT, 1, 20));
     assert(p.hard_streak == 0 && tc_probe_track_step(&p, TC_PROBE_CLOSED, 1, 30));
-    /* Refused while the service is not running (smbd stopped on purpose,
-     * SSH off): it is off, not failing, and that ends an episode. */
+    /* Refused while the service is not expected to listen (smbd stopped
+     * on purpose by the manager; tc_health_probes expects sshd once it has
+     * answered, so a refusal after SSH is turned off does count): it is
+     * off, not failing, and that ends an episode. */
     memset(&p, 0, sizeof(p));
     assert(!tc_probe_track_step(&p, TC_PROBE_OK, 1, 5));
     assert(!tc_probe_track_step(&p, TC_PROBE_ABSENT, 0, 10) && !tc_probe_track_step(&p, TC_PROBE_ABSENT, 0, 20));
@@ -203,7 +221,72 @@ static void connect_failures(void) {
     assert(tc_health_connect_failure(ECONNABORTED) == TC_PROBE_CLOSED);
     assert(tc_health_connect_failure(EADDRNOTAVAIL) == TC_PROBE_SKIPPED);
     assert(tc_health_connect_failure(ENETUNREACH) == TC_PROBE_SKIPPED);
+    /* This kernel's own connect errors, which no server causes: down
+     * (never counted, probe_track). */
     assert(tc_health_connect_failure(EHOSTUNREACH) == TC_PROBE_DOWN);
+    assert(tc_health_connect_failure(EADDRINUSE) == TC_PROBE_DOWN);
+    assert(tc_health_connect_failure(EAGAIN) == TC_PROBE_DOWN);
+    assert(tc_health_connect_failure(EINVAL) == TC_PROBE_DOWN);
+}
+
+/* A down result goes out with its errno, which a later result clears and
+ * a skipped round keeps; a result past TC_HEALTH_PROBE_STALE_SECONDS at the
+ * latest sample goes as none even before the tracker expires it. */
+static struct tc_reading reading(unsigned procs, int maxproc);
+static void probe_errno_and_expiry(void) {
+    static struct tc_health h;
+    struct tc_probe_round round;
+    char want[64];
+    size_t i;
+    memset(&h, 0, sizeof(h));
+    memset(&round, 0, sizeof(round));
+    for (i = 0; i < TC_PROBES; i++) round.result[i] = TC_PROBE_OK;
+    h.current.at = 10;
+    tc_health_probes(&h, &round, 10);
+    round.result[TC_PROBE_SMB6] = TC_PROBE_DOWN;
+    round.error[TC_PROBE_SMB6] = EHOSTUNREACH;
+    h.current.at = 20;
+    tc_health_probes(&h, &round, 20);
+    assert(!h.pending && h.probe[TC_PROBE_SMB6].last_error == EHOSTUNREACH);
+    snprintf(want, sizeof(want), "\"down\":1,\"errno\":%d,", EHOSTUNREACH);
+    assert(strstr(json_of(&h, NULL), want));
+    /* Only a down result carries one: the answering targets have none. */
+    assert(strstr(json_of(&h, NULL), "\"errno\"") > strstr(json_of(&h, NULL), "\"smb6\""));
+    /* A skipped probe keeps the result and its errno. */
+    round.result[TC_PROBE_SMB6] = TC_PROBE_SKIPPED;
+    round.error[TC_PROBE_SMB6] = 0;
+    tc_health_probes(&h, &round, 30);
+    assert(h.probe[TC_PROBE_SMB6].last == TC_PROBE_DOWN && h.probe[TC_PROBE_SMB6].last_error == EHOSTUNREACH);
+    /* An answer clears the errno. */
+    round.result[TC_PROBE_SMB6] = TC_PROBE_OK;
+    tc_health_probes(&h, &round, 40);
+    assert(h.probe[TC_PROBE_SMB6].last_error == 0);
+    /* down again at 50, and smb4 reported (closed twice) at 50 and 60;
+     * then only samples. A sample one second short of the expiry changes
+     * nothing; the next one ends both: none, quiet, no streak, no probed_at
+     * and no errno, in the tracker and so in the JSON. */
+    round.result[TC_PROBE_SMB4] = TC_PROBE_CLOSED;
+    round.result[TC_PROBE_SMB6] = TC_PROBE_DOWN;
+    round.error[TC_PROBE_SMB6] = EHOSTUNREACH;
+    tc_health_probes(&h, &round, 50);
+    round.result[TC_PROBE_SMB6] = TC_PROBE_SKIPPED;
+    tc_health_probes(&h, &round, 60);
+    assert(h.probe[TC_PROBE_SMB4].phase == TC_PROBE_REPORTED && h.probe[TC_PROBE_SMB4].streak == 2);
+    {
+        struct tc_reading r = reading(40, 90);
+        tc_health_sample(&h, &r, 50 + TC_HEALTH_PROBE_STALE_SECONDS - 1, 1);
+        assert(h.probe[TC_PROBE_SMB6].last == TC_PROBE_DOWN && h.probe[TC_PROBE_SMB4].streak == 2);
+        tc_health_sample(&h, &r, 50 + TC_HEALTH_PROBE_STALE_SECONDS, 1);
+        assert(h.probe[TC_PROBE_SMB6].last == TC_PROBE_SKIPPED && !h.probe[TC_PROBE_SMB6].probed_at &&
+               !h.probe[TC_PROBE_SMB6].last_error);
+        /* smb4's latest result came at 60: ten seconds left. */
+        assert(h.probe[TC_PROBE_SMB4].phase == TC_PROBE_REPORTED);
+        tc_health_sample(&h, &r, 60 + TC_HEALTH_PROBE_STALE_SECONDS, 1);
+        assert(h.probe[TC_PROBE_SMB4].last == TC_PROBE_SKIPPED && h.probe[TC_PROBE_SMB4].phase == TC_PROBE_QUIET &&
+               !h.probe[TC_PROBE_SMB4].streak && !h.probe[TC_PROBE_SMB4].probed_at);
+        assert(strstr(json_of(&h, NULL), "\"smb6\":{\"last\":\"none\",") && !strstr(json_of(&h, NULL), "\"errno\""));
+        assert(strstr(json_of(&h, NULL), "\"smb4\":{\"last\":\"none\",\"streak\":0,"));
+    }
 }
 
 static void kmsg(void) {
@@ -331,6 +414,119 @@ static void kmsg(void) {
     scan(&k, ring, 1);
     ring_add(ring, NB4_RING, full);
     assert(scan(&k, ring, 2) == 0 && k.seen[0].n == 0);
+}
+
+/* Varied lines, so no stretch of the ring repeats another (old_part's
+ * largest overlap is then the real one). */
+static void ring_fill(char *ring, size_t cap, const char *tag, int lines) {
+    char line[64];
+    int i;
+    for (i = 0; i < lines; i++) {
+        snprintf(line, sizeof(line), "%s %d\n", tag, i);
+        ring_add(ring, cap, line);
+    }
+}
+
+/* Two reads that share exactly `overlap` bytes: the next one starts with
+ * the previous read's last `overlap` bytes, the ring having wrapped past
+ * the rest, and then holds only lines it never held before. */
+static size_t wrapped_read(char *next, size_t cap, const char *prev, size_t overlap) {
+    size_t prev_len = strlen(prev), len = overlap, n;
+    char line[64];
+    int i;
+    memcpy(next, prev + prev_len - overlap, overlap);
+    for (i = 0;; i++) {
+        n = (size_t)snprintf(line, sizeof(line), "later %d\n", i);
+        if (len + n > cap) break;
+        memcpy(next + len, line, n);
+        len += n;
+    }
+    next[len] = 0;
+    assert(len > cap - sizeof(line) && !memcmp(next, prev + prev_len - overlap, overlap));
+    return len;
+}
+
+/* kmsg_scan's edges: a read shorter than the previous one, and a ring that
+ * wrapped so far that the reads share less than TC_KMSG_OVERLAP bytes. */
+static void kmsg_edges(void) {
+    static struct tc_kmsg_state k;
+    static char ring[TC_KMSG_MAX + 128], next[TC_KMSG_MAX + 128], shorter[TC_KMSG_MAX + 128];
+    size_t len, tail;
+
+    /* A shorter read that is the previous read's own end (a smaller
+     * buffer holding only text already scanned): nothing new, so a full
+     * table in it, already counted, is not counted again. */
+    memset(&k, 0, sizeof(k));
+    ring[0] = 0;
+    ring_fill(ring, NB4_RING, "boot", 100);
+    scan(&k, ring, 1);
+    ring_add(ring, NB4_RING, full);
+    ring_add(ring, NB4_RING, "tail\n");
+    assert(scan(&k, ring, 2) == TC_EV_KMSG && k.seen[0].n == 1);
+    len = strlen(ring);
+    tail = 600;
+    assert(tail < len && tail >= TC_KMSG_OVERLAP);
+    memcpy(shorter, ring + len - tail, tail + 1);
+    assert(strstr(shorter, full));
+    assert(scan(&k, shorter, 3) == 0 && k.seen[0].n == 1 && k.seen[0].last == 2);
+    /* The next read continues from the shorter one: its prev is now that
+     * shorter read, and only what follows it counts. */
+    ring_add(shorter, NB4_RING, "file: table is full\n");
+    assert(scan(&k, shorter, 4) == TC_EV_KMSG && k.seen[1].n == 1 && k.seen[0].n == 1);
+
+    /* A shorter read that keeps the previous end and adds a new line after
+     * it: the old copy stays seen, the new one counts once. */
+    memset(&k, 0, sizeof(k));
+    ring[0] = 0;
+    ring_fill(ring, NB4_RING, "boot", 100);
+    scan(&k, ring, 1);
+    ring_add(ring, NB4_RING, full);
+    assert(scan(&k, ring, 2) == TC_EV_KMSG && k.seen[0].n == 1);
+    len = strlen(ring);
+    memcpy(shorter, ring + len - 300, 301);
+    ring_add(shorter, NB4_RING, full);
+    assert(strlen(shorter) < len);
+    assert(scan(&k, shorter, 3) == TC_EV_KMSG && k.seen[0].n == 2 && k.seen[0].last == 3);
+
+    /* A shorter read that does not begin with the previous read's end at
+     * all: nothing overlaps, so all of it is new, and a full table in it
+     * counts. */
+    memset(&k, 0, sizeof(k));
+    ring[0] = 0;
+    ring_fill(ring, NB4_RING, "boot", 300);
+    scan(&k, ring, 1);
+    assert(scan(&k, "other\nproc: table is full\n", 2) == TC_EV_KMSG && k.seen[0].n == 1);
+    assert(k.prev_len == strlen("other\nproc: table is full\n"));
+
+    /* Overlap of exactly TC_KMSG_OVERLAP bytes: still a continuation, so a
+     * full table inside the shared bytes is not counted again. */
+    memset(&k, 0, sizeof(k));
+    ring[0] = 0;
+    ring_fill(ring, NB4_RING, "boot", 300);
+    scan(&k, ring, 1);
+    ring_add(ring, NB4_RING, full);
+    ring_add(ring, NB4_RING, "tail\n");
+    assert(scan(&k, ring, 2) == TC_EV_KMSG && k.seen[0].n == 1);
+    len = wrapped_read(next, NB4_RING, ring, TC_KMSG_OVERLAP);
+    assert(strstr(next, full) && (size_t)(strstr(next, full) - next) + strlen(full) <= TC_KMSG_OVERLAP);
+    assert(tc_kmsg_scan(&k, next, len, 3) == 0 && k.seen[0].n == 1);
+
+    /* The documented double count: one byte less overlap and the read
+     * counts as all new, so the full table in the leftover old text is
+     * counted a second time. */
+    memset(&k, 0, sizeof(k));
+    ring[0] = 0;
+    ring_fill(ring, NB4_RING, "boot", 300);
+    scan(&k, ring, 1);
+    ring_add(ring, NB4_RING, full);
+    ring_add(ring, NB4_RING, "tail\n");
+    assert(scan(&k, ring, 2) == TC_EV_KMSG && k.seen[0].n == 1);
+    len = wrapped_read(next, NB4_RING, ring, TC_KMSG_OVERLAP - 1);
+    assert(strstr(next, full));
+    assert(tc_kmsg_scan(&k, next, len, 3) == TC_EV_KMSG && k.seen[0].n == 2 && k.seen[0].last == 3);
+    /* Further reads that do overlap go back to counting only new text. */
+    ring_add(next, NB4_RING, "more\n");
+    assert(tc_kmsg_scan(&k, next, strlen(next), 4) == 0 && k.seen[0].n == 2);
 }
 
 static struct tc_reading reading(unsigned procs, int maxproc) {
@@ -498,20 +694,19 @@ static void ledger_and_sample(void) {
         tc_health_sample(&full, &r, 70, 1);
         assert(!tc_health_probe_allowed(&full));
     }
-    /* Memory and mbuf deltas are news only. */
+    /* Memory deltas are news only. */
     {
         struct tc_health m;
         memset(&m, 0, sizeof(m));
         r = reading(40, 90);
-        r.counters.have_mem = r.counters.have_mbuf = 1;
+        r.counters.have_mem = 1;
         r.counters.free = 100;
         tc_health_sample(&m, &r, 10, 1);
         assert(!m.news);
         r.counters.fltnoram = 1;
-        r.counters.mbuf_drops = 2;
         r.counters.free = 50;
         tc_health_sample(&m, &r, 20, 1);
-        assert(m.news == (TC_EV_RAM | TC_EV_MBUF) && !m.pending && m.min_free == 50 && m.min_free_at == 20);
+        assert(m.news == TC_EV_RAM && !m.pending && m.min_free == 50 && m.min_free_at == 20);
     }
     /* Peaks and lows cover the time since the last delivered heartbeat: a
      * lower sample and a failed heartbeat keep them, a delivered one starts
@@ -615,7 +810,7 @@ static void ledger_and_sample(void) {
      * never a request. */
     {
         struct tc_health n;
-        struct tc_acp_counts acp = {0, 0, 0};
+        struct tc_acp_counts acp = {0, 0, 0, 0};
         memset(&n, 0, sizeof(n));
         tc_health_note_failures(&n, &acp);
         (void)tc_errno_record(TC_OP_FORK, EAGAIN);
@@ -891,12 +1086,11 @@ static void worst(void) {
         s.fd[i].fds = 4294967295u;
     }
     h.current = h.peak = h.first_high = s;
-    h.now.maxproc = h.now.maxfiles = h.now.files = h.now.nmbclusters = 2147483647;
-    h.now.have_mem = h.now.have_mbuf = 1;
+    h.now.maxproc = h.now.maxfiles = h.now.files = 2147483647;
+    h.now.have_mem = 1;
     h.now.pagesize = 65536;
     h.now.free = h.now.active = h.now.inactive = h.now.freetarg = h.now.anon = h.now.file = h.now.fltnoram =
         h.min_free = 9223372036854775807LL;
-    h.now.mbuf_drops = (unsigned long)-1;
     h.procs.events = h.files.events = 4294967295u;
     h.peak_files = 2147483647;
     h.min_free_at = 2147483647L;
@@ -907,7 +1101,8 @@ static void worst(void) {
         h.kmsg.seen[i].at_start = 1;
     }
     for (i = 0; i < TC_PROBES; i++) {
-        h.probe[i].last = TC_PROBE_TIMEOUT; /* the longest name */
+        h.probe[i].last = TC_PROBE_DOWN; /* the longest: down and its errno */
+        h.probe[i].last_error = -2147483647 - 1;
         h.probe[i].streak = h.probe[i].ok = h.probe[i].closed = h.probe[i].silent = h.probe[i].refused =
             h.probe[i].timeout = h.probe[i].down = 4294967295u;
         h.probe[i].first_fail_at = h.probe[i].last_fail_at = h.probe[i].probed_at = 2147483647L;
@@ -921,7 +1116,7 @@ static void worst(void) {
     h.probe_rounds_skipped = 4294967295u;
     {
         /* Every counter at its largest: fork, socket and acp counts too. */
-        static const struct tc_acp_counts acp = {4294967295u, 4294967295u, 4294967295u};
+        static const struct tc_acp_counts acp = {4294967295u, 4294967295u, 4294967295u, 4294967295u};
         static char out[TC_HEALTH_JSON_MAX + 2];
         int n = tc_health_append_json(out, sizeof(out), 0, &h, &acp, &token);
         assert(n > 0 && (size_t)n <= TC_HEALTH_JSON_MAX);
@@ -937,7 +1132,9 @@ int main(int argc, char **argv) {
         thresholds();
         probe_tracks();
         connect_failures();
+        probe_errno_and_expiry();
         kmsg();
+        kmsg_edges();
         ledger_and_sample();
         probe_cadence();
         return 0;
@@ -951,6 +1148,18 @@ int main(int argc, char **argv) {
         struct tc_reading r;
         tc_health_read_sample(&r, 42);
         tc_health_sample(&h, &r, 42, 1);
+        printf("{%s}\n", json_of(&h, NULL));
+        return 0;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "samples")) {
+        static struct tc_health h;
+        struct tc_reading r;
+        int i;
+        for (i = 2; i < argc; i++) {
+            setenv("TC_TEST_KMSG", argv[i], 1);
+            tc_health_read_sample(&r, 40 + i);
+            tc_health_sample(&h, &r, 40 + i, 1);
+        }
         printf("{%s}\n", json_of(&h, NULL));
         return 0;
     }

@@ -1,5 +1,6 @@
 #include "heartbeat_facts.h"
 #include "errclass.h"
+#include "health.h"
 #include "../common/acp.h"
 
 #define IDENTITY_REQUESTS 3 /* sySN, syAP, syAM; syNm is one of the plan's keys */
@@ -83,9 +84,38 @@ static int keep(struct tc_heartbeat_facts *f, int index, int status, const char 
     return 1;
 }
 
+/* Static: device_facts holds the interface table. */
+static struct device_facts facts;
+
+/* A table near full: no acp child. The facts kept stay, and are sent with
+ * their age. With none, the plan is built as a collection builds it, from
+ * the interface table and the flash config (neither forks) with every key
+ * skipped, so the heartbeat carries the real links and settings and says
+ * why ACP is missing; it is not kept as a collection (have_last stays 0),
+ * so the next heartbeat with room reads acp. Nothing here is a failure of
+ * the attempt: the round only counts the skip. */
+static void skip_collection(struct tc_heartbeat_facts *f, struct tc_facts_round *round) {
+    struct acp_request requests[ACP_KEY_COUNT];
+    struct plan_options options;
+    size_t i;
+    f->acp.skipped++;
+    round->skipped = 1;
+    choose_mac(f);
+    if (f->have_last) return;
+    memset(&facts, 0, sizeof(facts));
+    memset(requests, 0, sizeof(requests));
+    device_facts_requests(requests, &facts);
+    for (i = 0; i < ACP_KEY_COUNT; i++) {
+        requests[i].status = ACP_ABORT;
+        requests[i].reason = ACP_REASON_SKIPPED;
+    }
+    device_facts_complete(&facts, requests);
+    memset(&options, 0, sizeof(options));
+    (void)device_plan_build(&f->last, &facts, NULL, &options, acp_monotonic_ms());
+    (void)snprintf(f->last.status.reason, sizeof(f->last.status.reason), "acp-skipped");
+}
+
 void tc_heartbeat_facts_update(struct tc_heartbeat_facts *f, struct tc_facts_reuse reuse, struct tc_facts_round *round) {
-    /* Static: device_facts holds the interface table. */
-    static struct device_facts facts;
     struct acp_request requests[IDENTITY_REQUESTS + ACP_KEY_COUNT];
     char values[IDENTITY_REQUESTS][ACP_VALUE_MAX];
     struct plan_options options;
@@ -94,6 +124,12 @@ void tc_heartbeat_facts_update(struct tc_heartbeat_facts *f, struct tc_facts_reu
     memset(round, 0, sizeof(*round));
     if (tc_heartbeat_facts_reusable(f, reuse, acp_monotonic_ms())) {
         choose_mac(f);
+        return;
+    }
+    /* Only a table read near full stops it: one that cannot be read says
+     * nothing, and the probes' caution there would cost every heartbeat. */
+    if (tc_health_room_for_child() == 0) {
+        skip_collection(f, round);
         return;
     }
     memset(&facts, 0, sizeof(facts));

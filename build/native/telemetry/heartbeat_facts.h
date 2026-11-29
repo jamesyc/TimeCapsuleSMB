@@ -46,6 +46,8 @@ struct tc_acp_counts {
     unsigned empty;            /* every identity key answered with nothing: an
                                   ACPd that cannot answer (acp prints nothing
                                   and exits 0 for a failed get) */
+    unsigned skipped;          /* not read: the process table had no room for
+                                  an acp child (tc_health_room_for_child) */
 };
 
 struct tc_heartbeat_facts {
@@ -68,6 +70,7 @@ struct tc_facts_round {
     int timed_out;      /* a key timed out */
     int budget_spent;   /* the collection budget ran out */
     int local_resource; /* a child could not start for want of processes, descriptors or memory */
+    int skipped;        /* acp was not read: the process table had no room for a child */
 };
 
 /* The router ID a heartbeat names: the serial (ACP sySN) once read, else
@@ -87,6 +90,14 @@ int tc_heartbeat_facts_router_id(const struct tc_heartbeat_facts *f, char *out, 
 int tc_heartbeat_facts_reusable(const struct tc_heartbeat_facts *f, struct tc_facts_reuse reuse, long long now_ms);
 /* Keeps the facts when tc_heartbeat_facts_reusable allows, else reads acp
  * once; round says which. The address sent (mac) is chosen again either
- * way. */
+ * way. A process table read within TC_HEALTH_PROC_FULL_MARGIN of
+ * kern.maxproc forks no acp child (it would take a slot sshd or smbd needs for a client,
+ * for up to the acp timeout if ACPd hangs): the facts kept serve whatever
+ * their age; with none, the interface table's address names the router and
+ * the plan is built from the interface table and the flash config alone
+ * (plan_error acp-skipped). The round says skipped and nothing else: the
+ * attempt's outcome is the POST's own, so a network failure backs off as
+ * one, and a later attempt asks for room again. The probes ask the same
+ * room; a table that cannot be read stops them but not this. */
 void tc_heartbeat_facts_update(struct tc_heartbeat_facts *f, struct tc_facts_reuse reuse, struct tc_facts_round *round);
 #endif

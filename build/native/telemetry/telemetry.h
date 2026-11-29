@@ -98,8 +98,10 @@ struct tc_delivery { unsigned failed; long since; unsigned local_resource, acp_u
  * reason or router ID changed (a scheduled retry that became resource_high
  * is another heartbeat; the server ignores an id under another router);
  * the daemon clears it once a heartbeat is delivered. */
+/* "hb1-" and 64 hex digits, and the NUL. */
+#define TC_HEARTBEAT_ID_MAX 72
 struct tc_heartbeat_ident {
-    char id[72];
+    char id[TC_HEARTBEAT_ID_MAX];
     char reason[64];
     char router_id[HEARTBEAT_MAX_FIELD + 8];
 };

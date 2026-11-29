@@ -2,7 +2,7 @@
 #include "heartbeat_facts.h"
 
 const char *const tc_health_event_names[TC_EV_COUNT] = {
-    "procs", "files", "kmsg", "probe", "kmsg_warning", "ram", "mbuf", "fork", "socket", "acp_timeout", "acp_empty"};
+    "procs", "files", "kmsg", "probe", "kmsg_warning", "ram", "fork", "socket", "acp_timeout", "acp_empty"};
 const char *const tc_probe_names[TC_PROBES] = {"ssh4", "smb4", "smb6"};
 const char *const tc_probe_result_names[TC_PROBE_RESULTS] = {
     "none", "ok", "closed", "silent", "refused", "timeout", "down", "absent"};
@@ -58,10 +58,14 @@ int tc_threshold_step(struct tc_threshold *t, long value, long high, long rearm,
  * purpose (no payload, an unmounted disk) and reports those itself.
  *
  * Counted failures: closed and silent always (the port accepted, so the
- * service is there: issue 429's sshd accepts and closes); refused, timeout
- * and down only from a target that answered before, since a target that
- * never answered (no ::1 route, a port that never listened) would
- * otherwise fail every round for good. The cost: a service already wedged
+ * service is there: issue 429's sshd accepts and closes); refused and
+ * timeout only from a target that answered before, since a target that
+ * never answered (a port that never listened) would otherwise fail every
+ * round for good. down never counts: at connect time only a refusal, a
+ * reset or no answer come from the server, and every other errno is this
+ * kernel's own (no route to ::1, no free port), which real clients, never
+ * on loopback, do not meet. It still ends a confirmation, and its errno
+ * goes out with the target. The cost: a service already wedged
  * so that it refuses or never accepts when this process starts (telemetry
  * restarted mid-wedge) is never counted. Issue 429's wedge accepts and
  * closes, which counts from the first round, telemetry normally outlives a
@@ -86,10 +90,12 @@ int tc_threshold_step(struct tc_threshold *t, long value, long high, long rearm,
  *                  news, and quick rounds stay bounded
  *   reported    -- any failure or skip --> reported (no new trigger)
  *   any         -- ok or absent --> quiet, streaks 0 (the episode ends)
- *               -- skipped with the latest real result
- *                  TC_HEALTH_PROBE_STALE_SECONDS old or more --> quiet, last
- *                  none, streaks 0: the result has expired, and a
- *                  heartbeat must not keep reporting it for days
+ *               -- a sample or a skipped probe with the latest real
+ *                  result TC_HEALTH_PROBE_STALE_SECONDS old or more -->
+ *                  quiet, last none, probed_at 0, streaks 0 (expire()):
+ *                  the result has expired, and a heartbeat must not keep
+ *                  reporting it for days; every sample checks, so no
+ *                  heartbeat carries one past that age
  * first_fail_at is when the current or last episode's first counted
  * failure came, last_fail_at its latest: both stay after the episode ends,
  * so a heartbeat after a recovery still says when it failed, and the next
@@ -106,7 +112,7 @@ int tc_threshold_step(struct tc_threshold *t, long value, long high, long rearm,
  * quick round per long interval, not one per retry delay. */
 static int counts_as_failure(enum tc_probe_result r, int seen_ok) {
     if (r == TC_PROBE_CLOSED || r == TC_PROBE_SILENT) return 1;
-    return seen_ok && (r == TC_PROBE_REFUSED || r == TC_PROBE_TIMEOUT || r == TC_PROBE_DOWN);
+    return seen_ok && (r == TC_PROBE_REFUSED || r == TC_PROBE_TIMEOUT);
 }
 
 /* A confirmation that nothing confirmed ends, and is forgotten. */
@@ -116,14 +122,20 @@ static void drop_confirmation(struct tc_probe_track *p) {
     p->streak = p->hard_streak = 0;
 }
 
+/* A latest real result TC_HEALTH_PROBE_STALE_SECONDS old: none, and the
+ * episode over (the table above). */
+static void expire(struct tc_probe_track *p, long now) {
+    if (!p->probed_at || now - p->probed_at < TC_HEALTH_PROBE_STALE_SECONDS) return;
+    p->last = TC_PROBE_SKIPPED;
+    p->phase = TC_PROBE_QUIET;
+    p->streak = p->hard_streak = 0;
+    p->probed_at = 0;
+    p->last_error = 0;
+}
+
 int tc_probe_track_step(struct tc_probe_track *p, enum tc_probe_result r, int expected, long now) {
     if (r == TC_PROBE_SKIPPED) {
-        if (p->probed_at && now - p->probed_at >= TC_HEALTH_PROBE_STALE_SECONDS) {
-            p->last = TC_PROBE_SKIPPED;
-            p->phase = TC_PROBE_QUIET;
-            p->streak = p->hard_streak = 0;
-            p->probed_at = 0;
-        }
+        expire(p, now);
         drop_confirmation(p);
         return 0;
     }
@@ -234,6 +246,8 @@ unsigned tc_kmsg_scan(struct tc_kmsg_state *k, const char *text, size_t len, lon
 /* ---- one sample ---- */
 void tc_health_sample(struct tc_health *h, const struct tc_reading *r, long now, int armed) {
     const struct tc_counters *c = &r->counters;
+    size_t i;
+    for (i = 0; i < TC_PROBES; i++) expire(&h->probe[i], now);
     h->armed = armed;
     h->now = *c;
     h->current = r->snapshot;
@@ -271,11 +285,6 @@ void tc_health_sample(struct tc_health *h, const struct tc_reading *r, long now,
         h->last_fltnoram = c->fltnoram;
         h->have_last_mem = 1;
     }
-    if (c->have_mbuf) {
-        if (h->have_last_mbuf && c->mbuf_drops > h->last_mbuf_drops) note(h, TC_EV_MBUF);
-        h->last_mbuf_drops = c->mbuf_drops;
-        h->have_last_mbuf = 1;
-    }
     h->kmsg.bytes = r->kmsg_len;
     if (r->kmsg_len >= 0) note(h, tc_kmsg_scan(&h->kmsg, r->kmsg, (size_t)r->kmsg_len, now));
 }
@@ -289,6 +298,9 @@ void tc_health_probes(struct tc_health *h, const struct tc_probe_round *round, l
          * when the table was read, so smbd_up is current). */
         int expected = p->seen_ok && (ssh || h->current.smbd_up);
         if (tc_probe_track_step(p, round->result[i], expected, now)) note(h, TC_EV_PROBE);
+        /* The errno of the latest result that was not a skip, when it was
+         * down (tc_probe_round). */
+        if (round->result[i] != TC_PROBE_SKIPPED) p->last_error = round->result[i] == TC_PROBE_DOWN ? round->error[i] : 0;
     }
 }
 

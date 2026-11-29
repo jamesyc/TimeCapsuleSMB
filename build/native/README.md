@@ -629,8 +629,16 @@ are native (`http.c`, `dns.c`; libc `getaddrinfo` would add about 250 KB), the
 response lands in a static buffer, and identity and network plan come from one
 acp collection (`heartbeat_facts.c`): `sySN`, `syAP`, `syAM`, then the plan's ten
 keys (`syNm` among them), one child at a time under the 30 s budget, stopping at
-the first timeout or the first child that cannot start (a full process table stays
-full). A key stopped because the budget ran out is `BUDGET`, not a timeout, and is
+the first timeout, the first child that cannot start (a full process table stays
+full) or the first that starts but cannot run `acp` (exit 126 or 127: no
+descriptor for `/dev/null`, no `acp`), which the next would meet too; `acp`
+killed by a signal fails only its own key. A process table read within 2 of
+`kern.maxproc` forks no acp child at all (`tc_health_room_for_child`, the probes'
+rule) and counts `acp_skipped`: the facts kept serve whatever their age; with
+none, the interface table's address names the router and the plan is built from
+the interface table and the flash config alone (`plan_error` `acp-skipped`, no
+`plan_age_sec`). The skip is no failure of the attempt, whose outcome is the
+POST's own. A table that cannot be read stops nothing. A key stopped because the budget ran out is `BUDGET`, not a timeout, and is
 counted in `acp_budget_exhausted`. Values once read are kept for the process's life, and an
 empty answer never replaces one: `acp` prints nothing and exits 0 for any failed get, so
 an ACPd that cannot answer reads as every key empty (a collection that loses the serial
@@ -717,7 +725,7 @@ The daemon keeps every decision in one `struct telemetry_daemon` (`main.c`):
   delivered heartbeat restarts the 12-hour schedule.
   The top of `planner.h` has the transition table and the facts table.
 - `health.c`, `health_read.c`, `health_json.c`: readers take a sample every 15 s
-  (`sysctl` only: process table, files, memory, mbufs, the kernel message buffer)
+  (`sysctl` only: process table, files, memory, the kernel message buffer)
   and probe rounds of loopback sshd and smbd (sshd and smbd over IPv4, then
   smbd over IPv6, one probe per service at a time): the first when the boot
   hold ends, so the boot heartbeat carries it, then every 90 minutes. A round
@@ -732,14 +740,16 @@ The daemon keeps every decision in one `struct telemetry_daemon` (`main.c`):
   logs the probe by name and closes before forking a pre-auth child; both
   servers then get a clean shutdown. A probe ends `ok`, `closed` (accepted, then
   hung up before answering), `silent`, `refused`, `timeout` (no connect within
-  2 s: nothing accepts), `down` (another connect error) or `absent`; a connect,
+  2 s: nothing accepts), `down` (another connect error, which is this kernel's own,
+  such as no route to `::1`; sent with its `errno`) or `absent`; a connect,
   send or receive that fails for want of buffers or descriptors is skipped and
   counted as a socket failure, and no `::1` on the kernel skips the probe. A refusal is
   `refused` only from a target that answered before, and for smbd only while its
   listener runs (the manager stops smbd on purpose and reports why); otherwise
   `absent`. An sshd that answered and then died is refused, so it triggers. `closed` and `silent` always count as
-  failures (the port accepted); `refused`, `timeout` and `down` count only from a
-  target that answered before, so one that never did cannot fail every round.
+  failures (the port accepted); `refused` and `timeout` count only from a target
+  that answered before, so one that never did cannot fail every round; `down`
+  never counts, since no server causes it and real clients never use loopback.
   Each target has a phase (`probe_track` in `health.c`): a counted failure below
   the trigger makes it `confirming` and brings the next round 5 minutes later;
   reaching the trigger reports it once (`reported`) and goes back to 90
@@ -751,8 +761,9 @@ The daemon keeps every decision in one `struct telemetry_daemon` (`main.c`):
   a target's latest result was a counted failure, so a table that stays near
   full costs at most one extra round per 90 minutes. A
   target's result expires after 12 hours without a probe of it (rounds
-  skipped near a full table): it then goes out as `none`, so no heartbeat
-  carries a result older than the heartbeat before it. A
+  skipped near a full table): every sample checks, and the target then goes
+  out as `none` with its episode over, so no heartbeat carries a result
+  older than the heartbeat before it. A
   service already refusing or not accepting when telemetry starts is never
   counted; issue 429's wedge accepts and closes, which counts. The kernel message scan keeps the
   previous read and treats what follows the largest overlap with its end as
@@ -763,23 +774,27 @@ The daemon keeps every decision in one `struct telemetry_daemon` (`main.c`):
   `kmsg_scan`) note events in a ledger, documented at each. Requesting events
   (`procs`, `files`, `kmsg` for a full process or file table, `probe`) ask for an
   extra heartbeat once armed (after the boot heartbeat, or 15 minutes of uptime;
-  before that they go out only as `news`, with the boot heartbeat); the rest (`kmsg_warning`, `ram`, `mbuf`, `fork`, `socket`, `acp_timeout`,
+  before that they go out only as `news`, with the boot heartbeat); the rest (`kmsg_warning`, `ram`, `fork`, `socket`, `acp_timeout`,
   `acp_empty`)
-  ride along as `news`. The JSON writer returns the events it
+  ride along as `news`. An mbuf or cluster pool at its limit is a
+  `kmsg_warning` (`pool_limit`): neither kernel counts mbuf drops
+  (`kern.mbuf.stats` `m_drops` stays 0), and `m_drain` also counts the
+  pagedaemon's reclaims. The JSON writer returns the events it
   wrote; only a delivered heartbeat clears them.
 
 Each heartbeat carries `delivery` (failed attempts since the last delivered one,
 by kind, and when the first failed) and `health`: `procs`, `procs_peak` and
 `procs_first_high` snapshots (counts, the largest groups by name and depth, wait
 channels, largest resident sizes, most descriptors, smbd's children), files, memory,
-mbufs, `kmsg` (per pattern: first and last new sighting, count, `at_start`),
+`kmsg` (per pattern: first and last new sighting, count, `at_start`),
 `probes` (per target: the last result, `none` if no probe of it ran yet; the
-streak of counted failures; counts per result; `first_fail_at` and
+streak of counted failures; counts per result; `errno` beside a `down` result; `first_fail_at` and
 `last_fail_at`, the first and latest counted failure of the current or last
 episode; `probed_at`, its latest real probe), `probe_rounds_skipped`, fork failures (one
 per acp collection or debug job) and socket failures, `acp_timeouts`,
 `acp_budget_exhausted`, `acp_empty` (collections where every identity key
-answered with nothing: an ACPd that cannot answer), `triggers` and `news`. Times are monotonic seconds since
+answered with nothing: an ACPd that cannot answer), `acp_skipped` (collections
+not run because the process table was near full), `triggers` and `news`. Times are monotonic seconds since
 boot, the clock of `uptime_sec`, so they compare across telemetry restarts. A health object that does not
 fit goes as null and its events wait. `procs_peak`, `procs_first_high`, the files
 `peak` and `mem.min_free` cover the time since the last delivered heartbeat, which

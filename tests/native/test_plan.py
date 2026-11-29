@@ -763,6 +763,28 @@ def test_native_loop_history_does_not_resurrect_a_disappeared_link(tmp_path):
     assert roles(last)["mgi1"] == ("wan", "smb,adisk")
 
 
+def test_a_lost_link_leaves_history_while_the_rest_keep_their_roles_and_age(tmp_path):
+    # ACP stops answering and bridge0 disappears from a complete interface
+    # table: mgi1 keeps its validated role, retained, with the age counting
+    # from the last validated plan, and bridge0 leaves the history at once
+    # (there is no grace age). A later kernel read failure, which copies the
+    # history's links, therefore cannot bring bridge0 back.
+    lost = facts_text(acp={"raNA": "ABORT", "raDS": "ABORT", "usbF": "ABORT"},
+                      links=[("mgi1", 2), ("lo0", 5)], addrs=[a for a in NAT_ADDRS if a[0] != 9])
+    first, gone, still, failed = build_plans(tmp_path, NAT_OK, lost, lost, facts_text(acp={}, iflist_ok=0))
+    assert roles(first)["bridge0"] == ("lan", "smb,adisk")
+    for step, age in ((gone, "10"), (still, "20"), (failed, "30")):
+        assert status(step)["status"] == "incomplete" and status(step)["stale_seconds"] == age
+        assert "bridge0" not in roles(step)
+        assert roles(step)["mgi1"] == ("wan", "smb,adisk")
+        assert next(f for kind, f in step if kind == "link" and f["name"] == "mgi1")["retained"] == "1"
+    assert status(failed)["reason"] == "iflist"
+    # The negative: while the table only failed to read, nothing is pruned,
+    # and bridge0 keeps its retained role.
+    _, unread = build_plans(tmp_path, NAT_OK, facts_text(acp={}, iflist_ok=0))
+    assert roles(unread)["bridge0"] == ("lan", "smb,adisk") and status(unread)["stale_seconds"] == "10"
+
+
 def test_kernel_failure_keeps_latest_observed_address_without_refreshing_policy_age(tmp_path):
     changed_address = NAT_ACP_DEAD.replace("addr=10.0.1.1 ", "addr=10.0.1.2 ")
     first, changed, failed = build_plans(tmp_path, NAT_OK, changed_address, facts_text(acp={}, iflist_ok=0))

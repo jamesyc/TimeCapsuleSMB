@@ -39,8 +39,9 @@ enum acp_read_form { ACP_QUERY, ACP_ARRAY };
  * (PIPE), a broken acp binary (EXEC), unusable output (OUTPUT), its own
  * cancellation, the collection budget running out (BUDGET: the key was not
  * asked, or its child was stopped when the budget ran out before its own
- * timeout), or a key not asked because an earlier one timed out or could not
- * start in a collection begun with ACP_STOP_EARLY (SKIPPED). LOCAL covers
+ * timeout), or a key not asked because an earlier one timed out, could not
+ * start or could not run acp in a collection begun with ACP_STOP_EARLY
+ * (SKIPPED). LOCAL covers
  * the collector's own failures: an invalid request, an unreadable clock,
  * select() or waitpid() errors. */
 enum acp_abort_reason {
@@ -95,7 +96,7 @@ struct acp_collector {
     int aborted;
     int inherited_group;
     int stop_early;            /* ACP_STOP_EARLY */
-    int failed_key;            /* a key timed out or its child could not start */
+    int failed_key;            /* a key timed out, or its child could not start or run acp */
     int child_cut_by_budget;   /* the running child's deadline is the budget's, before its own timeout */
 };
 /* Flags: ACP_STOP_EARLY asks no more keys (ACP_REASON_SKIPPED) after one

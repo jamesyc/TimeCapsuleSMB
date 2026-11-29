@@ -1,7 +1,7 @@
 from pathlib import Path
 import subprocess
 import pytest
-from tests.native.build import ROOT, compile_modules
+from tests.native.build import ROOT, compile_modules, header_define
 
 @pytest.mark.parametrize('module', ['response', 'planner', 'errclass'])
 def test_unit_module(tmp_path, module):
@@ -21,13 +21,22 @@ def test_line_channel(tmp_path):
     assert run.returncode == 0, run.stderr
 
 
-@pytest.mark.parametrize('mode', [[], ['unseeded']])
-def test_entropy_needs_one_descriptor_only_for_its_seed(tmp_path, mode):
+def run_entropy(tmp_path, mode):
     native = ROOT / 'build/native/telemetry'
     output = tmp_path / 'entropy'
     compile_modules(output, ('native/telemetry/entropy.c', 'native/vendor/tweetnacl.c', 'native/vendor/random.c'),
                     flags=('-I', str(native)), extra_sources=(Path(__file__).parent / 'unit/test_entropy.c',))
-    run = subprocess.run([str(output), *mode], capture_output=True, text=True, timeout=5)
+    return subprocess.run([str(output), *mode], capture_output=True, text=True, timeout=5)
+
+
+@pytest.mark.parametrize('mode', [[], ['unseeded']])
+def test_entropy_needs_one_descriptor_only_for_its_seed(tmp_path, mode):
+    run = run_entropy(tmp_path, mode)
+    assert run.returncode == 0, run.stderr
+
+
+def test_unique_bytes_do_not_repeat_where_the_urandom_seed_does(tmp_path):
+    run = run_entropy(tmp_path, ['repeated'])
     assert run.returncode == 0, run.stderr
 
 
@@ -46,7 +55,7 @@ def test_payload_device_boundary(tmp_path):
                     extra_sources=(Path(__file__).parent / 'unit/test_payload.c',))
     run = subprocess.run([str(output)], capture_output=True, text=True, timeout=5)
     assert run.returncode == 0, run.stderr
-    fresh, cached = (json.loads(line) for line in run.stdout.splitlines() if line)
+    fresh, cached, worst = (json.loads(line) for line in run.stdout.splitlines() if line)
     assert fresh['schema_version'] == 2 and fresh['agent_version'] == '4'
     assert fresh['router_id'] == 'serial123' and fresh['mac'] == '80:ea:96:e6:58:68'
     assert fresh['device_name'] == 'Name\n"quoted"' and fresh['router_mode'] == 'unknown'
@@ -55,6 +64,19 @@ def test_payload_device_boundary(tmp_path):
     assert fresh['delivery'] == {'failed': 0, 'since': None,
                                  'classes': {'local_resource': 0, 'acp_unavailable': 0, 'network': 0, 'server': 0}}
     assert cached['delivery']['failed'] == 3 and cached['delivery']['classes']['local_resource'] == 2
+    # The worst-case heartbeat (test_payload.c test_worst_case_heartbeat):
+    # every escape decodes back to the bytes the device read, and the part
+    # before the delivery record stays within TC_PAYLOAD_BASE_MAX.
+    assert worst['router_id'] == worst['device_model'] == worst['device_syap'] == worst['device_name'] == '"' * 255
+    assert worst['deploy_release_tag'] == '\x01' * 255
+    assert worst['reason'] == '\x02' * 25 + '"' * 3 + 'r' * 35
+    assert worst['plan_error'] == 'iflist-' + 'x' * 24
+    assert worst['plan_stale_sec'] == worst['plan_age_sec'] == 4294967295
+    assert worst['iflist_links'] == worst['iflist_addrs'] == 4294967295
+    assert worst['uptime_sec'] == 2147483647
+    assert worst['links'] == [{'name': '\x01' * 15, 'role': 'isolated', 'families': ['ipv4', 'ipv6']}] * 32
+    raw = next(line for line in run.stdout.splitlines() if line.startswith('{') and '"plan_age_sec":4294967295' in line)
+    assert raw.encode().index(b',"delivery":') + 2 <= header_define('telemetry/telemetry.h', 'TC_PAYLOAD_BASE_MAX')
 
 
 def test_heartbeat_uptime_ignores_wall_clock_steps(tmp_path):

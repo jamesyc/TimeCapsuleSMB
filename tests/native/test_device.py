@@ -35,6 +35,7 @@ def device_driver(tmp_path_factory):
     'select_error', 'select_eintr', 'read_error', 'read_eintr', 'read_eagain', 'wait_eintr',
     'cancel_before_fork', 'cancel_after_fork', 'reap_stuck',
     'deadline_success', 'deadline_timeout', 'deadline_each', 'deadline_skip', 'deadline_edge', 'fork_skip', 'pipe_skip',
+    'invalid_request', 'deadline_pump', 'deadline_pump_edge',
 ])
 def test_collector_syscall_failures_and_retries(device_driver, tmp_path, scenario):
     calls = tmp_path / 'calls'
@@ -43,6 +44,9 @@ def test_collector_syscall_failures_and_retries(device_driver, tmp_path, scenari
     if scenario == 'reap_stuck': env['TC_TEST_ACP_MODE'] = 'ignore_term'
     # The production-timeout driver advances its clock through the waits.
     if scenario == 'deadline_timeout': env['TC_TEST_ACP_MODE'] = 'hang'
+    # The async driver: syAP answers, syAM hangs until the budget or its
+    # own timeout stops it.
+    if scenario.startswith('deadline_pump'): env.update(TC_TEST_ACP_MODE='hang', TC_TEST_ACP_KEY='syAM')
     binary = device_driver['short' if scenario == 'reap_stuck' else 'production']
     process = subprocess.Popen([str(binary), scenario], env=env, start_new_session=True,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -57,3 +61,34 @@ def test_collector_syscall_failures_and_retries(device_driver, tmp_path, scenari
         kill_acp_fixture_groups(calls)
         kill_group(process.pid)
         process.communicate(timeout=5)
+
+
+def parent_calls(calls):
+    """The keys the fake acp was run for, in order."""
+    if not calls.exists():
+        return []
+    return [line.split()[0] for line in calls.read_text().splitlines() if line.split()[2] == 'parent']
+
+
+@pytest.mark.parametrize('code', [126, 127, 1, 'signal'])
+@pytest.mark.parametrize('scenario', ['exit_stop', 'exit_run'])
+def test_a_child_that_cannot_run_acp_stops_an_early_stopping_collection(device_driver, tmp_path, scenario, code):
+    # The first key's child exits 126 (setup failed) or 127 (exec failed):
+    # with ACP_STOP_EARLY no later key gets a child, without it every key
+    # runs. Exit 1 is acp's "not set" answer and stops nothing, and acp
+    # killed by a signal fails only its own key.
+    calls = tmp_path / 'calls'
+    env = {**os.environ, 'TC_TEST_ACP_CALLS': str(calls), 'TC_TEST_ACP_FILE': os.devnull, 'TC_TEST_ACP_KEY': 'syAP',
+           **({'TC_TEST_ACP_MODE': 'crash'} if code == 'signal' else
+              {'TC_TEST_ACP_MODE': 'file', 'TC_TEST_ACP_EXIT': str(code)})}
+    process = subprocess.Popen([str(device_driver['production']), scenario], env=env, start_new_session=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        stdout, stderr = process.communicate(timeout=20)
+        assert process.returncode == 0, (scenario, code, stdout.decode(), stderr.decode())
+    finally:
+        kill_acp_fixture_groups(calls)
+        kill_group(process.pid)
+        process.communicate(timeout=5)
+    stopped = scenario == 'exit_stop' and code in (126, 127)
+    assert parent_calls(calls) == (['syAP'] if stopped else ['syAP', 'syAM', 'syNm'])

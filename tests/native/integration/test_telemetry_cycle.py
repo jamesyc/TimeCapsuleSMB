@@ -1074,24 +1074,37 @@ def test_payload_survives_a_kernel_that_refuses_every_fork(cycle):
     assert state['calls'] == []
 
 
-def test_no_probe_round_within_two_of_the_process_limit(cycle, tmp_path):
+def test_no_probe_round_within_two_of_the_process_limit(cycle, rig, tmp_path):
     # At 88 of 90 the probe's own sshd or smbd child could take a slot a
-    # client needs: the round is skipped and counted. At 85 it still runs.
-    # Without a table it is skipped too.
+    # client needs: the round is skipped and counted, and so is the acp
+    # collection (an acp child is one more process). With nothing collected
+    # the plan comes from the interface table and the flash config alone:
+    # plan_error says why, with the real settings and no age. At 85 both
+    # run. Without a table the round is skipped, but acp is read: an
+    # unreadable table says nothing about room.
     _, state, _, binary, env = cycle
+    # Settings a zeroed plan would send as false.
+    (rig[0] / 'config').write_text("TC_DEPLOY_RELEASE_TAG='test-release'\nSMBD_DEBUG_LOGGING=1\nMDNS_ADVERTISE_AFP=1\n")
     env, table = health_fixtures(tmp_path, env)
     table(88)
     result = subprocess.run(telemetry_command(binary, '--print-payload', 'probe'), env=env, capture_output=True,
                             text=True, timeout=HANG_TIMEOUT)
     assert result.returncode == 0, result.stderr
-    health = json.loads(result.stdout)['health']
+    full = json.loads(result.stdout)
+    assert full['debug_logging'] is True and full['advertise_afp'] is True
+    health = full['health']
     assert health['probe_rounds_skipped'] == 1
     assert all(probe['last'] == 'none' for probe in health['probes'].values())
+    assert health['acp_skipped'] == 1 and full['plan_error'] == 'acp-skipped' and 'plan_age_sec' not in full
+    assert full['router_id'].startswith('mac-') and full['device_model'] == ''
     table(85)
     result = subprocess.run(telemetry_command(binary, '--print-payload', 'probe'), env=env, capture_output=True,
                             text=True, timeout=HANG_TIMEOUT)
-    health = json.loads(result.stdout)['health']
+    room = json.loads(result.stdout)
+    health = room['health']
     assert health['probe_rounds_skipped'] == 0 and health['probes']['ssh4']['last'] == 'absent'
+    assert health['acp_skipped'] == 0 and room['device_model'] != ''
+    assert (full['debug_logging'], full['advertise_afp']) == (room['debug_logging'], room['advertise_afp'])
     # A table that could not be read says nothing about room: no round.
     unread = {k: v for k, v in env.items() if k != 'TC_TEST_PROCS'}
     result = subprocess.run(telemetry_command(binary, '--print-payload', 'probe'), env=unread, capture_output=True,
@@ -1099,6 +1112,7 @@ def test_no_probe_round_within_two_of_the_process_limit(cycle, tmp_path):
     health = json.loads(result.stdout)['health']
     assert health['procs'] is None and health['probe_rounds_skipped'] == 1
     assert all(probe['last'] == 'none' for probe in health['probes'].values())
+    assert health['acp_skipped'] == 0
 
 
 def test_a_table_high_from_boot_is_reported_once_the_boot_heartbeat_is_in(cycle, tmp_path):

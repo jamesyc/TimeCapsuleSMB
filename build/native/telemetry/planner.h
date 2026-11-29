@@ -55,7 +55,8 @@
  *                    plan forever.
  *   any              {TC_FACTS_FOREVER, 0}: a device short of processes
  *                    forks no acp child while it has facts that name a
- *                    router; with none it still tries once per retry.
+ *                    router; with none it tries once per retry, unless the
+ *                    table is near full then (heartbeat_facts.h: no child).
  * Ages count from the last collection, whichever attempt made it, so the
  * planner keeps no clock of its own for them.
  *
@@ -103,8 +104,9 @@
  * the network delay, any other failure ends the local run. Every failure but
  * cancelled is counted, by kind, until a heartbeat is delivered;
  * the heartbeat carries the count ("delivery"). Health crossings count only
- * once armed: after the boot heartbeat, or TC_ARM_AFTER_SECONDS of uptime
- * when the server cannot be reached. */
+ * once armed: after the boot heartbeat or TC_ARM_AFTER_SECONDS of uptime,
+ * whichever comes first (a daemon restarted later in a boot is armed from
+ * its start). */
 #ifndef TC_FACTS_REUSE_SECONDS
 #define TC_FACTS_REUSE_SECONDS 3600
 #endif

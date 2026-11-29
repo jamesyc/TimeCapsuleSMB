@@ -39,14 +39,15 @@ int tc_random_bytes(unsigned char *out, size_t n) {
 
 void tc_unique_bytes(unsigned char *out, size_t n) {
     static unsigned made;
-    unsigned char digest[64];
-    char text[96];
+    unsigned char input[96 + 32], digest[64];
     struct timespec now;
-    if (!tc_random_bytes(out, n)) return;
+    size_t used;
     if (clock_gettime(CLOCK_MONOTONIC, &now)) now.tv_sec = now.tv_nsec = 0;
-    (void)snprintf(text, sizeof(text), "%ld.%09ld %ld %ld %u", (long)now.tv_sec, (long)now.tv_nsec, (long)time(NULL),
+    (void)snprintf((char *)input, 96, "%ld.%09ld %ld %ld %u", (long)now.tv_sec, (long)now.tv_nsec, (long)time(NULL),
                    (long)getpid(), made++);
-    crypto_hash(digest, (const unsigned char *)text, (unsigned long long)strlen(text));
+    used = strlen((const char *)input);
+    if (!tc_random_bytes(input + used, 32)) used += 32;
+    crypto_hash(digest, input, (unsigned long long)used);
     memcpy(out, digest, n);
 }
 
@@ -54,5 +55,10 @@ void tc_unique_bytes(unsigned char *out, size_t n) {
 void tc_entropy_restart(void) {
     memset(seed, 0, sizeof(seed));
     seeded = 0;
+}
+
+void tc_entropy_seed(const unsigned char value[32]) {
+    memcpy(seed, value, sizeof(seed));
+    seeded = 1;
 }
 #endif

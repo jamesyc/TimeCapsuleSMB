@@ -1,5 +1,6 @@
 #include "device_faults.h"
 #include <assert.h>
+#include <limits.h>
 #include <syslog.h>
 
 static const char *scenario;
@@ -241,6 +242,157 @@ int main(int argc, char **argv) {
             assert(forks == 1 && requests[0].reason == ACP_REASON_FORK && requests[0].error == EAGAIN);
         assert(requests[1].reason == ACP_REASON_SKIPPED && requests[2].reason == ACP_REASON_SKIPPED);
         assert(open_fds() == before);
+        kill(guard, SIGKILL);
+        assert(waitpid(guard, &status, 0) == guard);
+        return 0;
+    }
+    if (!strcmp(scenario, "exit_stop") || !strcmp(scenario, "exit_run")) {
+        /* The first key's acp exits with TC_TEST_ACP_EXIT. 126 and 127 are
+         * a child that could not run acp (setup or exec failed): the next
+         * child would fail the same way, so an ACP_STOP_EARLY collection
+         * asks nothing more. 1 is acp's answer for an unset property, which
+         * says nothing about the next key, and neither does acp killed by a
+         * signal (TC_TEST_ACP_MODE crash): that key fails, the rest run.
+         * Without ACP_STOP_EARLY every key runs whatever the first one did. */
+        int stop = !strcmp(scenario, "exit_stop"), crashed = !strcmp(getenv("TC_TEST_ACP_MODE"), "crash");
+        int code = crashed ? -1 : atoi(getenv("TC_TEST_ACP_EXIT"));
+        int exec_failed = crashed || code == 126 || code == 127, stops = code == 126 || code == 127;
+        char values[3][256];
+        struct acp_request requests[3] = {0};
+        const char *keys[] = {"syAP", "syAM", "syNm"};
+        size_t i;
+        for (i = 0; i < 3; i++) {
+            requests[i].key = keys[i];
+            requests[i].output = values[i];
+            requests[i].capacity = sizeof(values[i]);
+            requests[i].trim_whitespace = 1;
+        }
+        result = acp_collect_run(requests, 3, 20000, 30000, stop ? ACP_STOP_EARLY : 0);
+        assert(result == (exec_failed ? -1 : 1));
+        assert(requests[0].exit_status == code && !values[0][0] && requests[0].error == 0);
+        if (exec_failed)
+            assert(requests[0].status == ACP_ABORT && requests[0].reason == ACP_REASON_EXEC);
+        else
+            assert(requests[0].status == ACP_UNAVAILABLE && requests[0].reason == ACP_REASON_NONE);
+        if (stop && stops) {
+            assert(forks == 1);
+            for (i = 1; i < 3; i++)
+                assert(requests[i].status == ACP_ABORT && requests[i].reason == ACP_REASON_SKIPPED &&
+                       requests[i].exit_status == -1 && !values[i][0]);
+        } else {
+            assert(forks == 3);
+            assert(requests[1].status == ACP_OK && !strcmp(values[1], "TimeCapsule8,119"));
+            assert(requests[2].status == ACP_OK && !strcmp(values[2], "Test Capsule"));
+            assert(requests[1].reason == ACP_REASON_NONE && requests[2].reason == ACP_REASON_NONE);
+        }
+        assert(open_fds() == before);
+        errno = 0;
+        assert(waitpid(collector, &status, WNOHANG) == -1 && errno == ECHILD);
+        kill(guard, SIGKILL);
+        assert(waitpid(guard, &status, 0) == guard);
+        return 0;
+    }
+    if (!strcmp(scenario, "invalid_request")) {
+        /* A request the collector cannot run is its own failure (LOCAL), for
+         * every key of the batch, the valid ones too, and nothing is forked.
+         * A zero budget is valid: the keys are not asked (BUDGET). */
+        static const struct { const char *key; int form; int no_output; long long timeout, budget; } bad[] = {
+            {"syA", ACP_QUERY, 0, 20000, 30000},   {"syAPx", ACP_QUERY, 0, 20000, 30000},
+            {"sy-P", ACP_QUERY, 0, 20000, 30000},  {NULL, ACP_QUERY, 0, 20000, 30000},
+            {"syAP", 2, 0, 20000, 30000},          {"syAP", ACP_QUERY, 1, 20000, 30000},
+            {"syAP", ACP_QUERY, 0, 0, 30000},      {"syAP", ACP_QUERY, 0, 20000, -1},
+            {"syAP", ACP_QUERY, 0, LLONG_MAX, 30000}, {"syAP", ACP_QUERY, 0, 20000, LLONG_MAX},
+        };
+        char values[2][256];
+        struct acp_request requests[2];
+        struct acp_collector c;
+        size_t i, j;
+        for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            memset(requests, 0, sizeof(requests));
+            requests[0].key = "syAM";
+            requests[1].key = bad[i].key;
+            requests[1].form = (enum acp_read_form)bad[i].form;
+            for (j = 0; j < 2; j++) {
+                strcpy(values[j], "stale");
+                requests[j].output = values[j];
+                requests[j].capacity = sizeof(values[j]);
+            }
+            if (bad[i].no_output) requests[1].capacity = 0;
+            assert(acp_collect_begin(&c, requests, 2, bad[i].timeout, bad[i].budget, ACP_STOP_EARLY) == -1);
+            for (j = 0; j < 2; j++)
+                assert(requests[j].status == ACP_ABORT && requests[j].reason == ACP_REASON_LOCAL &&
+                       requests[j].exit_status == -1);
+            assert(!strcmp(values[1], bad[i].no_output ? "stale" : "") && !values[0][0]);
+            /* The collector is finished: nothing to wait on, pumps say aborted. */
+            assert(acp_collect_fd(&c) == -1 && acp_collect_deadline_ms(&c) == -1 && acp_collect_pump(&c) == -1);
+            assert(acp_collect_run(requests, 2, bad[i].timeout, bad[i].budget, 0) == -1);
+            assert(requests[0].reason == ACP_REASON_LOCAL && requests[1].reason == ACP_REASON_LOCAL);
+        }
+        memset(requests, 0, sizeof(requests));
+        for (j = 0; j < 2; j++) {
+            requests[j].key = j ? "syAM" : "syAP";
+            requests[j].output = values[j];
+            requests[j].capacity = sizeof(values[j]);
+        }
+        assert(acp_collect_run(requests, 2, 20000, 0, 0) == -1);
+        assert(requests[0].reason == ACP_REASON_BUDGET && requests[1].reason == ACP_REASON_BUDGET);
+        assert(forks == 0 && pipe_calls == 0);
+        assert(open_fds() == before);
+        kill(guard, SIGKILL);
+        assert(waitpid(guard, &status, 0) == guard);
+        return 0;
+    }
+    if (!strcmp(scenario, "deadline_pump") || !strcmp(scenario, "deadline_pump_edge")) {
+        /* The fd/pump driver discovery runs from its own select() loop, on
+         * the virtual clock: syAP answers 12 s in, syAM never answers
+         * (TC_TEST_ACP_MODE=hang for it). With a 30 s budget syAM's own 20 s
+         * would end at 32 s, so the budget cuts it at 30 s (BUDGET, not a
+         * timeout) and syNm is never asked (BUDGET). With 32 s the two end
+         * together: syAM timed out on its own, and syNm is still not asked.
+         * Each wait for the hung child lasts until the collector's next
+         * deadline; the waits for the answering child are real. */
+        int edge = !strcmp(scenario, "deadline_pump_edge");
+        char values[3][256];
+        struct acp_request requests[3] = {0};
+        struct acp_collector c;
+        const char *keys[] = {"syAP", "syAM", "syNm"};
+        int answered = 0;
+        size_t i;
+        for (i = 0; i < 3; i++) {
+            requests[i].key = keys[i];
+            requests[i].output = values[i];
+            requests[i].capacity = sizeof(values[i]);
+            requests[i].trim_whitespace = 1;
+        }
+        result = acp_collect_begin(&c, requests, 3, 20000, edge ? 32000 : 30000, 0);
+        while (result == 0) {
+            int fd = acp_collect_fd(&c), ready = 0;
+            fd_set reads;
+            struct timeval wait = {0, c.next == 0 ? 5000 : 0};
+            FD_ZERO(&reads);
+            if (fd >= 0) FD_SET(fd, &reads);
+            ready = select(fd >= 0 ? fd + 1 : 0, &reads, NULL, NULL, &wait);
+            assert(ready >= 0 || errno == EINTR);
+            if (c.next == 0 && ready > 0 && !answered) {
+                answered = 1;
+                virtual_ms += 12000;
+            } else if (c.next == 1 && ready <= 0) {
+                virtual_ms += acp_collect_deadline_ms(&c) - acp_monotonic_ms();
+            }
+            result = acp_collect_pump(&c);
+        }
+        assert(result == -1 && c.finished);
+        assert(requests[0].status == ACP_OK && !strcmp(values[0], "0x77"));
+        assert(requests[1].status == ACP_ABORT && !values[1][0] &&
+               requests[1].reason == (edge ? ACP_REASON_TIMEOUT : ACP_REASON_BUDGET));
+        assert(requests[2].status == ACP_ABORT && requests[2].reason == ACP_REASON_BUDGET &&
+               requests[2].exit_status == -1);
+        assert(forks == 2 && virtual_ms == (edge ? 32000 : 30000));
+        /* The cut child was stopped and reaped, its pipe closed. */
+        errno = 0;
+        assert(waitpid(collector, &status, WNOHANG) == -1 && errno == ECHILD);
+        assert(open_fds() == before);
+        assert(acp_collect_pump(&c) == -1 && acp_collect_fd(&c) == -1);
         kill(guard, SIGKILL);
         assert(waitpid(guard, &status, 0) == guard);
         return 0;

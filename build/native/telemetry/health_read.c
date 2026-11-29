@@ -3,7 +3,6 @@
 #if defined(__NetBSD__) && !defined(TC_NATIVE_TEST)
 #include <sys/param.h>
 #include <sys/sysctl.h>
-#include <sys/mbuf.h>
 #include <uvm/uvm_extern.h>
 #endif
 #include <stddef.h>
@@ -19,7 +18,6 @@ static int int_sysctl(int a, int b, int c, int levels) {
 
 static void read_counters(struct tc_counters *c) {
     struct uvmexp_sysctl u;
-    struct mbstat m;
     int mib[6];
     size_t length;
     memset(c, 0, sizeof(*c));
@@ -47,13 +45,6 @@ static void read_counters(struct tc_counters *c) {
         c->freetarg = u.freetarg; c->anon = u.anonpages; c->file = u.filepages;
         c->fltnoram = u.fltnoram;
     }
-    memset(&m, 0, sizeof(m));
-    mib[0] = CTL_KERN; mib[1] = KERN_MBUF; mib[2] = MBUF_STATS;
-    length = sizeof(m);
-    c->have_mbuf = !sysctl(mib, 3, &m, &length, NULL, 0) &&
-                   length >= offsetof(struct mbstat, m_drain) + sizeof(m.m_drain);
-    if (c->have_mbuf) c->mbuf_drops = m.m_drops;
-    c->nmbclusters = int_sysctl(CTL_KERN, KERN_MBUF, MBUF_NMBCLUSTERS, 3);
 }
 
 /* Open descriptors of one process: the KERN_FILE2 length query again, by
@@ -100,7 +91,6 @@ static void read_counters(struct tc_counters *c) {
     c->maxproc = (int)fixture("maxproc", -1);
     c->maxfiles = (int)fixture("maxfiles", -1);
     c->files = (int)fixture("files", -1);
-    c->nmbclusters = (int)fixture("nmbclusters", -1);
     c->have_mem = fixture("free", -1) >= 0;
     c->pagesize = fixture("pagesize", 4096);
     c->free = fixture("free", 0);
@@ -110,8 +100,6 @@ static void read_counters(struct tc_counters *c) {
     c->anon = fixture("anon", 0);
     c->file = fixture("file", 0);
     c->fltnoram = fixture("fltnoram", 0);
-    c->have_mbuf = fixture("mbuf_drops", -1) >= 0;
-    c->mbuf_drops = (unsigned long)fixture("mbuf_drops", 0);
 }
 
 /* "fds.PID N" lines in the counters fixture; a pid without one reads as 0,
@@ -134,7 +122,7 @@ static long read_kmsg(char *out, size_t size) {
 #else
 static void read_counters(struct tc_counters *c) {
     memset(c, 0, sizeof(*c));
-    c->maxproc = c->maxfiles = c->files = c->nmbclusters = -1;
+    c->maxproc = c->maxfiles = c->files = -1;
 }
 static long read_kmsg(char *out, size_t size) { (void)out; (void)size; return -1; }
 static int process_fds(pid_t pid) { (void)pid; return -1; }
@@ -229,7 +217,7 @@ static int by_wait_count(const void *a, const void *b) {
         }                                                                                                     \
     } while (0)
 
-/* The process table, for read_snapshot and room_for_ipv6; static, as it is
+/* The process table, for read_snapshot and tc_health_room_for_child; static, as it is
  * large, and only one of them reads it at a time. */
 static struct tc_proctable table;
 
@@ -349,6 +337,7 @@ struct probe {
     unsigned char reply[8];
     long long until;
     enum tc_probe_result result;
+    int error; /* the connect errno, for a down result */
 };
 
 /* The 4-byte session header (length 108), the 64-byte SMB2 header (command
@@ -462,7 +451,10 @@ static void start(struct probe *p, const struct target *t) {
     p->step = STEP_CONNECTING;
     p->until = acp_monotonic_ms() + TC_HEALTH_PROBE_CONNECT_MS;
     if (!connect(p->fd, (struct sockaddr *)&ss, sslen)) connected(p, t);
-    else if (errno != EINPROGRESS) finish(p, connect_failure(errno));
+    else if (errno != EINPROGRESS) {
+        p->error = errno;
+        finish(p, connect_failure(p->error));
+    }
 }
 
 static void advance(struct probe *p, const struct target *t, int ready) {
@@ -472,6 +464,7 @@ static void advance(struct probe *p, const struct target *t, int ready) {
         socklen_t length = sizeof(error);
         if (ready) {
             if (getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &error, &length)) error = errno;
+            p->error = error;
             if (error) finish(p, connect_failure(error));
             else connected(p, t);
         } else if (now >= p->until) {
@@ -555,17 +548,19 @@ static void run_targets(struct probe *probes, size_t first, size_t end) {
     }
 }
 
-/* Whether the table, read now, still leaves the IPv6 smbd probe the room
- * tc_health_probe_allowed() asked of the round (the same rule, though that
- * probe adds one child, not two). The IPv4 pair's sshd and smbd children can
- * outlive their sockets (smbd's child closes its socket before it exits,
- * and an exited child holds its slot until it is reaped), so the sample
- * from before the round does not say whether another child would fit
- * beside them. A table that cannot be read gives none. */
-static int room_for_ipv6(void) {
+/* Whether the table, read now, leaves room for one more child: more than
+ * TC_HEALTH_PROC_FULL_MARGIN below kern.maxproc, the rule
+ * tc_health_probe_allowed() asks of a round. The IPv6 smbd probe asks it
+ * again after the IPv4 pair, whose sshd and smbd children can outlive
+ * their sockets (smbd's child closes its socket before it exits, and an
+ * exited child holds its slot until it is reaped), so the sample from
+ * before the round does not say whether another child would fit beside
+ * them; an acp collection asks it before its first child. 1 with room, 0
+ * without, -1 when the table or kern.maxproc cannot be read. */
+int tc_health_room_for_child(void) {
     struct tc_counters c;
     read_counters(&c);
-    if (c.maxproc <= 0 || tc_proctable_read(&table)) return 0;
+    if (c.maxproc <= 0 || tc_proctable_read(&table)) return -1;
     return (long)table.count + TC_HEALTH_PROC_FULL_MARGIN < c.maxproc;
 }
 
@@ -574,6 +569,9 @@ void tc_health_read_probes(struct tc_probe_round *out) {
     size_t i;
     memset(probes, 0, sizeof(probes)); /* a probe never started stays skipped */
     run_targets(probes, TC_PROBE_SSH4, TC_PROBE_SMB6);
-    if (!telemetry_stop && room_for_ipv6()) run_targets(probes, TC_PROBE_SMB6, TC_PROBES);
-    for (i = 0; i < TC_PROBES; i++) out->result[i] = probes[i].result;
+    if (!telemetry_stop && tc_health_room_for_child() > 0) run_targets(probes, TC_PROBE_SMB6, TC_PROBES);
+    for (i = 0; i < TC_PROBES; i++) {
+        out->result[i] = probes[i].result;
+        out->error[i] = probes[i].result == TC_PROBE_DOWN ? probes[i].error : 0;
+    }
 }

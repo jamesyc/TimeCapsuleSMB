@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
     assert(!strcmp(find(&t, 2)->wmesg, "select") && !strcmp(find(&t, 2)->comm, "diskd"));
     assert(find(&t, 2)->threads == 1 && find(&t, 2)->parent == 1 && find(&t, 2)->group == 2);
     assert(find(&t, 2)->born == 123456789 && find(&t, 31)->born == 0);
-    /* rss= follows born= when both are given, and either may be left out;
+    /* rss= and born= come in either order, and either may be left out;
      * neither is part of the command line. */
     assert(find(&t, 2)->rss_pages == 0 && find(&t, 31)->rss_pages == 0);
     assert(find(&t, 50)->born == 7 && find(&t, 50)->rss_pages == 96);
