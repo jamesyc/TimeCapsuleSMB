@@ -100,10 +100,12 @@ struct acp_collector {
     int child_cut_by_budget;   /* the running child's deadline is the budget's, before its own timeout */
 };
 /* Flags: ACP_STOP_EARLY asks no more keys (ACP_REASON_SKIPPED) after one
- * times out, or after a child cannot start. An ACPd that has stopped
- * answering one key will not answer the next, and a process table that is
- * full for one fork is full for the next: telemetry would otherwise spend
- * its budget, or a dozen forks, on children that fail one after another. */
+ * times out, after a child cannot start, or after one cannot run acp (exit
+ * 126 or 127); acp killed by a signal fails only its own key. An ACPd that
+ * has stopped answering one key will not answer the next, and a process
+ * table that is full for one fork is full for the next: telemetry would
+ * otherwise spend its budget, or a dozen forks, on children that fail one
+ * after another. */
 #define ACP_STOP_EARLY 1
 
 /* begin/pump return 0 while pending, 1 when complete, -1 if any request

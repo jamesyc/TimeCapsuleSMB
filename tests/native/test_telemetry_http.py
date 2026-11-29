@@ -33,28 +33,19 @@ ADDRESS_MS = 3000
 # moving on promptly is far from waiting a server out.
 DNS_RETRANS_MS = 1500
 AAAA_LATE_S = 0.4
-DNS_MIN_SERVER_MS = header_define("telemetry/dns.h", "TC_DNS_MIN_SERVER_MS")
 DNS_TRIES = header_define("telemetry/dns.h", "TC_DNS_TRIES")
-
-
-def dns_server_ms(round_, servers):
-    """One nameserver's time in a round (from 0) of a list of servers, as
-    libc's res_send gives it (dns.h)."""
-    ms = DNS_RETRANS_MS << round_
-    if round_:
-        ms //= servers
-    return max(DNS_MIN_SERVER_MS, ms)
-
-
-def dns_silent_ms(servers):
-    """How long a lookup takes when no nameserver answers: every round."""
-    return sum(servers * dns_server_ms(r, servers) for r in range(DNS_TRIES))
+# How long a lookup takes when no nameserver answers, by the number of
+# servers: every server's time in both rounds (dns.h), the first server's
+# 1.5 s then 3 s, each later one's a share of that, at least 1 s. Two:
+# 1.5 + 1 s, then 3 + 1.5 s. Three: 1.5 + 1 + 1 s, then 3 + 1 + 1 s.
+DNS_SILENT_MS = {2: 7000, 3: 8500}
 # The build for requests that wait out nameservers or try two addresses:
-# room for two silent nameservers (6 s), or for IPv4 after a stalled IPv6
+# room for two silent nameservers (7 s), or for IPv4 after a stalled IPv6
 # exchange with 5 s to spare.
 WIDE_DEADLINE_MS = 10000
-# The TERM test's own build: a deadline far past the 1 s stop-flag poll, so
-# stopping on TERM and running to the deadline cannot be mistaken.
+# The TERM tests' own build: a deadline, and a first nameserver's time, far
+# past the 1 s stop-flag poll, so stopping on TERM and running to either
+# cannot be mistaken.
 LONG_DEADLINE_MS = 20000
 
 
@@ -134,6 +125,8 @@ def responder(state):
                     "cl_negative": b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nok",
                     "cl_conflict": b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\ncontent-length: 3\r\n\r\nok",
                     "cl_same_twice": b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok",
+                    # 2^64 + 2: a count that wrapped would read 2, the body's length.
+                    "cl_overflow": b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551618\r\n\r\nok",
                     "head_max": padded_head(HEADER_MAX) + b"ok",
                     "head_over": padded_head(HEADER_MAX + 1) + b"ok",
                     "head_max_big": padded_head(HEADER_MAX, 100) + b"x" * 100,
@@ -215,9 +208,17 @@ def bad_reply(qid, question, qtype, kind):
     """A reply with our id and question type that the resolver must refuse,
     carrying an address it would otherwise take."""
     flags = 0x8180
+    questions = 1
     name = question[:-4]
     tail = question[-4:]
     owner = b"\xc0\x0c"
+    rdata = BOGUS[qtype]
+    if kind == "query":
+        flags &= ~0x8000  # QR clear: a query, not a reply
+    elif kind == "opcode":
+        flags |= 2 << 11  # STATUS, not QUERY
+    elif kind == "qdcount":
+        questions = 2  # one question in the packet
     if kind == "loop":
         owner = struct.pack(">H", 0xc000 | (12 + len(question)))  # points at itself
     elif kind == "oob":
@@ -227,8 +228,11 @@ def bad_reply(qid, question, qtype, kind):
         name = b"\x06v4only\x06test\0x\0"
     elif kind == "dot":
         name = b"\x0bv4only.test\0"  # one label that reads as two
-    answers = record(owner, qtype, BOGUS[qtype])
-    return qid + struct.pack(">HHHHH", flags, 1, 1, 0, 0) + name + tail + answers
+    answers = record(owner, qtype, rdata)
+    if kind == "rdlength":
+        # The record's data runs 40 bytes past the end of the reply.
+        answers = answers[:-len(rdata) - 2] + struct.pack(">H", len(rdata) + 40) + rdata
+    return qid + struct.pack(">HHHHH", flags, questions, 1, 0, 0) + name + tail + answers
 
 
 def dns_reply(query, mode="answer", zone=ZONE):
@@ -293,8 +297,13 @@ def dns_reply(query, mode="answer", zone=ZONE):
     if (mode in ("nxdomain_a", "nxdomain_a_aaaa_lost", "nxdomain_a_aaaa_late") and qtype == 1) or \
             (mode in ("nxdomain_aaaa", "nxdomain_aaaa_a_lost") and qtype == 28):
         rcode, answers = 3, []
+    if mode == "nxdomain":
+        rcode, answers = 3, []
     if mode == "nodata":
         answers = []  # a clean reply with no record
+    if mode == "nodata_a_nxdomain_aaaa":
+        # A clean empty A reply, and NXDOMAIN for AAAA.
+        rcode, answers = (0 if qtype == 1 else 3), []
     if mode == "truncated":
         flags |= 0x0200
         answers = [record(name, qtype, BOGUS[qtype])]
@@ -360,6 +369,9 @@ class Dns:
         # nameserver a lookup asks gets a socket of its own, kept for every
         # round); later ones get plain answers. None: every one.
         self.mode_peers = None
+        # A mode for each socket that asks, in order (later ones answer),
+        # in place of mode and mode_peers.
+        self.peer_modes = None
         self.queries = []
         self.peers = []
 
@@ -394,7 +406,17 @@ class Dns:
             mode = self.mode
             if self.mode_peers is not None and self.peers.index(peer) >= self.mode_peers:
                 mode = "answer"
+            if self.peer_modes is not None:
+                index = self.peers.index(peer)
+                mode = self.peer_modes[index] if index < len(self.peer_modes) else "answer"
             qtype = struct.unpack(">H", data[-4:-2])[0]
+            if mode == "nodata_aaaa_resent":
+                # A clean empty A reply at once; the AAAA query lost the
+                # first time, its resend answered clean and empty.
+                if qtype == 28 and data[:2] not in seen:
+                    seen.add(data[:2])
+                    continue
+                mode = "nodata"
             if mode == "silent":
                 continue
             if mode == "drop_first" and data[:2] not in seen:
@@ -443,19 +465,21 @@ def rig(tmp_path_factory):
     resolv = root / "resolv.conf"
     resolv.write_text("nameserver 127.0.0.1\n")
     native = ROOT / "build/native"
-    def build(path, deadline_ms, connect_ms=CONNECT_MS):
+    def build(path, deadline_ms, connect_ms=CONNECT_MS, dns_retrans_ms=DNS_RETRANS_MS):
         # test_http.c supplies acp_monotonic_ms (a clock the script moves on).
         compile_modules(path, ("native/telemetry/http.c", "native/telemetry/dns.c", "native/telemetry/errclass.c",
                                "native/telemetry/entropy.c", "native/vendor/tweetnacl.c", "native/vendor/random.c"),
                         flags=("-I", str(native / "telemetry"), "-I", str(native / "common"), "-I", str(native),
                                f"-DTC_HTTP_DEADLINE_MS={deadline_ms}", f"-DTC_HTTP_CONNECT_MS={connect_ms}",
                                f"-DTC_HTTP_ADDRESS_MS={ADDRESS_MS}",
-                               f"-DTC_DNS_RETRANS_MS={DNS_RETRANS_MS}", f"-DTC_DNS_PORT={dns4.port}",
+                               f"-DTC_DNS_RETRANS_MS={dns_retrans_ms}", f"-DTC_DNS_PORT={dns4.port}",
                                f'-DTC_RESOLV_CONF="{resolv}"'),
                         extra_sources=(ROOT / "tests/native/unit/test_http.c",))
         return path
     binary = build(root / "http", DEADLINE_MS, PROMPT_CONNECT_MS)
-    long_binary = build(root / "http-long", LONG_DEADLINE_MS)
+    # Its first nameserver's time is the whole deadline, so a TERM test can
+    # tell a lookup that stops at once from one that waits the server out.
+    long_binary = build(root / "http-long", LONG_DEADLINE_MS, dns_retrans_ms=LONG_DEADLINE_MS)
     wide_binary = build(root / "http-wide", WIDE_DEADLINE_MS)
     state = {"mode": "ok", "requests": []}
     http4, http6 = bound_on_both(lambda: Http(("127.0.0.1", 0), responder(state)),
@@ -658,20 +682,21 @@ def test_a_silent_nameserver_hands_over_to_the_next(http):
     rig["resolv"].write_text("nameserver 127.0.0.1\nnameserver 127.0.0.1\n")
     outcome, elapsed = run("post", f"http://v4only.test:{rig['port']}/x", binary="wide_binary")
     # Both copies of the silent server use up their time in both rounds.
-    assert outcome == "fail network" and dns_silent_ms(2) - 100 <= elapsed < dns_silent_ms(2) + 1500
+    assert outcome == "fail network" and DNS_SILENT_MS[2] - 100 <= elapsed < DNS_SILENT_MS[2] + 1500
     # Each server asked A and AAAA once per round, under the same ids.
     assert len(rig["dns4"].queries) == 2 * 2 * DNS_TRIES
     assert len({q[:2] for q in rig["dns4"].queries}) == 4
 
 
-def test_three_silent_nameservers_share_the_second_round(http):
-    # libc's schedule: 1.5 s each, then 3 s shared three ways, at least 1 s
-    # each (7.5 s), where a fixed time per server would give 9 s.
+def test_three_silent_nameservers_share_each_round_behind_the_first(http):
+    # libc's schedule: the first server 1.5 s, the other two a third of it
+    # raised to 1 s, then 3 s, 1 s and 1 s (8.5 s), where every server's
+    # whole time would give 13.5 s and a share for every server 6 s.
     rig, run = http
     rig["dns4"].mode = "silent"
     rig["resolv"].write_text("nameserver 127.0.0.1\n" * 3)
     outcome, elapsed = run("resolve", "v4only.test", binary="wide_binary")
-    assert outcome == "fail" and dns_silent_ms(3) - 100 <= elapsed < dns_silent_ms(3) + 1500
+    assert outcome == "fail" and DNS_SILENT_MS[3] - 100 <= elapsed < DNS_SILENT_MS[3] + 1500
     # One socket per server, kept for both rounds.
     assert len(rig["dns4"].peers) == 3
     assert len(rig["dns4"].queries) == 3 * 2 * DNS_TRIES
@@ -704,9 +729,9 @@ def test_term_stops_a_lookup_without_asking_the_remaining_nameservers(http):
     process.terminate()
     out, _ = process.communicate(timeout=30)
     assert out.splitlines()[0] == "fail"
-    # The stop flag is checked every second; the first server's time is
-    # 1.5 s, so the second would be asked by then without the check.
-    assert time.monotonic() - started < 1.4
+    # The stop flag is checked every second; without it the lookup would
+    # wait out the first server's 20 s and then ask the second.
+    assert time.monotonic() - started < LONG_DEADLINE_MS / 2000
     assert len(rig["dns4"].peers) == 1
 
 
@@ -756,6 +781,7 @@ def test_a_refused_address_falls_through_to_the_next(http):
 
 @pytest.mark.parametrize("mode,ok", [("cl_spaces", True), ("cl_same_twice", True), ("cl_plus", False),
                                      ("cl_junk", False), ("cl_empty", False), ("cl_negative", False),
+                                     ("cl_overflow", False),
                                      ("cl_conflict", False)])
 def test_content_length_is_digits_only(http, mode, ok):
     rig, run = http
@@ -890,6 +916,33 @@ def test_no_buffers_for_a_connection_is_a_local_failure(http, call, target):
     assert rig["state"]["requests"] == []
 
 
+@pytest.mark.parametrize("target", ["127.0.0.1", "v4only.test"])
+def test_a_socket_past_fd_setsize_is_a_local_failure(http, target):
+    # select() cannot watch a descriptor at FD_SETSIZE or past it: a process
+    # holding that many is short of descriptors, as EMFILE says, so the POST
+    # (an address literal) and the lookup before it (a name) get the local
+    # retry rules, and every socket refused is counted as EMFILE. The limit
+    # is 0 here (TC_TEST_FD_SETSIZE): every socket is past it.
+    rig, _ = http
+    result = subprocess.run([str(rig["binary"]), "post", f"http://{target}:{rig['port']}/x"],
+                            env={**os.environ, "TC_TEST_FD_SETSIZE": "0"}, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[0] == "fail local_resource"
+    failures, emfile = int(lines[2].split()[1]), int(lines[3].split()[1])
+    assert emfile >= 1 and failures == emfile
+    if target == "127.0.0.1":
+        assert emfile == 1  # one address, one socket, no lookup
+    assert rig["state"]["requests"] == []
+
+
+def test_the_socket_limit_refuses_from_the_limit_itself(rig):
+    # At the boundary: a limit equal to the next descriptor refuses it (and
+    # closes it), one above hands it out nonblocking and close-on-exec.
+    result = subprocess.run([str(rig["binary"]), "fd_limit"], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0 and result.stdout == "ok\n", result.stderr
+
+
 def test_no_descriptor_for_a_socket_is_a_local_failure(http):
     # A device out of descriptors is short of resources, not offline: the
     # retry rules treat the two differently, and the failure is counted.
@@ -928,12 +981,15 @@ def test_compressed_owners_and_cname_targets_are_followed(http):
     assert run("resolve", "packed.test")[0] == "::1 127.0.0.1"
 
 
-@pytest.mark.parametrize("kind", ["loop", "oob", "nul", "dot"])
+@pytest.mark.parametrize("kind", ["loop", "oob", "nul", "dot", "rdlength", "query", "opcode", "qdcount"])
 def test_a_reply_with_a_bad_name_is_refused_and_the_good_one_after_it_counts(http, kind):
     # loop: an owner that points at itself (the hop limit ends it); oob: a
     # pointer past the end; nul and dot: labels whose text would read as the
-    # question's name. Each carries 10.9.9.9 / 2001:db8::9: taken, it would
-    # be the answer and the valid reply after it a repeat.
+    # question's name; rdlength: a record whose data runs past the end;
+    # query, opcode and qdcount: our id and question, but not a reply, not
+    # to a QUERY, or claiming a second question. Each carries 10.9.9.9 /
+    # 2001:db8::9: taken, it would be the answer and the valid reply after
+    # it a repeat.
     rig, run = http
     rig["dns4"].mode = f"bad_{kind}"
     outcome, elapsed = run("resolve", "v4only.test")
@@ -1286,6 +1342,80 @@ def test_a_name_with_no_address_fails_and_leaves_the_kept_answer(script, mode):
     assert len(rig["dns4"].queries) == asked + 4
 
 
+@pytest.mark.parametrize("second", ["nxdomain", "nodata"])
+def test_a_half_answer_held_from_one_nameserver_outlasts_an_empty_one_from_the_next(script, second):
+    # The first nameserver loses the A query and answers AAAA; the second
+    # says the name has no address (NXDOMAIN, or a clean empty reply to
+    # both). libc sends A and AAAA apart and returns the records any query
+    # brought, so the AAAA answer serves; it is not kept.
+    rig, start = script
+    resolve = start()
+    rig["dns4"].peer_modes = ["aaaa_only", second]
+    rig["resolv"].write_text("nameserver 127.0.0.1\nnameserver 127.0.0.1\n")
+    assert resolve("resolve svc.test") == "::1 resource=0"
+    assert len(rig["dns4"].peers) == 2
+    rig["dns4"].peer_modes = None
+    asked = a_queries(rig["dns4"])
+    assert resolve("resolve svc.test") == "::1 127.0.0.1 resource=0"
+    assert a_queries(rig["dns4"]) > asked  # not kept: asked again
+
+
+def test_a_held_half_answer_after_a_definite_no_address_keeps_the_kept_ipv4_behind(script):
+    # v4only.test is kept with 127.0.0.1; past its TTL it gains an AAAA
+    # record. The first nameserver loses A and answers AAAA; the second says
+    # NXDOMAIN. The AAAA answer serves as AAAA records beside an NXDOMAIN for
+    # A do: its address, then the kept IPv4 one.
+    rig, start = script
+    resolve = start()
+    assert resolve("resolve v4only.test") == "127.0.0.1 resource=0"
+    assert resolve("advance 301") == "ok"
+    rig["dns4"].zone = with_aaaa("v4only.test")
+    # peer_modes count sockets from here: the first lookup's is closed.
+    rig["dns4"].peers.clear()
+    rig["dns4"].peer_modes = ["aaaa_only", "nxdomain"]
+    rig["resolv"].write_text("nameserver 127.0.0.1\nnameserver 127.0.0.1\n")
+    assert resolve("resolve v4only.test") == "::1 127.0.0.1 resource=0"
+
+
+@pytest.mark.skipif(not IPV6, reason="no IPv6 loopback")
+@pytest.mark.parametrize("first", ["127.0.0.1", "::1"])
+def test_of_two_half_answers_the_first_nameservers_serves(script, first):
+    # Both nameservers lose A and answer AAAA, each with its own address:
+    # once every server has had its turn, the first one asked serves.
+    rig, start = script
+    resolve = start()
+    two = socket.inet_pton(socket.AF_INET6, "::2")
+    rig["dns4"].mode = rig["dns6"].mode = "aaaa_only"
+    rig["dns6"].zone = {**ZONE, "svc.test": {**ZONE["svc.test"], 28: [two]}}
+    other = "::1" if first == "127.0.0.1" else "127.0.0.1"
+    rig["resolv"].write_text(f"nameserver {first}\nnameserver {other}\n")
+    assert resolve("resolve svc.test") == ("::1" if first == "127.0.0.1" else "::2") + " resource=0"
+
+
+def test_a_late_empty_aaaa_reply_does_not_throw_away_another_servers_half_answer(script):
+    # The first nameserver answers A cleanly with nothing and loses the
+    # AAAA query; the second loses A and answers AAAA. In the second round
+    # the first one's AAAA resend comes back clean and empty, which alone
+    # would mean no address: the second one's AAAA answer still serves.
+    rig, start = script
+    resolve = start()
+    rig["dns4"].peer_modes = ["nodata_aaaa_resent", "aaaa_only"]
+    rig["resolv"].write_text("nameserver 127.0.0.1\nnameserver 127.0.0.1\n")
+    assert resolve("resolve svc.test") == "::1 resource=0"
+
+
+def test_a_clean_empty_a_reply_with_nxdomain_for_aaaa_fails_without_asking_the_next(script):
+    # Both types answered with nothing: no address, as libc's lookup ends
+    # (no records, an NXDOMAIN code), and the second nameserver is not
+    # asked.
+    rig, start = script
+    resolve = start()
+    rig["dns4"].peer_modes = ["nodata_a_nxdomain_aaaa"]
+    rig["resolv"].write_text("nameserver 127.0.0.1\nnameserver 127.0.0.1\n")
+    assert resolve("resolve svc.test") == "fail resource=0"
+    assert len(rig["dns4"].peers) == 1
+
+
 def test_aaaa_records_beside_nxdomain_for_a_go_first_with_the_kept_ipv4_behind(script):
     # v4only.test is kept with 127.0.0.1; past its TTL it gains an AAAA
     # record and its A query gets NXDOMAIN. The AAAA address is used at
@@ -1608,6 +1738,21 @@ def test_an_address_given_twice_gets_one_attempt(http, name):
 def test_failures_across_addresses_rank_server_then_local_resource_then_network(rig):
     result = subprocess.run([str(rig["binary"]), "merge"], capture_output=True, text=True, timeout=20)
     assert (result.returncode, result.stdout) == (0, "ok\n"), result.stdout + result.stderr
+
+
+def test_each_nameserver_gets_its_share_of_a_round_as_res_send_gives_it(rig):
+    # libc's res_send: the first server in the list gets the round's whole
+    # time (1.5 s, then 3 s in this build), every later one that time
+    # divided by the number of servers, never under 1 s. Keyed by (round,
+    # index, servers).
+    want = {(0, 0, 1): 1500, (1, 0, 1): 3000,
+            (0, 0, 2): 1500, (0, 1, 2): 1000, (1, 0, 2): 3000, (1, 1, 2): 1500,
+            (0, 0, 3): 1500, (0, 1, 3): 1000, (0, 2, 3): 1000,
+            (1, 0, 3): 3000, (1, 1, 3): 1000, (1, 2, 3): 1000}
+    result = subprocess.run([str(rig["binary"]), "schedule"], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    got = {tuple(map(int, line.split()[:3])): int(line.split()[3]) for line in result.stdout.splitlines()}
+    assert got == want
 
 
 def test_each_combination_of_dns_replies_gets_the_verdict_in_the_table(rig):

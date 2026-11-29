@@ -26,13 +26,19 @@
 #define TC_DNS_PORT 53
 #endif
 /* Time per nameserver as NetBSD's libc resolver gives it (BIND res_send,
- * what curl's getaddrinfo used): TC_DNS_TRIES rounds over the list, each
- * server getting TC_DNS_RETRANS_MS on the first and that doubled per round,
- * shared among the servers, after it, at least 1 s (RES_TIMEOUT 5 s,
- * RES_DFLRETRY 2). One server: 5 s then 10 s; three: 5 s each, then 3.3 s
- * each. A round asks a server only the queries it has not answered, on the
- * socket it was first asked on, and a server that answered both is not
- * asked again. */
+ * what curl's getaddrinfo used): TC_DNS_TRIES rounds over the list. In each,
+ * the first server gets TC_DNS_RETRANS_MS, doubled per round, and every
+ * later server that time divided by the number of servers, at least 1 s
+ * (RES_TIMEOUT 5 s, RES_DFLRETRY 2). One server: 5 s, then 10 s; two: 5 s
+ * and 2.5 s, then 10 s and 5 s; three: 5 s, 1.7 s and 1.7 s, then 10 s,
+ * 3.3 s and 3.3 s. libc counts whole seconds (2 s, 1 s and 3 s where this
+ * says 2.5, 1.7 and 3.3): milliseconds keep the same shape in test builds,
+ * whose base is shorter. A round asks a server only the queries it has not
+ * answered, on the socket it was first asked on, so a late reply to an
+ * earlier round still counts, and a server that answered both is not asked
+ * again. libc's getaddrinfo asks AAAA, then A, each through this whole
+ * schedule; here a server is asked both at once, so a lookup no server
+ * answers takes half as long. */
 #ifndef TC_DNS_RETRANS_MS
 #define TC_DNS_RETRANS_MS 5000
 #endif

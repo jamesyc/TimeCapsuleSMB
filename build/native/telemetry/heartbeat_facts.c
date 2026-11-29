@@ -93,13 +93,12 @@ static struct device_facts facts;
  * skipped, so the heartbeat carries the real links and settings and says
  * why ACP is missing; it is not kept as a collection (have_last stays 0),
  * so the next heartbeat with room reads acp. Nothing here is a failure of
- * the attempt: the round only counts the skip. */
-static void skip_collection(struct tc_heartbeat_facts *f, struct tc_facts_round *round) {
+ * the attempt: the acp counts keep the skip, and the round stays clear. */
+static void skip_collection(struct tc_heartbeat_facts *f) {
     struct acp_request requests[ACP_KEY_COUNT];
     struct plan_options options;
     size_t i;
     f->acp.skipped++;
-    round->skipped = 1;
     choose_mac(f);
     if (f->have_last) return;
     memset(&facts, 0, sizeof(facts));
@@ -129,7 +128,7 @@ void tc_heartbeat_facts_update(struct tc_heartbeat_facts *f, struct tc_facts_reu
     /* Only a table read near full stops it: one that cannot be read says
      * nothing, and the probes' caution there would cost every heartbeat. */
     if (tc_health_room_for_child() == 0) {
-        skip_collection(f, round);
+        skip_collection(f);
         return;
     }
     memset(&facts, 0, sizeof(facts));

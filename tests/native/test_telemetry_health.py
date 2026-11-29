@@ -140,6 +140,16 @@ def test_processes_with_no_descriptors_are_not_among_the_most(binary, tmp_path):
     assert health["procs"]["most_fds"] == [["smbd", 40]]
 
 
+def test_a_connection_child_whose_listener_exited_keeps_smbd_up(binary, tmp_path):
+    # smbd's listener exited and init adopted a connection child, whose
+    # parent is no smbd now: it passes for the listener, so smbd still reads
+    # as up (children counted, 0, not null as with no smbd at all) and a
+    # refusal while it lives counts as a failure (health_read.c).
+    table = "1 0 1 3 0x80 0 0 wait init\n81 1 80 3 0x80 0 0 netio smbd\n"
+    health = sample(binary, tmp_path, table, "maxproc 90\n")
+    assert health["procs"]["smbd_children"] == 0
+
+
 def test_sample_without_smbd_or_a_readable_kernel_buffer(binary, tmp_path):
     table = "1 0 1 3 0x80 0 0 wait init\n50 1 50 3 0x80 0 0 kqread ACPd\n"
     health = sample(binary, tmp_path, table, "maxproc 90\n")
@@ -452,6 +462,25 @@ def test_a_buffer_shortage_after_connecting_skips_the_probe(binary, ports, room,
         assert result["probe_event"] == "0"
     if call == "probe-send":
         assert all(result["ssh4"] == "ok" for result in rounds)
+
+
+def test_a_socket_past_fd_setsize_skips_the_probe_and_counts_as_emfile(binary, ports, room):
+    # select() cannot watch a descriptor at FD_SETSIZE or past it: the probe
+    # is skipped (none), counted as a socket failure like EMFILE, and no
+    # round triggers, though every target answered before.
+    made = servers(ports, ["banner", "banner"], ["smb", "smb"], ["smb", "smb"])
+    try:
+        rounds = probe_rounds(binary, {**room, "TC_TEST_FD_SETSIZE": "0"}, rounds=2)
+    finally:
+        for server in made:
+            server.close()
+    probed = ["ssh4", "smb4"] + (["smb6"] if IPV6 else [])
+    for index, result in enumerate(rounds):
+        assert all(result[name] == "none" for name in probed), result
+        assert int(result["emfile"]) == len(probed) * (index + 1)
+        assert result["probe_event"] == "0"
+    # Nothing connected.
+    assert all(server.most_open == 0 for server in made)
 
 
 @pytest.mark.parametrize("family", [socket.AF_INET, socket.AF_INET6])

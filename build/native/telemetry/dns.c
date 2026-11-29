@@ -50,11 +50,28 @@ enum verdict {
  *   NO_NAME          some       any              USE_NOW
  *   NO_NAME          none       any              NO_ADDRESS
  *   CLEAN            some       any              KEEP
- *   CLEAN            none       CLEAN            NO_ADDRESS
- *   CLEAN            none       not CLEAN        ASK_NEXT
+ *   CLEAN            none       CLEAN, NO_NAME   NO_ADDRESS
+ *   CLEAN            none       WAITING, FAILED  ASK_NEXT
  *   WAITING, FAILED  some       any              USE_WITH_KEPT_IPV4
  *   WAITING, FAILED  none       any              ASK_NEXT
  *
+ * A NO_ADDRESS verdict still yields to half an answer an earlier nameserver
+ * already gave (USE_WITH_KEPT_IPV4, use_held()): libc's res_queryN sends A
+ * and AAAA as separate queries, passes over one that no nameserver
+ * answered, and returns the records any query brought, so an AAAA answer
+ * from one server and a clean empty or NXDOMAIN A answer from the next is
+ * that AAAA answer. It goes as AAAA records beside an NXDOMAIN for A do
+ * (USE_NOW): its addresses, then the kept IPv4 ones, which libc would not
+ * have, so a device whose IPv6 does not reach the server still gets there.
+ * Where nameservers disagree, the result can differ from libc's: libc
+ * settles each type at the first server that answers it, and this settles
+ * on one server's pair of replies. A clean empty AAAA reply from an earlier
+ * server than the one holding AAAA records fails libc's AAAA query, where
+ * the records win here; a clean empty A reply settles libc's A query, where
+ * a later server's A records win here; and a later server's clean A reply
+ * goes with that server's own AAAA reply, where libc keeps the AAAA
+ * records an earlier server gave beside a failed A. Each answer is still
+ * the name's own records.
  * NXDOMAIN for A, or a clean empty reply to both (NODATA), fails the
  * lookup as libc's does: libc answers from every query that brought
  * records, so the AAAA records beside an NXDOMAIN for A are used (USE_NOW),
@@ -62,8 +79,9 @@ enum verdict {
  * same network, which would say the same. The kept answer stays for a
  * later lookup that no nameserver answers: one wrong reply must not cost
  * the outage fallback. ask() waits for the AAAA reply after an NXDOMAIN
- * for A; if this server's time ends first, the lookup fails (NO_ADDRESS),
- * where libc would send that AAAA query to the next nameserver: a server
+ * for A; if this server's time ends first, the lookup fails (NO_ADDRESS)
+ * unless an earlier nameserver left half an answer (use_held()), where
+ * libc would send that AAAA query to the next nameserver: a server
  * that answers A at once and loses AAAA is broken, and asking the others
  * for AAAA alone after a definite NXDOMAIN would take far more code.
  * NXDOMAIN for AAAA alone is only that type answered with nothing.
@@ -78,7 +96,8 @@ enum verdict {
 static enum verdict judge(const struct answers *a) {
     int found = a->n4 || a->n6;
     if (a->done[0] == NO_NAME) return found ? USE_NOW : NO_ADDRESS;
-    if (a->done[0] == CLEAN) return found ? KEEP : a->done[1] == CLEAN ? NO_ADDRESS : ASK_NEXT;
+    if (a->done[0] == CLEAN)
+        return found ? KEEP : a->done[1] == CLEAN || a->done[1] == NO_NAME ? NO_ADDRESS : ASK_NEXT;
     return found ? USE_WITH_KEPT_IPV4 : ASK_NEXT;
 }
 
@@ -241,9 +260,12 @@ static int parse_reply(const unsigned char *msg, size_t len, const unsigned ids[
     snprintf(current, sizeof(current), "%s", qname);
     for (i = 0; current[i]; i++) current[i] = (char)tolower((unsigned char)current[i]);
     start = pos;
-    /* The CNAME chain as libc follows it: from the question, each step to
-     * the target of the CNAME the current name owns, in whatever order the
-     * records come. A chain longer than the answer has records is a loop,
+    /* The CNAME chain by owner: from the question, each step to the target
+     * of the CNAME the current name owns, in whatever order the records
+     * come. libc's getanswer instead takes each CNAME's target in record
+     * order without checking who owns it, and keeps the addresses owned by
+     * the latest target: for an answer in the usual order, question first,
+     * both read the same. A chain longer than the answer has records is a loop,
      * and ends on a name that owns a CNAME and so no address. The answer
      * is kept for the shortest TTL on the chain: a CNAME that expires first
      * can point elsewhere after it. */
@@ -284,7 +306,12 @@ static void merge(struct answers *a, const struct answers *part, int which) {
     if (part->ttl < a->ttl) a->ttl = part->ttl;
 }
 
-/* The interface index a nameserver's scope names (NULL: none), or 0. */
+/* The interface index a nameserver's scope names (NULL: none), or 0. A
+ * failed interface scan (no memory for the sysctl) gives 0 too, so the
+ * server is skipped and, with no other, 127.0.0.1 asked: not the device's
+ * shortage that nameservers() reports for resolv.conf, but a scoped server
+ * comes only from a hand-edited file (Apple's script writes none), so that
+ * corner gets no failure path of its own. */
 static unsigned scope_index(const char *scope) {
     static struct if_table table; /* static: it is large */
     char *end;
@@ -309,8 +336,9 @@ static unsigned scope_index(const char *scope) {
  * from router adverts as a comment, so these come only from a hand-edited
  * file. The rest of a line longer than the buffer is dropped, not read as
  * a line of its own. "options" and "search" are ignored: Apple's script
- * writes neither, and libc tries the search list only after an NXDOMAIN
- * for a name with fewer dots than ndots, which the telemetry host has not. */
+ * writes neither, and for a name with at least ndots dots (the telemetry
+ * host has two; ndots is 1 by default) libc asks the name as given first
+ * and tries the search list only after that fails. */
 static size_t nameservers(struct sockaddr_storage *out, int *resource) {
     char line[256], text[64];
     size_t n = 0;
@@ -370,14 +398,14 @@ static void ask(const struct sockaddr_storage *server, int *fd_kept, const char 
     size_t length, i;
     socklen_t salen = server->ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
     int fd = *fd_kept;
+    enum tc_errno_class class;
     if (fd >= 0) goto ready;
-    fd = socket(server->ss_family, SOCK_DGRAM, 0);
+    fd = tc_socket_open(server->ss_family, SOCK_DGRAM, &class);
     if (fd < 0) {
-        if (tc_errno_record(TC_OP_SOCKET, errno) == TC_ERR_RESOURCE) *resource = 1;
+        if (class == TC_ERR_RESOURCE) *resource = 1;
         return;
     }
     /* connect() makes the kernel drop datagrams from anyone else. */
-    if (fd >= FD_SETSIZE) goto drop;
     if (tc_test_enobufs("connect") || connect(fd, (const struct sockaddr *)server, salen)) goto failed;
     *fd_kept = fd;
 ready:
@@ -414,17 +442,23 @@ ready:
 failed:
     /* Out of buffers or memory is the device's, for the retry rules. */
     if (tc_errno_record(TC_OP_IO, errno) == TC_ERR_RESOURCE) *resource = 1;
-drop:
     close(fd);
     *fd_kept = -1;
 }
 
-/* One server's time on round (from 0) of a list of n (dns.h). */
-static long long server_ms(unsigned round, size_t n) {
+/* The time of the server at index (from 0) of a list of n on round (from
+ * 0), as res_send gives it (dns.h): the first server the round's whole
+ * time, each later one a share of it. */
+static long long server_ms(unsigned round, size_t index, size_t n) {
     long long ms = (long long)TC_DNS_RETRANS_MS << round;
-    if (round) ms /= (long long)n;
+    if (index) ms /= (long long)n;
     return ms < TC_DNS_MIN_SERVER_MS ? TC_DNS_MIN_SERVER_MS : ms;
 }
+
+#ifdef TC_NATIVE_TEST
+/* server_ms, for the schedule test in test_http.c. */
+long long tc_dns_server_ms(unsigned round, size_t index, size_t n) { return server_ms(round, index, n); }
+#endif
 
 static size_t interleave(const struct answers *a, struct tc_dns_addr *out, size_t max) {
     size_t n = 0, i;
@@ -452,6 +486,20 @@ static void use_with_kept_ipv4(const char *name, const struct answers *a, struct
     if (kept(name, cache.stale_until))
         for (k = 0; k < cache.count; k++)
             if (cache.addrs[k].family == AF_INET) add_addr(out, count, max, AF_INET, cache.addrs[k].addr);
+}
+
+/* The first half answer held (judge's USE_WITH_KEPT_IPV4), in the order the
+ * servers were asked, used as use_with_kept_ipv4 does: 1, or 0 when no
+ * server gave one. */
+static int use_held(const char *name, const struct answers *a, size_t n, struct tc_dns_addr *out, size_t max,
+                    size_t *count) {
+    size_t i;
+    for (i = 0; i < n; i++)
+        if (judge(&a[i]) == USE_WITH_KEPT_IPV4) {
+            use_with_kept_ipv4(name, &a[i], out, max, count);
+            return 1;
+        }
+    return 0;
 }
 
 /* Keeps an answer with a clean A reply (judge's KEEP) for its TTL. */
@@ -504,14 +552,14 @@ int tc_dns_resolve(const char *name, struct tc_dns_addr *out, size_t max, size_t
             long long until;
             if (telemetry_stop || acp_ms_left(deadline_ms) <= 0) goto unanswered;
             if (a[i].done[0] != WAITING && a[i].done[1] != WAITING) continue; /* it said all it will */
-            until = acp_monotonic_ms() + server_ms(round, n);
+            until = acp_monotonic_ms() + server_ms(round, i, n);
             ask(&servers[i], &fds[i], name, &a[i], ids[i], until < deadline_ms ? until : deadline_ms, &short_of);
             verdict = judge(&a[i]);
             /* Half an answer goes on to the next server, and its lost A
              * query to the next round, before it is used (unanswered:). */
             if (verdict == ASK_NEXT || verdict == USE_WITH_KEPT_IPV4) continue;
             if (verdict == NO_ADDRESS) {
-                result = -1;
+                result = use_held(name, a, n, out, max, count) ? 0 : -1;
                 goto close_all;
             }
             if (verdict == USE_NOW) {
@@ -528,12 +576,10 @@ unanswered:
     result = -1;
     /* Every server had its turn, or time ran out (or TERM), with half an
      * answer: use the first. */
-    for (i = 0; i < n; i++)
-        if (judge(&a[i]) == USE_WITH_KEPT_IPV4) {
-            use_with_kept_ipv4(name, &a[i], out, max, count);
-            result = 0;
-            goto close_all;
-        }
+    if (use_held(name, a, n, out, max, count)) {
+        result = 0;
+        goto close_all;
+    }
     /* No answer now: the last one, if it is not too old. */
     if (kept(name, cache.stale_until)) result = 1;
     else *resource = short_of;

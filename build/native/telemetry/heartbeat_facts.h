@@ -6,8 +6,9 @@
 /* Everything a heartbeat reads from ACP, in one collection: the identity
  * keys (sySN, syAP, syAM) and the network plan's keys (syNm among them), 13
  * acp children one after another under one budget, stopping at the first
- * timeout (an ACPd that stopped answering one key will not answer the next)
- * or the first child that cannot start (a full process table stays full).
+ * timeout (an ACPd that stopped answering one key will not answer the next),
+ * the first child that cannot start (a full process table stays full) or
+ * the first that cannot run acp (exit 126 or 127).
  *
  * The owner keeps one struct for its life. Identity values are kept once
  * read: a later read can fail because fork() does (a full process table) or
@@ -70,7 +71,6 @@ struct tc_facts_round {
     int timed_out;      /* a key timed out */
     int budget_spent;   /* the collection budget ran out */
     int local_resource; /* a child could not start for want of processes, descriptors or memory */
-    int skipped;        /* acp was not read: the process table had no room for a child */
 };
 
 /* The router ID a heartbeat names: the serial (ACP sySN) once read, else
@@ -95,9 +95,9 @@ int tc_heartbeat_facts_reusable(const struct tc_heartbeat_facts *f, struct tc_fa
  * for up to the acp timeout if ACPd hangs): the facts kept serve whatever
  * their age; with none, the interface table's address names the router and
  * the plan is built from the interface table and the flash config alone
- * (plan_error acp-skipped). The round says skipped and nothing else: the
- * attempt's outcome is the POST's own, so a network failure backs off as
- * one, and a later attempt asks for room again. The probes ask the same
+ * (plan_error acp-skipped). Such a round sets nothing (the acp counts keep
+ * the skip): the attempt's outcome is the POST's own, so a network failure
+ * backs off as one, and a later attempt asks for room again. The probes ask the same
  * room; a table that cannot be read stops them but not this. */
 void tc_heartbeat_facts_update(struct tc_heartbeat_facts *f, struct tc_facts_reuse reuse, struct tc_facts_round *round);
 #endif

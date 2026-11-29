@@ -127,6 +127,7 @@ static int connect_to(const struct tc_dns_addr *addr, unsigned port, long long u
     struct sockaddr_storage ss;
     socklen_t sslen, errlen;
     int fd, error = 0;
+    enum tc_errno_class class;
     memset(&ss, 0, sizeof(ss));
     if (addr->family == AF_INET6) {
         struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&ss;
@@ -141,10 +142,8 @@ static int connect_to(const struct tc_dns_addr *addr, unsigned port, long long u
         memcpy(&v4->sin_addr, addr->addr, 4);
         sslen = sizeof(*v4);
     }
-    fd = socket(addr->family, SOCK_STREAM, 0);
-    if (fd < 0) return tc_errno_record(TC_OP_SOCKET, errno) == TC_ERR_RESOURCE ? -2 : -1;
-    if (fd >= FD_SETSIZE) { close(fd); return -1; } /* select() cannot watch it */
-    if (fcntl(fd, F_SETFL, O_NONBLOCK) || fcntl(fd, F_SETFD, FD_CLOEXEC)) { close(fd); return -1; }
+    fd = tc_socket_open(addr->family, SOCK_STREAM, &class);
+    if (fd < 0) return class == TC_ERR_RESOURCE ? -2 : -1;
     if (acp_monotonic_ms() + TC_HTTP_CONNECT_MS < until) until = acp_monotonic_ms() + TC_HTTP_CONNECT_MS;
     errlen = sizeof(error);
     if (!tc_test_enobufs("connect") && !connect(fd, (struct sockaddr *)&ss, sslen)) return fd;

@@ -194,7 +194,11 @@ int tc_probe_track_step(struct tc_probe_track *p, enum tc_probe_result r, int ex
  * buffer flooded with one line, new copies of that same line are missed
  * (any other line after the flood is found). And a ring that wrapped so
  * far between reads that fewer than TC_KMSG_OVERLAP bytes overlap is read
- * as all new, so a match in that leftover old text is counted again. */
+ * as all new, so a match in that leftover old text is counted again. So is
+ * one in a read the kernel tore: both kernels take the write pointer, then
+ * copy without the log lock, and a message printed in between lands at the
+ * start of the copy, ahead of the old text the overlap must begin with.
+ * That takes a printf within microseconds of the copy's start. */
 static const char *first_occurrence(const char *text, size_t from, size_t len, const char *needle, size_t n) {
     size_t i;
     for (i = from; i + n <= len; i++)

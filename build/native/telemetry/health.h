@@ -78,9 +78,9 @@
  * device's table at once; the IPv6 probe runs only if the table, read
  * again, still has room (tc_health_room_for_child). A round takes at most
  * this long. sshd is probed over IPv4 only, an exception to dual stack the
- * maintainer approved: sshd logs every probe, and ACPd keeps those lines in
- * its log (acp logm, AirPort Utility's log view), and one family shows a
- * wedged sshd as well as two. */
+ * maintainer approved: sshd logs every probe (ACPd runs it with -e and
+ * writes its stderr to /var/log/ACPd.log on the RAM disk), and one family
+ * shows a wedged sshd as well as two. */
 #define TC_HEALTH_PROBE_ROUND_MAX_MS (2 * (TC_HEALTH_PROBE_CONNECT_MS + TC_HEALTH_PROBE_ANSWER_MS))
 /* High at kern.maxproc - 10 processes, rearmed at kern.maxproc - 20; files
  * at 90 % of kern.maxfiles, rearmed below 80 %; no probe round within 2 of

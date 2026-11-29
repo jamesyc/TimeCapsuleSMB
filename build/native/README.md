@@ -674,22 +674,28 @@ meanwhile. The resolver asks
 each `resolv.conf` nameserver for A and AAAA (127.0.0.1 only when the file does not
 exist or names no usable server; a link-local one needs its scope, `%bridge0` or
 `%3`, mapped through the interface table), on NetBSD libc's schedule: two rounds over the
-list, 5 s per server in the first and 10 s shared among them in the second (at
-least 1 s each), the second resending under the same ids, on the socket each server
-was first asked on (so a late reply to the first still counts), only what a server
-left unanswered. A SERVFAIL, REFUSED or truncated reply counts as that type answered
+list, in which the first server gets 5 s and then 10 s and every later one that time
+divided by the number of servers (at least 1 s), the second round resending under the
+same ids, on the socket each server was first asked on (so a late reply to the first
+still counts), only what a server left unanswered. Each server is asked for A and AAAA
+at once, where libc's `getaddrinfo` asks for AAAA and then A, each through the whole
+schedule. A SERVFAIL, REFUSED or truncated reply counts as that type answered
 with nothing, so once the other type is answered too it moves on without waiting
 out the server, and a server that answered both is not asked again. An answer
 whose A reply failed or was lost is held while the other nameservers and the A
 resend get their turn, as libc takes its separate A query on, and a better answer
-from them wins. One function (`judge()` in `dns.c`, with its table)
-gives each nameserver's answers a verdict. NXDOMAIN for A, or a clean reply with no
-record to both types, is final: the lookup fails without asking another nameserver
-or falling back, as libc's does, but the kept answer for the name stays for a later
+from them wins. A later nameserver that says the name has no address does not throw
+it away: libc's `res_queryN` sends A and AAAA apart and returns the records any query
+brought. It goes as AAAA records beside an NXDOMAIN for A do (below). One function (`judge()` in `dns.c`, with its table)
+gives each nameserver's answers a verdict. NXDOMAIN for A, or nothing to both types
+(clean empty replies, or NXDOMAIN for AAAA beside a clean empty A reply), is final
+unless another nameserver already gave half an answer: the lookup fails without
+asking another nameserver or falling back, as libc's does, but the kept answer for the name stays for a later
 lookup that no nameserver answers. AAAA records beside an NXDOMAIN for A are used
 at once (not kept), as libc uses them; the AAAA reply is waited for within the
-server's time, and if it does not come the lookup fails (libc would ask the next
-nameserver for AAAA; a server that answers A and loses AAAA is broken). NXDOMAIN
+server's time, and if it does not come the lookup fails unless another nameserver
+already gave half an answer (libc would ask the next nameserver for AAAA; a server
+that answers A and loses AAAA is broken). NXDOMAIN
 for AAAA alone is AAAA answered with nothing. An answer whose A reply came back clean is
 cached for the shortest TTL among its addresses and CNAMEs (60 s to a day) and kept
 7 days as a fallback for a DNS outage (no usable answer from any nameserver). An
@@ -733,9 +739,10 @@ The daemon keeps every decision in one `struct telemetry_daemon` (`main.c`):
   sample read the table and it is more than 2 below `kern.maxproc`, where a
   probe's own child could refuse a client; the IPv6 probe asks the same of
   the table read again after the IPv4 pair, whose children may not have
-  exited yet. sshd logs every probe and ACPd keeps the line in its log (`acp
-  -q logm`, AirPort Utility's log view), so sshd is probed over IPv4 only,
-  which shows a wedged sshd as well as both families would. sshd gets one
+  exited yet. sshd logs every probe (ACPd runs it with `-e` and writes its
+  stderr to `/var/log/ACPd.log` on the RAM disk; AirPort Utility's log, `acp
+  -q logm`, does not show it), so sshd is probed over IPv4 only, which shows
+  a wedged sshd as well as both families would. sshd gets one
   short line that is not an SSH identification, so it
   logs the probe by name and closes before forking a pre-auth child; both
   servers then get a clean shutdown. A probe ends `ok`, `closed` (accepted, then
@@ -770,7 +777,8 @@ The daemon keeps every decision in one `struct telemetry_daemon` (`main.c`):
   new. A count is close, not exact: new copies of a line that floods the whole
   buffer can hide, and a ring that moved more than its size less 128 bytes
   between reads is read as all new, so a sighting in what is left of the old
-  text counts twice. Pure detectors (`threshold`, `probe_track`,
+  text counts twice, as one does in a read the kernel tore (a message printed
+  just as the buffer is copied: neither kernel locks the copy). Pure detectors (`threshold`, `probe_track`,
   `kmsg_scan`) note events in a ledger, documented at each. Requesting events
   (`procs`, `files`, `kmsg` for a full process or file table, `probe`) ask for an
   extra heartbeat once armed (after the boot heartbeat, or 15 minutes of uptime;
@@ -810,9 +818,14 @@ report as a heartbeat of its own, under the manager's reason and an id made
 from the token, so every daemon that sends one report sends one id and the
 server keeps one row; it takes no workspace lock and runs no debug job for
 it. It keeps the report through failed tries, on its planner's back-off.
-Neither side selects on the socket: the manager reads it first in each pass
-and once more when it reaps the daemon, so an answer written just before an
-exit is read; the daemon reads it at the start of each pass and while an acp
+The daemon waits for a debug job it runs, so a report handed meanwhile, like
+its own heartbeats, goes once the job exits: a debug program with long work
+should leave it to a detached worker (`TC_DEBUG_LOCK_FD`, below). A daemon
+that exits while its job runs is not started again until the job's process
+group ends (telemetry's jobs are never killed), and the manager keeps its
+reports until then.
+Neither side selects on the socket: the manager reads it first in each pass,
+before it reaps the daemon, so an answer written before an exit is read; the daemon reads it at the start of each pass and while an acp
 collection waits, and keeps what it reads. A daemon that crashes with the
 report unanswered leaves it to the manager, which hands it to the next daemon
 under the same token; an answer lost between the manager's read and the reap,

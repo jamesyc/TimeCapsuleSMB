@@ -15,6 +15,9 @@
  *   test_http judge              check dns.c's verdict on every combination of
  *                                A and AAAA replies and addresses (judge()):
  *                                "ok", or the first wrong case and exit status 1
+ *   test_http schedule           print each nameserver's time (server_ms) as
+ *                                "ROUND INDEX SERVERS MS" lines, for lists of
+ *                                one to TC_DNS_MAX_SERVERS
  *   test_http script -           one command per stdin line, one reply line each:
  *                                "resolve NAME" (addresses or "fail", then
  *                                "resource=N"), "post URL" ("ok <body>" or
@@ -152,7 +155,7 @@ static int judge_table(void) {
     static const char *const none[4][4] = {
         /*             waiting     clean       failed      no_name */
         /* waiting */ {"ask_next", "ask_next", "ask_next", "ask_next"},
-        /* clean   */ {"ask_next", "no_address", "ask_next", "ask_next"},
+        /* clean   */ {"ask_next", "no_address", "ask_next", "no_address"},
         /* failed  */ {"ask_next", "ask_next", "ask_next", "ask_next"},
         /* no_name */ {"no_address", "no_address", "no_address", "no_address"},
     };
@@ -172,6 +175,20 @@ static int judge_table(void) {
                 }
             }
     puts("ok");
+    return 0;
+}
+
+/* dns.c's server_ms, exposed in test builds. */
+long long tc_dns_server_ms(unsigned round, size_t index, size_t n);
+
+static int schedule(void) {
+    unsigned round;
+    size_t n, index;
+    for (n = 1; n <= TC_DNS_MAX_SERVERS; n++)
+        for (round = 0; round < TC_DNS_TRIES; round++)
+            for (index = 0; index < n; index++)
+                printf("%u %lu %lu %lld\n", round, (unsigned long)index, (unsigned long)n,
+                       tc_dns_server_ms(round, index, n));
     return 0;
 }
 
@@ -235,6 +252,33 @@ static int script(void) {
 static struct rlimit files_saved;
 static void restore_files(void) { assert(!setrlimit(RLIMIT_NOFILE, &files_saved)); }
 
+/* tc_socket_open's limit at its boundary: with the limit at the next
+ * descriptor the socket is refused as EMFILE (closed, counted once); one
+ * above, the same descriptor is handed out. */
+static int fd_limit(void) {
+    struct tc_failure_counts counts;
+    enum tc_errno_class class;
+    char limit[16];
+    int next = dup(0), fd;
+    assert(next >= 0 && !close(next));
+    snprintf(limit, sizeof(limit), "%d", next);
+    setenv("TC_TEST_FD_SETSIZE", limit, 1);
+    errno = 0;
+    assert(tc_socket_open(AF_INET, SOCK_STREAM, &class) == -1 && class == TC_ERR_RESOURCE && errno == EMFILE);
+    tc_failure_counts(&counts);
+    assert(counts.socket_emfile == 1 && !counts.socket_other);
+    assert(dup(0) == next && !close(next)); /* the refused socket was closed */
+    snprintf(limit, sizeof(limit), "%d", next + 1);
+    setenv("TC_TEST_FD_SETSIZE", limit, 1);
+    fd = tc_socket_open(AF_INET, SOCK_STREAM, &class);
+    assert(fd == next && (fcntl(fd, F_GETFL) & O_NONBLOCK) && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    close(fd);
+    tc_failure_counts(&counts);
+    assert(counts.socket_emfile == 1);
+    puts("ok");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     static unsigned char body[TC_HTTP_BUFFER(4096)];
     size_t len = 99, limit = argc > 3 ? (size_t)strtoul(argv[3], NULL, 10) : 64;
@@ -244,6 +288,8 @@ int main(int argc, char **argv) {
     int rc;
     if (argc == 2 && !strcmp(argv[1], "merge")) return merge_table();
     if (argc == 2 && !strcmp(argv[1], "judge")) return judge_table();
+    if (argc == 2 && !strcmp(argv[1], "schedule")) return schedule();
+    if (argc == 2 && !strcmp(argv[1], "fd_limit")) return fd_limit();
     if (argc < 3 || limit > 4096) return 2;
     signal(SIGTERM, stop);
     signal(SIGPIPE, SIG_IGN); /* as the telemetry daemon does */
@@ -280,7 +326,7 @@ int main(int argc, char **argv) {
         assert(outcome != TC_OUTCOME_DELIVERED && len == 0);
         printf("fail %s\n", outcome_names[outcome]);
     }
-    printf("elapsed_ms %lld\nsocket_failures %u\n", acp_monotonic_ms() - started,
-           counts.socket_emfile + counts.socket_enfile + counts.socket_enobufs + counts.socket_other);
+    printf("elapsed_ms %lld\nsocket_failures %u\nemfile %u\n", acp_monotonic_ms() - started,
+           counts.socket_emfile + counts.socket_enfile + counts.socket_enobufs + counts.socket_other, counts.socket_emfile);
     return 0;
 }

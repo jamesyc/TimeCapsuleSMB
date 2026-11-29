@@ -221,6 +221,10 @@ static void connect_failures(void) {
     assert(tc_health_connect_failure(ECONNABORTED) == TC_PROBE_CLOSED);
     assert(tc_health_connect_failure(EADDRNOTAVAIL) == TC_PROBE_SKIPPED);
     assert(tc_health_connect_failure(ENETUNREACH) == TC_PROBE_SKIPPED);
+    /* Out of mbufs or memory here: the probe could not run, which says
+     * nothing about the service. */
+    assert(tc_health_connect_failure(ENOBUFS) == TC_PROBE_SKIPPED);
+    assert(tc_health_connect_failure(ENOMEM) == TC_PROBE_SKIPPED);
     /* This kernel's own connect errors, which no server causes: down
      * (never counted, probe_track). */
     assert(tc_health_connect_failure(EHOSTUNREACH) == TC_PROBE_DOWN);
@@ -1178,7 +1182,8 @@ int main(int argc, char **argv) {
             tc_health_probes(&h, &round, 1000 + i);
             tc_failure_counts(&c);
             for (j = 0; j < TC_PROBES; j++) printf("%s%s=%s", j ? " " : "", tc_probe_names[j], tc_probe_result_names[round.result[j]]);
-            printf(" enobufs=%u probe_event=%d", c.socket_enobufs, (h.pending & TC_EV_PROBE) != 0);
+            printf(" enobufs=%u emfile=%u probe_event=%d", c.socket_enobufs, c.socket_emfile,
+                   (h.pending & TC_EV_PROBE) != 0);
             printf(" elapsed_ms=%lld\n", acp_monotonic_ms() - started);
             fflush(stdout);
         }

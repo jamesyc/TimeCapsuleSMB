@@ -34,6 +34,23 @@ void tc_failure_counts(struct tc_failure_counts *out) {
     *out = counts;
 }
 
+int tc_socket_open(int family, int type, enum tc_errno_class *class) {
+    int fd = socket(family, type, 0), error;
+    if (fd < 0) {
+        error = errno;
+        *class = tc_errno_record(TC_OP_SOCKET, error);
+        errno = error;
+        return -1;
+    }
+    if (fd >= tc_fd_setsize()) error = EMFILE;
+    else if (fcntl(fd, F_SETFL, O_NONBLOCK) || fcntl(fd, F_SETFD, FD_CLOEXEC)) error = errno;
+    else return fd;
+    close(fd);
+    *class = tc_errno_record(TC_OP_SOCKET, error);
+    errno = error;
+    return -1;
+}
+
 #ifdef TC_NATIVE_TEST
 void tc_failure_counts_set(const struct tc_failure_counts *in) {
     counts = *in;
@@ -44,5 +61,10 @@ int tc_test_enobufs(const char *call) {
     if (!which || strcmp(which, call)) return 0;
     errno = ENOBUFS;
     return 1;
+}
+
+int tc_fd_setsize(void) {
+    const char *limit = getenv("TC_TEST_FD_SETSIZE");
+    return limit ? atoi(limit) : FD_SETSIZE;
 }
 #endif

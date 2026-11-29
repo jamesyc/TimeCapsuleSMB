@@ -315,8 +315,9 @@ void tc_health_read_sample(struct tc_reading *out, long now) {
  *                  The line is not an SSH identification on purpose: sshd
  *                  logs it ("Bad protocol version identification") and
  *                  closes before privilege separation forks its pre-auth
- *                  child, where a valid one would add that child, a third
- *                  process in a round the table margin counts as two
+ *                  child, where a valid one would add that child too: two
+ *                  processes for one probe, where health.h counts one per
+ *                  probe
  * smbd is asked something because a parent that never accepts looks just
  * like a waiting child otherwise: the kernel completes the handshake. The
  * probe makes sshd or smbd fork one child for a moment; smbd's exits cleanly
@@ -414,6 +415,7 @@ static void connected(struct probe *p, const struct target *t) {
 static void start(struct probe *p, const struct target *t) {
     struct sockaddr_storage ss;
     socklen_t sslen;
+    enum tc_errno_class class;
     memset(p, 0, sizeof(*p));
     memset(&ss, 0, sizeof(ss));
     if (t->family == AF_INET) {
@@ -429,22 +431,11 @@ static void start(struct probe *p, const struct target *t) {
         v6->sin6_addr = in6addr_loopback;
         sslen = sizeof(*v6);
     }
-    p->fd = socket(t->family, SOCK_STREAM, 0);
+    /* A socket that cannot be made is skipped and counted with socket
+     * failures (a descriptor select() cannot watch as EMFILE), so a leak in
+     * telemetry shows as socket news instead of probes quietly skipped. */
+    p->fd = tc_socket_open(t->family, SOCK_STREAM, &class);
     if (p->fd < 0) {
-        (void)tc_errno_record(TC_OP_SOCKET, errno);
-        finish(p, TC_PROBE_SKIPPED);
-        return;
-    }
-    /* A descriptor select() cannot watch is a process holding too many:
-     * counted as a socket failure like EMFILE, so a leak in telemetry shows
-     * as socket news instead of probes quietly skipped. */
-    if (p->fd >= FD_SETSIZE) {
-        (void)tc_errno_record(TC_OP_SOCKET, EMFILE);
-        finish(p, TC_PROBE_SKIPPED);
-        return;
-    }
-    if (fcntl(p->fd, F_SETFL, O_NONBLOCK) || fcntl(p->fd, F_SETFD, FD_CLOEXEC)) {
-        (void)tc_errno_record(TC_OP_SOCKET, errno);
         finish(p, TC_PROBE_SKIPPED);
         return;
     }
