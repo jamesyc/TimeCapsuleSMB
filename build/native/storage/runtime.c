@@ -205,29 +205,18 @@ static int activate(const struct tc_volume *volume, const struct tc_runtime_conf
     return -1;
 }
 
+/* The share's folder is a directory: an internal disk's ShareRoot is made on
+ * first use, and a volume root always is one. The Time Machine marker is
+ * Apple's to write (build/native/README.md, F20). The caller checks the guard
+ * again after this write. */
 static int prepare_share(const struct tc_volume *volume, int internal_root, int guard) {
-    char path[288], marker[352];
-    struct stat st;
-    int fd;
+    char path[288];
     if (snprintf(path, sizeof(path), "%s%s", volume->root,
                  volume->builtin && !internal_root ? "/ShareRoot" : "") >= (int)sizeof(path))
         return -1;
     if (!tc_storage_guard_valid(volume, guard) || tc_make_dir(path, 0755))
         return -1;
-    snprintf(marker, sizeof(marker), "%s/.com.apple.timemachine.supported", path);
-    if (lstat(marker, &st) == 0) {
-        if (S_ISREG(st.st_mode)) return 0;
-        errno = EINVAL;
-        return -1;
-    }
-    if (errno != ENOENT || !tc_storage_guard_valid(volume, guard))
-        return -1;
-    fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-    if (fd < 0)
-        return -1;
-    if (close(fd))
-        return -1;
-    return tc_storage_guard_valid(volume, guard) ? 0 : -1;
+    return 0;
 }
 
 /* 0 present, 1 successfully absent, -1 failed/incomplete inspection. */

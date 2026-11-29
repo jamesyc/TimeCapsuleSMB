@@ -3049,7 +3049,7 @@ def wait_storage_failure(root, stage):
 
 # rsync's files are not part of the payload's inspection: see
 # test_rsync_files_missing_from_the_payload_never_keep_samba_off.
-@pytest.mark.parametrize('failure',['claim','guard','share','marker','executable','private'])
+@pytest.mark.parametrize('failure',['claim','guard','share','executable','private'])
 def test_preparation_recovers_on_unchanged_inventory(manager,failure):
     root,start,events,wait,_,_=manager
     home=root/'dk2/.samba4'
@@ -3062,9 +3062,6 @@ def test_preparation_recovers_on_unchanged_inventory(manager,failure):
         stage='root guard'
     elif failure=='share':
         block=root/'dk2/ShareRoot';block.write_text('collision');repair=block.unlink;stage='share preparation'
-    elif failure=='marker':
-        path=root/'dk2/ShareRoot';path.mkdir();block=path/'.com.apple.timemachine.supported';block.symlink_to(home/'smbd')
-        repair=block.unlink;stage='share preparation'
     elif failure=='executable':
         block=home/'smbd';block.chmod(0o600);repair=lambda:block.chmod(0o755)
     else:
@@ -3084,9 +3081,10 @@ def test_preparation_recovers_on_unchanged_inventory(manager,failure):
 
 def test_partial_retry_preserves_healthy_payload_and_does_not_inspect_it(manager):
     root,start,events,wait,_,_=manager
-    block=root/'dk3/.com.apple.timemachine.supported';block.symlink_to(root/'dk2/.samba4/smbd')
+    # The data-only USB disk cannot be claimed; the internal payload serves.
+    block=root/'fail-claim';block.write_text('/dk3')
     process=start();wait(started('smbd'))
-    wait_storage_failure(root,'share preparation')
+    wait_storage_failure(root,'activate')
     # If retry touches the healthy payload, this would stop Samba or recopy it.
     (root/'dk2/.samba4/smbd').unlink()
     block.unlink()

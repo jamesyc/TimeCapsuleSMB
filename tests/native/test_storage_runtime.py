@@ -71,8 +71,10 @@ def test_new_volumes_claimed_once_and_internal_payload_preferred(storage):
     first=run();assert first.returncode==0,first.stderr
     assert f'available=3 payload={selected} shares=2'.encode() in first.stdout
     assert claims.read_text().splitlines()==[str(root/'dk2'),str(root/'dk3')]
-    assert (root/'dk2/ShareRoot/.com.apple.timemachine.supported').is_file()
-    assert (root/'dk3/.com.apple.timemachine.supported').is_file()
+    # Each share's folder exists; the Time Machine marker is Apple's diskd's
+    # to write (build/native/README.md, F20), never ours.
+    assert (root/'dk2/ShareRoot').is_dir() and not (root/'dk3/ShareRoot').exists()
+    assert not list(root.glob('dk*/**/.com.apple.timemachine.supported'))
     claims.write_text('')
     second=run('already-active');assert second.returncode==0,second.stderr
     assert claims.read_text()==''
@@ -92,7 +94,7 @@ def test_activation_failure_never_writes_to_unmounted_directories(storage):
     result=run(fail=True);assert result.returncode==0,result.stderr
     assert b'available=0 payload= shares=0' in result.stdout
     assert not (root/'dk2/ShareRoot').exists()
-    assert not (root/'dk3/.com.apple.timemachine.supported').exists()
+    assert not list((root/'dk3').iterdir())
 
 
 def test_activation_failure_logs_the_error_acp_printed(storage):
@@ -119,18 +121,23 @@ def test_root_option_and_missing_disabled_rsync_do_not_hide_valid_payload(storag
     home=payload(root,'dk2');config.write_text('INTERNAL_SHARE_USE_DISK_ROOT=1\n')
     result=run();assert result.returncode==0,result.stderr
     assert f'payload={home}'.encode() in result.stdout
-    assert (root/'dk2/.com.apple.timemachine.supported').is_file()
     assert not (root/'dk2/ShareRoot').exists()
+    assert not (root/'dk2/.com.apple.timemachine.supported').exists()
 
 
-def test_marker_symlink_is_never_followed(storage):
+def test_apples_time_machine_markers_are_left_as_they_are(storage):
+    # Apple's diskd writes the marker into a ShareRoot it mounts, and older
+    # releases wrote it at every share root: whatever is there, a file or a
+    # link, is left alone and does not hold the volume back.
     root,_,_,_,_,run=storage
-    payload(root,'dk3')
+    selected=payload(root,'dk2')
+    (root/'dk2/ShareRoot').mkdir()
+    apple=root/'dk2/ShareRoot/.com.apple.timemachine.supported';apple.write_bytes(b'')
     protected=root/'protected';protected.write_text('preserve')
-    (root/'dk3/.com.apple.timemachine.supported').symlink_to(protected)
+    link=root/'dk3/.com.apple.timemachine.supported';link.symlink_to(protected)
     result=run();assert result.returncode==0,result.stderr
-    assert protected.read_text()=='preserve'
-    assert b'available=1 payload= shares=1' in result.stdout
+    assert f'available=3 payload={selected} shares=2'.encode() in result.stdout
+    assert apple.read_bytes()==b'' and link.is_symlink() and protected.read_text()=='preserve'
 
 
 def test_retained_guard_rejects_replaced_root_at_same_path(storage):
