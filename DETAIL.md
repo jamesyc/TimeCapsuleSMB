@@ -313,7 +313,11 @@ Logs:
 
 Deploy always copies the rsync binary and its configuration to the payload (`/Volumes/dkX/.samba4/rsync` and `rsyncd.conf`). It runs only when turned on: Enable rsync in the app, or `tcapsule deploy --enable-rsync`, saved as `RSYNC_ENABLED=1` in `/mnt/Flash/tcapsulesmb.conf`. It is off by default.
 
-When it is on, the manager copies rsync to RAM, checks it against the payload's checksums, and runs it as a daemon on TCP `873`. The daemon has one writable module, `shareroot`, at the payload volume's `ShareRoot`. It runs as `root` and asks for no password, so turn it on only on a network you trust. Its log is `/mnt/Memory/samba4/var/rsync.log`.
+When it is on, the manager copies rsync to RAM, checks it against the payload's checksums, and runs it as a daemon on TCP `873`. Each SMB share is also an rsync module with the same name and folder, so `rsync rsync://<device>/` lists the shares Finder shows: an internal disk's `ShareRoot`, or the whole disk with [Share internal disk root](#share-internal-disk-root) on, and each external disk's whole volume. rsync treats two names that differ only in letter case or spaces as one, so when two disks have such names (`My Disk` and `MyDisk`), the second module gets the disk's device name, `MyDisk (dk4)`, until the first disk leaves. Every module is writable, runs as `root` and asks for no password, so turn rsync on only on a network you trust. `tcapsule deploy --enable-rsync` prints that warning on every run except a `--json` dry run. Its log is `/mnt/Memory/samba4/var/rsync.log`.
+
+When a disk comes or goes, or a setting changes the shares, the manager rewrites the modules. rsync reads its configuration at each new connection, so a transfer in progress keeps running; rsync restarts only for a new copy of its binary. A connection that sends nothing for 10 minutes is closed, and the log shows client addresses without looking up their names.
+
+A module for a whole disk is chrooted at the folder above the disk (`path = /Volumes/./dkN`), which makes rsync remove `..` from the paths a client sends. It hides `.samba4`, the payload the manager runs as `root`, at any depth, under every spelling HFS opens as `.samba4`: any letter case, with the invisible Unicode characters HFS skips anywhere in the name. A name that only holds the same letters, such as `2019.06 Samba Beach Trip 4`, stays visible, unless it also holds one of those invisible characters. Symlinks uploaded to such a module are stored with rsync's `/rsyncd-munged/` prefix, so they do not resolve on the device or over SMB; rsync removes the prefix when it sends them back. A symlink already on the disk, made over SMB or some other way, is followed, and can lead past what the module hides. rsync does not check the name of a backup it makes against what a module hides, so the daemon refuses any transfer that passes `--suffix`, a pull too. `-b` works with its `~` suffix, and so does `--backup-dir`. A `ShareRoot` module is chrooted at `ShareRoot` itself, which holds no payload, and stores symlinks as they are.
 
 rsync runs separately from Samba. A failed rsync never stops file sharing; it is retried after 5, 15, then 60 s. Doctor reports `rsync=missing`, `rsync=damaged` (reinstall) or `rsync=unreadable` (a failing disk). Turning rsync off in a later deploy stops the daemon and leaves its files on the disk.
 
@@ -469,7 +473,7 @@ On whenever the network allows it (see [Native NBNS scope](#native-nbns-scope)).
 
 ### Enable rsync
 
-Off by default. Starts the bundled rsync daemon with a writable `shareroot` module on TCP `873` that runs as `root` and asks for no password. Turn it on only on a LAN you trust; see [Optional rsync daemon](#optional-rsync-daemon).
+Off by default. Starts the bundled rsync daemon on TCP `873` with a writable module for each SMB share; it runs as `root` and asks for no password. Turn it on only on a LAN you trust; see [Optional rsync daemon](#optional-rsync-daemon).
 
 ### Share internal disk root
 

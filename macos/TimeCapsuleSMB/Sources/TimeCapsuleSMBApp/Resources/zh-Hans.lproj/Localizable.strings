@@ -1593,7 +1593,7 @@
 "value.required" = "需要";
 "value.unknown" = "未知";
 "value.yes" = "是";
-"install.advanced_options.rsync_note" = "rsync 二进制文件和配置始终安装在磁盘上。启用后，会在 TCP 873 端口启动一个可写且无需身份验证的 rsync 守护进程。";
+"install.advanced_options.rsync_note" = "rsync 二进制文件和配置始终安装在磁盘上。启用后，rsync 会在 TCP 873 端口为每个共享运行。它以 root 身份运行且不要求密码，因此网络中的任何人都可以读取、更改或删除设备共享中的任何文件。";
 "toggle.enable_rsync" = "启用 rsync";
 
 "settings.group.disk" = "磁盘计时";
@@ -1620,7 +1620,7 @@
 
 "settings.note.nbns" = "苹果内置的 NetBIOS 发现服务会自动运行。";
 
-"settings.note.rsync" = "启用 rsync 服务";
+"settings.note.rsync" = "以 root 身份在 TCP 873 端口运行，且不要求密码：网络中的任何人都可以读取、更改或删除设备共享中的任何文件。";
 
 "settings.note.browsing" = "允许登录前列出共享；访问文件仍需身份验证。";
 

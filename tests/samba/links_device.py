@@ -55,6 +55,13 @@ class Results:
     def __init__(self) -> None:
         self.passed = 0
         self.failed: list[str] = []
+        self.skipped: list[str] = []
+
+    def skip(self, name: str, reason: str) -> None:
+        """A check that cannot mean anything on this device: neither passed
+        nor failed, and said so."""
+        self.skipped.append(name)
+        print(f"SKIP {name}: {reason}", flush=True)
 
     def check(self, name: str, fn) -> None:
         try:

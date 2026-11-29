@@ -1593,7 +1593,7 @@
 "value.required" = "Obligatoire";
 "value.unknown" = "Inconnu";
 "value.yes" = "oui";
-"install.advanced_options.rsync_note" = "Le binaire et la configuration rsync sont toujours installés sur le disque. L’activation démarre un démon rsync accessible en écriture et sans authentification sur TCP 873.";
+"install.advanced_options.rsync_note" = "Le binaire et la configuration rsync sont toujours installés sur le disque. L’activation démarre rsync sur TCP 873 pour chaque partage. Il s’exécute en tant que root et ne demande aucun mot de passe, donc toute personne sur votre réseau peut lire, modifier ou supprimer chaque fichier des partages de l’appareil.";
 "toggle.enable_rsync" = "Activer rsync";
 
 "settings.group.disk" = "Temporisation du disque";
@@ -1620,7 +1620,7 @@
 
 "settings.note.nbns" = "La découverte NetBIOS intégrée d’Apple fonctionne automatiquement.";
 
-"settings.note.rsync" = "Activer le service rsync";
+"settings.note.rsync" = "S’exécute en tant que root sur TCP 873 et ne demande aucun mot de passe : toute personne sur votre réseau peut lire, modifier ou supprimer chaque fichier des partages de l’appareil.";
 
 "settings.note.browsing" = "Lister les partages avant connexion ; les fichiers exigent une authentification.";
 

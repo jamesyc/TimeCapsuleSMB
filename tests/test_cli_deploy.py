@@ -16,6 +16,7 @@ from timecapsulesmb.services.deploy import (
     DEPLOY_ACPD_STOPPED_ACTIVATE_MESSAGE,
     DEPLOY_ACPD_STOPPED_MESSAGE,
     DEPLOY_REBOOT_NO_DOWN_MESSAGE,
+    RSYNC_ENABLED_WARNING,
 )
 from timecapsulesmb.services.runtime import AIRPORT_ADMIN_PASSWORD_REJECTED_MESSAGE, WIFI_LINK_SLOW_MESSAGE
 from timecapsulesmb.core.config import MANAGED_PAYLOAD_DIR_NAME
@@ -460,9 +461,41 @@ class CliDeployTests(CliTestCase):
         self.assertEqual(result.rc, 0)
         self.assertIn("RSYNC_ENABLED=1\n", captured["flash_config"])
         self.assertIn("port = 873\n", captured["rsync_config"])
-        self.assertIn("path = /Volumes/dk2/ShareRoot\n", captured["rsync_config"])
+        self.assertNotIn("path", captured["rsync_config"])
+        # --yes skips the prompt, not the warning.
+        self.assertEqual(result.text.count(RSYNC_ENABLED_WARNING), 1)
         finished = self.telemetry_payload("deploy_finished")
         self.assertTrue(finished["rsync_enabled"])
+
+    def test_deploy_enable_rsync_warns_before_the_reboot_prompt(self) -> None:
+        # Declining at the prompt stops the deploy there: the warning was
+        # already printed, so it was read before the answer.
+        result = self.run_deploy_cli(
+            ["--enable-rsync"],
+            patch_actions=True,
+            patch_upload=True,
+            input_side_effect=["n"],
+        )
+
+        self.assertEqual(result.rc, 0)
+        self.assertLess(result.text.index(RSYNC_ENABLED_WARNING), result.text.index("Deployment cancelled."))
+        result.mocks.upload_deployment_payload.assert_not_called()
+
+    def test_deploy_without_enable_rsync_does_not_warn_about_rsync(self) -> None:
+        result = self.run_deploy_cli(["--yes"], patch_actions=True, patch_upload=True)
+
+        self.assertEqual(result.rc, 0)
+        self.assertNotIn(RSYNC_ENABLED_WARNING, result.text)
+
+    def test_deploy_dry_run_with_enable_rsync_warns_in_text_but_keeps_json_clean(self) -> None:
+        text = self.run_deploy_cli(["--dry-run", "--enable-rsync"], values=self.make_valid_env())
+        self.assertEqual(text.rc, 0)
+        self.assertIn(RSYNC_ENABLED_WARNING, text.text)
+
+        plan = self.run_deploy_cli(["--dry-run", "--json", "--enable-rsync"], values=self.make_valid_env())
+        self.assertEqual(plan.rc, 0)
+        self.assertNotIn("Warning", plan.text)
+        json.loads(plan.text)
 
     def test_deploy_debug_logging_arg_writes_enabled_flash_config(self) -> None:
         captured: dict[str, str] = {}

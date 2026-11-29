@@ -1593,7 +1593,7 @@
 "value.required" = "Erforderlich";
 "value.unknown" = "Unbekannt";
 "value.yes" = "ja";
-"install.advanced_options.rsync_note" = "Die rsync-Binärdatei und -Konfiguration werden immer auf dem Datenträger installiert. Bei Aktivierung wird ein schreibbarer, nicht authentifizierter rsync-Daemon auf TCP-Port 873 gestartet.";
+"install.advanced_options.rsync_note" = "Die rsync-Binärdatei und -Konfiguration werden immer auf dem Datenträger installiert. Bei Aktivierung startet rsync auf TCP-Port 873 für jede Freigabe. Es läuft als root und fragt nach keinem Passwort, sodass jeder in Ihrem Netzwerk jede Datei in den Freigaben des Geräts lesen, ändern oder löschen kann.";
 "toggle.enable_rsync" = "rsync aktivieren";
 
 "settings.group.disk" = "Festplatten-Timer";
@@ -1620,7 +1620,7 @@
 
 "settings.note.nbns" = "Apples integrierte NetBIOS-Erkennung läuft automatisch.";
 
-"settings.note.rsync" = "rsync-Dienst aktivieren";
+"settings.note.rsync" = "Läuft als root auf TCP-Port 873 und fragt nach keinem Passwort: Jeder in Ihrem Netzwerk kann jede Datei in den Freigaben des Geräts lesen, ändern oder löschen.";
 
 "settings.note.browsing" = "Freigaben vor der Anmeldung anzeigen; Dateien erfordern weiterhin eine Anmeldung.";
 

@@ -224,6 +224,17 @@ static void share_name(const struct tc_share_set *shares, const struct tc_volume
     }
 }
 
+/* An internal disk shares its ShareRoot unless the disk-root option is on;
+ * every other volume shares its whole root. */
+static int whole_volume(const struct tc_volume *volume, int internal_root) {
+    return !volume->builtin || internal_root;
+}
+
+int tc_share_path(char *out, size_t size, const struct tc_volume *volume, int internal_root) {
+    int length = snprintf(out, size, "%s%s", volume->root, whole_volume(volume, internal_root) ? "" : "/ShareRoot");
+    return length < 0 || (size_t)length >= size ? -1 : 0;
+}
+
 int tc_shares_build(struct tc_share_set *out, const struct tc_inventory *inventory, uint32_t available,
                     int internal_root, int advertise_afp) {
     size_t i;
@@ -237,12 +248,12 @@ int tc_shares_build(struct tc_share_set *out, const struct tc_inventory *invento
             continue;
         share = &out->values[out->count];
         share_name(out, volume, share->name, advertise_afp);
-        if (snprintf(share->path, sizeof(share->path), "%s%s", volume->root,
-                     volume->builtin && !internal_root ? "/ShareRoot" : "") >= (int)sizeof(share->path))
+        if (tc_share_path(share->path, sizeof(share->path), volume, internal_root))
             return -1;
         strcpy(share->device, volume->device);
         strcpy(share->uuid, volume->uuid);
         share->builtin = volume->builtin;
+        share->whole_volume = whole_volume(volume, internal_root);
         out->count++;
     }
     return 0;
@@ -255,7 +266,7 @@ int tc_shares_equal(const struct tc_share_set *a, const struct tc_share_set *b) 
     for (i = 0; i < a->count; i++) {
         const struct tc_share *x = &a->values[i], *y = &b->values[i];
         if (strcmp(x->name, y->name) || strcmp(x->path, y->path) || strcmp(x->device, y->device) ||
-            strcmp(x->uuid, y->uuid) || x->builtin != y->builtin)
+            strcmp(x->uuid, y->uuid) || x->builtin != y->builtin || x->whole_volume != y->whole_volume)
             return 0;
     }
     return 1;

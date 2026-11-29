@@ -1593,7 +1593,7 @@
 "value.required" = "Verplicht";
 "value.unknown" = "Onbekend";
 "value.yes" = "ja";
-"install.advanced_options.rsync_note" = "Het rsync-programma en de configuratie worden altijd op de schijf geïnstalleerd. Inschakelen start een schrijfbare rsync-daemon zonder authenticatie op TCP 873.";
+"install.advanced_options.rsync_note" = "Het rsync-programma en de configuratie worden altijd op de schijf geïnstalleerd. Inschakelen start rsync op TCP 873 voor elke share. Het draait als root en vraagt geen wachtwoord, dus iedereen op uw netwerk kan elk bestand in de shares van het apparaat lezen, wijzigen of verwijderen.";
 "toggle.enable_rsync" = "rsync inschakelen";
 
 "settings.group.disk" = "Schijftimers";
@@ -1620,7 +1620,7 @@
 
 "settings.note.nbns" = "Apples ingebouwde NetBIOS-detectie start automatisch.";
 
-"settings.note.rsync" = "rsync-service inschakelen";
+"settings.note.rsync" = "Draait als root op TCP 873 en vraagt geen wachtwoord: iedereen op uw netwerk kan elk bestand in de shares van het apparaat lezen, wijzigen of verwijderen.";
 
 "settings.note.browsing" = "Toon shares vóór het aanmelden; bestanden vereisen nog steeds authenticatie.";
 

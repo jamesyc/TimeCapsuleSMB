@@ -25,6 +25,7 @@ from timecapsulesmb.cli.util import color_green
 from timecapsulesmb.services.deploy import (
     DEFAULT_APPLE_MOUNT_WAIT_SECONDS,
     DEPLOY_STARTUP_REBOOT_THEN_ACTIVATE,
+    RSYNC_ENABLED_WARNING,
     DeployArtifactValidationError,
     DeployCompletionMessages,
     DeployOptions,
@@ -270,6 +271,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         plan = prepared_plan.plan
         if not args.dry_run and not args.json:
             print(f"Using payload directory {payload_home.payload_dir}.", flush=True)
+        # A deploy without --enable-rsync turns rsync off, so each one that
+        # turns it on says what that exposes: before the reboot prompt, and
+        # with --yes or --dry-run too.
+        if deploy_options.rsync_enabled and not args.json:
+            print(RSYNC_ENABLED_WARNING, flush=True)
 
         if args.dry_run:
             if args.json:

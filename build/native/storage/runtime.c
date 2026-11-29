@@ -211,8 +211,7 @@ static int activate(const struct tc_volume *volume, const struct tc_runtime_conf
  * again after this write. */
 static int prepare_share(const struct tc_volume *volume, int internal_root, int guard) {
     char path[288];
-    if (snprintf(path, sizeof(path), "%s%s", volume->root,
-                 volume->builtin && !internal_root ? "/ShareRoot" : "") >= (int)sizeof(path))
+    if (tc_share_path(path, sizeof(path), volume, internal_root))
         return -1;
     if (!tc_storage_guard_valid(volume, guard) || tc_make_dir(path, 0755))
         return -1;
@@ -227,7 +226,7 @@ static int payload_at(struct tc_storage_snapshot *snapshot, size_t index) {
     int guard = tc_storage_guard(volume), result = -1, missing = 0, variant;
     uint32_t bit = 1u << index;
     if (guard < 0) return -1;
-    snprintf(payload, sizeof(payload), "%s/.samba4", volume->root);
+    snprintf(payload, sizeof(payload), "%s/" TC_PAYLOAD_DIR, volume->root);
     for (variant = 0; variant < 2; variant++) {
         snprintf(source, sizeof(source), "%s/%ssmbd", payload, variant ? "sbin/" : "");
         if (!stat(source, &st)) {
@@ -349,7 +348,7 @@ int tc_storage_prepare(struct tc_storage_snapshot *snapshot, const struct tc_inv
         }
         if (selected >= 0) {
             snapshot->payload_index = selected;
-            snprintf(snapshot->payload, sizeof(snapshot->payload), "%s/.samba4", inventory->volumes[selected].root);
+            snprintf(snapshot->payload, sizeof(snapshot->payload), "%s/" TC_PAYLOAD_DIR, inventory->volumes[selected].root);
             snprintf(snapshot->smbd_source, sizeof(snapshot->smbd_source), "%s/%ssmbd", snapshot->payload,
                      snapshot->payload_legacy & (1u << selected) ? "sbin/" : "");
             break;

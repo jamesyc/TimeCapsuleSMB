@@ -1593,7 +1593,7 @@
 "value.required" = "Reikalinga";
 "value.unknown" = "Nežinoma";
 "value.yes" = "taip";
-"install.advanced_options.rsync_note" = "„rsync“ dvejetainis failas ir konfigūracija visada įdiegiami diske. Įjungus paleidžiama rašoma, autentifikavimo nereikalaujanti „rsync“ tarnyba TCP 873 prievade.";
+"install.advanced_options.rsync_note" = "„rsync“ dvejetainis failas ir konfigūracija visada įdiegiami diske. Įjungus paleidžiama „rsync“ tarnyba TCP 873 prievade kiekvienam bendrinamam diskui. Ji veikia kaip root ir neprašo slaptažodžio, todėl bet kas jūsų tinkle gali skaityti, keisti ar ištrinti bet kurį failą įrenginio bendrinamuose diskuose.";
 "toggle.enable_rsync" = "Įjungti rsync";
 
 "settings.group.disk" = "Disko laikmačiai";
@@ -1620,7 +1620,7 @@
 
 "settings.note.nbns" = "Integruota Apple NetBIOS aptikimo paslauga veikia automatiškai.";
 
-"settings.note.rsync" = "Įjungti rsync paslaugą";
+"settings.note.rsync" = "Veikia kaip root per TCP 873 prievadą ir neprašo slaptažodžio: bet kas jūsų tinkle gali skaityti, keisti ar ištrinti bet kurį failą įrenginio bendrinamuose diskuose.";
 
 "settings.note.browsing" = "Rodyti bendrinamus diskus prieš prisijungiant; failams vis tiek reikia autentifikavimo.";
 

@@ -678,6 +678,39 @@ completing through aio_fork. `--no-aio` runs it with the synchronous writes of
 `TC_VFS_AIO_FORK_DISABLED=true` (no aio_fork, aio sizes 0) written to the
 running smb.conf in RAM only, and puts the original back at the end.
 
+### rsync modules (issue 435)
+
+`rsync_device.py` probes a deployed device's rsync daemon from a Mac, with an
+rsync 3.x client in Docker (`rsync/Dockerfile`). rsync must be on: deploy with
+`--enable-rsync`, or write `RSYNC_ENABLED=1` into `/mnt/Flash/tcapsulesmb.conf`
+and HUP the manager. It reads the staged `rsyncd.conf` and probes every module
+(`--module NAME` for one). A whole volume's module must hide the payload
+under each HFS spelling (letter case, and a skipped invisible character from
+each group at the start, inside and at the end) and through `..`, from
+pulls, pushes and every option that names a folder (`--link-dest`,
+`--copy-dest`, `--compare-dest`, `--fuzzy`, `--partial-dir`,
+`--delay-updates`, `--backup-dir`, `--temp-dir`), and store uploaded
+symlinks munged; a `ShareRoot` module must keep `..` inside it and store
+symlinks as they are. On every module the daemon must refuse
+`--write-devices`, `--copy-devices`, `--suffix` and a client `--log-file`,
+ordinary transfers must work, and names that only hold the payload's letters
+(`2019.06 Samba Beach Trip 4`) must stay visible. Checks that read, list or
+delete the payload run only where the module's volume holds one; elsewhere the
+tool reports them as skipped and checks instead that no client made one.
+Pushes into a payload spelling and options aimed at it run on every module.
+The probes are data (`Case`, `Rsync`, `Shell`), and the tool refuses to send
+one whose shell step touches the module, that pushes outside its probe folder
+anything but its run's plain files (no folder's contents, no path kept with
+`-R`), that deletes on the device (any `--delete` form) outside its probe
+folder without `-n` or `--dry-run` on its own, or that pulls with
+`--remove-source-files` from outside it. The payload's listing before and
+after (names, inodes, link counts, and the size and time of `smbd`, `rsync`,
+`checksums` and `rsyncd.conf`) must match, and the tool removes every name of
+its run when it ends, and a payload folder only a client could have made. Run it on both devices
+after any change to rsync's staging, once
+with the disk-root option on and once off (set live, as AGENTS.md
+describes).
+
 ## Test tiers and tooling
 
 AGENTS.md ("Test tiers") defines a quick tier (every iteration, about 25

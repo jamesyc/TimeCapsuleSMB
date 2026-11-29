@@ -1280,8 +1280,10 @@ MaSt = (
 
         self.assertIn("RSYNC_ENABLED=1\n", rendered)
 
-    def test_rsync_daemon_config_chroots_payload_volume_share_root_without_pid_file(self) -> None:
-        rendered = render_rsync_daemon_config(PayloadHome("/Volumes/dk5", "/dev/dk5", ".samba4"))
+    def test_rsync_daemon_config_holds_only_the_global_settings(self) -> None:
+        # The manager writes a module for each share (tests/native/test_staging.py),
+        # so deploy's file names no folder, and no module could be served from it.
+        rendered = render_rsync_daemon_config()
 
         self.assertEqual(
             rendered,
@@ -1291,15 +1293,16 @@ MaSt = (
                 log file = /mnt/Memory/samba4/var/rsync.log
                 uid = root
                 gid = wheel
-                use chroot = yes
                 read only = false
                 list = true
-
-                [shareroot]
-                path = /Volumes/dk5/ShareRoot
+                timeout = 600
+                reverse lookup = no
+                refuse options = suffix
                 """
             ),
         )
+        self.assertNotIn("[", rendered)
+        self.assertNotIn("path", rendered)
         self.assertNotIn("pid file", rendered.lower())
 
     def test_flash_runtime_config_uses_saved_debug_logging(self) -> None:

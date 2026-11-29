@@ -1593,7 +1593,7 @@
 "value.required" = "Obbligatorio";
 "value.unknown" = "Sconosciuto";
 "value.yes" = "sì";
-"install.advanced_options.rsync_note" = "Il binario e la configurazione di rsync vengono sempre installati sul disco. L’abilitazione avvia un demone rsync scrivibile e senza autenticazione sulla porta TCP 873.";
+"install.advanced_options.rsync_note" = "Il binario e la configurazione di rsync vengono sempre installati sul disco. L’abilitazione avvia rsync sulla porta TCP 873 per ogni condivisione. Viene eseguito come root e non chiede alcuna password, quindi chiunque sulla tua rete può leggere, modificare o eliminare qualsiasi file nelle condivisioni del dispositivo.";
 "toggle.enable_rsync" = "Abilita rsync";
 
 "settings.group.disk" = "Temporizzazione del disco";
@@ -1620,7 +1620,7 @@
 
 "settings.note.nbns" = "Il rilevamento NetBIOS integrato di Apple è automatico.";
 
-"settings.note.rsync" = "Abilita il servizio rsync";
+"settings.note.rsync" = "Viene eseguito come root sulla porta TCP 873 e non chiede alcuna password: chiunque sulla tua rete può leggere, modificare o eliminare qualsiasi file nelle condivisioni del dispositivo.";
 
 "settings.note.browsing" = "Elenca le condivisioni prima dell’accesso; i file richiedono l’autenticazione.";
 

@@ -642,7 +642,8 @@ static int storage_projection_same(const struct tc_storage_snapshot *a, const st
 static void invalidate_storage(struct manager *m, long long now) {
     changed(m, now);
     /* rsync's run in flight read a payload about to be inspected again; its
-     * files stay published unless the payload turns out to have changed. */
+     * files stay published unless the payload or the shares turn out to have
+     * changed. */
     unit_superseded(&m->rsync_unit, now);
     m->storage_generation++;
     m->storage_dirty = 1;
@@ -766,7 +767,9 @@ static void pump_storage(struct manager *m, long long now) {
                     m->units[i]->missing = 0;
                 }
                 unit_changed(&m->rsync_unit, now);
-            }
+            } else if (!tc_shares_equal(&m->storage.shares, &m->storage_result.shares))
+                /* rsync's modules are the shares (tc_rsync_stage). */
+                unit_changed(&m->rsync_unit, now);
             m->storage = m->storage_result;
             m->storage_owner_generation = m->storage_job_generation;
             m->storage_dirty = 0;
@@ -1869,10 +1872,16 @@ static int rsync_prepare(struct manager *m, long long now) {
     (void)now;
     return 1;
 }
-/* rsync reads its configuration as it starts: new files restart it. */
+/* rsync rereads its configuration at every connection, so new modules need
+ * no restart. A new copy of rsync does: rsync_prepare left the old one running
+ * while it was written. */
 static void rsync_deliver(struct manager *m, long long now) {
-    if (m->rsync.child.pid)
-        stop_role(&m->rsync, now, 1);
+    if (!m->rsync_unit.how.copy || !m->rsync.child.pid) {
+        tc_test_trace("rsync delivered: no restart");
+        return;
+    }
+    stop_role(&m->rsync, now, 1);
+    tc_test_trace("rsync delivered: restart");
 }
 static const struct unit_kind samba_kind = {"smbd", BLOCK_SMB, 0, 1, samba_job, tc_samba_publish, tc_samba_discard,
                                             unit_always, samba_may_stage, samba_prepare, samba_deliver};

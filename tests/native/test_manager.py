@@ -331,7 +331,7 @@ def manager(manager_tools):
                  'mounts-after-diskd','diskd-probe-hold','diskd-probe-ignore-term','diskd-reply','missing-rpc','probe-fail','stock-diskd',
                  'diskd-lifetime','mast-hold','no-acpd',
                  'bufcache','bufcache.writes','bufcache.wakes','bufcache.tmp','bufcache.new','fork-fail','smbd-ignore-term',
-                 'report-hold','report-exit','report-answer-exit','report-bogus','report-bogus-exit','report-partial-exit','report-short','report-invalid','titles','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status'):
+                 'report-hold','report-exit','report-answer-exit','report-bogus','report-bogus-exit','report-partial-exit','report-short','report-invalid','titles','trace','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status'):
         (root/name).unlink(missing_ok=True)
     (root/'wake').mkdir(exist_ok=True)
     (root/'procs').mkdir()
@@ -373,6 +373,8 @@ def manager(manager_tools):
                  'TC_TEST_FORK_FAIL':str(root/'fork-fail'),
                  'TC_TEST_LINE_SHORT_WRITE':str(root/'report-short'),
                  'TC_TEST_REPORT_INVALID':str(root/'report-invalid'),
+                 # Lines the manager records for events no output shows (testhook.h).
+                 'TC_TEST_TRACE':str(root/'trace'),
                  # ACPd's listener for the acpd reads after a TERM: port 1,
                  # which nothing listens on, unless a test runs a fake.
                  'TC_TEST_ACPD_PORT':os.environ.get('TC_TEST_ACPD_PORT','1')})
@@ -1334,20 +1336,21 @@ def test_a_publish_while_smbd_starts_reloads_it_once_it_is_ready(manager):
 
 
 def test_an_rsync_that_keeps_failing_waits_longer_each_time_and_says_why(manager):
-    # Not damage: rsync's configuration on the disk has no path line. Samba
+    # Not damage: rsync's configuration on the disk holds a line too long to
+    # stage. Samba
     # serves without rsync, and rsync's runs wait 1x, 3x, then 12x
     # TC_STORAGE_RETRY_MS (0.5, 1.5, 6 s here), not the short staging retry,
     # each wait logged once.
     root,start,events,wait,_,_=manager
     enable_rsync(root)
-    conf=root/'dk2/.samba4/rsyncd.conf';conf.write_text('[Data]\nread only = no\n')
+    conf=root/'dk2/.samba4/rsyncd.conf';conf.write_text(UNSTAGEABLE_RSYNC_CONF)
     start()
     wait(serving,40)
     until(root,lambda:stage_retries(root,'rsync')==[500,1500,6000],40)
-    assert f'stage: {conf} has no path line' in runtime_log(root)
+    assert f'stage: {conf} could not be staged' in runtime_log(root)
     assert not rsync_starts(events()) and not (root/'ram/sbin/rsync').exists()
     assert verdicts(root)==()
-    conf.write_text('[Data]\npath = /old/ShareRoot\n')
+    conf.write_text('port = 873\n')
     wait(lambda rows:rsync_starts(rows),40)
 
 
@@ -1364,8 +1367,8 @@ def test_a_run_that_fails_before_reading_rsync_keeps_its_damage_quiet(manager):
     wait(serving,40)
     until(root,lambda:verdicts(root)==(probe.RSYNC_DAMAGED,))
     conf=payload/'rsyncd.conf';text=conf.read_text()
-    conf.write_text('[Data]\nread only = no\n')
-    until(root,lambda:f'stage: {conf} has no path line' in runtime_log(root),40)
+    conf.write_text(UNSTAGEABLE_RSYNC_CONF)
+    until(root,lambda:f'stage: {conf} could not be staged' in runtime_log(root),40)
     conf.write_text(text)
     time.sleep(7.5) # the next run, 6 s on, probes the unchanged copy
     log=runtime_log(root)
@@ -1378,7 +1381,7 @@ def test_rsync_failing_again_after_it_was_turned_back_on_starts_over(manager):
     # over, and its first failure is logged again.
     root,start,events,wait,_,_=manager
     enable_rsync(root)
-    conf=root/'dk2/.samba4/rsyncd.conf';conf.write_text('[Data]\nread only = no\n')
+    conf=root/'dk2/.samba4/rsyncd.conf';conf.write_text(UNSTAGEABLE_RSYNC_CONF)
     process=start()
     wait(serving,40)
     until(root,lambda:stage_retries(root,'rsync')==[500,1500,6000],40)
@@ -1927,6 +1930,74 @@ def test_rsync_disabled_after_its_disk_copy_failed_leaves_no_files_in_ram(manage
     until(root,lambda:verdicts(root)==())
 
 
+def rsync_deliveries(root):
+    """What the manager did with the running rsync at each publish of rsync's
+    files, in order (rsync_deliver)."""
+    trace=root/'trace'
+    return [l for l in (trace.read_text().splitlines() if trace.exists() else []) if l.startswith('rsync delivered:')]
+
+
+@pytest.mark.parametrize('initial',[0,1])
+def test_rsync_modules_follow_the_shares_and_the_running_rsync_keeps_serving(manager,initial):
+    # rsync serves each share as a module (tests/native/test_staging.py) and
+    # rereads its configuration at every connection: a disk coming or going,
+    # or the disk-root option, republishes the modules and leaves the running
+    # rsync alone. The manager records each delivery after the publish it
+    # follows, so the files are in place once the line is.
+    root,start,events,wait,inventory,volumes=manager
+    enable_rsync(root)
+    def configure(disk_root):
+        (root/'config').write_text(f'TELEMETRY=0\nRSYNC_ENABLED=1\nINTERNAL_SHARE_USE_DISK_ROOT={disk_root}\n')
+    def modules():
+        # The payload rules hold bytes that are no text on their own.
+        text=(root/'ram/etc/rsyncd.conf').read_bytes().decode('utf-8','replace')
+        return re.findall(r'^\[(.*)\]\npath = (.*)$',text,re.M)
+    def data(disk_root):
+        return ('Data',f'{root}/./dk2' if disk_root else f'{root}/dk2/ShareRoot')
+    usb=('USB',f'{root}/./dk3')
+    def republished(change):
+        count=len(rsync_deliveries(root))
+        change()
+        process.send_signal(signal.SIGHUP)
+        until(root,lambda:len(rsync_deliveries(root))>count,30)
+        assert set(rsync_deliveries(root)[count:])=={'rsync delivered: no restart'}
+    configure(initial)
+    process=start()
+    rows=wait(lambda rows:rsync_starts(rows) and serving(rows),40)
+    rsync=rsync_starts(rows);smbd=smbd_starts(rows)
+    assert modules()==[data(initial),usb]
+    def usb_leaves():
+        inventory(volumes[:1]);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n')
+    republished(usb_leaves)
+    assert modules()==[data(initial)]
+    republished(lambda:configure(1-initial))
+    assert modules()==[data(1-initial)]
+    def usb_returns():
+        inventory(volumes);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n{root}/dk3 dk3 1\n')
+    republished(usb_returns)
+    assert modules()==[data(1-initial),usb]
+    assert rsync_starts(events())==rsync and smbd_starts(events())==smbd
+    assert not any(e['role']=='rsync' and e['kind']=='stop' for e in events())
+
+
+def test_a_new_copy_of_rsync_restarts_the_running_one(manager):
+    # Unlike new modules, a new copy of rsync, here from the payload's new
+    # disk, reaches clients only through a restart: rsync_prepare kept the old
+    # copy running while the new one was written.
+    root,start,events,wait,inventory,volumes=manager
+    deploy_checksum(root,rsync=True)
+    shutil.copytree(root/'dk2/.samba4',root/'dk3/.samba4')
+    process=start()
+    rows=wait(lambda rows:rsync_starts(rows) and serving(rows),40)
+    old=rsync_starts(rows)[0]
+    count=len(rsync_deliveries(root))
+    inventory(volumes[1:]);(root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
+    process.send_signal(signal.SIGHUP)
+    rows=wait(lambda rows:len(rsync_starts(rows))==2,40)
+    assert rsync_deliveries(root)[count:]==['rsync delivered: restart']
+    assert [e['pid'] for e in rows if e['role']=='rsync' and e['kind']=='stop']==[old['pid']]
+
+
 def test_rsync_files_an_earlier_manager_left_are_removed_when_rsync_is_off(manager):
     root,start,events,wait,_,_=manager
     (root/'ram/sbin').mkdir(parents=True,exist_ok=True);(root/'ram/etc').mkdir(parents=True,exist_ok=True)
@@ -2200,7 +2271,7 @@ def test_discovery_stays_diskless_until_smbd_listens(manager):
 def test_rsync_is_owned_then_drained_before_its_ram_files_are_removed(manager):
     root,start,_,wait,_,_=manager
     shutil.copy2(root/'dk2/.samba4/smbd',root/'dk2/.samba4/rsync')
-    (root/'dk2/.samba4/rsyncd.conf').write_text('[Data]\npath = /old/ShareRoot\n')
+    (root/'dk2/.samba4/rsyncd.conf').write_text('port = 873\nlist = true\n')
     (root/'config').write_text('TELEMETRY=0\nRSYNC_ENABLED=1\n')
     process=start();values=wait(started('rsync'))
     rsync=next(e for e in values if e['role']=='rsync' and e['kind']=='start')
@@ -2215,7 +2286,7 @@ def test_rsync_is_owned_then_drained_before_its_ram_files_are_removed(manager):
 
 def enable_rsync(root):
     shutil.copy2(root/'dk2/.samba4/smbd',root/'dk2/.samba4/rsync')
-    (root/'dk2/.samba4/rsyncd.conf').write_text('[Data]\npath = /old/ShareRoot\n')
+    (root/'dk2/.samba4/rsyncd.conf').write_text('port = 873\nlist = true\n')
     (root/'config').write_text('TELEMETRY=0\nRSYNC_ENABLED=1\n')
 
 
@@ -2228,6 +2299,8 @@ def sleeper(ignore_term=False):
 
 
 def rsync_starts(rows):return [e for e in rows if e['role']=='rsync' and e['kind']=='start']
+# A payload rsyncd.conf that staging refuses: a line longer than it reads.
+UNSTAGEABLE_RSYNC_CONF='motd file = '+'x'*3000+'\n'
 
 
 @pytest.mark.parametrize('enabled',[False,True])
@@ -2237,7 +2310,7 @@ def test_rsync_clients_and_ssh_servers_are_left_running(manager,enabled):
     # Issue #346: a client run by hand on the device, and the servers sshd
     # starts for a remote client, are named rsync too. They are the user's
     # transfers, not a stale daemon, and must not hold back the managed one.
-    commands=['/mnt/Memory/samba4/sbin/rsync -rlptD --info=progress2 /Volumes/dk2/ShareRoot/ 192.168.1.248::shareroot/',
+    commands=['/mnt/Memory/samba4/sbin/rsync -rlptD --info=progress2 /Volumes/dk2/ShareRoot/ 192.168.1.248::Data/',
               'rsync --server -logDtpre.iLsfxCIvu . /Volumes/dk2/ShareRoot/',
               'rsync --server --daemon .']
     users=[sleeper() for _ in commands]

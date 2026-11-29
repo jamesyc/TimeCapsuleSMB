@@ -21,7 +21,7 @@ from timecapsulesmb.transport.ssh import SshConnection
 
 DAEMON = '40 S rsync /mnt/Memory/samba4/sbin/rsync --daemon --no-detach --config=/mnt/Memory/samba4/etc/rsyncd.conf'
 CHILD = '41 S rsync /mnt/Memory/samba4/sbin/rsync --daemon --no-detach --config=/mnt/Memory/samba4/etc/rsyncd.conf'
-CLIENT = '50 S rsync /mnt/Memory/samba4/sbin/rsync -rlptD --info=progress2 /Volumes/dk2/ShareRoot/ 192.168.1.248::shareroot/'
+CLIENT = '50 S rsync /mnt/Memory/samba4/sbin/rsync -rlptD --info=progress2 /Volumes/dk2/ShareRoot/ 192.168.1.248::Data/'
 SERVER = '51 S rsync rsync --server -logDtpre.iLsfxCIvu . /Volumes/dk2/ShareRoot/'
 SSH_DAEMON = '52 S rsync rsync --server --daemon .'
 GLOB_CLIENT = '53 S rsync rsync -a /Volumes/dk2/* /tmp/x'
@@ -34,12 +34,13 @@ def device(tmp_path):
     payload.mkdir()
     (payload / 'rsync').write_text('#!/bin/sh\n')
     (payload / 'rsync').chmod(0o755)
-    (payload / 'rsyncd.conf').write_text('[shareroot]\n')
+    # Deploy writes the daemon's settings; the manager adds a module per share.
+    (payload / 'rsyncd.conf').write_text('port = 873\n')
     ram = tmp_path / 'ram'
     ram.mkdir()
     (ram / 'rsync').write_text('#!/bin/sh\n')
     (ram / 'rsync').chmod(0o755)
-    (ram / 'rsyncd.conf').write_text('[shareroot]\n')
+    (ram / 'rsyncd.conf').write_text('port = 873\n\n[Data]\npath = /Volumes/dk2/ShareRoot\n')
     bound = tmp_path / 'bound.txt'
     fstat_log = tmp_path / 'fstat.log'
     fstat = tmp_path / 'fstat.py'

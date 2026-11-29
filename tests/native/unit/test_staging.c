@@ -30,9 +30,18 @@ int main(int argc, char **argv) {
     storage.inventory = inventory;
     storage.available = 1;
     storage.payload_index = 0;
-    snprintf(storage.payload, sizeof(storage.payload), "%s/.samba4", inventory.volumes[0].root);
+    snprintf(storage.payload, sizeof(storage.payload), "%s/" TC_PAYLOAD_DIR, inventory.volumes[0].root);
     snprintf(storage.smbd_source, sizeof(storage.smbd_source), "%s/smbd", storage.payload);
-    assert(!tc_shares_build(&storage.shares, &inventory, 1, 0, 0));
+    /* INTERNAL_ROOT: the disk-root option. AVAILABLE: the volumes that get a
+     * share, as a bit mask by inventory order (the first one alone by
+     * default). */
+    assert(!tc_shares_build(&storage.shares, &inventory,
+                            getenv("AVAILABLE") ? (uint32_t)strtoul(getenv("AVAILABLE"), NULL, 0) : 1,
+                            getenv("INTERNAL_ROOT") != NULL, 0));
+    /* SHARE_PATH: the first share's folder as no volume root gives it, for
+     * the run's checks on a path it cannot chroot above. */
+    if (getenv("SHARE_PATH") && storage.shares.count)
+        snprintf(storage.shares.values[0].path, sizeof(storage.shares.values[0].path), "%s", getenv("SHARE_PATH"));
     /* copy/reload/discard: Samba's run; rsync-copy/rsync: rsync's own. PROBE
      * and SEEN stand for an image the manager holds as damaged, MISSING for
      * the files the last run found missing. */

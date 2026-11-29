@@ -43,8 +43,8 @@ struct tc_stage_result {
 };
 #define TC_STAGE_RESULT_NONE {-1, -1, -1, -1, -1}
 /* Samba's run: its directories, smbd and its three files. rsync's run:
- * ShareRoot, rsyncd.conf and rsync. Each stages and publishes alone, so
- * neither program waits on the other. */
+ * rsyncd.conf with a module for each share, and rsync. Each stages and
+ * publishes alone, so neither program waits on the other. */
 int tc_samba_stage(const struct tc_storage_snapshot *, const struct tc_samba_settings *,
                    const struct tc_stage_copy *, struct tc_stage_result *);
 int tc_samba_publish(void);

@@ -123,9 +123,166 @@ static int finish(FILE *file) {
         failed = 1;
     return failed ? -1 : 0;
 }
-static int stage_rsync_config(const char *payload, const char *root) {
+/* rsync's modules are the SMB shares, each under the share's name serving the
+ * share's folder (tc_shares_build), so rsync://host/ lists what Finder shows.
+ * Anyone on the network writes to every module as root, so each module keeps
+ * clients inside its folder and away from what the manager runs as root.
+ *
+ * Every module sets "use chroot = yes". Without a chroot, rsync 3.4's daemon
+ * guards against symlink races with openat()-family calls (secure_relative_open,
+ * do_*_at) that Apple's kernels do not have, so transfers fail with ENOSYS.
+ * Left unset, rsync silently drops the chroot when a test chroot fails; set, a
+ * failure refuses the connection.
+ *
+ * A folder below its volume's root (an internal disk's ShareRoot) is chrooted
+ * at that folder. Nothing of ours is inside, ".." cannot leave it, and
+ * uploaded symlinks are stored as they are.
+ *
+ * A whole volume holds a payload folder at its top: its own TC_PAYLOAD_DIR,
+ * or one a client could plant there, since the runtime takes the payload from
+ * any volume (runtime.c). Its module:
+ * - is chrooted one level up ("/Volumes/./dk2"). With the module's path inside
+ *   the chroot not "/", rsync removes ".." from the paths clients name and
+ *   roots absolute option paths at the module (rsyncd.conf(5), "use chroot");
+ *   with "/", "a/../.samba4/smbd" reaches the payload.
+ * - munges symlinks, which rsync follows inside the chroot: an uploaded link
+ *   is stored as "/rsyncd-munged/...", and the chroot's /rsyncd-munged is
+ *   outside the module, where no client can create it.
+ * - excludes the payload folder by rules that match at any depth: rsync checks
+ *   --link-dest, --copy-dest, --compare-dest, --fuzzy, --partial-dir and
+ *   --delay-updates paths as text relative to the destination, so a rule
+ *   anchored at the module's top misses "../.samba4". Each rule matches a path
+ *   component; its twin ending in a slash and three stars, what is below it.
+ *   The rules cover every name HFS opens as TC_PAYLOAD_DIR, while rsync
+ *   compares bytes (payload_rule).
+ *
+ * The rules still follow a symlink that is already on the disk: rsync
+ * munges only the links it receives. rsync is for a network the user trusts
+ * (DETAIL.md). */
+
+/* What HFS+ skips anywhere in a name, as UTF-8 byte patterns: U+200C-U+200F
+ * and U+202A-U+202E, U+206A-U+206F, and U+FEFF. Both device kernels open
+ * ".sam<U+200C>ba4" as ".samba4". */
+static const char *const hfs_ignored[] = {"\xe2\x80[\x8c-\x8f\xaa-\xae]", "\xe2\x81[\xaa-\xaf]", "\xef\xbb\xbf"};
+
+static int append(char *out, size_t size, size_t *used, const char *text) {
+    size_t length = strlen(text);
+    if (*used + length >= size)
+        return -1;
+    memcpy(out + *used, text, length + 1);
+    *used += length;
+    return 0;
+}
+/* One rule for TC_PAYLOAD_DIR as HFS+ looks it up. HFS folds ASCII case, so
+ * each letter matches either case. With ignored NULL the rule is the name
+ * itself. Otherwise it requires that ignored character in gap (0 before the
+ * first character, strlen(TC_PAYLOAD_DIR) after the last) and allows any
+ * bytes in every gap, so with one rule per gap and per hfs_ignored entry the
+ * set matches every spelling with skipped characters anywhere. An ordinary
+ * name holding the same letters in order matches none: each such rule needs
+ * one of those invisible characters. No rule holds "**", which in rsync
+ * crosses slashes. */
+static int payload_rule(char *out, size_t size, const char *ignored, size_t gap) {
+    const char *c = TC_PAYLOAD_DIR;
+    size_t used = 0, i;
+    out[0] = '\0';
+    for (i = 0;; c++, i++) {
+        char token[5] = {*c, '\0'};
+        if (ignored && (append(out, size, &used, "*") ||
+                        (i == gap && (append(out, size, &used, ignored) || append(out, size, &used, "*")))))
+            return -1;
+        if (!*c)
+            return 0;
+        if (isalpha((unsigned char)*c))
+            snprintf(token, sizeof(token), "[%c%c]", tolower((unsigned char)*c), toupper((unsigned char)*c));
+        if (append(out, size, &used, token))
+            return -1;
+    }
+}
+static int write_payload_rules(FILE *output) {
+    char rule[128];
+    size_t k, gap;
+    if (payload_rule(rule, sizeof(rule), NULL, 0) || fprintf(output, "exclude = %s %s/***", rule, rule) < 0)
+        return -1;
+    for (k = 0; k < sizeof(hfs_ignored) / sizeof(hfs_ignored[0]); k++)
+        for (gap = 0; gap <= strlen(TC_PAYLOAD_DIR); gap++)
+            if (payload_rule(rule, sizeof(rule), hfs_ignored[k], gap) ||
+                fprintf(output, " %s %s/***", rule, rule) < 0)
+                return -1;
+    return fputc('\n', output) == EOF ? -1 : 0;
+}
+
+/* The longest module name: a share's section and a " (dkN-M)" suffix. */
+#define RSYNC_MODULE_MAX (TC_SHARE_NAME_MAX + 32)
+/* rsync's own test for two section names: its loadparm merges sections whose
+ * names match ignoring ASCII case and whitespace (strwicmp, then the second
+ * section's lines replace the first's), while a client must name a module
+ * exactly. Two shares Samba keeps apart, "My Disk" and "MyDisk", would so
+ * become one module serving the second disk under the first name. */
+static int rsync_names_match(const char *a, const char *b) {
+    for (;;) {
+        while (isspace((unsigned char)*a))
+            a++;
+        while (isspace((unsigned char)*b))
+            b++;
+        if (!*a || !*b)
+            return !*a && !*b;
+        if (toupper((unsigned char)*a) != toupper((unsigned char)*b))
+            return 0;
+        a++;
+        b++;
+    }
+}
+static int rsync_name_taken(const char *name, char written[][RSYNC_MODULE_MAX], size_t count) {
+    size_t i;
+    for (i = 0; i < count; i++)
+        if (rsync_names_match(name, written[i]))
+            return 1;
+    return 0;
+}
+/* The module name for share: the share's, as Samba's section has it, which is
+ * what a Mac asks for. One that rsync would merge with a module written
+ * before it takes the suffix shares.c gives a name Samba would merge, so
+ * every share stays reachable; its SMB name does not change. */
+static void rsync_module_name(char out[RSYNC_MODULE_MAX], const struct tc_share *share,
+                              char written[][RSYNC_MODULE_MAX], size_t count) {
+    char section[TC_SHARE_NAME_MAX];
+    unsigned collision = 0;
+    tc_share_section(section, share->name);
+    snprintf(out, RSYNC_MODULE_MAX, "%s", section);
+    while (rsync_name_taken(out, written, count)) {
+        if (!collision)
+            snprintf(out, RSYNC_MODULE_MAX, "%s (%s)", section, share->device);
+        else
+            snprintf(out, RSYNC_MODULE_MAX, "%s (%s-%u)", section, share->device, collision);
+        collision++;
+    }
+    if (collision)
+        fprintf(stderr, "stage: share %s is rsync module %s: rsync would merge it with another\n", section, out);
+}
+static int write_rsync_module(FILE *output, const struct tc_share *share, const char *name) {
+    const char *leaf = strrchr(share->path, '/');
+    if (!share->whole_volume)
+        return fprintf(output, "\n[%s]\npath = %s\nuse chroot = yes\nmunge symlinks = no\n", name, share->path) < 0
+                   ? -1
+                   : 0;
+    if (share->path[0] != '/' || !leaf[1]) {
+        fprintf(stderr, "stage: rsync cannot chroot above %s\n", share->path);
+        return -1;
+    }
+    if (fprintf(output, "\n[%s]\npath = %.*s/./%s\nuse chroot = yes\nmunge symlinks = yes\n", name,
+                (int)(leaf - share->path), share->path, leaf + 1) < 0)
+        return -1;
+    return write_payload_rules(output);
+}
+/* The payload's rsyncd.conf holds the daemon's global settings, which deploy
+ * writes; any module section in it (an older deploy wrote one) is left out,
+ * and the shares' modules follow. */
+static int stage_rsync_config(const char *payload, const struct tc_share_set *shares) {
+    static char modules[TC_MAX_VOLUMES][RSYNC_MODULE_MAX];
     char source[352], line[2048];
-    int found = 0, failed = 0;
+    int failed = 0, globals = 1;
+    size_t i;
     FILE *input, *output;
     snprintf(source, sizeof(source), "%s/rsyncd.conf", payload);
     input = fopen(source, "r");
@@ -138,7 +295,7 @@ static int stage_rsync_config(const char *payload, const char *root) {
         fclose(input);
         return -1;
     }
-    while (fgets(line, sizeof(line), input)) {
+    while (globals && fgets(line, sizeof(line), input)) {
         char *p = line;
         if (!strchr(line, '\n') && !feof(input)) {
             failed = 1;
@@ -146,29 +303,26 @@ static int stage_rsync_config(const char *payload, const char *root) {
         }
         while (isspace((unsigned char)*p))
             p++;
-        if (!strncmp(p, "path", 4)) {
-            p += 4;
-            while (isspace((unsigned char)*p))
-                p++;
-            if (*p == '=') {
-                fprintf(output, "path = %s/ShareRoot\n", root);
-                found = 1;
-                continue;
-            }
-        }
-        fputs(line, output);
+        if (*p == '[')
+            globals = 0;
+        else
+            fputs(line, output);
     }
     if (ferror(input))
         failed = 1;
     fclose(input);
+    for (i = 0; !failed && i < shares->count; i++) {
+        rsync_module_name(modules[i], &shares->values[i], modules, i);
+        if (write_rsync_module(output, &shares->values[i], modules[i]))
+            failed = 1;
+    }
     if (finish(output))
         failed = 1;
     /* Each failure names its cause: rsync is left out of the run for it. */
     if (failed)
-        fprintf(stderr, "stage: %s could not be staged (a line too long, or a read or write failed)\n", source);
-    else if (!found)
-        fprintf(stderr, "stage: %s has no path line\n", source);
-    return !found || failed ? -1 : 0;
+        fprintf(stderr, "stage: %s could not be staged (a line too long, a module, or a read or write failed)\n",
+                source);
+    return failed ? -1 : 0;
 }
 
 /* Each program's files, published apart: Samba's three and rsync's one. */
@@ -434,7 +588,7 @@ out:
 int tc_rsync_stage(const struct tc_storage_snapshot *storage, const struct tc_stage_copy *how,
                    struct tc_stage_result *result) {
     struct stage_run run;
-    char path[512], conf[352], source[352];
+    char conf[352], source[352];
     int failed = 1;
     static const char *directories[] = {TC_RAM_ROOT, TC_RAM_ROOT "/sbin", TC_RAM_ROOT "/etc"};
     const char *needed[] = {conf, source};
@@ -444,15 +598,14 @@ int tc_rsync_stage(const struct tc_storage_snapshot *storage, const struct tc_st
     for (i = 0; i < sizeof(directories) / sizeof(directories[0]); i++)
         if (tc_make_dir(directories[i], 0755))
             goto out;
-    snprintf(path, sizeof(path), "%s/ShareRoot", run.volume->root);
-    if (tc_make_dir(path, 0755))
-        goto out;
     /* What rsync needs from the payload, which only a reinstall puts back
      * (the binary only for a copy); then the small configuration, so a
      * payload that cannot give it costs no copy of the binary. */
     snprintf(conf, sizeof(conf), "%s/rsyncd.conf", storage->payload);
     snprintf(source, sizeof(source), "%s/rsync", storage->payload);
-    if (payload_missing(needed, how->copy ? 2 : 1, how, result) || stage_rsync_config(storage->payload, run.volume->root))
+    if (payload_missing(needed, how->copy ? 2 : 1, how, result))
+        goto out;
+    if (stage_rsync_config(storage->payload, &storage->shares))
         goto out;
     if (how->copy && copy_binary(storage->payload, "rsync", source, TC_RSYNC_BIN, how, result))
         goto out;

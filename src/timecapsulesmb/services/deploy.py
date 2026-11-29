@@ -181,6 +181,12 @@ PAYLOAD_UPLOAD_TIMEOUT_MESSAGE = (
     "Copying the SMB payload timed out. A slow connection between this computer and the device can cause this, "
     "and so can a disk that is slow to respond."
 )
+# rsync serves every SMB share writable, as root, with no password
+# (render_rsync_daemon_config, build/native/samba/staging.c).
+RSYNC_ENABLED_WARNING = (
+    "Warning: rsync runs on TCP 873 as root and asks for no password. Anyone on this network can read, "
+    "change or delete every file in the device's SMB shares. Turn it on only on a network you trust."
+)
 # The migrator itself has no deadline (migration.NATIVE_TIMEOUT_SECONDS): a
 # command around it, such as saving its progress, timed out.
 XATTR_MIGRATION_TIMEOUT_MESSAGE = (
@@ -1603,7 +1609,7 @@ def upload_and_verify_deployment_payload(
         effective_require_smb_encryption=smb.require_smb_encryption,
         effective_disable_smb_encryption=smb.disable_smb_encryption,
     )
-    rsync_config_text = render_rsync_daemon_config(payload_home)
+    rsync_config_text = render_rsync_daemon_config()
     migration_helper_cleanup_safe = False
     with tempfile.TemporaryDirectory(prefix="tc-deploy-") as tmp, ExitStack() as boot_assets:
         upload_sources = _deployment_upload_sources(
@@ -2040,22 +2046,25 @@ def render_flash_runtime_config(
     return "\n".join(_render_flash_config_assignment(key, value) for key, value in values) + "\n"
 
 
-def render_rsync_daemon_config(payload_home: PayloadHome) -> str:
-    share_root = f"{payload_home.volume_root.rstrip('/')}/ShareRoot"
-    # Without a chroot, rsync 3.4's daemon guards against symlink races with
-    # openat()-family calls (secure_relative_open, do_*_at) that Apple's kernels
-    # do not have, so transfers fail with ENOSYS. The chroot confines the module
-    # instead. Left unset, rsync silently drops the chroot when a test chroot
-    # fails; set, a failure refuses the connection.
+def render_rsync_daemon_config() -> str:
+    # The daemon's global settings. The manager adds one module for each SMB
+    # share when it stages rsync: the share's name and folder, the chroot, and
+    # the rules that keep clients inside it (build/native/samba/staging.c).
+    # timeout: a connection that sends nothing for 10 minutes ends, so an idle
+    # client does not keep a process; the device has about 84. reverse lookup:
+    # the log names client addresses without a DNS query per connection, which
+    # an IPv6 address seldom answers; nothing here allows hosts by name.
+    # refuse options = suffix: rsync never checks a backup's name against the
+    # modules' exclude rules, so -b --suffix=4 on a file named .samba would
+    # make a .samba4 file the rules then hide for good. -b keeps its ~.
     return (
         "port = 873\n"
         "log file = /mnt/Memory/samba4/var/rsync.log\n"
         "uid = root\n"
         "gid = wheel\n"
-        "use chroot = yes\n"
         "read only = false\n"
         "list = true\n"
-        "\n"
-        "[shareroot]\n"
-        f"path = {share_root}\n"
+        "timeout = 600\n"
+        "reverse lookup = no\n"
+        "refuse options = suffix\n"
     )

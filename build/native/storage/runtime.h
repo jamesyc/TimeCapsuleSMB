@@ -2,6 +2,10 @@
 #define TC_STORAGE_RUNTIME_H
 #include "../samba/runtime.h"
 
+/* The payload folder at a volume's root, as deploy names it
+ * (MANAGED_PAYLOAD_DIR_NAME). rsync's modules hide it (staging.c). */
+#define TC_PAYLOAD_DIR ".samba4"
+
 struct tc_storage_snapshot {
     struct tc_inventory inventory;
     struct tc_share_set shares;
