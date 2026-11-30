@@ -450,11 +450,9 @@ Share names and Bonjour names still come from the Time Capsule itself. For most 
 
 #### Can I run my own script at boot?
 
-Yes. Put your own script at `/mnt/Flash/rc.user` on the device and make it executable. It has to be a `/bin/sh` script: NetBSD 4 has no bash. `boot.sh` starts it in the background at every boot, before the managed runtime starts, and TimeCapsuleSMB never installs, changes or removes that file, so it survives deploys, updates and uninstalls. Nothing waits for it, so it cannot delay Samba.
+Yes. Put a script at `/mnt/Flash/rc.user` on the device and make it executable. `boot.sh` starts it in the background at boot or when you run Activate, and it runs alongside Samba. TimeCapsuleSMB never installs, changes or removes the file, so it survives Install / Update Samba and Uninstall. Apple's firmware can still wipe the flash, so keep a copy on your Mac.
 
-`/mnt/Flash` is persistent storage; `/etc` and `/mnt/Memory` are RAM and are rebuilt at every boot. Anything your script needs at boot time has to live on the flash.
-
-One trap on NetBSD 4: the Apple daemons (`ACPd`, `afpserver`, `printd`, `iCloudd`, `hostapd`) share a single multi-call binary. Writing into one of them writes through the shared inode and changes the others too. Replace such a file with a rename instead of writing into it.
+The flash is small, with roughly 500 KiB free, so keep the script and anything it stores small, and never write logs there. Many of Apple's programs are hard links to one binary, so replace one only with a rename. [DETAIL.md](DETAIL.md#the-optional-user-hook) has the details.
 
 ## Maintenance
 

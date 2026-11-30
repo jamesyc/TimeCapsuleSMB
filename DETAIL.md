@@ -280,19 +280,21 @@ Each saved device is identified by its AirPort MAC address (`TC_AIRPORT_MAC`). I
 
 ### The optional user hook
 
-`/mnt/Flash/rc.user` is a script of your own. When it exists and is executable, `boot.sh` starts it in the background at boot, before the manager starts. TimeCapsuleSMB never installs, changes or removes that file, so what you put there survives a deploy, an update and an uninstall. Nothing waits for it, so it cannot delay Samba.
+`/mnt/Flash/rc.user` is a program of your own. It can be any executable file. A script has to be written for `/bin/sh`: the devices have no bash. If the file exists and is executable, `boot.sh` starts it in the background at boot or when you run Activate, before the manager, and it runs alongside Samba. Its input and output go to `/dev/null`. TimeCapsuleSMB never installs, changes or removes the file, so it survives deploys and uninstalls.
 
-`/mnt/Flash` is persistent storage; `/etc` and `/mnt/Memory` are RAM and are rebuilt at every boot. Put what the script needs at boot time on the flash.
+`/mnt/Flash` keeps its files across reboots. `/etc`, `/sbin` and `/mnt/Memory` are in RAM and start fresh at every boot, so keep what the script needs on the flash. Changes it makes in RAM last until the next reboot. Apple's firmware can still wipe `/mnt/Flash`: it recreates the filesystem when it finds it damaged at boot. Keep a copy of the script on your Mac.
 
-The Apple daemons share one multi-call binary on NetBSD 4: `ACPd`, `afpserver`, `printd`, `iCloudd` and `hostapd` are the same inode. Writing into one of them writes through the shared inode and changes the others with it. Replace such a file with a rename, the way `boot.sh` does it for `ACPd`:
+The flash is small: about 1 MiB, with roughly 500 KiB free once TimeCapsuleSMB is installed. Apple keeps the base station's settings there too, and Install / Update Samba stops if its own files no longer fit, so keep the script and anything it stores small. A file of a few MiB will not fit.
+
+Never write a log to `/mnt/Flash`: every write wears out its flash cells. A log in `/` or `/mnt/Memory` is fine, since both are RAM disks, but keep it very small and never let it grow without a limit.
+
+Many of Apple's daemons are hard links to one multi-call binary: `ACPd`, `afpserver`, `diskd`, `printd`, `iCloudd`, `hostapd`, etc. are all the same file. Writing into one of those paths changes every one of them. To replace one, write the new file in `/sbin` and rename it over the old path, as `boot.sh` does for its `diskd` and `wcifsnd` guards. Both names are in the same directory, so `mv` renames: the path gets a new inode and the other names keep Apple's binary.
 
 ```sh
-printf '#!/bin/sh\nexit 0\n' > /tmp/.guard.$$ && chmod 555 /tmp/.guard.$$ && mv -f /tmp/.guard.$$ /sbin/afpserver
+printf '#!/bin/sh\nexit 0\n' > /sbin/.afpserver.$$ && chmod 555 /sbin/.afpserver.$$ && mv -f /sbin/.afpserver.$$ /sbin/afpserver
 ```
 
-A rename gives the new file its own inode; a daemon that keeps its own path keeps Apple's binary.
-
-The manager keeps Apple's `afpserver` running, so a hook that replaces it changes what the volume looks like over SMB. On a setup that does not use Apple's AFP path at all, the `stream` metadata setting (`FRUIT_METADATA_NETATALK=0` in `/mnt/Flash/tcapsulesmb.conf`) keeps the metadata with the file instead of in the `._` sidecar files.
+With that guard, every start of `/sbin/afpserver` exits at once until the next reboot. While it is in place AFP is off, Time Machine over AFP included. The guard does not stop an `afpserver` that is already running, so make it the first thing the script does: on the devices we checked, ACPd started `afpserver` about 15 seconds after `boot.sh`. If you turned on [Advertise AFP over Bonjour](#advertise-afp-over-bonjour), turn it off, or Macs see an AFP service that refuses connections. The manager never stops `afpserver` itself, whatever the AFP advertising setting.
 
 ### Native manager
 
