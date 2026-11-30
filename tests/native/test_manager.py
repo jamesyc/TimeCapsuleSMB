@@ -305,7 +305,8 @@ if not (root/'no-listener').exists():
            for row in map(json.loads,(root/'events').read_text().splitlines())):
         print('root smbd 1 3* internet stream tcp deadbeef *:445')
         if not (root/'no-ipv6').exists():print('root smbd 1 4* internet6 stream tcp deadbeef *:445')
-        print('root rsync 1 4* internet stream tcp 192.0.2.1:873')
+        print('root rsync 1 5* internet stream tcp deadbeef *:873')
+        if not (root/'rsync-no-ipv6').exists():print('root rsync 1 6* internet6 stream tcp deadbeef *:873')
 ''')
     binary=compile_service(root/'manager',flags=[
         f'-DTC_SERVICE_BIN="{root}/roles"',f'-DTC_RAM_ROOT="{root}/ram"',f'-DTC_HOSTS_PATH="{root}/hosts"',
@@ -331,7 +332,7 @@ def manager(manager_tools):
                  'mounts-after-diskd','diskd-probe-hold','diskd-probe-ignore-term','diskd-reply','missing-rpc','probe-fail','stock-diskd',
                  'diskd-lifetime','mast-hold','no-acpd',
                  'bufcache','bufcache.writes','bufcache.wakes','bufcache.tmp','bufcache.new','fork-fail','smbd-ignore-term',
-                 'report-hold','report-exit','report-answer-exit','report-bogus','report-bogus-exit','report-partial-exit','report-short','report-invalid','titles','trace','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status'):
+                 'report-hold','report-exit','report-answer-exit','report-bogus','report-bogus-exit','report-partial-exit','report-short','report-invalid','titles','trace','rsync-no-ipv6','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status'):
         (root/name).unlink(missing_ok=True)
     (root/'wake').mkdir(exist_ok=True)
     (root/'procs').mkdir()
@@ -1083,12 +1084,14 @@ def test_smbd_gone_from_the_payload_is_the_payload_missing(manager):
     assert len(smbd_starts(events()))==1
 
 
-def test_an_rsync_without_its_listener_is_restarted_and_says_so(manager):
-    # The same audit as smbd's: a program that never binds its port is
-    # restarted once its time to get ready has passed, and the log says why.
+@pytest.mark.parametrize('switch',['no-listener','rsync-no-ipv6'])
+def test_an_rsync_missing_a_listener_is_restarted_and_says_so(manager,switch):
+    # The same audit as smbd's: rsync serves IPv4 and IPv6, so one that never
+    # binds its port, or binds it for IPv4 alone, is restarted once its time
+    # to get ready has passed, and the log says why.
     root,start,events,wait,_,_=manager
     enable_rsync(root)
-    (root/'no-listener').touch()
+    (root/switch).touch()
     start()
     wait(lambda rows:rsync_starts(rows),40)
     until(root,lambda:'manager: rsync missing required listeners; restarting' in runtime_log(root),40)

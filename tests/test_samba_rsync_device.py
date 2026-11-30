@@ -296,3 +296,27 @@ def test_the_client_script_marks_every_case_and_sizes_the_basis_like_the_payload
     assert script.count("@@CASE ") == len(rd.cases(module, "p", has_payload))
     for name in rd.ORDINARY_NAMES:
         assert f"src/ordinary/'{name}'" in script or f"src/ordinary/{name}" in script
+
+
+def test_listener_families_count_only_wildcard_tcp_listeners_on_the_port():
+    fstat = """root rsync 553 4* internet stream tcp 0x0 *:873
+root rsync 553 5* internet6 stream tcp 0x0 *:873
+root rsync 553 6* internet stream tcp 0x0 192.0.2.1:873 <-> 192.0.2.9:50000
+root rsync 553 7* internet stream tcp 0x0 *:8873
+"""
+    assert rd.listener_families(fstat, 873) == {"IPv4", "IPv6"}
+    assert rd.listener_families(fstat.splitlines()[0], 873) == {"IPv4"}
+    assert rd.listener_families("root rsync 553 4* internet stream tcp 0x0 192.0.2.1:873\n", 873) == set()
+
+
+def test_the_ipv6_greeting_goes_to_an_address_the_mac_reaches_without_a_scope():
+    ifconfig = """lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> metric 0 mtu 33188
+\tinet6 ::1 prefixlen 128
+\tinet6 fe80::1%lo0 prefixlen 64 scopeid 0x3
+bridge0: flags=e043<UP,BROADCAST,RUNNING> metric 0 mtu 1500
+\tinet6 fe80::82ea:96ff:fee6:5868%bridge0 prefixlen 64 scopeid 0x9
+\tinet6 2600:1700:83b7:20f:82ea:96ff:fee6:5868 prefixlen 64 autoconf
+"""
+    assert rd.routable_ipv6(ifconfig) == "2600:1700:83b7:20f:82ea:96ff:fee6:5868"
+    assert rd.routable_ipv6(ifconfig.replace("\tinet6 2600:1700:83b7:20f:82ea:96ff:fee6:5868 prefixlen 64 autoconf\n", "")) is None
+    assert rd.routable_ipv6("\tinet6 fd00::40 prefixlen 64\n") == "fd00::40"

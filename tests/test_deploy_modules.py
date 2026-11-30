@@ -23,7 +23,7 @@ from tests.native.build import header_define
 from tests.test_xattr_migration import fake_inventory
 from timecapsulesmb.app.recovery import cli_steps
 from timecapsulesmb.device.migration_jobs import MigrationActivity, MigrationProgress, RunningMigration
-from timecapsulesmb.checks.doctor_steps import DOCTOR_STARTUP_WINDOW_SECONDS
+from timecapsulesmb.checks.doctor_steps import DOCTOR_STARTUP_WINDOW_SECONDS, TRANSIENT_SMBD_READINESS_FAILURES
 from timecapsulesmb.core.messages import NETBSD4_ACTIVATION_COMPLETED, netbsd4_activation_summary
 from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.deploy.commands import (
@@ -96,6 +96,7 @@ from timecapsulesmb.device.processes import (
     render_process_present_by_ucomm,
 )
 from timecapsulesmb.device.probe import (
+    DUAL_STACK_MISSING_FAMILIES,
     RuntimeNamingIdentityProbeResult,
     DISCOVERY_UNREADABLE,
     DISKD_UNREADABLE,
@@ -2553,7 +2554,7 @@ class DeployModuleTests(unittest.TestCase):
         self.assertIn("smbd_parent_process_present()", remote_command)
         self.assertIn('capture_fstat_for_ucomm "$ps_out" smbd', remote_command)
         self.assertIn('/usr/bin/fstat -p "$1"', remote_command)
-        self.assertIn("smbd_bound_445()", remote_command)
+        self.assertIn("dual_stack_listener()", remote_command)
         self.assertNotIn('out="$(fstat 2>&1)"', remote_command)
         self.assertNotIn("smbd_ready_marker_matches_parent()", remote_command)
         self.assertNotIn("/mnt/Memory/samba4/var/smbd.ready", remote_command)
@@ -2692,7 +2693,10 @@ printf 'status=%s\\n' "$?"
         self.assertIn("PASS:device Samba version: 4.24.3", result.stdout)
         self.assertIn("status=0", result.stdout)
 
-    def test_smbd_status_helper_requires_both_wildcard_tcp_445_families(self) -> None:
+    def test_dual_stack_listener_requires_both_wildcard_families_for_its_port_and_command(self) -> None:
+        # One helper for smbd's TCP 445 and rsync's TCP 873: a listener for
+        # one family, a specific address, another port or another command
+        # does not count.
         script = (
             SMBD_STATUS_HELPERS
             + r'''
@@ -2703,21 +2707,33 @@ root smbd 101 10 internet6 stream tcp 0x0 [*]:445
 root smbd 101 11 internet stream tcp 0x0 *:445
 EOF
 )
-smbd_bound_445 "$ipv4"; echo "ipv4_only=$?"
-smbd_bound_445 "$ipv6"; echo "ipv6_only=$?"
-smbd_bound_445 "$both"; echo "both_wildcard=$?"
-smbd_bound_445 'root smbd 101 10 internet stream tcp 0x0 192.168.1.40:445
-root smbd 101 11 internet6 stream tcp 0x0 [fd00::40]:445'; echo "specific_only=$?"
+rsync=$(cat <<'EOF'
+root rsync 40 4* internet stream tcp 0x0 *:873
+root rsync 40 5* internet6 stream tcp 0x0 *:873
+EOF
+)
+dual_stack_listener 445 smbd "$ipv4"; echo "ipv4_only=$? missing=$listener_missing"
+dual_stack_listener 445 smbd "$ipv6"; echo "ipv6_only=$? missing=$listener_missing"
+dual_stack_listener 445 smbd "$both"; echo "both_wildcard=$? missing=$listener_missing"
+dual_stack_listener 445 smbd 'root smbd 101 10 internet stream tcp 0x0 192.168.1.40:445
+root smbd 101 11 internet6 stream tcp 0x0 [fd00::40]:445'; echo "specific_only=$? missing=$listener_missing"
+dual_stack_listener 873 rsync "$rsync"; echo "rsync_both=$? missing=$listener_missing"
+dual_stack_listener 873 smbd "$rsync"; echo "other_command=$? missing=$listener_missing"
+dual_stack_listener 445 rsync "$rsync"; echo "other_port=$? missing=$listener_missing"
 '''
         )
 
         result = subprocess.run(["/bin/sh", "-c", script], check=False, text=True, capture_output=True)
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("ipv4_only=1", result.stdout)
-        self.assertIn("ipv6_only=1", result.stdout)
-        self.assertIn("both_wildcard=0", result.stdout)
-        self.assertIn("specific_only=1", result.stdout)
+        # listener_missing names the family a failure lacks, for the message.
+        self.assertEqual(result.stdout.splitlines(), [
+            "ipv4_only=1 missing=IPv6", "ipv6_only=1 missing=IPv4", "both_wildcard=0 missing=",
+            "specific_only=1 missing=IPv4 or IPv6", "rsync_both=0 missing=",
+            "other_command=1 missing=IPv4 or IPv6", "other_port=1 missing=IPv4 or IPv6"])
+        # Doctor knows every family the shell can name (dual_stack_listener_failures).
+        failed = {line.split("missing=", 1)[1] for line in result.stdout.splitlines() if "=1 " in line}
+        self.assertEqual(failed, set(DUAL_STACK_MISSING_FAMILIES))
 
     def test_smbd_status_helpers_fail_for_disk_auth_unmounted_volume_and_missing_manager(self) -> None:
         result = self._run_smbd_status_helpers(
@@ -2834,10 +2850,12 @@ describe_managed_smbd_status "" ""
 
         lines = result.stdout.strip().splitlines()
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("FAIL:smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener", lines)
+        self.assertIn("FAIL:smbd has no wildcard TCP 445 listener for IPv4 or IPv6", lines)
         self.assertEqual(lines[-1], "FAIL:device Samba version unavailable (managed runtime smbd binary missing)")
+        # Doctor waits out an smbd still binding its listeners.
+        self.assertIn("smbd has no wildcard TCP 445 listener for IPv4 or IPv6", TRANSIENT_SMBD_READINESS_FAILURES)
         self.assertLess(
-            lines.index("FAIL:smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener"),
+            lines.index("FAIL:smbd has no wildcard TCP 445 listener for IPv4 or IPv6"),
             lines.index("FAIL:device Samba version unavailable (managed runtime smbd binary missing)"),
         )
 
@@ -2951,7 +2969,7 @@ describe_managed_smbd_status "" ""
                 "PASS:managed rsync binary is executable in RAM",
                 "PASS:managed rsync config is present in RAM",
                 "PASS:managed rsync process is running",
-                "PASS:managed rsync is bound to TCP 873",
+                "PASS:managed rsync owns IPv4 and IPv6 wildcard TCP 873 listeners",
             )
         )
         with mock.patch("timecapsulesmb.device.probe.read_runtime_payload_dir_conn", return_value="/Volumes/dk2/.samba4"):
@@ -2959,7 +2977,7 @@ describe_managed_smbd_status "" ""
                 result = probe_managed_rsync_conn(SshConnection("host", "pw", "-o foo"))
 
         self.assertTrue(result.ready)
-        self.assertIn("PASS:managed rsync is bound to TCP 873", result.lines)
+        self.assertIn("PASS:managed rsync owns IPv4 and IPv6 wildcard TCP 873 listeners", result.lines)
 
     def test_probe_managed_rsync_fails_when_disabled_but_process_is_running(self) -> None:
         stdout = "\n".join(

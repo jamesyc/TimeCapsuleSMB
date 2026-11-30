@@ -89,29 +89,6 @@ int tc_process_table_build(struct tc_process_table *table, const struct tc_proct
     }
     return 0;
 }
-int tc_listener_present(const char *text, unsigned port) {
-    while (*text) {
-        const char *end = strchr(text, '\n');
-        size_t length = end ? (size_t)(end - text) : strlen(text);
-        char line[2048], needle[32];
-        if (length < sizeof(line)) {
-            memcpy(line, text, length);
-            line[length] = 0;
-            snprintf(needle, sizeof(needle), ":%u", port);
-            const char *address = strrchr(line, ':');
-            /* fstat also lists connected client sockets. A remote endpoint
-             * does not prove that the parent still owns a listener. */
-            if (address && !strncmp(address, needle, strlen(needle)) &&
-                (!address[strlen(needle)] || isspace((unsigned char)address[strlen(needle)])) &&
-                !strstr(line, "<->") && !strstr(line, "-->")) {
-                if (strstr(line, " internet stream tcp ") || strstr(line, " internet6 stream tcp "))
-                    return 1;
-            }
-        }
-        text += length + (end != NULL);
-    }
-    return 0;
-}
 unsigned tc_wildcard_listener_families(const char *text, unsigned port) {
     unsigned result = 0;
     while (*text) {
@@ -177,13 +154,6 @@ int tc_native_nbns_sockets_present(const char *text, pid_t pid, unsigned control
         if (!strcmp(endpoint, control)) found |= 4;
     }
     return found == 7;
-}
-int tc_process_listener(pid_t pid, unsigned port, int *listening) {
-    char buffer[32768];
-    if (process_fstat(pid, buffer, sizeof(buffer)))
-        return -1;
-    *listening = tc_listener_present(buffer, port);
-    return 0;
 }
 int tc_process_wildcard_listeners(pid_t pid, unsigned port, unsigned *families) {
     char buffer[32768];

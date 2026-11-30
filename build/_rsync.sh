@@ -91,9 +91,15 @@ mkdir -p "$RSYNC_WORK" "$RSYNC_BUILD" "$RSYNC_STAGE" "$RSYNC_STAGE/bin" "$(dirna
     echo "LDFLAGS=$LDFLAGS"
 
     cd "$RSYNC_BUILD"
+    # --enable-ipv6: configure decides IPv6 by running a program that opens an
+    # AF_INET6 socket, and a cross build cannot run it, so it answers no.
+    # Without INET6, rsync pins its address family to AF_INET (options.c
+    # default_af_hint) and the daemon listens on IPv4 only. Both device
+    # kernels have IPv6, and Samba already listens on it.
     "$RSYNC_SRC_DIR/configure" \
         --host="$HOST_ALIAS" \
         --prefix="$RSYNC_STAGE" \
+        --enable-ipv6 \
         --with-included-zlib \
         --with-included-popt \
         --disable-openssl \

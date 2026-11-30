@@ -203,8 +203,8 @@ struct role_launch {
 };
 struct audit_result {
     struct tc_process_table table;
-    int smb_probe, rsync_probe, rsync;
-    unsigned smb;
+    int smb_probe, rsync_probe;
+    unsigned smb, rsync;
     pid_t smb_pid, rsync_pid;
 };
 struct mast_result {
@@ -625,7 +625,7 @@ static int audit_job(void *opaque) {
     if (m->smb.child.pid && !m->smb.child.stopping)
         result.smb_probe = tc_process_wildcard_listeners(m->smb.child.pid, 445, &result.smb) == 0;
     if (m->rsync.child.pid && !m->rsync.child.stopping)
-        result.rsync_probe = tc_process_listener(m->rsync.child.pid, 873, &result.rsync) == 0;
+        result.rsync_probe = tc_process_wildcard_listeners(m->rsync.child.pid, 873, &result.rsync) == 0;
     return tc_worker_finish(tc_worker_result(&result, sizeof(result)) ? 1 : 0);
 }
 static int payload_same(const struct tc_storage_snapshot *a, const struct tc_storage_snapshot *b) {
@@ -890,8 +890,9 @@ static void apply_audit(struct manager *m, long long now) {
         m->smb_reload_pending = 0;
         kill(m->smb.child.pid, SIGHUP);
     }
-    (void)audit_serving(&m->rsync, m->audit_result.rsync_pid, m->audit_result.rsync_probe, m->audit_result.rsync,
-                        now);
+    /* rsync, like smbd, serves IPv4 and IPv6 (build/_rsync.sh). */
+    (void)audit_serving(&m->rsync, m->audit_result.rsync_pid, m->audit_result.rsync_probe,
+                        (m->audit_result.rsync & 3) == 3, now);
     if ((m->smb.child.pid && !m->smb.ready) || (m->rsync.child.pid && !m->rsync.ready))
         m->audit_at = now + 1000;
 }

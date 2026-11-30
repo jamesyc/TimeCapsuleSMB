@@ -706,7 +706,8 @@ folder without `-n` or `--dry-run` on its own, or that pulls with
 `--remove-source-files` from outside it. The payload's listing before and
 after (names, inodes, link counts, and the size and time of `smbd`, `rsync`,
 `checksums` and `rsyncd.conf`) must match, and the tool removes every name of
-its run when it ends, and a payload folder only a client could have made. Run it on both devices
+its run when it ends, and a payload folder only a client could have made. It also checks that the daemon listens on TCP 873 for IPv4 and IPv6
+and greets a client over the device's IPv6 address. Run it on both devices
 after any change to rsync's staging, once
 with the disk-root option on and once off (set live, as AGENTS.md
 describes).

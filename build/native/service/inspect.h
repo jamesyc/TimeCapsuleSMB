@@ -38,10 +38,8 @@ int tc_process_table_build(struct tc_process_table *, const struct tc_proctable 
 static inline int tc_proc_foreign_wcifsnd(pid_t parent, pid_t discovery) {
     return !discovery || parent != discovery;
 }
-int tc_listener_present(const char *text, unsigned port);
 /* Bit 1 = IPv4 wildcard, bit 2 = IPv6 wildcard. */
 unsigned tc_wildcard_listener_families(const char *text, unsigned port);
-int tc_process_listener(pid_t, unsigned port, int *listening);
 int tc_process_wildcard_listeners(pid_t, unsigned port, unsigned *families);
 /* Apple's wcifsnd must own its NBNS sockets and the private control listener. */
 int tc_native_nbns_sockets_present(const char *fstat_text, pid_t pid, unsigned control_port);

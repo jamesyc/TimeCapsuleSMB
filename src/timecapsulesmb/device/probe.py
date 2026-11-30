@@ -112,6 +112,57 @@ REMOTE_PAYLOAD_LOG_FILENAMES = {
     "remote_smbd_console_log_tail": "smbd-console.log",
     "remote_discovery_log_tail": "discovery.log",
 }
+# Whether fstat output ($3) holds command $2's IPv4 and IPv6 wildcard listeners
+# on port $1: smbd and rsync each serve both families. When not, it sets
+# listener_missing to the family it found no listener for: one of
+# DUAL_STACK_MISSING_FAMILIES.
+DUAL_STACK_LISTENER_HELPER = r"""dual_stack_listener() {
+    port=$1
+    command=$2
+    has_ipv4=0
+    has_ipv6=0
+    while IFS= read -r line; do
+        case "$line" in
+            *"$command"*" internet stream tcp "*\*:"$port"|*"$command"*" internet stream tcp "*"0.0.0.0:$port") has_ipv4=1 ;;
+            *"$command"*" internet6 stream tcp "*\*:"$port"|*"$command"*" internet6 stream tcp "*"[::]:$port"|*"$command"*" internet6 stream tcp "*"[*]:$port") has_ipv6=1 ;;
+        esac
+    done <<EOF
+$3
+EOF
+    if [ "$has_ipv4" -eq 1 ] && [ "$has_ipv6" -eq 1 ]; then
+        listener_missing=
+        return 0
+    fi
+    if [ "$has_ipv4" -eq 1 ]; then
+        listener_missing=IPv6
+    elif [ "$has_ipv6" -eq 1 ]; then
+        listener_missing=IPv4
+    else
+        listener_missing="IPv4 or IPv6"
+    fi
+    return 1
+}
+"""
+DUAL_STACK_MISSING_FAMILIES = ("IPv4", "IPv6", "IPv4 or IPv6")
+
+
+def dual_stack_listener_failure(program: str, port: int, families: str) -> str:
+    """What a probe says when program has no wildcard listener on port for
+    families (one of DUAL_STACK_MISSING_FAMILIES, or the shell's
+    $listener_missing)."""
+    return f"{program} has no wildcard TCP {port} listener for {families}"
+
+
+def dual_stack_listener_failures(program: str, port: int) -> frozenset[str]:
+    """Every failure dual_stack_listener_failure can report for program."""
+    return frozenset(dual_stack_listener_failure(program, port, families) for families in DUAL_STACK_MISSING_FAMILIES)
+
+
+SMBD_DUAL_STACK_FAILURES = dual_stack_listener_failures("smbd", 445)
+RSYNC_DUAL_STACK_PASS = "managed rsync owns IPv4 and IPv6 wildcard TCP 873 listeners"
+RSYNC_DUAL_STACK_FAILURES = dual_stack_listener_failures("managed rsync", 873)
+
+
 SMBD_STATUS_HELPERS = rf'''
     RUNTIME_RAM_ROOT=${{RUNTIME_RAM_ROOT:-/mnt/Memory/samba4}}
     RUNTIME_RAM_SBIN="$RUNTIME_RAM_ROOT/sbin"
@@ -241,20 +292,7 @@ runtime_share_volumes_mounted() {{
 
 {PROBE_PROCESS_HELPERS}
 
-smbd_bound_445() {{
-    fstat_out=$1
-    has_ipv4=0
-    has_ipv6=0
-    while IFS= read -r line; do
-        case "$line" in
-            *smbd*" internet stream tcp "*\*:445|*smbd*" internet stream tcp "*"0.0.0.0:445") has_ipv4=1 ;;
-            *smbd*" internet6 stream tcp "*\*:445|*smbd*" internet6 stream tcp "*"[::]:445"|*smbd*" internet6 stream tcp "*"[*]:445") has_ipv6=1 ;;
-        esac
-    done <<EOF
-$fstat_out
-EOF
-    [ "$has_ipv4" -eq 1 ] && [ "$has_ipv6" -eq 1 ]
-}}
+{DUAL_STACK_LISTENER_HELPER}
 
 describe_managed_smbd_status() {{
     ps_out=$1
@@ -323,10 +361,10 @@ describe_managed_smbd_status() {{
         echo "FAIL:managed smbd parent process is not running"
         status=1
     fi
-    if smbd_bound_445 "$fstat_out"; then
+    if dual_stack_listener 445 smbd "$fstat_out"; then
         echo "PASS:smbd owns IPv4 and IPv6 wildcard TCP 445 listeners"
     else
-        echo "FAIL:smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener"
+        echo "FAIL:{dual_stack_listener_failure("smbd", 445, "$listener_missing")}"
         status=1
     fi
     if ! describe_runtime_smbd_version; then
@@ -1972,24 +2010,24 @@ else
     status=1
 fi
 
+{DUAL_STACK_LISTENER_HELPER}
 rsync_bound=0
+# The family the daemon lacks: a connection child holds no listener, so a
+# process with one family speaks for rsync over one with none.
+rsync_missing="IPv4 or IPv6"
 for rsync_pid in $rsync_pids; do
     if fstat_out=$(/usr/bin/fstat -p "$rsync_pid" 2>/dev/null); then
-        fstat_ifs=$IFS
-        IFS='
-'
-        for fstat_line in $fstat_out; do
-            case "$fstat_line" in
-                *" internet stream tcp "*":873"*|*" internet6 stream tcp "*":873"*) rsync_bound=1 ;;
-            esac
-        done
-        IFS=$fstat_ifs
+        if dual_stack_listener 873 rsync "$fstat_out"; then
+            rsync_bound=1
+        elif [ "$listener_missing" != "IPv4 or IPv6" ]; then
+            rsync_missing=$listener_missing
+        fi
     fi
 done
 if [ "$rsync_bound" -eq 1 ]; then
-    echo "PASS:managed rsync is bound to TCP 873"
+    echo "PASS:{RSYNC_DUAL_STACK_PASS}"
 else
-    echo "FAIL:managed rsync is not bound to TCP 873"
+    echo "FAIL:{dual_stack_listener_failure("managed rsync", 873, "$rsync_missing")}"
     status=1
 fi
 exit "$status"

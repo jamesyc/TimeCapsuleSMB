@@ -199,7 +199,7 @@ def _deploy_post_checks(
     }:
         raise ValueError(f"Unsupported deployment startup mode: {startup_mode!r}")
     rsync_check = (
-        PlannedCheck("managed_rsync_ready", "managed rsync daemon is running and bound to TCP 873")
+        PlannedCheck("managed_rsync_ready", "managed rsync daemon is running with IPv4 and IPv6 TCP 873 listeners")
         if rsync_enabled
         else PlannedCheck("managed_rsync_disabled", "rsync daemon is disabled and not running")
     )

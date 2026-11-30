@@ -5464,11 +5464,11 @@ class CheckTests(unittest.TestCase):
     def test_run_doctor_checks_reports_managed_smbd_subchecks(self) -> None:
         smbd_probe = mock.Mock(
             ready=False,
-            detail="smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener",
+            detail="smbd has no wildcard TCP 445 listener for IPv4 or IPv6",
             lines=(
                 "PASS:managed runtime smb.conf present",
                 "PASS:managed smbd parent process is running",
-                "FAIL:smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener",
+                "FAIL:smbd has no wildcard TCP 445 listener for IPv4 or IPv6",
             ),
         )
         with mock.patch("timecapsulesmb.checks.doctor_steps.time.sleep") as sleep_mock:
@@ -5485,7 +5485,7 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(run.fatal)
         self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [10, 15])
         self.assertTrue(any(result.status == "PASS" and result.message == "managed smbd parent process is running" for result in run.results))
-        self.assertTrue(any(result.status == "FAIL" and result.message == "smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener" for result in run.results))
+        self.assertTrue(any(result.status == "FAIL" and result.message == "smbd has no wildcard TCP 445 listener for IPv4 or IPv6" for result in run.results))
         self.assertFalse(any(result.message.startswith("managed smbd is not ready") for result in run.results))
 
     def test_run_doctor_checks_retries_transient_smbd_parent_failure_before_streaming_result(self) -> None:
@@ -5521,10 +5521,10 @@ class CheckTests(unittest.TestCase):
     def test_run_doctor_checks_retries_transient_missing_wildcard_listener(self) -> None:
         transient = mock.Mock(
             ready=False,
-            detail="smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener",
+            detail="smbd has no wildcard TCP 445 listener for IPv4 or IPv6",
             lines=(
                 "PASS:managed smbd parent process is running",
-                "FAIL:smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener",
+                "FAIL:smbd has no wildcard TCP 445 listener for IPv4 or IPv6",
             ),
         )
         ready = mock.Mock(
@@ -5548,16 +5548,16 @@ class CheckTests(unittest.TestCase):
         self.assertFalse(run.fatal)
         self.assertEqual(smbd_mock.call_count, 2)
         sleep_mock.assert_called_once_with(10)
-        self.assertFalse(any(result.message == "smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener" for result in run.results))
+        self.assertFalse(any(result.message == "smbd has no wildcard TCP 445 listener for IPv4 or IPv6" for result in run.results))
         self.assertTrue(any(result.status == "PASS" and result.message == "smbd owns IPv4 and IPv6 wildcard TCP 445 listeners" for result in run.results))
 
     def test_run_doctor_checks_does_not_retry_structural_smbd_failure_mixed_with_transient_failure(self) -> None:
         smbd_probe = mock.Mock(
             ready=False,
-            detail="managed runtime smbd binary missing; smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener",
+            detail="managed runtime smbd binary missing; smbd has no wildcard TCP 445 listener for IPv4 or IPv6",
             lines=(
                 "FAIL:managed runtime smbd binary missing",
-                "FAIL:smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener",
+                "FAIL:smbd has no wildcard TCP 445 listener for IPv4 or IPv6",
             ),
         )
         smbd_mock = mock.Mock(return_value=smbd_probe)
@@ -6073,7 +6073,7 @@ class CheckTests(unittest.TestCase):
             "one or more managed share volumes are not mounted",
             "manager is not running for managed runtime",
             "managed smbd parent process is not running",
-            "smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener",
+            "smbd has no wildcard TCP 445 listener for IPv4 or IPv6",
             "device Samba version unavailable (managed runtime smbd binary missing)",
         )
         return mock.Mock(ready=False, detail="; ".join(failures), lines=tuple(f"FAIL:{f}" for f in failures), steps=())

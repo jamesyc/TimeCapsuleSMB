@@ -19,6 +19,9 @@ and probes each module with an rsync 3.x client in Docker
   --log-file are refused, and pushes, pulls, deletes, --link-dest,
   --temp-dir, --partial-dir, --backup-dir and --inplace inside the module
   work.
+- the daemon: it listens on TCP 873 for IPv4 and IPv6 (fstat on the device),
+  and answers its greeting over the device's IPv6 address when it has one
+  that is not link-local.
 
 Checks that read, list or delete the payload need one: on a volume without
 it (a USB disk, or an internal disk whose payload is on another) they are
@@ -36,10 +39,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import posixpath
 import re
 import secrets
 import shlex
+import socket
 import subprocess
 import sys
 from dataclasses import dataclass, replace
@@ -456,6 +461,47 @@ def _diff(before: str, after: str) -> bool:
     raise AssertionError(f"payload changed: gone {gone[:5]} new {new[:5]}")
 
 
+def listener_families(fstat_text: str, port: int) -> set[str]:
+    """The families of the wildcard TCP listeners on port in fstat output."""
+    families = set()
+    for line in fstat_text.splitlines():
+        fields = line.split()
+        if not fields or "<->" in line or "-->" in line:
+            continue
+        if " internet stream tcp " in line and fields[-1] in (f"*:{port}", f"0.0.0.0:{port}"):
+            families.add("IPv4")
+        if " internet6 stream tcp " in line and fields[-1] in (f"*:{port}", f"[::]:{port}", f"[*]:{port}"):
+            families.add("IPv6")
+    return families
+
+
+def routable_ipv6(ifconfig_text: str) -> str | None:
+    """An IPv6 address of the device a Mac reaches without naming its own
+    interface: not link-local, not loopback."""
+    for match in re.finditer(r"inet6 ([0-9A-Fa-f:]+)(?:%\S+)? ", ifconfig_text):
+        address = ipaddress.ip_address(match.group(1))
+        if not address.is_link_local and not address.is_loopback:
+            return str(address)
+    return None
+
+
+def rsync_greeting(address: str, port: int = 873, timeout: float = 10.0) -> str:
+    with socket.create_connection((address, port), timeout=timeout) as connection:
+        return connection.recv(64).decode("ascii", "replace")
+
+
+def check_daemon(remote: Remote, results: Results) -> None:
+    """rsync serves IPv4 and IPv6 (build/_rsync.sh, the manager's audit)."""
+    pids = re.findall(r"^\s*(\d+) .*rsync --daemon", remote.sh("ps ax", check=False), re.M)
+    results.check("the daemon listens on TCP 873 for IPv4 and IPv6", lambda: bool(pids) and listener_families(
+        remote.sh(f"/usr/bin/fstat -p {pids[0]}", check=False), 873) == {"IPv4", "IPv6"})
+    address = routable_ipv6(remote.sh("/sbin/ifconfig -a", check=False))
+    if address is None:
+        print("SKIP an rsync greeting over IPv6: the device has no IPv6 address but link-local", flush=True)
+        return
+    results.check(f"the daemon greets over IPv6 ({address})", lambda: rsync_greeting(address).startswith("@RSYNCD:"))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--env", required=True)
@@ -470,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     image = build_image()
     results = Results()
+    check_daemon(remote, results)
     for module in modules:
         probe_module(remote, module, image, results)
     print(f"{results.passed} passed, {len(results.failed)} failed, {len(results.skipped)} skipped", flush=True)

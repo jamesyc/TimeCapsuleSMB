@@ -157,6 +157,8 @@ from timecapsulesmb.device.processes import (
     wifi_client,
 )
 from timecapsulesmb.device.probe import (
+    RSYNC_DUAL_STACK_FAILURES,
+    SMBD_DUAL_STACK_FAILURES,
     FILE_LOCKS_DISK_TDBS,
     FILE_LOCKS_RAM_TDBS,
     DeviceIpv4SubnetsProbeResult,
@@ -263,7 +265,7 @@ NATIVE_NBNS_OFF_STATES = frozenset({"none", "disabled", "waiting"})
 TRANSIENT_SMBD_READINESS_FAILURES = {
     "managed smbd parent process is not running",
     MANAGER_UNREADABLE,
-    "smbd is missing an IPv4 or IPv6 wildcard TCP 445 listener",
+    *SMBD_DUAL_STACK_FAILURES,
 }
 # A boot empties the RAM runtime, and the manager stages it again only once the
 # disks are mounted and ACPd has set the hostname. Until then the smbd probe
@@ -298,7 +300,7 @@ TRANSIENT_RSYNC_READINESS_FAILURES = {
     "managed rsync binary is missing from RAM",
     "managed rsync config is missing from RAM",
     "managed rsync process is not running",
-    "managed rsync is not bound to TCP 873",
+    *RSYNC_DUAL_STACK_FAILURES,
 }
 DOCTOR_CODE_RUNTIME_NOT_INSTALLED = "runtime_not_installed"
 # Installed (the checks above passed) but not running. On NetBSD4 the app
