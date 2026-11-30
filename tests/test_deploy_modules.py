@@ -3623,7 +3623,7 @@ describe_managed_smbd_status "" ""
         # The manager restarts an smbd without listeners after this long. On a
         # nearly full 4 TB disk a new block took 29 s, and a start with debug
         # logging off allocates up to two. The deadline keeps twice that.
-        ready = header_define("service/manager.c", "TC_ROLE_READY_MS") / 1000
+        ready = header_define("service/lifecycle.h", "TC_ROLE_READY_MS") / 1000
         self.assertGreaterEqual(ready, 2 * 2 * 29)
         # A wait no longer than the deadline would report a failure while
         # smbd is still starting, or before the manager could restart it.

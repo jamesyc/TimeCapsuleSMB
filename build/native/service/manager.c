@@ -15,6 +15,9 @@
 #include "stopper.h"
 #include "inspect.h"
 #include "proctable.h"
+#include "audit_schedule.h"
+#include "delivery.h"
+#include "lifecycle.h"
 #include "stuck.h"
 #include "service.h"
 #include "../telemetry/entropy.h"
@@ -39,16 +42,6 @@ typedef char stage_job_fits_two_payload_reads[2 * TC_PAYLOAD_READ_BUDGET_MS + 30
  * storage pass with no payload anywhere. payload=missing waits for a second
  * pass this long after the first to agree: longer than a MaSt poll
  * (INVENTORY_MS) plus TC_STORAGE_SETTLE_MS, so a late disk is in it. */
-/* How long a started smbd or rsync has to bind its listeners before the
- * audit restarts it. smbd writes its log to the data disk as it starts, and
- * on an HFS volume with under about 2 GiB free each new block takes 10 s
- * (2 TB, NetBSD 4) to 29 s (4 TB, NetBSD 6), apparently a scan of the whole
- * allocation bitmap. A start with debug logging off allocates one or two
- * blocks; one with it on took 31-49 s on that 2 TB disk. Deploy and Activate
- * wait 200 s and doctor 180 s for smbd, so keep this below both. */
-#ifndef TC_ROLE_READY_MS
-#define TC_ROLE_READY_MS 120000
-#endif
 #ifndef TC_PAYLOAD_RECHECK_MS
 #define TC_PAYLOAD_RECHECK_MS 30000
 #endif
@@ -73,11 +66,6 @@ typedef char stage_job_fits_two_payload_reads[2 * TC_PAYLOAD_READ_BUDGET_MS + 30
  * checksum or is gone: neither rsync (errcode.h: 0-35, 124-127) nor smbd
  * exits with it. */
 #define LAUNCH_EXIT_DAMAGED 120
-/* A role that exits waits this, doubled per exit to at most 64 times this.
- * Host tests shorten it. */
-#ifndef TC_ROLE_RETRY_MS
-#define TC_ROLE_RETRY_MS 1000
-#endif
 /* The loop wakes at least this often without an event; buffer-stall sampling
  * (bufstall.h) runs on these passes. Host tests shorten it with the stall
  * timings. */
@@ -101,10 +89,12 @@ typedef char stage_job_fits_two_payload_reads[2 * TC_PAYLOAD_READ_BUDGET_MS + 30
  * queue drops is queued again later (report_once). */
 #define REPORT_QUEUE 4
 /* Room for the once-reports a manager delivers: today unmounted:internal|usb,
- * payload: and rsync:, each missing|damaged|unreadable, a slow_copy: for
- * each program, and a diskd:PHASE:REASON or two (tc_diskd_watch), with room to spare. A full list sends no new one rather than one again and again. */
+ * payload: and rsync:, each missing|damaged|unreadable, for each program a
+ * slow_copy: and a listener: for each thing it lacked (IPv4|IPv6|all|unread),
+ * and a diskd:PHASE:REASON or two (tc_diskd_watch), with room to spare. A
+ * full list sends no new one rather than one again and again. */
 #ifndef ONCE_REPORTS
-#define ONCE_REPORTS 16
+#define ONCE_REPORTS 24
 #endif
 /* A copy of a binary this slow is reported once per manager and program
  * (slow_copy:NAME:SECONDS, a once-report): how close healthy disks come to
@@ -118,14 +108,19 @@ typedef char stage_job_fits_two_payload_reads[2 * TC_PAYLOAD_READ_BUDGET_MS + 30
 struct unit;
 struct managed {
     struct tc_child child;
-    long long started, retry, ready_at;
-    unsigned failures;
-    int ready, requested_stop;
+    /* When it may start and what it answers (lifecycle.h). */
+    struct tc_lifecycle life;
     /* Its stdin answers (telemetry's: the report channel, linechan.h). */
     int duplex;
     /* The unit whose RAM image this role runs (smbd, rsync), else NULL. */
     struct unit *unit;
 };
+/* What a unit's title token says (stuck.h): a file it needs is missing from
+ * the payload, or its disk copy is damaged (other bytes than deploy wrote),
+ * which a reinstall fixes; or the disk could not read it, or only too slowly
+ * (worker.h tc_read_damage), which a reinstall does not: the disk is failing. */
+enum verdict { VERDICT_NONE, VERDICT_MISSING, VERDICT_DAMAGED, VERDICT_UNREADABLE };
+static const char *const verdict_names[] = {NULL, "missing", "damaged", "unreadable"};
 /* A program staged from the payload into RAM and run from there: smbd for
  * Samba, and rsync. Each has its own image (image.h), staging job and
  * publish, so neither waits on, stops or copies the other. */
@@ -151,8 +146,13 @@ struct unit_kind {
     int (*may_stage)(const struct manager *);
     /* Before a run; 0 to wait (Samba's copy needs the old smbd gone first). */
     int (*prepare)(struct manager *, long long now);
-    /* After a publish: hand the new files to the running program. */
-    void (*deliver)(struct manager *, long long now);
+    /* After a publish, if set: what the manager now serves from. */
+    void (*applied)(struct manager *);
+    /* How its running program takes new files (delivery.h). */
+    enum tc_delivery_way way;
+    /* The TCP port its program listens on, for IPv4 and IPv6 (the audit):
+     * its connections there are its clients. */
+    unsigned port;
 };
 struct unit {
     const struct unit_kind *kind;
@@ -180,13 +180,16 @@ struct unit {
      * payload (tc_stage_result.missing): the title's verdict, until a run
      * finds them or the payload changes. */
     int missing;
+    /* Its verdict as update_payload_title last derived it (the title's
+     * payload= for Samba, rsync= for rsync). */
+    enum verdict shown;
+    /* The published files its program has (delivery.h). */
+    struct tc_delivery delivery;
+    /* Its program's listener families as the last audit read them. */
+    unsigned families;
 };
-/* What a unit's title token says (stuck.h): a file it needs is missing from
- * the payload, or its disk copy is damaged (other bytes than deploy wrote),
- * which a reinstall fixes; or the disk could not read it, or only too slowly
- * (worker.h tc_read_damage), which a reinstall does not: the disk is failing. */
-enum verdict { VERDICT_NONE, VERDICT_MISSING, VERDICT_DAMAGED, VERDICT_UNREADABLE };
-static const char *const verdict_names[] = {NULL, "missing", "damaged", "unreadable"};
+/* smbd and rsync: m->units[], in that order. */
+#define UNITS 2
 static enum verdict unit_verdict(const struct unit *u) {
     if (u->image.state == TC_IMAGE_DISK_DAMAGED)
         return tc_stage_disk_unreadable(u->seen) ? VERDICT_UNREADABLE : VERDICT_DAMAGED;
@@ -203,9 +206,14 @@ struct role_launch {
 };
 struct audit_result {
     struct tc_process_table table;
-    int smb_probe, rsync_probe;
-    unsigned smb, rsync;
-    pid_t smb_pid, rsync_pid;
+    /* Each unit's program as the audit found it (m->units[] order): its
+     * pid, whether fstat read its sockets, its listener families, and its
+     * clients (tc_tcp_clients; -1 when not read: unreadable, or not needed). */
+    struct unit_probe {
+        pid_t pid;
+        int probed, clients;
+        unsigned families;
+    } probes[UNITS];
 };
 struct mast_result {
     int status;
@@ -223,7 +231,7 @@ struct manager {
     struct tc_child storage_job, settings_job, audit_job;
     struct unit samba_unit, rsync_unit;
     /* Both, for everything done to each alike. */
-    struct unit *units[2];
+    struct unit *units[UNITS];
     struct audit_result audit_result;
     struct tc_child mast_job;
     struct mast_result mast_result;
@@ -261,10 +269,10 @@ struct manager {
     unsigned blocked;
     struct tc_stopper stopper;
     unsigned storage_revision, storage_generation;
-    long long mast_at, settings_at, storage_at, audit_at;
-    /* Samba's files were published while smbd was still starting: it gets
-     * its SIGHUP once ready, since one sent earlier would kill it. */
-    int smb_reload_pending;
+    long long mast_at, settings_at, storage_at;
+    struct tc_audit_schedule audits;
+    /* The title's wait= word as last shown. */
+    char wait_shown[64];
     /* The lock directory passed TC_LOCKS_RESET_BYTES: smbd is stopping, and
      * the directory is emptied before it starts again. */
     int locks_reset;
@@ -285,9 +293,6 @@ struct manager {
      * unmounted_maintenance whether it saw that. Process-local. */
     long long unmounted_since, unmounted_paused, unmounted_sampled;
     int unmounted_shown, unmounted_maintenance;
-    /* Samba's and rsync's verdicts as update_payload_title last derived them
-     * (the title's payload= and rsync=). */
-    enum verdict samba_verdict, rsync_verdict;
     long long hostname_wait_since;
     /* When this manager started, on the monotonic clock (-1 if unreadable):
      * the title's started=, from which doctor measures the startup age. */
@@ -343,16 +348,16 @@ static void lower(long long *deadline, long long value) {
 /* The title's payload= word: Samba's files missing from every disk, else
  * Samba's own verdict; NULL for none. */
 static const char *payload_word(const struct manager *m) {
-    return m->payload_missing ? "missing" : verdict_names[m->samba_verdict];
+    return m->payload_missing ? "missing" : verdict_names[m->samba_unit.shown];
 }
-/* Doctor reads started=, payload=missing|damaged|unreadable, rsync=missing|damaged|unreadable, unmounted= and
- * stuck=PID:COMM:WAIT:SECONDS[,...] from the title (stuck.h tc_manager_title; ps shows a sleep time of at most
+/* Doctor reads started=, payload=missing|damaged|unreadable, rsync=missing|damaged|unreadable, wait=, unmounted=
+ * and stuck=PID:COMM:WAIT:SECONDS[,...] from the title (stuck.h tc_manager_title; ps shows a sleep time of at most
  * 127 s, and none for a wait that keeps waking). */
 static void set_manager_title(const struct manager *m) {
-    char title[256], handoff[96]; /* the word's longest form is 70 */
+    char title[320], handoff[96]; /* the word's longest form is 70 */
     tc_diskd_word(&m->handoff, handoff, sizeof(handoff));
     tc_manager_title(title, sizeof(title), m->started_ms, m->hostname_waiting, payload_word(m),
-                     verdict_names[m->rsync_verdict],
+                     verdict_names[m->rsync_unit.shown], m->wait_shown[0] ? m->wait_shown : NULL,
                      m->unmounted_shown ? m->unmounted_since : -1, &m->stuck,
                      STUCK_TITLE_MAX, acp_monotonic_ms(), handoff);
 #if defined(__NetBSD__)
@@ -381,13 +386,49 @@ static void changed(struct manager *m, long long now);
 static enum verdict shown_verdict(const struct manager *m, const struct unit *u) {
     return m->have_settings && u->kind->wanted(m) ? unit_verdict(u) : VERDICT_NONE;
 }
-static void update_payload_title(struct manager *m) {
-    enum verdict samba = shown_verdict(m, &m->samba_unit), rsync = shown_verdict(m, &m->rsync_unit);
-    if (samba != m->samba_verdict || rsync != m->rsync_verdict) {
-        m->samba_verdict = samba;
-        m->rsync_verdict = rsync;
-        set_manager_title(m);
+/* IPv4 and IPv6 wildcard listeners (inspect.h): smbd and rsync serve both. */
+#define DUAL_STACK 3u
+/* The family a partial program lacks: it has exactly one of the two. */
+static const char *missing_family(unsigned families) {
+    return (families & DUAL_STACK) == 1u ? "IPv6" : "IPv4";
+}
+/* The title's wait= word: each unit that answers on one family only, the
+ * family it lacks, and what its restart waits for, its deadline or its
+ * clients (smbd:IPv6:clients). Doctor says why the listener is missing. */
+static void wait_word(const struct manager *m, char *out, size_t size) {
+    size_t used = 0, i;
+    out[0] = 0;
+    for (i = 0; i < UNITS; i++) {
+        const struct unit *u = m->units[i];
+        int deferred = u->role->life.state == TC_LIFE_DEFERRED;
+        int wrote;
+        if (u->role->life.state != TC_LIFE_PARTIAL && !deferred)
+            continue;
+        wrote = snprintf(out + used, size - used, "%s%s:%s:%s", used ? "," : "", u->kind->name,
+                         missing_family(u->families), deferred ? "clients" : "deadline");
+        if (wrote < 0 || (size_t)wrote >= size - used) {
+            out[used] = 0;
+            return;
+        }
+        used += (size_t)wrote;
     }
+}
+static void update_payload_title(struct manager *m) {
+    char wait[sizeof(m->wait_shown)];
+    int changed = 0;
+    size_t i;
+    for (i = 0; i < UNITS; i++) {
+        enum verdict verdict = shown_verdict(m, m->units[i]);
+        changed |= verdict != m->units[i]->shown;
+        m->units[i]->shown = verdict;
+    }
+    wait_word(m, wait, sizeof(wait));
+    if (strcmp(wait, m->wait_shown)) {
+        strcpy(m->wait_shown, wait);
+        changed = 1;
+    }
+    if (changed)
+        set_manager_title(m);
 }
 /* ACPd sets the hostname a few seconds after the manager starts and gives no
  * notice (sethostname() only); the loop wakes at least once a second, so each
@@ -442,36 +483,43 @@ static void changed(struct manager *m, long long now) {
     unit_changed(&m->samba_unit, now);
 }
 static void stop_role(struct managed *role, long long now, int allow_kill) {
-    role->ready = 0;
-    if (role->child.group)
-        role->requested_stop = 1;
+    tc_lifecycle_stop(&role->life);
     tc_child_stop(&role->child, now, allow_kill);
 }
+/* The launch found the RAM copy damaged or gone, which relaunching never
+ * fixes, and it is no exit of the program's own. Only a unit's role checks
+ * an image. */
+static int launch_refused(const struct managed *role) {
+    return role->unit && !role->child.overflow && WIFEXITED(role->child.status) &&
+           WEXITSTATUS(role->child.status) == LAUNCH_EXIT_DAMAGED;
+}
 static void poll_role(struct managed *role, const char *name, long long now, int allow_kill) {
-    if (!role->child.group || !tc_child_poll(&role->child, now))
+    int reaped;
+    if (!role->child.group)
         return;
-    if (role->unit && !role->requested_stop && !role->child.overflow && WIFEXITED(role->child.status) &&
-        WEXITSTATUS(role->child.status) == LAUNCH_EXIT_DAMAGED) {
-        /* The launch found the RAM copy damaged or gone, which relaunching
-         * never fixes, and it is no exit of the program's own: staging
-         * copies it again when the image allows, and the program starts as
-         * soon as that copy is verified. Only a unit's role checks an image. */
+    reaped = tc_child_poll(&role->child, now);
+    /* Its leader is gone, though its group may drain a while yet: it answers
+     * nothing now, so it is not advertised while it drains. */
+    if (role->child.exited && role->life.running)
+        tc_lifecycle_leader_exited(&role->life);
+    if (!reaped)
+        return;
+    switch (tc_lifecycle_reaped(&role->life, launch_refused(role) ? TC_LIFE_REFUSED : TC_LIFE_EXITED, now)) {
+    case TC_LIFE_REFUSED:
+        /* Staging copies it again when the image allows, and the program
+         * starts as soon as that copy is verified. */
         tc_image_refused(&role->unit->image, now);
-        role->retry = now;
         timestamped_fprintf(stderr, "manager: %s in RAM is damaged; copying it again from the disk in %lld ms\n",
                             name, role->unit->image.wait.at - now);
-    } else if (!role->requested_stop) {
-        if (now - role->started >= 60000)
-            role->failures = 0;
-        if (role->failures < 6)
-            role->failures++;
-        role->retry = now + ((long long)TC_ROLE_RETRY_MS << role->failures);
-        timestamped_fprintf(stderr, "manager: %s exited; retry in %lld ms\n", name, role->retry - now);
+        break;
+    case TC_LIFE_EXITED:
+        timestamped_fprintf(stderr, "manager: %s exited; retry in %lld ms\n", name, role->life.retry_at - now);
+        break;
+    case TC_LIFE_STOPPED_AS_ASKED:
+        break;
     }
     tc_child_close(&role->child);
     role->child.allow_kill = allow_kill;
-    role->requested_stop = 0;
-    role->ready = 0;
 }
 static int launch_role(void *opaque) {
     const struct role_launch *launch = opaque;
@@ -528,16 +576,20 @@ static int launch_role(void *opaque) {
 static int start_role(struct managed *role, char *const argv[], const char *log, long long now,
                       int allow_kill, const struct tc_volume *volume, int unbounded) {
     struct role_launch launch = {argv, log, volume, unbounded, role->unit ? role->unit->crc32 : -1};
-    if (role->child.group || now < role->retry)
+    if (role->child.group || !tc_lifecycle_may_start(&role->life, now))
         return -1;
     if (role->duplex ? tc_child_fork_duplex(&role->child, launch_role, &launch, MANAGER_LOG)
                      : tc_child_fork(&role->child, launch_role, &launch, MANAGER_LOG, NULL, 0, 0)) {
-        role->retry = now + JOB_RETRY_MS;
+        tc_lifecycle_launch_failed(&role->life, now);
         return -1;
     }
     role->child.allow_kill = allow_kill;
-    role->started = now;
-    role->ready_at = now + TC_ROLE_READY_MS;
+    tc_lifecycle_started(&role->life, now);
+    if (role->unit) {
+        /* It reads the published files as it starts. */
+        tc_delivery_started(&role->unit->delivery);
+        role->unit->families = 0;
+    }
     return 0;
 }
 static int settings_job(void *opaque) {
@@ -597,6 +649,9 @@ static int rsync_job(void *opaque) {
 static int audit_job(void *opaque) {
     struct manager *m = opaque;
     struct audit_result result;
+    unsigned ports[UNITS] = {0};
+    int counts[UNITS], count = 0;
+    size_t i;
     tc_worker_begin("audit");
     memset(&result, 0, sizeof(result));
     (void)tc_log_trim(MANAGER_LOG);
@@ -605,13 +660,18 @@ static int audit_job(void *opaque) {
     (void)tc_log_trim(TC_RAM_ROOT "/var/rsync.log");
 #ifdef TC_NATIVE_TEST
     {
-        /* Host tests count audits. */
+        /* Host tests count audits, and fail them (audit-fail). */
         const char *root = getenv("TC_TEST_ROOT");
         char path[1024];
         FILE *events;
+        if (root && snprintf(path, sizeof(path), "%s/audit-fail", root) < (int)sizeof(path) && !access(path, F_OK))
+            return tc_worker_finish(1);
         if (root && snprintf(path, sizeof(path), "%s/record-audit", root) < (int)sizeof(path) && !access(path, F_OK) &&
             snprintf(path, sizeof(path), "%s/events", root) < (int)sizeof(path) && (events = fopen(path, "a"))) {
-            fputs("{\"kind\": \"command\", \"role\": \"audit\"}\n", events);
+            struct timespec at;
+            clock_gettime(CLOCK_MONOTONIC, &at);
+            fprintf(events, "{\"kind\": \"command\", \"role\": \"audit\", \"at\": %lld.%09ld}\n",
+                    (long long)at.tv_sec, (long)at.tv_nsec);
             fclose(events);
         }
     }
@@ -620,12 +680,24 @@ static int audit_job(void *opaque) {
      * lines can block on a process stuck on the disk, so only this job does. */
     if (tc_process_table_build(&result.table, &m->procs, tc_proctable_argv))
         return tc_worker_finish(1);
-    result.smb_pid = m->smb.child.pid;
-    result.rsync_pid = m->rsync.child.pid;
-    if (m->smb.child.pid && !m->smb.child.stopping)
-        result.smb_probe = tc_process_wildcard_listeners(m->smb.child.pid, 445, &result.smb) == 0;
-    if (m->rsync.child.pid && !m->rsync.child.stopping)
-        result.rsync_probe = tc_process_wildcard_listeners(m->rsync.child.pid, 873, &result.rsync) == 0;
+    for (i = 0; i < UNITS; i++) {
+        const struct managed *role = m->units[i]->role;
+        struct unit_probe *probe = &result.probes[i];
+        probe->pid = role->child.pid;
+        probe->clients = -1;
+        if (role->child.pid && !role->child.stopping) {
+            probe->probed =
+                tc_process_wildcard_listeners(role->child.pid, m->units[i]->kind->port, &probe->families) == 0;
+            if (tc_lifecycle_needs_clients(&role->life)) {
+                ports[i] = m->units[i]->kind->port;
+                count = 1;
+            }
+        }
+    }
+    if (count && !tc_tcp_clients(ports, counts, UNITS))
+        for (i = 0; i < UNITS; i++)
+            if (ports[i])
+                result.probes[i].clients = counts[i];
     return tc_worker_finish(tc_worker_result(&result, sizeof(result)) ? 1 : 0);
 }
 static int payload_same(const struct tc_storage_snapshot *a, const struct tc_storage_snapshot *b) {
@@ -750,7 +822,19 @@ static void pump_settings(struct manager *m, long long now) {
 }
 /* Whether either unit's run is in flight: storage waits for both. */
 static int units_staging(const struct manager *m) {
-    return m->units[0]->job.group || m->units[1]->job.group;
+    size_t i;
+    for (i = 0; i < UNITS; i++)
+        if (m->units[i]->job.group)
+            return 1;
+    return 0;
+}
+/* Whether either unit's program still has a process group. */
+static int units_running(const struct manager *m) {
+    size_t i;
+    for (i = 0; i < UNITS; i++)
+        if (m->units[i]->role->child.group)
+            return 1;
+    return 0;
 }
 static void pump_storage(struct manager *m, long long now) {
     if (m->storage_job.group && tc_child_poll(&m->storage_job, now)) {
@@ -762,7 +846,7 @@ static void pump_storage(struct manager *m, long long now) {
              * for each unit. */
             if (!payload_same(&m->storage, &m->storage_result)) {
                 size_t i;
-                for (i = 0; i < 2; i++) {
+                for (i = 0; i < UNITS; i++) {
                     tc_image_reset(&m->units[i]->image);
                     m->units[i]->missing = 0;
                 }
@@ -833,24 +917,167 @@ static const char *role_name(enum tc_process_role role) {
                                         "wcifsfs", "wcifsnd", "diskd", "diskd"};
     return (size_t)role < sizeof(names) / sizeof(names[0]) ? names[role] : "process";
 }
-/* What the audit found of a unit's program, the same for both: once it has
- * its listeners it serves, from a copy whose wait starts over; one still
- * without them when ready_at passes is restarted. Returns whether it serves. */
-static int audit_serving(struct managed *role, pid_t pid, int probed, int listening, long long now) {
-    if (!role->child.pid || role->child.pid != pid || role->child.stopping || !probed)
-        return 0;
-    if (listening) {
-        if (!role->ready)
-            tc_image_serving(&role->unit->image);
-        role->ready = 1;
-        return 1;
+/* The listeners families lacks, for the log. */
+static const char *missing_listeners(unsigned families) {
+    switch (DUAL_STACK & ~families) {
+    case 1u:
+        return "IPv4 listener";
+    case 2u:
+        return "IPv6 listener";
+    default:
+        return "IPv4 and IPv6 listeners";
     }
-    if (now >= role->ready_at) {
-        timestamped_fprintf(stderr, "manager: %s missing required listeners; restarting\n", role->unit->kind->name);
+}
+static enum tc_life_clients clients_of(int count) {
+    return count < 0 ? TC_LIFE_CLIENTS_UNKNOWN : count ? TC_LIFE_CLIENTS_SOME : TC_LIFE_CLIENTS_NONE;
+}
+/* A test trace naming the unit (testhook.h); nothing on a device. */
+static void trace_unit(const char *what, const char *name) {
+#ifdef TC_NATIVE_TEST
+    char line[64];
+    snprintf(line, sizeof(line), "%s %s", what, name);
+    tc_test_trace(line);
+#else
+    (void)what;
+    (void)name;
+#endif
+}
+/* A restart or a wait for missing listeners, sent once per manager and
+ * program: listener:smbd:IPv6 (the family it lacked), listener:smbd:all, or
+ * listener:smbd:unread when its listeners could not be read. */
+static void report_listener(struct manager *m, const struct unit *u, int unread) {
+    char reason[48];
+    unsigned missing = DUAL_STACK & ~u->families;
+    snprintf(reason, sizeof(reason), "listener:%s:%s", u->kind->name,
+             unread                  ? "unread"
+             : missing == DUAL_STACK ? "all"
+                                     : missing_family(u->families));
+    report_once(m, reason);
+}
+static void log_restart(const struct unit *u, enum tc_life_restart why) {
+    const char *name = u->kind->name, *listeners = missing_listeners(u->families);
+    long long next = tc_lifecycle_window(u->role->life.misses) / 1000;
+    switch (why) {
+    case TC_LIFE_RESTART_MISSING:
+        timestamped_fprintf(stderr, "manager: %s is missing its %s; restarting, next wait %lld s\n", name, listeners,
+                            next);
+        break;
+    case TC_LIFE_RESTART_UNREAD:
+        timestamped_fprintf(stderr, "manager: %s listeners could not be read by its deadline; restarting, next wait %lld s\n",
+                            name, next);
+        break;
+    case TC_LIFE_RESTART_IDLE:
+        timestamped_fprintf(stderr, "manager: %s has no clients left; restarting for its %s, next wait %lld s\n", name,
+                            listeners, next);
+        break;
+    case TC_LIFE_RESTART_CEILING:
+        timestamped_fprintf(stderr, "manager: %s waited %lld s for its clients; restarting for its %s, next wait %lld s\n",
+                            name, (long long)(TC_ROLE_DEFER_MAX_MS / 1000), listeners, next);
+        break;
+    case TC_LIFE_RESTART_SILENT:
+        timestamped_fprintf(stderr, "manager: %s lost every listener while waiting for its clients; restarting, next wait %lld s\n",
+                            name, next);
+        break;
+    case TC_LIFE_KEEP:
+        break;
+    }
+}
+static void log_transition(const struct unit *u, enum tc_life_state before, enum tc_life_clients clients) {
+    const struct tc_lifecycle *life = &u->role->life;
+    const char *name = u->kind->name;
+    switch (life->state) {
+    case TC_LIFE_SERVING:
+        /* After a loss or a wait for clients the log named; not a start. */
+        if (before != TC_LIFE_SERVING && (before == TC_LIFE_DEFERRED || life->cause == TC_LIFE_BY_LOSS))
+            timestamped_fprintf(stderr, "manager: %s has its required listeners\n", name);
+        break;
+    case TC_LIFE_PARTIAL:
+    case TC_LIFE_SILENT:
+        /* The grace, from when the audit saw the loss: what is left of it
+         * when this line is written depends on how long the audit took. */
+        if (before == TC_LIFE_SERVING)
+            timestamped_fprintf(stderr, "manager: %s lost its %s; restarting in %lld s unless it returns\n", name,
+                                missing_listeners(u->families), (life->deadline - life->waiting_since) / 1000);
+        break;
+    case TC_LIFE_DEFERRED:
+        if (before != TC_LIFE_DEFERRED)
+            timestamped_fprintf(stderr, "manager: %s is missing its %s; restarting once its clients are gone%s\n",
+                                name, missing_listeners(u->families),
+                                clients == TC_LIFE_CLIENTS_UNKNOWN ? " (they could not be counted)" : "");
+        break;
+    default:
+        break;
+    }
+}
+/* A delivery's action on the running program. */
+static void act_on_delivery(struct unit *u, enum tc_delivery_action action, long long now) {
+    if (action == TC_DELIVERY_RELOAD)
+        kill(u->role->child.pid, SIGHUP);
+    else if (action == TC_DELIVERY_RESTART)
+        stop_role(u->role, now, 1);
+}
+/* What an audit found of a unit's program, the same for both, through its
+ * lifecycle (lifecycle.h). A probe of another pid is of a program since
+ * stopped. Once clients can reach it (any listener) its copy's wait starts
+ * over and it takes any files held for it. One missing a listener at its
+ * deadline is restarted, or, while it has clients, once they are gone or
+ * after TC_ROLE_DEFER_MAX_MS; the next start then waits longer. seen is
+ * when the audit started, before it read anything: the lifecycle judges what
+ * the program had then, not when the result came (the job takes up to
+ * 20 s), so a listener bound in between never meets a deadline already
+ * passed. */
+static void audit_unit(struct manager *m, struct unit *u, const struct unit_probe *probe, long long seen,
+                       long long now) {
+    struct managed *role = u->role;
+    struct tc_lifecycle *life = &role->life;
+    const char *name = u->kind->name;
+    enum tc_life_state before = life->state;
+    enum tc_life_clients clients = clients_of(probe->clients);
+    enum tc_life_restart restart;
+    int answered = tc_lifecycle_answers(life);
+    unsigned misses = life->misses;
+    if (!role->child.pid || role->child.stopping || probe->pid != role->child.pid)
+        return;
+    if (probe->probed)
+        u->families = probe->families;
+    restart = probe->probed ? tc_lifecycle_observe(life, probe->families, DUAL_STACK, clients, seen)
+                            : tc_lifecycle_unobserved(life, clients, seen);
+    if (misses && !life->misses)
+        trace_unit("steady", name);
+    if (restart != TC_LIFE_KEEP) {
+        log_restart(u, restart);
+        report_listener(m, u, restart == TC_LIFE_RESTART_UNREAD);
         stop_role(role, now, 1);
-        role->retry = now + JOB_RETRY_MS;
+        return;
     }
-    return 0;
+    log_transition(u, before, clients);
+    if (life->state == TC_LIFE_DEFERRED && before != TC_LIFE_DEFERRED)
+        report_listener(m, u, 0);
+    if (!answered && tc_lifecycle_answers(life)) {
+        tc_image_serving(&u->image);
+        trace_unit("answering", name);
+    }
+    if (before != TC_LIFE_SERVING && life->state == TC_LIFE_SERVING)
+        trace_unit("complete", name);
+    if (tc_lifecycle_answers(life))
+        act_on_delivery(u, tc_delivery_answering(&u->delivery, u->kind->way), now);
+}
+/* The audits the current state wants, worked out live (audit_schedule.h):
+ * each unit's program just after a start or a loss, at its deadline and at
+ * its wait's ceiling; and, while the disk owner handoff is not ready, every
+ * 10 s, so an owner the last audit missed is classified (an owner change
+ * asks for one at once: observe_diskd). */
+static long long standing_audit(const struct manager *m, long long now) {
+    long long at = -1;
+    size_t i;
+    for (i = 0; i < UNITS; i++)
+        lower(&at, tc_lifecycle_poll_at(&m->units[i]->role->life, m->audits.last_start));
+    if (!tc_diskd_ready(&m->handoff))
+        lower(&at, m->audits.last_start < 0 ? now : m->audits.last_start + 10000);
+    return at;
+}
+static long long audit_due(const struct manager *m, long long now) {
+    return tc_audit_due(&m->audits, AUDIT_MS, standing_audit(m, now));
 }
 static void apply_audit(struct manager *m, long long now) {
     static struct tc_stop_signal signals[TC_PROCESS_MAX];
@@ -880,47 +1107,49 @@ static void apply_audit(struct manager *m, long long now) {
         kill(signals[i].pid, signals[i].sig);
     }
     m->blocked = blocked;
+    /* A second later: whether the signalled processes went. */
     if (count)
-        m->audit_at = now + 1000;
+        tc_audit_request(&m->audits, now + 1000);
     m->ownership_ready = 1;
     m->audited = *table;
-    if (audit_serving(&m->smb, m->audit_result.smb_pid, m->audit_result.smb_probe,
-                      (m->audit_result.smb & 3) == 3, now) &&
-        m->smb_reload_pending) {
-        m->smb_reload_pending = 0;
-        kill(m->smb.child.pid, SIGHUP);
-    }
-    /* rsync, like smbd, serves IPv4 and IPv6 (build/_rsync.sh). */
-    (void)audit_serving(&m->rsync, m->audit_result.rsync_pid, m->audit_result.rsync_probe,
-                        (m->audit_result.rsync & 3) == 3, now);
-    if ((m->smb.child.pid && !m->smb.ready) || (m->rsync.child.pid && !m->rsync.ready))
-        m->audit_at = now + 1000;
+    /* No audit starts while one runs, so the last start is this one's. */
+    for (i = 0; i < UNITS; i++)
+        audit_unit(m, m->units[i], &m->audit_result.probes[i], m->audits.last_start, now);
+}
+/* An audit that could not run or lost its result tells nothing about the
+ * programs: it changes no lifecycle, and the schedule retries it after
+ * JOB_RETRY_MS. */
+static void audit_missed(struct manager *m, long long now) {
+    tc_audit_failed(&m->audits, now, JOB_RETRY_MS);
+    trace_unit("audit", "missed");
 }
 static void pump_audit(struct manager *m, long long now) {
     if (m->audit_job.group && tc_child_poll(&m->audit_job, now)) {
-        if (tc_child_ok(&m->audit_job) && m->audit_job.used == sizeof(m->audit_result))
+        if (tc_child_ok(&m->audit_job) && m->audit_job.used == sizeof(m->audit_result)) {
+            tc_audit_succeeded(&m->audits);
             apply_audit(m, now);
-        else
-            m->audit_at = now + JOB_RETRY_MS;
+        } else
+            audit_missed(m, now);
         tc_child_close(&m->audit_job);
     }
-    if (!m->audit_job.group && now >= m->audit_at) {
+    if (!m->audit_job.group && now >= audit_due(m, now)) {
         /* The audit classifies a process table read in this pass, as ps ran
          * at its start before: an audit asked for by an event must see what
          * changed. An older table asks the next pass for a fresh read; an
          * unreadable one waits rather than spinning on a past deadline. */
         if (!m->procs_valid) {
-            m->audit_at = now + JOB_RETRY_MS;
+            audit_missed(m, now);
             return;
         }
         if (m->sample_at != now) {
             m->sample_at = 0;
             return;
         }
-        m->audit_at = now + AUDIT_MS;
         if (tc_child_fork(&m->audit_job, audit_job, m, MANAGER_LOG, &m->audit_result, sizeof(m->audit_result),
                           now + 20000))
-            m->audit_at = now + JOB_RETRY_MS;
+            audit_missed(m, now);
+        else
+            tc_audit_started(&m->audits, now);
     }
 }
 /* Disk owner handoff: the adapter between the process table and diskd.c.
@@ -1020,7 +1249,7 @@ static void observe_diskd(struct manager *m, struct tc_diskd_observation *o, lon
      * rather than at the next scheduled audit. */
     if (facts.signature != m->owners_signature) {
         m->owners_signature = facts.signature;
-        m->audit_at = 0;
+        tc_audit_request(&m->audits, now);
     }
     o->launch = m->diskd.child.group && !m->diskd_child_execd;
     for (i = 0; i < m->audited.count && o->owners == 1; i++) {
@@ -1053,7 +1282,7 @@ static void observe_diskd(struct manager *m, struct tc_diskd_observation *o, lon
      * runs in the background, so this pass's table is checked for them too.
      * A stock diskd TERMed meanwhile would unmount under them, or leave busy
      * volumes mounted with no diskd (`residual_mounts`). */
-    o->drained = !m->smb.child.group && !m->rsync.child.group && !m->storage_job.group && !units_staging(m) &&
+    o->drained = !units_running(m) && !m->storage_job.group && !units_staging(m) &&
                  !(m->discovery.child.group && !m->discovery_diskless) &&
                  !(m->blocked & (BLOCK_SMB | BLOCK_RSYNC | BLOCK_DISCOVERY)) && !facts.foreign_netbios;
 }
@@ -1107,10 +1336,11 @@ static void pump_diskd(struct manager *m, long long now) {
         /* The stock owner unmounts on TERM: nothing of ours may hold a volume.
          * Once is enough: smbd, rsync, staging and storage passes start only
          * in `ready`, and stopping a child runs to its end on its own. */
-        stop_role(&m->smb, now, 1);
-        stop_role(&m->rsync, now, 1);
-        unit_superseded(&m->samba_unit, now);
-        unit_superseded(&m->rsync_unit, now);
+        size_t i;
+        for (i = 0; i < UNITS; i++) {
+            stop_role(m->units[i]->role, now, 1);
+            unit_superseded(m->units[i], now);
+        }
         if (m->storage_job.group)
             invalidate_storage(m, now);
         m->have_applied = 0;
@@ -1170,11 +1400,6 @@ static void pump_diskd(struct manager *m, long long now) {
         invalidate_storage(m, now);
         m->mast_at = now;
     }
-    /* Outside ready, audit at least every 10 s: a failed audit is retried
-     * sooner than AUDIT_MS, and an owner the last audit missed is classified.
-     * An owner change already asked for one at once (observe_diskd). */
-    if (!tc_diskd_ready(&m->handoff))
-        lower(&m->audit_at, now + 10000);
     report_handoff(m);
     watch = tc_diskd_watch(&m->handoff, now, m->procs_valid && m->sample_at == now);
     if (watch & TC_DISKD_WATCH_LINE) {
@@ -1230,7 +1455,7 @@ static void pop_report(struct manager *m) {
  * not mount, a verdict the title carries), so one report says it, and the
  * heartbeat carries the uptime. A verdict that changes (damaged, then
  * unreadable) is a new report. A slow copy is reported for the first one. */
-static const char *const once_prefixes[] = {"unmounted:", "payload:", "rsync:", "slow_copy:", "diskd:"};
+static const char *const once_prefixes[] = {"unmounted:", "payload:", "rsync:", "slow_copy:", "diskd:", "listener:"};
 static int is_once(const char *reason) {
     size_t i;
     for (i = 0; i < sizeof(once_prefixes) / sizeof(once_prefixes[0]); i++)
@@ -1273,13 +1498,16 @@ static void report_verdicts(struct manager *m) {
         snprintf(reason, sizeof(reason), "payload:%s", payload_word(m));
         report_once(m, reason);
     }
-    if (verdict_names[m->rsync_verdict]) {
-        snprintf(reason, sizeof(reason), "rsync:%s", verdict_names[m->rsync_verdict]);
-        report_once(m, reason);
+    for (i = 0; i < UNITS; i++) {
+        const struct unit *u = m->units[i];
+        /* A unit whose files make the payload reports under payload: above. */
+        if (!u->kind->defines_payload && verdict_names[u->shown]) {
+            snprintf(reason, sizeof(reason), "%s:%s", u->kind->name, verdict_names[u->shown]);
+            report_once(m, reason);
+        }
+        if (u->slow_copy[0])
+            report_once(m, u->slow_copy);
     }
-    for (i = 0; i < 2; i++)
-        if (m->units[i]->slow_copy[0])
-            report_once(m, m->units[i]->slow_copy);
 }
 /* A new report's token: 16 hex digits (tc_unique_bytes), so no report of
  * another boot or manager has it (the server would take that one's row for
@@ -1373,15 +1601,15 @@ static void pump_channel(struct manager *m, long long now) {
     int alive, got;
     if (!child->group || child->lifetime < 0)
         return;
-    if (m->channel_started != m->telemetry.started) {
+    if (m->channel_started != m->telemetry.life.started) {
         memset(&m->channel, 0, sizeof(m->channel));
-        m->channel_started = m->telemetry.started;
+        m->channel_started = m->telemetry.life.started;
     }
     alive = tc_linebuf_read(&m->channel, child->lifetime);
     while ((got = tc_linebuf_line(&m->channel, line, sizeof(line))) != 0) {
         const char *handed = m->handed == HANDED_QUEUE ? m->queue_token : m->bufstall_token;
         if (got > 0 && tc_delivered_line(line, token) && m->handed != HANDED_NONE &&
-            m->handed_started == m->telemetry.started && !strcmp(token, handed)) {
+            m->handed_started == m->telemetry.life.started && !strcmp(token, handed)) {
             report_delivered(m, now);
         } else if (!m->channel_logged) {
             timestamped_fprintf(stderr, "manager: telemetry sent a line that answers no handed report\n");
@@ -1398,7 +1626,7 @@ static void pump_reports(struct manager *m, long long now) {
     char reason[64], line[TC_LINE_MAX], *token;
     int bufstall_due, sent;
     if (m->handed != HANDED_NONE &&
-        (!child->group || child->lifetime < 0 || m->handed_started != m->telemetry.started))
+        (!child->group || child->lifetime < 0 || m->handed_started != m->telemetry.life.started))
         report_returned(m);
     if (!m->have_settings)
         return;
@@ -1451,7 +1679,7 @@ static void pump_reports(struct manager *m, long long now) {
     }
     if (!sent)
         return;
-    m->handed_started = m->telemetry.started;
+    m->handed_started = m->telemetry.life.started;
     if (bufstall_due) {
         m->handed = HANDED_BUFSTALL;
         m->report_inflight_outcome = m->report_outcome;
@@ -1716,7 +1944,7 @@ static void pump_sample(struct manager *m, long long now) {
          * AUDIT_MS later. diskd needs its command line, which only the audit
          * reads, so it waits for the next audit. */
         if (!m->stopping && facts.foreign_netbios)
-            lower(&m->audit_at, now);
+            tc_audit_request(&m->audits, now);
     }
 }
 /* When the unit's next run may start: after its retry, and, when the run
@@ -1788,13 +2016,31 @@ static void start_run(struct manager *m, struct unit *u, long long now) {
     if (tc_child_fork(&u->job, u->kind->job, m, MANAGER_LOG, &u->result, sizeof(u->result), now + STAGE_JOB_MS))
         u->retry.at = now + JOB_RETRY_MS;
 }
+/* A publish: the manager's bookkeeping, then the running program takes the
+ * new files as its kind does (delivery.h); one not running takes them when
+ * it starts. */
+static void deliver(struct manager *m, struct unit *u, long long now) {
+    static const char *const words[] = {"no restart", "reload", "restart"};
+    const struct managed *role = u->role;
+    int running = role->child.pid && !role->child.stopping;
+    enum tc_delivery_action action;
+    char line[64];
+    if (u->kind->applied)
+        u->kind->applied(m);
+    action = tc_delivery_published(&u->delivery, u->kind->way, u->how.copy, running, tc_lifecycle_answers(&role->life));
+    act_on_delivery(u, action, now);
+    /* held: a running smbd takes it once it answers. */
+    snprintf(line, sizeof(line), "%s delivered: %s", u->kind->name,
+             running && tc_delivery_pending(&u->delivery) && action == TC_DELIVERY_NONE ? "held" : words[action]);
+    tc_test_trace(line);
+}
 /* The one pump both units go through. */
 static void pump_unit(struct manager *m, struct unit *u, long long now) {
     const struct unit_kind *k = u->kind;
     if (u->job.group && tc_child_poll(&u->job, now)) {
         int current = u->stage_revision == u->revision, copied = u->how.copy;
         if (finish_run(u, now))
-            k->deliver(m, now);
+            deliver(m, u, now);
         else if (current && copied)
             /* The running program is the copy this run was to replace (from
              * another payload, or one damaged): it goes with it rather than
@@ -1849,20 +2095,12 @@ static int samba_prepare(struct manager *m, long long now) {
         strcpy(m->settings.identity.netbios, netbios);
     return 1;
 }
-/* Samba's files are published: smbd reads them at a SIGHUP. One still
- * starting may not take the signal yet (it would die), so it gets it once
- * ready; one started after the publish read the new files already. */
-static void samba_deliver(struct manager *m, long long now) {
-    (void)now;
+/* Samba's files are published: the manager serves the settings and storage
+ * they were staged from. */
+static void samba_applied(struct manager *m) {
     m->applied_storage = m->storage;
     m->applied_settings = m->settings;
     m->have_applied = 1;
-    if (!m->smb.child.pid || m->smb.child.stopping)
-        return;
-    if (m->smb.ready)
-        kill(m->smb.child.pid, SIGHUP);
-    else
-        m->smb_reload_pending = 1;
 }
 static int rsync_wanted(const struct manager *m) {
     return m->settings.config.rsync;
@@ -1873,23 +2111,17 @@ static int rsync_prepare(struct manager *m, long long now) {
     (void)now;
     return 1;
 }
-/* rsync rereads its configuration at every connection, so new modules need
- * no restart. A new copy of rsync does: rsync_prepare left the old one running
- * while it was written. */
-static void rsync_deliver(struct manager *m, long long now) {
-    if (!m->rsync_unit.how.copy || !m->rsync.child.pid) {
-        tc_test_trace("rsync delivered: no restart");
-        return;
-    }
-    stop_role(&m->rsync, now, 1);
-    tc_test_trace("rsync delivered: restart");
-}
-static const struct unit_kind samba_kind = {"smbd", BLOCK_SMB, 0, 1, samba_job, tc_samba_publish, tc_samba_discard,
-                                            unit_always, samba_may_stage, samba_prepare, samba_deliver};
-static const struct unit_kind rsync_kind = {"rsync", BLOCK_RSYNC, 1, 0, rsync_job, tc_rsync_publish, tc_rsync_discard,
-                                            rsync_wanted, unit_always, rsync_prepare, rsync_deliver};
+static const struct unit_kind samba_kind = {
+    .name = "smbd", .block = BLOCK_SMB, .backs_off = 0, .defines_payload = 1, .job = samba_job,
+    .publish = tc_samba_publish, .discard = tc_samba_discard, .wanted = unit_always, .may_stage = samba_may_stage,
+    .prepare = samba_prepare, .applied = samba_applied, .way = TC_DELIVERY_RELOADS, .port = 445};
+static const struct unit_kind rsync_kind = {
+    .name = "rsync", .block = BLOCK_RSYNC, .backs_off = 1, .defines_payload = 0, .job = rsync_job,
+    .publish = tc_rsync_publish, .discard = tc_rsync_discard, .wanted = rsync_wanted, .may_stage = unit_always,
+    .prepare = rsync_prepare, .applied = NULL, .way = TC_DELIVERY_REREADS, .port = 873};
 static void reconcile_discovery(struct manager *m, long long now) {
-    int diskless = !m->have_applied || !m->smb.ready;
+    /* Advertised while clients can reach it, on any family (lifecycle.h). */
+    int diskless = !m->have_applied || !tc_lifecycle_answers(&m->smb.life);
     const struct tc_share_set empty = {0};
     const struct tc_share_set *shares = diskless ? &empty : &m->applied_storage.shares;
     const char *name = diskless ? "" : m->applied_settings.identity.netbios;
@@ -1957,7 +2189,7 @@ static void check_locks(struct manager *m, long long now) {
         m->locks_reset = 0;
         return;
     }
-    if (!m->smb.ready || now < m->locks_check_at)
+    if (!tc_lifecycle_answers(&m->smb.life) || now < m->locks_check_at)
         return;
     m->locks_check_at = now + TC_LOCKS_CHECK_MS;
     used = tc_samba_locks_bytes();
@@ -1984,16 +2216,11 @@ static void reconcile_roles(struct manager *m, long long now) {
         const struct tc_volume *volume = &m->applied_storage.inventory.volumes[m->applied_storage.payload_index];
         int unbounded = m->applied_settings.config.debug || m->applied_settings.config.discovery_debug;
         tc_samba_prepare_kernel(m->applied_settings.config.netbsd4);
-        if (!start_role(&m->smb, argv, log, now, 1, volume, unbounded)) {
-            /* It reads the published files as it starts. */
-            m->smb_reload_pending = 0;
-            m->audit_at = now + 1000;
-        }
+        (void)start_role(&m->smb, argv, log, now, 1, volume, unbounded);
     }
     if (unit_may_start(m, &m->rsync_unit)) {
         char *rsync[] = {TC_RSYNC_BIN, "--daemon", "--no-detach", "--config=" TC_RSYNC_CONF, NULL};
-        if (!start_role(&m->rsync, rsync, TC_RAM_ROOT "/var/rsync.log", now, 1, NULL, 0))
-            m->audit_at = now + 1000;
+        (void)start_role(&m->rsync, rsync, TC_RAM_ROOT "/var/rsync.log", now, 1, NULL, 0);
     }
     if (!m->have_settings || !m->settings.config.rsync)
         stop_role(&m->rsync, now, 1);
@@ -2016,14 +2243,15 @@ static void reconcile_roles(struct manager *m, long long now) {
     reconcile_discovery(m, now);
 }
 static void stopping(struct manager *m, long long now) {
-    stop_role(&m->smb, now, 1);
-    stop_role(&m->rsync, now, 1);
+    size_t i;
+    for (i = 0; i < UNITS; i++) {
+        stop_role(m->units[i]->role, now, 1);
+        tc_child_stop(&m->units[i]->job, now, 1);
+    }
     stop_role(&m->discovery, now, 1);
     stop_role(&m->telemetry, now, 0);
     tc_child_stop(&m->storage_job, now, 1);
     tc_child_stop(&m->settings_job, now, 1);
-    tc_child_stop(&m->samba_unit.job, now, 1);
-    tc_child_stop(&m->rsync_unit.job, now, 1);
     tc_child_stop(&m->audit_job, now, 1);
     tc_child_stop(&m->mast_job, now, 1);
     tc_child_stop(&m->diskd_probe, now, 1);
@@ -2039,8 +2267,7 @@ static int drained(struct manager *m, long long now) {
         if (jobs[i]->group)
             return 0;
     }
-    return !m->smb.child.group && !m->rsync.child.group && !m->discovery.child.group &&
-           !m->telemetry.child.group;
+    return !units_running(m) && !m->discovery.child.group && !m->telemetry.child.group;
 }
 int tc_manager_main(int argc, char **argv) {
     struct manager *m;
@@ -2069,14 +2296,18 @@ int tc_manager_main(int argc, char **argv) {
         size_t i;
         m->units[0] = &m->samba_unit;
         m->units[1] = &m->rsync_unit;
-        for (i = 0; i < 2; i++) {
+        for (i = 0; i < UNITS; i++) {
             struct unit *u = m->units[i];
             u->kind = kinds[i];
             u->role = roles[i];
             roles[i]->unit = u;
             u->crc32 = u->seen = u->logged_wait = -1;
+            tc_lifecycle_init(&roles[i]->life, 1);
         }
     }
+    tc_lifecycle_init(&m->discovery.life, 0);
+    tc_lifecycle_init(&m->telemetry.life, 0);
+    tc_audit_schedule_init(&m->audits);
     if (tc_events_init(&m->events)) {
         free(m);
         close(lock);
@@ -2120,15 +2351,20 @@ int tc_manager_main(int argc, char **argv) {
                     m->storage_retry.at = now;
                     m->storage_at = now;
                 }
-                m->mast_at = m->settings_at = m->audit_at = now;
+                m->mast_at = m->settings_at = now;
+                tc_audit_request(&m->audits, now);
             }
             pump_audit(m, now);
             pump_diskd(m, now);
             pump_inventory(m, now);
             pump_settings(m, now);
             pump_storage(m, now);
-            pump_unit(m, m->units[0], now);
-            pump_unit(m, m->units[1], now);
+            {
+                /* The device compilers build gnu89: no declaration in a for. */
+                size_t unit;
+                for (unit = 0; unit < UNITS; unit++)
+                    pump_unit(m, m->units[unit], now);
+            }
             check_locks(m, now);
             reconcile_roles(m, now);
             update_payload_title(m);
@@ -2151,7 +2387,7 @@ int tc_manager_main(int argc, char **argv) {
             if (!m->settings_job.group)
                 lower(&deadline, m->settings_at);
             if (!m->audit_job.group)
-                lower(&deadline, m->audit_at);
+                lower(&deadline, audit_due(m, now));
             if (!m->storage_job.group && !units_staging(m) && m->have_settings &&
                 m->topology.initialized && !m->topology.pending && tc_diskd_ready(&m->handoff)) {
                 if (m->storage_dirty) lower(&deadline, m->storage_at);

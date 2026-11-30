@@ -34,7 +34,7 @@ from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.transport.ssh import SshConnection
 
 # How long deploy and Activate wait for the runtime. Each must outlast the
-# manager's restart of an smbd without listeners (manager.c TC_ROLE_READY_MS).
+# manager's restart of an smbd without listeners (lifecycle.h TC_ROLE_READY_MS).
 RUNTIME_ACTIVATION_WAIT_SECONDS = 200
 MANAGER_NOT_RUNNING_MESSAGE = "The runtime manager is not running."
 # Every check that did not pass timed out: nothing says how the services are.

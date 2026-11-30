@@ -108,12 +108,16 @@ int tc_stuck_read(struct tc_stuck_sample *out, const struct tc_proctable *table)
  * "damaged" when rsync on the disk does not match its checksum or cannot be
  * read. Samba serves without it, and doctor's rsync check, deploy and
  * activation say to reinstall.
+ * wait= (wait, NULL for none) names each program that answers on one family
+ * only (lifecycle.h, PARTIAL or DEFERRED), the family it lacks and what its
+ * restart waits for: smbd:IPv6:deadline, or rsync:IPv6:clients while it
+ * waits for its clients to leave. Doctor says why the listener is missing.
  * unmounted= is since when a disk MaSt lists has not mounted while no other
  * holds the Samba files, so Samba is off; on the same clock as started=
  * (unmounted_ms; omitted when negative). The manager shows it only once that
  * has lasted TC_UNMOUNTED_MS, not counting time diskd spent checking or
  * formatting a disk, and doctor then says to restart. */
 void tc_manager_title(char *out, size_t size, long long started_ms, int waiting, const char *payload,
-                      const char *rsync, long long unmounted_ms, const struct tc_stuck *stuck, size_t limit,
+                      const char *rsync, const char *wait, long long unmounted_ms, const struct tc_stuck *stuck, size_t limit,
                       long long now, const char *diskd);
 #endif

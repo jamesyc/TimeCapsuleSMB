@@ -489,6 +489,27 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(result.unmounted_since, since)
                 self.assertEqual(result.manager_started_seconds_ago, 41.0)
 
+    def test_probe_manager_startup_age_conn_reads_which_programs_wait_on_one_family_from_the_title(self) -> None:
+        # wait=PROGRAM:FAMILY:UNTIL[,...]: a program answering on one family
+        # while its restart waits for its deadline or its clients
+        # (build/native/service/lifecycle.h). A malformed entry is left out.
+        for title, waits in (
+            ("service: role=manager started=19 wait=smbd:IPv6:clients",
+             (probe.ListenerWait("smbd", "IPv6", "clients"),)),
+            ("service: role=manager started=19 rsync=missing wait=smbd:IPv4:deadline,rsync:IPv6:clients unmounted=3",
+             (probe.ListenerWait("smbd", "IPv4", "deadline"), probe.ListenerWait("rsync", "IPv6", "clients"))),
+            ("service: role=manager started=19", ()),
+            ("service: role=manager started=19 wait=smbd:IPv6:later,rsync:both:clients,smbd", ()),
+            ("service: role=manager started=19 wait=smbd:IPv6:clients wait=rsync:IPv6:clients", ()),
+        ):
+            with self.subTest(title=title):
+                result, _ = self._probe_manager_age(self._manager_age_output(
+                    *self._MANAGER_PEERS, f"  250 1 250 Ss 0 - 0:41 service       {title}", now_ms="60000"
+                ))
+                self.assertEqual(result.listener_waits, waits)
+        self.assertEqual(probe.ListenerWait("smbd", "IPv6", "clients").served, "IPv4")
+        self.assertEqual(probe.ListenerWait("smbd", "IPv4", "clients").served, "IPv6")
+
     def test_probe_manager_startup_age_conn_reads_an_unmounted_disk_without_an_age(self) -> None:
         # A failed clock read loses the age, never the disk state.
         result, _ = self._probe_manager_age(self._manager_age_output(

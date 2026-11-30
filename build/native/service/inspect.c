@@ -1,6 +1,19 @@
 #include "inspect.h"
 #include "../common/worker.h"
 #include "../samba/runtime.h"
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#if defined(__NetBSD__) && !defined(TC_NATIVE_TEST)
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <netinet/tcp_fsm.h>
+#endif
 
 static int argument(const char *command, const char *text) {
     size_t length = strlen(text);
@@ -155,6 +168,89 @@ int tc_native_nbns_sockets_present(const char *text, pid_t pid, unsigned control
     }
     return found == 7;
 }
+#if defined(__NetBSD__) || defined(TC_NATIVE_TEST)
+static void count_client(unsigned local, const unsigned *ports, int *counts, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++)
+        if (ports[i] && local == ports[i])
+            counts[i]++;
+}
+#endif
+#if defined(__NetBSD__) && !defined(TC_NATIVE_TEST)
+static int pcb_clients(const char *name, const unsigned *ports, int *counts, size_t n) {
+    int mib[CTL_MAXNAME];
+    size_t length = CTL_MAXNAME - 4, size = 0, i;
+    struct kinfo_pcb *pcbs;
+    if (sysctlnametomib(name, mib, &length) < 0)
+        return -1;
+    mib[length] = PCB_ALL;
+    mib[length + 1] = 0;
+    mib[length + 2] = sizeof(struct kinfo_pcb);
+    mib[length + 3] = INT_MAX;
+    if (sysctl(mib, (u_int)(length + 4), NULL, &size, NULL, 0) < 0)
+        return -1;
+    /* Room for connections opened between the two reads. */
+    size += 8 * sizeof(struct kinfo_pcb);
+    if (!(pcbs = malloc(size)))
+        return -1;
+    if (sysctl(mib, (u_int)(length + 4), pcbs, &size, NULL, 0) < 0) {
+        free(pcbs);
+        return -1;
+    }
+    for (i = 0; i < size / sizeof(*pcbs); i++) {
+        const struct kinfo_pcb *pcb = &pcbs[i];
+        unsigned local;
+        if (pcb->ki_tstate != TCPS_ESTABLISHED)
+            continue;
+        if (pcb->ki_family == AF_INET)
+            local = ntohs(((const struct sockaddr_in *)(const void *)&pcb->ki_src)->sin_port);
+        else if (pcb->ki_family == AF_INET6)
+            local = ntohs(((const struct sockaddr_in6 *)(const void *)&pcb->ki_src)->sin6_port);
+        else
+            continue;
+        count_client(local, ports, counts, n);
+    }
+    free(pcbs);
+    return 0;
+}
+int tc_tcp_clients(const unsigned *ports, int *counts, size_t n) {
+    memset(counts, 0, n * sizeof(*counts));
+    return pcb_clients("net.inet.tcp.pcblist", ports, counts, n) ||
+                   pcb_clients("net.inet6.tcp6.pcblist", ports, counts, n)
+               ? -1
+               : 0;
+}
+#elif defined(TC_NATIVE_TEST)
+int tc_tcp_clients(const unsigned *ports, int *counts, size_t n) {
+    const char *path = getenv("TC_TEST_CONNECTIONS"), *root = getenv("TC_TEST_ROOT");
+    char line[128], state[32], events[1024];
+    unsigned local;
+    FILE *file;
+    if (root && snprintf(events, sizeof(events), "%s/record-connections", root) < (int)sizeof(events) &&
+        !access(events, F_OK) && snprintf(events, sizeof(events), "%s/events", root) < (int)sizeof(events) &&
+        (file = fopen(events, "a"))) {
+        fputs("{\"kind\": \"command\", \"role\": \"connections\"}\n", file);
+        fclose(file);
+    }
+    memset(counts, 0, n * sizeof(*counts));
+    if (!path)
+        return -1;
+    if (!(file = fopen(path, "r")))
+        return errno == ENOENT ? 0 : -1;
+    while (fgets(line, sizeof(line), file))
+        if (sscanf(line, "%u %31s", &local, state) == 2 && !strcmp(state, "established"))
+            count_client(local, ports, counts, n);
+    fclose(file);
+    return 0;
+}
+#else
+int tc_tcp_clients(const unsigned *ports, int *counts, size_t n) {
+    (void)ports;
+    (void)counts;
+    (void)n;
+    return -1;
+}
+#endif
 int tc_process_wildcard_listeners(pid_t pid, unsigned port, unsigned *families) {
     char buffer[32768];
     if (process_fstat(pid, buffer, sizeof(buffer)))

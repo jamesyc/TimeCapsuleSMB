@@ -33,7 +33,13 @@ TIMINGS=dict(
     JOB_RETRY_MS=500,           # device 5 s
     TC_PAYLOAD_RECHECK_MS=3000, # device 30 s
     TC_STALE_KILL_MS=2000,      # device 10 s
-    TC_ROLE_READY_MS=4000,      # device 120 s
+    TC_ROLE_READY_MS=4000,      # device 120 s; doubled per restart for missing listeners
+    TC_ROLE_READY_MAX_MS=16000, # device 1 h
+    TC_ROLE_STEADY_MS=3000,     # device 10 min
+    # device 24 h: the longest a restart waits for clients. Long here too, so
+    # only test_a_wait_for_clients_ends_at_its_ceiling waits it out.
+    TC_ROLE_DEFER_MAX_MS=30000,
+    TC_ROLE_RELAUNCH_MS=500,    # device 5 s
     # test_stall_while_stopping_is_still_recovered injects a stall after the
     # stop begins; its raise and wake (about 1 s) must land before the drain ends.
     TC_CHILD_GRACE_MS=5000,     # device 10 s
@@ -120,6 +126,12 @@ own=Path(os.environ['TC_TEST_ROOT'])/f'{role}-exit-status'
 if own.exists():
     status=int(own.read_text());own.unlink();event('start');sys.exit(status)
 event('start')
+# smbd-worker: a worker in smbd's group that ignores SIGTERM, as one stuck in
+# the kernel would, so the group drains after its leader is gone.
+if role=='smbd' and (Path(os.environ['TC_TEST_ROOT'])/'smbd-worker').exists() and os.fork()==0:
+    signal.signal(signal.SIGTERM,signal.SIG_IGN)
+    event('worker')
+    while True:time.sleep(1)
 # A diskd that dies before it is listed, so no probe can answer it and
 # reset the manager's backoff.
 if role=='diskd' and (Path(os.environ['TC_TEST_ROOT'])/'diskd-fail').exists():sys.exit(7)
@@ -295,16 +307,26 @@ root=Path(os.environ['TC_TEST_ROOT'])
 pid=int(sys.argv[-1])
 if (root/'record-fstat').exists():
     with (root/'events').open('a') as out:out.write(json.dumps(dict(kind='command',role='fstat',pid=pid))+'\\n')
+# fstat-fails: no probe can read a program's sockets.
+if (root/'fstat-fails').exists():sys.exit(1)
 if not (root/'no-listener').exists():
     os.kill(pid,0)
     # A listener makes smbd ready, and the manager then reloads it with
     # SIGHUP. A fake daemon logs its start event after installing its
     # handlers; until then SIGHUP kills it, so it is not listening yet. On a
     # loaded host the manager can probe before the fake gets that far.
-    if any(row['kind']=='start' and row['pid']==pid
-           for row in map(json.loads,(root/'events').read_text().splitlines())):
+    # Each program's own sockets, so the audit must probe the right port.
+    roles={row['role'] for row in map(json.loads,(root/'events').read_text().splitlines())
+           if row['kind']=='start' and row['pid']==pid}
+    if 'smbd' in roles:
         print('root smbd 1 3* internet stream tcp deadbeef *:445')
-        if not (root/'no-ipv6').exists():print('root smbd 1 4* internet6 stream tcp deadbeef *:445')
+        # smbd-no-ipv6-probes: that many probes find no IPv6 listener, then
+        # it is back by itself, so a test never races the grace.
+        counted=root/'smbd-no-ipv6-probes'
+        skip=counted.exists() and int(counted.read_text())>0
+        if skip:counted.write_text(str(int(counted.read_text())-1))
+        if not (root/'no-ipv6').exists() and not skip:print('root smbd 1 4* internet6 stream tcp deadbeef *:445')
+    if 'rsync' in roles:
         print('root rsync 1 5* internet stream tcp deadbeef *:873')
         if not (root/'rsync-no-ipv6').exists():print('root rsync 1 6* internet6 stream tcp deadbeef *:873')
 ''')
@@ -332,7 +354,7 @@ def manager(manager_tools):
                  'mounts-after-diskd','diskd-probe-hold','diskd-probe-ignore-term','diskd-reply','missing-rpc','probe-fail','stock-diskd',
                  'diskd-lifetime','mast-hold','no-acpd',
                  'bufcache','bufcache.writes','bufcache.wakes','bufcache.tmp','bufcache.new','fork-fail','smbd-ignore-term',
-                 'report-hold','report-exit','report-answer-exit','report-bogus','report-bogus-exit','report-partial-exit','report-short','report-invalid','titles','trace','rsync-no-ipv6','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status'):
+                 'report-hold','report-exit','report-answer-exit','report-bogus','report-bogus-exit','report-partial-exit','report-short','report-invalid','titles','trace','rsync-no-ipv6','fstat-fails','smbd-no-ipv6-probes','connections','audit-fail','smbd-worker','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status'):
         (root/name).unlink(missing_ok=True)
     (root/'wake').mkdir(exist_ok=True)
     (root/'procs').mkdir()
@@ -371,6 +393,8 @@ def manager(manager_tools):
                  'TC_TEST_HOSTNAME':str(root/'hostname'),'TC_TEST_BUFCACHE':str(root/'bufcache'),
                  'TC_TEST_KERN':str(root/'kern'),
                  'TC_TEST_PROCS':str(root/'procs'),
+                 # The established TCP connections the client count reads (inspect.h).
+                 'TC_TEST_CONNECTIONS':str(root/'connections'),
                  'TC_TEST_FORK_FAIL':str(root/'fork-fail'),
                  'TC_TEST_LINE_SHORT_WRITE':str(root/'report-short'),
                  'TC_TEST_REPORT_INVALID':str(root/'report-invalid'),
@@ -1035,8 +1059,22 @@ def smbd_reloads(rows):
 
 
 def serving(rows):
-    """smbd serves: discovery advertises its shares only then."""
+    """smbd answers: discovery advertises its shares only then."""
     return any(e['role']=='discovery' and '--adisk-share' in e['args'] for e in rows)
+
+
+def discovery_starts(rows):return [e for e in rows if e['role']=='discovery' and e['kind']=='start']
+
+
+def connections(root,*lines):
+    """The fake kernel's established TCP connections (inspect.h tc_tcp_clients): "PORT STATE" lines."""
+    (root/'connections').write_text(''.join(line+'\n' for line in lines))
+
+
+def advertised_since_last_smbd_start(rows):
+    """Discovery advertises the shares of the smbd that started last."""
+    starts=smbd_starts(rows)
+    return bool(starts) and any('--adisk-share' in e['args'] and e['at']>starts[-1]['at'] for e in discovery_starts(rows))
 
 
 def damage(path,good):
@@ -1084,31 +1122,299 @@ def test_smbd_gone_from_the_payload_is_the_payload_missing(manager):
     assert len(smbd_starts(events()))==1
 
 
-@pytest.mark.parametrize('switch',['no-listener','rsync-no-ipv6'])
-def test_an_rsync_missing_a_listener_is_restarted_and_says_so(manager,switch):
+@pytest.mark.parametrize(('switch','missing'),[('no-listener','IPv4 and IPv6 listeners'),('rsync-no-ipv6','IPv6 listener')])
+def test_an_rsync_missing_a_listener_is_restarted_and_says_so(manager,switch,missing):
     # The same audit as smbd's: rsync serves IPv4 and IPv6, so one that never
     # binds its port, or binds it for IPv4 alone, is restarted once its time
-    # to get ready has passed, and the log says why.
+    # to get ready has passed, and the log names what it lacks.
     root,start,events,wait,_,_=manager
     enable_rsync(root)
     (root/switch).touch()
     start()
     wait(lambda rows:rsync_starts(rows),40)
-    until(root,lambda:'manager: rsync missing required listeners; restarting' in runtime_log(root),40)
+    # Each restart for missing listeners doubles the next wait (lifecycle.h:
+    # 4, 8, then the 16 s cap here; 2 min to 1 h on a device).
+    until(root,lambda:f'manager: rsync is missing its {missing}; restarting, next wait 8 s' in runtime_log(root),40)
+    until(root,lambda:f'manager: rsync is missing its {missing}; restarting, next wait 16 s' in runtime_log(root),40)
 
 
-@pytest.mark.parametrize('switch',['no-listener','no-ipv6'])
-def test_an_smbd_missing_a_listener_is_restarted_and_serves_once_it_has_both(manager,switch):
+def test_a_listener_lost_while_serving_is_waited_for_and_its_return_needs_no_restart(manager):
+    # smbd serving loses its IPv6 listener for one probe: it still answers
+    # IPv4, so its shares stay advertised, and once the listener is back
+    # nothing restarts. The fake fstat restores IPv6 by itself after that
+    # probe, so the return never races the 4 s grace (device 2 min).
+    root,start,events,wait,_,_=manager
+    process=start()
+    rows=wait(serving,40)
+    starts,before=smbd_starts(rows),len(discovery_starts(rows))
+    (root/'smbd-no-ipv6-probes').write_text('1')
+    # A SIGHUP starts an audit at once, where a serving smbd's next one comes
+    # after AUDIT_MS (30 s).
+    process.send_signal(signal.SIGHUP)
+    until(root,lambda:'manager: smbd lost its IPv6 listener; restarting in 4 s unless it returns' in runtime_log(root),20)
+    until(root,lambda:'manager: smbd has its required listeners' in runtime_log(root),20)
+    rows=events()
+    assert 'restarting, next wait' not in runtime_log(root)
+    assert smbd_starts(rows)==starts
+    assert not [e for e in discovery_starts(rows)[before:] if '--diskless' in e['args']]
+
+
+def test_losing_every_listener_withdraws_the_shares_until_the_restart(manager):
+    # A serving smbd that answers on no listener any more is not advertised:
+    # its shares go at once, and the grace ends in a restart.
+    root,start,events,wait,_,_=manager
+    process=start()
+    before=len(wait(serving,40))
+    (root/'no-listener').touch()
+    process.send_signal(signal.SIGHUP)
+    until(root,lambda:'manager: smbd lost its IPv4 and IPv6 listeners; restarting in 4 s unless it returns' in runtime_log(root),20)
+    wait(lambda rows:[e for e in discovery_starts(rows[before:]) if '--diskless' in e['args']],20)
+    until(root,lambda:'manager: smbd is missing its IPv4 and IPv6 listeners; restarting, next wait 8 s' in runtime_log(root),20)
+    (root/'no-listener').unlink()
+    wait(advertised_since_last_smbd_start,40)
+
+
+def test_a_publish_while_smbd_lacks_a_listener_reloads_it_at_once(manager):
+    # smbd that lost its IPv6 listener still answers IPv4: a rename published
+    # then reaches it at once, not after the listener returns. A client keeps
+    # it from restarting at its deadline, so the publish never races that.
+    root,start,events,wait,_,_=manager
+    process=start()
+    first=smbd_starts(wait(serving,40))[0]
+    connections(root,'445 established')
+    (root/'no-ipv6').touch()
+    process.send_signal(signal.SIGHUP)
+    until(root,lambda:'manager: smbd lost its IPv6 listener' in runtime_log(root),20)
+    (root/'hostname').write_text('renamed\n')
+    rows=wait(lambda rows:smbd_reloads(rows)==['renamed'],20)
+    assert [e['pid'] for e in rows if e['role']=='smbd' and e['kind']=='reload']==[first['pid']]
+
+
+def test_steady_serving_clears_the_restart_count(manager):
+    # rsync restarted once for a missing listener, then serving both families
+    # for TC_ROLE_STEADY_MS (3 s here, device 10 min): its next restart waits
+    # 8 s again, not 16.
+    root,start,events,wait,_,_=manager
+    enable_rsync(root)
+    (root/'rsync-no-ipv6').touch()
+    process=start()
+    until(root,lambda:'manager: rsync is missing its IPv6 listener; restarting, next wait 8 s' in runtime_log(root),40)
+    (root/'rsync-no-ipv6').unlink()
+    until(root,lambda:'complete rsync' in traces(root),20)
+    time.sleep(TIMINGS['TC_ROLE_STEADY_MS']/1000+.5) # at least that long on the manager's clock too
+    process.send_signal(signal.SIGHUP) # complete programs are audited every AUDIT_MS (30 s)
+    until(root,lambda:'steady rsync' in traces(root),20)
+    (root/'rsync-no-ipv6').touch()
+    process.send_signal(signal.SIGHUP)
+    until(root,lambda:'manager: rsync lost its IPv6 listener; restarting in 4 s unless it returns' in runtime_log(root),20)
+    until(root,lambda:runtime_log(root).count('restarting, next wait 8 s')==2,20)
+    assert 'next wait 16 s' not in runtime_log(root)
+
+
+def test_a_deadline_still_restarts_a_program_whose_listeners_cannot_be_read(manager):
+    # fstat fails on every probe: the audit cannot tell what smbd answers, so
+    # nothing is advertised, and its start window still ends in a restart.
+    root,start,events,wait,_,_=manager
+    (root/'fstat-fails').touch()
+    start()
+    wait(lambda rows:len(smbd_starts(rows))>=2,40)
+    assert 'manager: smbd listeners could not be read by its deadline; restarting, next wait 8 s' in runtime_log(root)
+    assert not serving(events())
+    (root/'fstat-fails').unlink()
+    wait(serving,40)
+
+
+def test_a_missed_audit_changes_no_lifecycle(manager):
+    # An audit that does not run tells nothing about smbd: past its deadline
+    # it is left as the last audit found it, and the next audit that runs
+    # judges it. The manager counts each missed audit (a trace), so "not
+    # restarted" is read from its own clock: 12 misses at JOB_RETRY_MS (0.5 s
+    # here) outlast the 4 s deadline.
+    root,start,events,wait,_,_=manager
+    (root/'no-listener').touch()
+    start()
+    wait(started('smbd'),40)
+    (root/'audit-fail').touch()
+    until(root,lambda:traces(root).count('audit missed')>=12,30)
+    assert 'missing its' not in runtime_log(root)
+    assert len(smbd_starts(events()))==1
+    (root/'audit-fail').unlink()
+    until(root,lambda:'manager: smbd is missing its IPv4 and IPv6 listeners; restarting, next wait 8 s' in runtime_log(root),20)
+
+
+def test_a_failed_audit_is_retried_after_job_retry_ms(manager):
+    # Nothing else wants an audit (smbd has both listeners, the disk owner
+    # handoff is ready): an audit that fails, here the one a SIGHUP asked
+    # for, is retried after JOB_RETRY_MS (0.5 s here, device 5 s), not at the
+    # next AUDIT_MS (30 s) nor the handoff's 10 s, which the 8 s bound is
+    # below.
+    root,start,events,wait,_,_=manager
+    process=start()
+    wait(serving,40)
+    until(root,lambda:'complete smbd' in traces(root),20)
+    (root/'audit-fail').touch()
+    process.send_signal(signal.SIGHUP)
+    until(root,lambda:traces(root).count('audit missed')>=2,8)
+
+
+def test_a_partial_program_is_audited_each_second_then_at_its_deadline(manager):
+    # smbd that cannot get IPv6, restarted once: its second window is 8 s here.
+    # It is audited each second for TC_ROLE_READY_MS (4 s) after the start,
+    # then at its deadline: a gap of seconds comes before the deadline audit,
+    # and the restart comes at the deadline, not at the next AUDIT_MS (30 s).
+    root,start,events,wait,_,_=manager
+    (root/'no-ipv6').touch();(root/'record-audit').touch()
+    start()
+    rows=wait(lambda rows:len(smbd_starts(rows))>=3,60)
+    second,third=[e['at'] for e in smbd_starts(rows)[1:3]]
+    audits=sorted(e['at'] for e in rows if e['role']=='audit' and second<e['at']<third)
+    gaps=[b-a for a,b in zip(audits,audits[1:])]
+    # Without the deadline audit, the next AUDIT_MS one (30 s after the last
+    # fast one, about 4 s in) would restart it about 34 s after its start.
+    assert third-second<30
+    assert len(audits)>=2 and max(gaps)>=2.5
+
+
+@pytest.mark.parametrize(('program','switch','port'),[('smbd','no-ipv6',445),('rsync','rsync-no-ipv6',873)])
+def test_a_partial_program_waits_for_its_clients_before_restarting(manager,program,switch,port):
+    # Past its deadline a program that answers one family, with clients
+    # connected on its port (a Mac with the share mounted, a transfer), is not
+    # restarted under them: it waits, still answering, and its title says
+    # why; once they are gone it restarts. The clients are on the fake
+    # kernel's connection list before it starts, so nothing races the deadline.
+    root,start,events,wait,_,_=manager
+    if program=='rsync':enable_rsync(root)
+    (root/switch).touch()
+    connections(root,f'{port} established')
+    process=start()
+    until(root,lambda:f'manager: {program} is missing its IPv6 listener; restarting once its clients are gone'
+          in runtime_log(root),20)
+    titles=manager_titles(root)
+    assert any(f'wait={program}:IPv6:deadline' in title for title in titles)
+    assert f'wait={program}:IPv6:clients' in titles[-1]
+    assert len([e for e in events() if e['role']==program and e['kind']=='start'])==1
+    if program=='smbd':assert serving(events())
+    connections(root)
+    process.send_signal(signal.SIGHUP) # a waiting program is audited every AUDIT_MS (30 s)
+    until(root,lambda:f'manager: {program} has no clients left; restarting for its IPv6 listener, next wait 8 s'
+          in runtime_log(root),20)
+    wait(lambda rows:len([e for e in rows if e['role']==program and e['kind']=='start'])>=2,20)
+
+
+def test_a_wait_for_clients_ends_at_its_ceiling(manager):
+    # A client that never leaves holds the restart for TC_ROLE_DEFER_MAX_MS
+    # (30 s here, device 24 h), then the program restarts anyway.
+    root,start,events,wait,_,_=manager
+    enable_rsync(root)
+    (root/'rsync-no-ipv6').touch()
+    connections(root,'873 established')
+    start()
+    until(root,lambda:'restarting once its clients are gone' in runtime_log(root),20)
+    until(root,lambda:'manager: rsync waited 30 s for its clients; restarting for its IPv6 listener, next wait 8 s'
+          in runtime_log(root),60)
+
+
+@pytest.mark.skipif(os.geteuid()==0,reason='root reads a file whatever its mode')
+def test_clients_that_cannot_be_counted_hold_the_restart(manager):
+    # A connection list the manager cannot read counts as clients: the restart
+    # waits rather than cut anyone off, and the log says the count was unread.
+    root,start,events,wait,_,_=manager
+    enable_rsync(root)
+    (root/'rsync-no-ipv6').touch()
+    connections(root,'873 established')
+    (root/'connections').chmod(0)
+    start()
+    until(root,lambda:'manager: rsync is missing its IPv6 listener; restarting once its clients are gone '
+          '(they could not be counted)' in runtime_log(root),20)
+
+
+def test_each_program_counts_only_established_connections_on_its_own_port(manager):
+    # One read of the connection tables counts each program's own: smbd and
+    # rsync both lack IPv6, a transfer is connected to rsync's port, and
+    # smbd's has only a closing connection and its listener. rsync waits for
+    # its client; smbd, with none, restarts at its deadline.
+    root,start,events,wait,_,_=manager
+    enable_rsync(root)
+    (root/'no-ipv6').touch();(root/'rsync-no-ipv6').touch()
+    connections(root,'873 established','445 time_wait','445 listen')
+    start()
+    wait(lambda rows:len(smbd_starts(rows))>=2,40)
+    until(root,lambda:'manager: rsync is missing its IPv6 listener; restarting once its clients are gone'
+          in runtime_log(root),20)
+    log=runtime_log(root)
+    assert 'manager: smbd is missing its IPv6 listener; restarting, next wait 8 s' in log
+    assert 'smbd is missing its IPv6 listener; restarting once' not in log
+
+
+def test_clients_are_counted_only_for_a_program_missing_a_listener(manager):
+    # Counting copies the kernel's whole TCP tables, so an audit counts only
+    # for a program whose next judgment reads the clients: none while smbd
+    # has both listeners; after it loses one, the audits that follow count.
+    root,start,events,wait,_,_=manager
+    (root/'record-connections').touch()
+    process=start()
+    wait(serving,40)
+    until(root,lambda:'complete smbd' in traces(root),20)
+    (root/'record-audit').touch()
+    before=len(events())
+    # Two audits: the second starts only once the first has finished.
+    process.send_signal(signal.SIGHUP)
+    wait(lambda rows:[e for e in rows[before:] if e['role']=='audit'],20)
+    process.send_signal(signal.SIGHUP)
+    rows=wait(lambda rows:len([e for e in rows[before:] if e['role']=='audit'])>=2,20)
+    assert not [e for e in rows[before:] if e['role']=='connections']
+    (root/'no-ipv6').touch()
+    process.send_signal(signal.SIGHUP)
+    until(root,lambda:'manager: smbd lost its IPv6 listener' in runtime_log(root),20)
+    wait(lambda rows:[e for e in rows[before:] if e['role']=='connections'],20)
+
+
+def test_a_restart_for_a_listener_is_reported_once_per_manager(manager):
+    # How often a program misses a listener in the field: one listener: report
+    # per manager and program, whatever the number of restarts.
+    root,start,events,wait,_,_=manager
+    (root/'config').write_text('TELEMETRY=1\n')
+    (root/'no-ipv6').touch()
+    start()
+    wait(lambda rows:len(smbd_starts(rows))>=3,60)
+    until(root,lambda:'listener:smbd:IPv6' in reports(events),20)
+    assert reports(events).count('listener:smbd:IPv6')==1
+
+
+def test_an_smbd_whose_leader_exits_is_withdrawn_while_its_group_drains(manager):
+    # smbd's parent is gone but a worker stuck in the kernel holds its group
+    # until the SIGKILL after TC_CHILD_GRACE_MS: nothing accepts connections,
+    # so its shares are withdrawn at once, not when the group is gone.
+    root,start,events,wait,_,_=manager
+    (root/'smbd-worker').touch()
+    start()
+    rows=wait(lambda rows:serving(rows) and any(e['kind']=='worker' for e in rows),40)
+    leader=smbd_starts(rows)[0]['pid']
+    worker=next(e['pid'] for e in rows if e['kind']=='worker')
+    before=len(rows)
+    try:
+        os.kill(leader,signal.SIGKILL)
+        wait(lambda rows:[e for e in discovery_starts(rows[before:]) if '--diskless' in e['args']],20)
+        os.kill(worker,0) # still draining
+    finally:
+        signal_if_ours([worker],root,signal.SIGKILL)
+
+
+@pytest.mark.parametrize(('switch','missing','advertised'),
+                         [('no-listener','IPv4 and IPv6 listeners',False),('no-ipv6','IPv6 listener',True)])
+def test_an_smbd_missing_a_listener_is_restarted_and_advertised_for_what_it_answers(manager,switch,missing,advertised):
     # no-ipv6 is a port another program held for one family as smbd started:
-    # it stays up on the other, which is not serving.
+    # it answers on the other, so its shares are advertised until the restart;
+    # one that answers nothing is not.
     root,start,events,wait,_,_=manager
     (root/switch).touch()
     start()
-    wait(lambda rows:len(smbd_starts(rows))>=2,40)
-    assert 'manager: smbd missing required listeners; restarting' in runtime_log(root)
-    assert not [e for e in events() if e['role']=='discovery' and '--adisk-share' in e['args']]
+    rows=wait(lambda rows:len(smbd_starts(rows))>=2,40)
+    assert f'manager: smbd is missing its {missing}; restarting, next wait 8 s' in runtime_log(root)
+    restarted=smbd_starts(rows)[1]['at']
+    assert bool([e for e in discovery_starts(rows) if '--adisk-share' in e['args'] and e['at']<restarted])==advertised
     (root/switch).unlink()
-    wait(lambda rows:any(e['role']=='discovery' and '--adisk-share' in e['args'] for e in rows),40)
+    wait(advertised_since_last_smbd_start,40)
 
 
 @pytest.mark.parametrize('checksum',[True,False])
@@ -1933,6 +2239,12 @@ def test_rsync_disabled_after_its_disk_copy_failed_leaves_no_files_in_ram(manage
     until(root,lambda:verdicts(root)==())
 
 
+def traces(root):
+    """What the manager recorded for events no output shows (testhook.h)."""
+    trace=root/'trace'
+    return trace.read_text().splitlines() if trace.exists() else []
+
+
 def rsync_deliveries(root):
     """What the manager did with the running rsync at each publish of rsync's
     files, in order (rsync_deliver)."""
@@ -1967,6 +2279,9 @@ def test_rsync_modules_follow_the_shares_and_the_running_rsync_keeps_serving(man
     configure(initial)
     process=start()
     rows=wait(lambda rows:rsync_starts(rows) and serving(rows),40)
+    # rsync answers once the audit finds its own listeners (port 873); the
+    # manager records the change.
+    until(root,lambda:'answering rsync' in traces(root),20)
     rsync=rsync_starts(rows);smbd=smbd_starts(rows)
     assert modules()==[data(initial),usb]
     def usb_leaves():

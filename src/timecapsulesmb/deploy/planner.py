@@ -294,7 +294,7 @@ def build_deployment_plan(
     )]
     # Except Samba's own log and its rotated copy. A debug log can reach
     # gigabytes, and on a nearly full disk the space it frees makes every new
-    # block fast again (manager.c TC_ROLE_READY_MS), so these go as soon as
+    # block fast again (lifecycle.h TC_ROLE_READY_MS), so these go as soon as
     # smbd has stopped, before metadata migration writes to the disk. Being
     # the largest files there, they are likely to meet a bad block, and a
     # delete that fails does not stop the install.

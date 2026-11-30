@@ -239,6 +239,98 @@ the existing `/mnt/Memory` directory to exclude concurrent cycles, including
 manual runs, without a lock file or job directory. That directory must be
 root-owned, with sticky permissions if writable by other users.
 
+## Program lifecycle
+
+Every program the manager runs has one lifecycle, `service/lifecycle.c`: an
+explicit state machine with no I/O and the time passed in. Its launch gate
+says when the program may start; for smbd and rsync, which the audit judges
+by the IPv4 and IPv6 wildcard listeners on their kind's `port` (445, 873),
+its readiness half says what clients can reach and when a missing listener
+restarts it.
+
+| Launch gate event | Next start | Exit count |
+|---|---|---|
+| launch failed (fork) | after `TC_ROLE_RELAUNCH_MS` (5 s) | unchanged |
+| exited after running under a minute | after `TC_ROLE_RETRY_MS` (1 s) doubled per exit | +1, up to 6 |
+| exited after a minute or more | after 2 s | 1 |
+| refused: its RAM copy is damaged | when the image's wait allows | unchanged |
+| stopped as the manager asked | at once | unchanged |
+| restarted for its listeners | after 5 s | unchanged |
+
+| State | Meaning | Advertised, reloaded, lock-checked |
+|---|---|---|
+| SILENT | runs, answers on no listener: just started, or lost them all | no |
+| PARTIAL | answers on one family; a deadline runs | yes |
+| SERVING | answers on both | yes |
+| DEFERRED | partial past its deadline, waiting for its clients | yes |
+
+| From | The audit finds | Next | Then |
+|---|---|---|---|
+| a start | | SILENT | the start window runs |
+| any running state | both families | SERVING | the image's wait starts over on the first answer; 10 minutes of it clears the count |
+| SILENT | one family | PARTIAL | the same deadline |
+| SERVING | one or none | PARTIAL or SILENT | a 2-minute grace, whatever the count |
+| SILENT | none, at the deadline | stopped | restarts; the next start window doubles |
+| PARTIAL | one, at the deadline, no clients | stopped | restarts; the next start window doubles |
+| PARTIAL | one, at the deadline, clients | DEFERRED | waits for them |
+| DEFERRED | no clients left, 24 h of them, or no listener | stopped | restarts; the next start window doubles |
+| any | the leader exited, or a stop | stopped | not advertised while its group drains |
+
+The start window is `TC_ROLE_READY_MS` (2 minutes), doubled for each restart
+for missing listeners up to `TC_ROLE_READY_MAX_MS` (1 hour): a program that
+cannot get one family (another program holds the port, or an rsync built
+without IPv6) restarts at 2, 4, 8, 16 and 32 minutes, then hourly, and stays
+advertised for the family it answers. A program that had both and loses one
+gets 2 minutes, not its escalated window.
+
+A program's clients are its established TCP connections, IPv4 and IPv6, on
+its own port, read from the kernel's `net.inet.tcp.pcblist` and
+`net.inet6.tcp6.pcblist` with `sysctl(3)` (`tc_tcp_clients`, `inspect.c`).
+That read blocks on no process, where reading a process's arguments can wait
+on one stuck on the disk, and needs no process title: our smbd sets none, so
+its client children and its helpers look alike in `ps`. A restart for a
+missing listener waits for the clients, up to `TC_ROLE_DEFER_MAX_MS` (24 h),
+since a Mac keeps a mounted share's connection for days. A count that could
+not be read counts as clients. The audit counts only for a program that may
+meet its deadline or waits for its clients, and reads each table once for
+both ports.
+
+An audit that read the listeners judges them, as of when it started, since
+the job can take 20 s; one whose `fstat` probe failed acts only at a
+deadline or on the wait for clients; one that did not run (fork, process
+table, timeout) changes no lifecycle. The log names the
+family a restart, a loss or a wait is about, why a restart came (missing,
+unread, idle, ceiling, silent), and a program that has both again. The
+title's `wait=` word (`smbd:IPv6:clients`) names each partial program, and
+doctor adds it to its listener failure. Each program's first restart or wait
+for a listener sends one `listener:` report per manager.
+
+## Audit schedule
+
+`service/audit_schedule.c` says when the next audit is due, in place of
+writes to one time from everywhere that wanted an audit. The audit is due at
+the earliest of 30 s (`AUDIT_MS`) after the last one started, the requests
+events made (SIGHUP, an owner change, a foreign NetBIOS daemon, a second
+after the stopper signals), and the standing wishes worked out live each
+pass (each program's lifecycle poll: a second after the last audit for 2
+minutes after a start or a loss, then its deadline or its wait's ceiling;
+every 10 s while the disk owner handoff is not ready). An audit serves the
+requests due by its start; one for later, or made while it runs, is kept for
+the next. One that fails or loses its result is retried 5 s (`JOB_RETRY_MS`)
+later, and nothing audits sooner. Nothing overwrites another wish, so no
+event pushes a deadline audit later.
+
+## Delivery
+
+`service/delivery.c` says whether the running program has the files its
+unit last published: each publish is a version, and a program has the
+version it started with or the last one delivered to it. smbd takes new
+configuration at a SIGHUP once it answers (one sent while it starts kills
+it), several publishes making one reload; rsync rereads its files at each
+connection and needs nothing. A new binary restarts either one; a program
+that does not run takes every version when it starts. The audit, the title's
+verdicts and the start and stop of both programs go through `m->units[]`.
+
 ## Stopping processes
 
 The manager stops processes three ways, each for a different kind of process:

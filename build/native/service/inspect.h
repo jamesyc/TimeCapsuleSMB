@@ -41,6 +41,17 @@ static inline int tc_proc_foreign_wcifsnd(pid_t parent, pid_t discovery) {
 /* Bit 1 = IPv4 wildcard, bit 2 = IPv6 wildcard. */
 unsigned tc_wildcard_listener_families(const char *text, unsigned port);
 int tc_process_wildcard_listeners(pid_t, unsigned port, unsigned *families);
+/* Each program's clients: into counts[i], the established TCP connections,
+ * IPv4 and IPv6, whose local port is ports[i], which only that program
+ * listens on; a zero port is left out. Each table is read once for every
+ * port. -1 when the kernel's tables cannot be read (counts are then
+ * meaningless), else 0. Reads net.inet.tcp.pcblist and
+ * net.inet6.tcp6.pcblist with sysctl(3), which blocks on no process (an
+ * argv read can wait on a process stuck on the disk), and needs no process
+ * title: our smbd sets none. Host tests read TC_TEST_CONNECTIONS, one
+ * "PORT STATE" line per connection, and record each read in the events file
+ * while TC_TEST_ROOT/record-connections exists. */
+int tc_tcp_clients(const unsigned *ports, int *counts, size_t n);
 /* Apple's wcifsnd must own its NBNS sockets and the private control listener. */
 int tc_native_nbns_sockets_present(const char *fstat_text, pid_t pid, unsigned control_port);
 #endif

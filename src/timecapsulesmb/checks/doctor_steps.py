@@ -159,6 +159,7 @@ from timecapsulesmb.device.processes import (
 from timecapsulesmb.device.probe import (
     RSYNC_DUAL_STACK_FAILURES,
     SMBD_DUAL_STACK_FAILURES,
+    dual_stack_listener_failure,
     FILE_LOCKS_DISK_TDBS,
     FILE_LOCKS_RAM_TDBS,
     DeviceIpv4SubnetsProbeResult,
@@ -3064,6 +3065,7 @@ def _doctor_probe_startup_age(
             # release's telemetry.
             **{problem.debug_key: problem in probe.payload_problems for problem in DISK_PAYLOAD_PROBLEMS},
             "unmounted_since": probe.unmounted_since,
+            "listener_waits": [f"{w.program}:{w.family}:{w.until}" for w in probe.listener_waits],
         }
     return probe
 
@@ -3593,8 +3595,26 @@ def _doctor_check_device_hostname(target: DoctorTarget, remote: RemoteAccess, si
         ))
 
 
+def _with_listener_wait(
+    lines: Iterable[str], manager: ManagerStartupAgeProbeResult | None, program: str, label: str, port: int,
+) -> tuple[str, ...]:
+    """A missing-listener FAIL for a program the manager runs on one family
+    while its restart waits (the title's wait=), with what it serves and what
+    the manager does about it. Only the FAIL for the family the title names:
+    a probe that found no listener at all disagrees with the title, which may
+    lag it, and gets no note."""
+    wait = next((w for w in (manager.listener_waits if manager is not None else ()) if w.program == program), None)
+    if wait is None:
+        return tuple(lines)
+    failure = f"FAIL:{dual_stack_listener_failure(label, port, wait.family)}"
+    note = (f"; it serves {wait.served} meanwhile, and the manager restarts it for {wait.family} "
+            + ("once no client is connected, or within 24 hours" if wait.until == "clients" else "at its deadline"))
+    return tuple(line + note if line == failure else line for line in lines)
+
+
 def _doctor_check_managed_smbd(
     target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink, waited_probe: ReadinessProbeResult | None = None,
+    manager: ManagerStartupAgeProbeResult | None = None,
 ) -> bool | None:
     """Return whether smbd is running and listening on TCP 445 (None when it
     was not probed or the probe could not tell). `waited_probe` is the startup
@@ -3611,7 +3631,7 @@ def _doctor_check_managed_smbd(
         smbd_probe_lines = ()
     _add_probe_line_results(
         sink.add,
-        smbd_probe_lines,
+        _with_listener_wait(smbd_probe_lines, manager, "smbd", "smbd", 445),
         fallback_ready=smbd_probe.ready,
         fallback_pass_message="managed smbd is ready",
         fallback_fail_message=f"managed smbd is not ready ({smbd_probe.detail})",
@@ -3949,7 +3969,7 @@ def _doctor_check_managed_rsync(
         rsync_probe_lines = ()
     _add_probe_line_results(
         sink.add,
-        rsync_probe_lines,
+        _with_listener_wait(rsync_probe_lines, manager, "rsync", "managed rsync", 873),
         fallback_ready=rsync_probe.ready,
         fallback_pass_message="managed rsync state matches runtime configuration",
         fallback_fail_message=f"managed rsync is not ready ({rsync_probe.detail})",

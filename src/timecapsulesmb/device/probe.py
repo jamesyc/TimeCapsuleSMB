@@ -2512,6 +2512,32 @@ def _title_unmounted_since(title: list[str]) -> int | None:
     return int(values[0]) if len(values) == 1 and _DECIMAL.fullmatch(values[0]) else None
 
 
+@dataclass(frozen=True)
+class ListenerWait:
+    """A program the manager keeps running on one family while its restart
+    waits (the title's wait=, build/native/service/lifecycle.h): the family it
+    lacks, and what the restart waits for, its deadline or its clients."""
+    program: str
+    family: str
+    until: str
+
+    @property
+    def served(self) -> str:
+        return "IPv6" if self.family == "IPv4" else "IPv4"
+
+
+def _title_listener_waits(title: list[str]) -> tuple[ListenerWait, ...]:
+    values = [word.removeprefix("wait=") for word in title if word.startswith("wait=")]
+    if len(values) != 1:
+        return ()
+    waits = []
+    for item in values[0].split(","):
+        parts = item.split(":")
+        if len(parts) == 3 and parts[1] in ("IPv4", "IPv6") and parts[2] in ("deadline", "clients"):
+            waits.append(ListenerWait(*parts))
+    return tuple(waits)
+
+
 RSYNC_NOT_RUNNING_STEP = "rsync_not_running"
 # The step a wait ends with when a finished listing shows no manager.
 MANAGER_NOT_RUNNING_STEP = "manager_not_running"
@@ -3076,6 +3102,9 @@ class ManagerStartupAgeProbeResult:
     # after it, oldest first, each without its timestamp and prefix
     # ("TERM diskd=...", "acpd reads ms=..."); empty when it sent none.
     handoff_log: tuple[str, ...] = ()
+    # The title's wait=: programs answering on one family while their
+    # restart waits (doctor says why their listener is missing).
+    listener_waits: tuple[ListenerWait, ...] = ()
 
 
 def probe_manager_startup_age_conn(connection: SshConnection) -> ManagerStartupAgeProbeResult:
@@ -3130,6 +3159,7 @@ def probe_manager_startup_age_conn(connection: SshConnection) -> ManagerStartupA
         _manager_startup_age(title, now_text),
         payload_problems=_title_payload_problems(title),
         unmounted_since=_title_unmounted_since(title),
+        listener_waits=_title_listener_waits(title),
         handoff=parse_diskd_handoff(title),
         handoff_held_s=_title_held(title) if any(word.startswith("diskd=") for word in title) else None,
         **acpd,

@@ -170,7 +170,7 @@ def run_doctor_checks(
     naming = _doctor_check_runtime_naming_identity(target, remote, sink)
     probed_mac = _doctor_check_device_compatibility(inputs, target, remote, sink)
     _doctor_check_device_hostname(target, remote, sink)
-    smbd_serving = _doctor_check_managed_smbd(target, remote, sink, readiness.smbd)
+    smbd_serving = _doctor_check_managed_smbd(target, remote, sink, readiness.smbd, manager)
     native_nbns, bonjour_registered, link_plan = _doctor_check_managed_mdns(target, remote, sink, readiness.mdns)
     _doctor_check_managed_rsync(target, remote, sink, manager, readiness.rsync)
     _doctor_check_diskd_rpc(target, remote, sink)

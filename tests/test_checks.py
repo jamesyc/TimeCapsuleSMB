@@ -109,6 +109,7 @@ from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.disk_errors import DISK_FAILING_WAY_OUT, disk_failing_message
 from timecapsulesmb.device.probe import (
     lock_waiters_command,
+    ListenerWait,
     DISK_PAYLOAD_PROBLEMS,
     FILE_LOCKS_DISK_TDBS,
     FILE_LOCKS_RAM_TDBS,
@@ -5487,6 +5488,53 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(any(result.status == "PASS" and result.message == "managed smbd parent process is running" for result in run.results))
         self.assertTrue(any(result.status == "FAIL" and result.message == "smbd has no wildcard TCP 445 listener for IPv4 or IPv6" for result in run.results))
         self.assertFalse(any(result.message.startswith("managed smbd is not ready") for result in run.results))
+
+    def test_a_missing_listener_the_manager_waits_on_says_what_serves_and_what_comes_next(self) -> None:
+        # The manager's title says smbd answers IPv4 alone and its restart
+        # waits for clients to leave (wait=smbd:IPv6:clients): doctor's FAIL
+        # says so, where it would otherwise only name the missing family.
+        smbd_probe = mock.Mock(
+            ready=False,
+            detail="smbd has no wildcard TCP 445 listener for IPv6",
+            lines=("PASS:managed smbd parent process is running", "FAIL:smbd has no wildcard TCP 445 listener for IPv6"),
+        )
+        manager = ManagerStartupAgeProbeResult(
+            14400.0, "manager started 14400s ago", listener_waits=(ListenerWait("smbd", "IPv6", "clients"),))
+        with mock.patch("timecapsulesmb.checks.doctor_steps.time.sleep"):
+            run = self.run_doctor_with_mocks(
+                ssh_login=mock.Mock(status="PASS", message="ssh ok"),
+                smb_port=mock.Mock(status="PASS", message="445 ok"),
+                smb_instance=[],
+                smb_listing=self.smb_listing_result(),
+                smb_file_ops=[],
+                smbd_probe=smbd_probe,
+                mdns_probe=mock.Mock(ready=True, detail="managed mDNS registrant active"),
+                run_ssh_stdout="[global]\n xattr_tdb:file = /Volumes/dk2/samba4/private/xattr.tdb\n[Data]\n",
+                extra_patches={
+                    "timecapsulesmb.checks.doctor_steps.probe_manager_startup_age_conn": mock.Mock(return_value=manager),
+                },
+            )
+        self.assertIn(
+            ("FAIL", "smbd has no wildcard TCP 445 listener for IPv6; it serves IPv4 meanwhile, and the manager "
+                     "restarts it for IPv6 once no client is connected, or within 24 hours"),
+            [(result.status, result.message) for result in run.results])
+
+    def test_only_a_listener_failure_of_the_waiting_program_is_explained(self) -> None:
+        from timecapsulesmb.checks.doctor_steps import _with_listener_wait
+        manager = ManagerStartupAgeProbeResult(
+            100.0, "manager started 100s ago", listener_waits=(ListenerWait("rsync", "IPv4", "deadline"),))
+        rsync = "managed rsync has no wildcard TCP 873 listener for IPv4"
+        lines = ("PASS:managed rsync process is running", f"FAIL:{rsync}", "FAIL:managed rsync config is missing from RAM")
+        self.assertEqual(_with_listener_wait(lines, manager, "rsync", "managed rsync", 873), (
+            lines[0], f"FAIL:{rsync}; it serves IPv6 meanwhile, and the manager restarts it for IPv4 at its deadline",
+            lines[2]))
+        self.assertEqual(_with_listener_wait(lines, manager, "smbd", "smbd", 445), lines)
+        self.assertEqual(_with_listener_wait(lines, None, "rsync", "managed rsync", 873), lines)
+        # The probe found no listener at all, or the other family missing,
+        # while the title still names IPv4: the note would contradict the FAIL.
+        for found in ("IPv4 or IPv6", "IPv6"):
+            other = ("PASS:managed rsync process is running", f"FAIL:managed rsync has no wildcard TCP 873 listener for {found}")
+            self.assertEqual(_with_listener_wait(other, manager, "rsync", "managed rsync", 873), other)
 
     def test_run_doctor_checks_retries_transient_smbd_parent_failure_before_streaming_result(self) -> None:
         transient = mock.Mock(
