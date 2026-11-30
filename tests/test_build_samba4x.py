@@ -1792,8 +1792,16 @@ class Samba4XAllLanesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             script = self.setup(tmp, build_body="exec sleep 300\n")
-            proc = subprocess.Popen(["/bin/sh", str(script)], start_new_session=True,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # Start the script the way a terminal starts its foreground job,
+            # with SIGINT at its default. A test runner started as a shell's
+            # `&` job hands its children SIGINT ignored, and a shell cannot
+            # trap a signal that was ignored when it started.
+            previous = signal.signal(signal.SIGINT, signal.SIG_DFL)
+            try:
+                proc = subprocess.Popen(["/bin/sh", str(script)], start_new_session=True,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            finally:
+                signal.signal(signal.SIGINT, previous)
             try:
                 deadline = time.monotonic() + 30
                 while len(list(tmp.glob("built-*"))) < 3:
