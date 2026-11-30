@@ -105,7 +105,7 @@ enum addr_kind { ADDR_UNUSABLE, ADDR_LOOPBACK, ADDR_LINK_LOCAL, ADDR_PRIVATE, AD
 enum addr_kind addr4_kind(uint32_t network_order);
 enum addr_kind addr6_kind(const struct in6_addr *addr);
 int addr_is_service_address(const struct if_addr *addr);
-int addr_link_has_nbns_ipv4(unsigned flags, const struct if_addr *addrs, size_t count);
+int addr_is_nbns_address(unsigned flags, const struct if_addr *addrs, size_t count, size_t i);
 /* The device's own hardware address, read without ACP or a fork: that of the
  * lowest-index interface with one (not loopback, zero or multicast). The
  * Ethernet ports attach first (mgi0, bcmeth1 at index 1) and carry the base

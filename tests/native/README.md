@@ -55,13 +55,26 @@ with bounded backoff while preserving Bonjour's original IPC connections.
 Apple's reference-counted adds are never retransmitted after an uncertain reply.
 `test_wcifsnd.py` covers this recovery: partial registration before a drop
 (`test_failed_child_retries_without_withdrawing_bonjour`), deadline/reset
-arithmetic (`test_retry_deadlines_cleanup_and_eligibility`), validated-plan
+arithmetic (`test_retry_deadlines_cleanup_and_eligibility`), a reply wait that
+lengthens after a timeout and goes back to the short one once a child registers
+quickly (`test_reply_wait_lengthens_after_a_timeout_for_slow_name_servers`,
+`test_a_quick_registration_after_a_lost_reply_brings_back_the_short_wait`), validated-plan
 startup gating (`test_ineligible_cold_start_does_not_spawn`,
 `test_retry_waits_for_valid_facts_without_dropping_bonjour`), cancelling a
 recovery in its registering or backoff phase by IPv4 loss, SIGTERM or parent
 EOF (`test_recovery_can_be_cancelled_without_respawning`), and escalation when
 the old child ignores SIGTERM (`test_term_ignoring_child_is_killed_and_reaped_within_bound`,
-`test_failed_term_ignoring_child_is_reaped_before_retry`). Device supervision
+`test_failed_term_ignoring_child_is_reaped_before_retry`). A validated plan
+whose NBNS addresses differ from the child's restarts it at once, with no
+backoff and never a SIGHUP (`test_a_changed_lease_restarts_the_child_on_the_new_address`,
+`test_an_alias_added_then_removed_restarts_the_child_each_time`), on a WAN
+link without SMB too, because Apple's child reads every interface
+(`test_a_wan_lease_change_restarts_the_child_although_the_wan_has_no_smb`;
+a public WAN address stays out of the log,
+`test_a_public_wan_lease_change_restarts_the_child_without_logging_the_address`),
+while the same addresses in another order or incomplete facts keep it
+(`test_the_same_addresses_in_another_order_keep_the_child`,
+`test_incomplete_facts_never_restart_the_child_until_they_validate`). Device supervision
 verifies that repeated native child deaths preserve discovery, Bonjour, and an
 SMB handle. An ACPd-owned wcifsnd appearing after boot is removed by the manager
 while discovery and Bonjour remain running. A returning wcifsfs is stopped

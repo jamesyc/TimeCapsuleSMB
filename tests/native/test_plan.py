@@ -269,7 +269,10 @@ def facts_text(*, acp=None, links=(), addrs=(), hostname="airport-time-capsule",
         iflist += f" kernel_links={kernel[0]} kernel_addrs={kernel[1]}"
     lines.append(iflist)
     for name, index in links:
-        lines.append(f"link: name={name} index={index} flags=0xe043")
+        # lo0 as the device kernels report it (UP, LOOPBACK, RUNNING,
+        # MULTICAST; fixtures/iflist); every other link UP and BROADCAST.
+        flags = "0x8049" if name.startswith("lo") else "0xe043"
+        lines.append(f"link: name={name} index={index} flags={flags}")
     for owner, addr, prefix in addrs:
         if ":" in addr:
             scope = owner if addr.startswith("fe80:") else 0
@@ -428,7 +431,7 @@ def test_topology_address_without_ifinfo_record_still_takes_its_role(tmp_path):
     assert status(plan)["status"] == "validated"
     link = next(f for kind, f in plan if kind == "link" and f["index"] == "9")
     # No RTM_IFINFO, so no flags: Apple's getifaddrs drops such an address too,
-    # and native NBNS does not count it (addr_link_has_nbns_ipv4).
+    # and native NBNS does not count it (addr_is_nbns_address).
     assert link == {"name": "", "index": "9", "role": "lan", "mask": "smb,adisk", "synthetic": "1", "flags": "0x0"}
     assert any(kind == "addr" and fields["link"] == "9" and fields["addr"] == "192.168.1.10"
                for kind, fields in plan)

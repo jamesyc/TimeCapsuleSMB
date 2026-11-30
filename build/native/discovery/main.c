@@ -127,7 +127,7 @@ int tc_discovery_main(int argc, char **argv) {
         }
         now = plan_loop_now_ms();
         if (plan_loop_dispatch(&loop, now, &reads)) {
-            wcifsnd_apply_plan(&nbns, &loop.current, now);
+            wcifsnd_apply_plan(&nbns, &loop.current);
             registrant_apply_plan(&reg, &loop.current, now);
         }
         /* Native NBNS retries preserve Bonjour; only unsafe child cleanup

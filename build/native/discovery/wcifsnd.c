@@ -45,7 +45,9 @@
  * all, even with ACPd's own wcifsnd starts guarded off, and the replacement
  * child then registers in seconds. So an add waits this long until one reply
  * wait has timed out, then WCIFSND_REPLY_MS, which still allows a WINS server
- * that answers slower than this. */
+ * that answers slower than this, until a child registers with every reply
+ * inside this wait. A lease replaced soon after boot restarts the child, so a
+ * reply lost at boot must not leave the next child on the long wait. */
 #ifndef WCIFSND_FIRST_REPLY_MS
 #define WCIFSND_FIRST_REPLY_MS 30000
 #endif
@@ -129,12 +131,121 @@ static void stop_child(struct wcifsnd *w, long long now) {
     } else w->phase = WC_OFF;
 }
 
+/* Ends the current child's generation. A child that stayed registered for a
+ * minute resets the backoff, however its generation ends. */
+static void end_generation(struct wcifsnd *w, long long now) {
+    if (w->active_since >= 0 && now - w->active_since >= 60000) w->failures = 0;
+    w->active_since = -1;
+    stop_child(w, now);
+}
+
+/* Once a failed generation's child is gone. Apple adds are reference-counted
+ * and survive client exit, so a lost ACK must never cause another add to
+ * that native child: it is reaped first, and the next child starts with
+ * empty native registration state. Bonjour keeps its independent
+ * mDNSResponder connections. */
+static void schedule_retry(struct wcifsnd *w, long long now) {
+    w->failed = 0;
+    if (w->failures < 6) w->failures++;
+    w->wake = now + ((long long)WCIFSND_RETRY_MS << w->failures);
+    timestamped_fprintf(stderr, "wcifsnd: retry in %lld ms\n", w->wake - now);
+}
+
 static void fail(struct wcifsnd *w, const char *why, long long now) {
     if (w->failed) return;
     timestamped_fprintf(stderr, "wcifsnd: %s; replacing native child\n", why);
-    if (w->active_since >= 0 && now - w->active_since >= 60000) w->failures = w->patient = 0;
-    w->active_since = -1;
-    w->failed = 1; stop_child(w, now);
+    end_generation(w, now);
+    if (w->phase == WC_OFF) schedule_retry(w, now);  /* no child left to reap */
+    else w->failed = 1;
+}
+
+static int addr_order(const void *a, const void *b) {
+    const struct nbns_addr *x = a, *y = b;
+    uint32_t p = ntohl(x->addr.s_addr), q = ntohl(y->addr.s_addr);
+    if (p != q) return p < q ? -1 : 1;
+    return x->prefix < y->prefix ? -1 : x->prefix > y->prefix;
+}
+
+/* Fills out with the addresses a child started now would read, from every
+ * interface. Returns how many are on SMB links: only those make native NBNS
+ * wanted. */
+static size_t plan_nbns_addrs(struct nbns_addrs *out, const struct device_plan *p) {
+    size_t i, j, smb = 0;
+    memset(out, 0, sizeof(*out));
+    for (i = 0; i < p->link_count; i++) {
+        const struct link_plan *link = &p->links[i];
+        for (j = 0; j < link->addr_count && out->count < TC_MAX_ADDRS; j++) {
+            if (!addr_is_nbns_address(link->link.flags, link->addrs, link->addr_count, j)) continue;
+            out->at[out->count].addr = link->addrs[j].v4;
+            out->at[out->count++].prefix = link->addrs[j].prefix;
+            if (link->mask & SVC_SMB) smb++;
+        }
+    }
+    qsort(out->at, out->count, sizeof(out->at[0]), addr_order);
+    return smb;
+}
+
+static int same_addrs(const struct nbns_addrs *a, const struct nbns_addrs *b) {
+    return a->count == b->count && !memcmp(a->at, b->at, a->count * sizeof(a->at[0]));
+}
+
+/* For the log: "none", or up to three addresses and how many more. A public
+ * address (a NAT-mode WAN lease) shows as "public": users paste this log into
+ * issues, and doctor sends its tail with failure reports. */
+static const char *addrs_text(const struct nbns_addrs *s, char *out, size_t size) {
+    size_t i, used = 0;
+    snprintf(out, size, "none");
+    for (i = 0; i < s->count && i < 3 && used < size; i++) {
+        char text[INET_ADDRSTRLEN];
+        if (addr4_kind(s->at[i].addr.s_addr) == ADDR_GLOBAL) snprintf(text, sizeof(text), "public");
+        else if (!inet_ntop(AF_INET, &s->at[i].addr, text, sizeof(text))) snprintf(text, sizeof(text), "invalid");
+        used += (size_t)snprintf(out + used, size - used, "%s%s/%u", i ? ", " : "", text, (unsigned)s->at[i].prefix);
+    }
+    if (s->count > 3 && used < size)
+        snprintf(out + used, size - used, " and %lu more", (unsigned long)(s->count - 3));
+    return out;
+}
+
+static int live(const struct wcifsnd *w) { return w->phase != WC_OFF && w->phase != WC_STOPPING; }
+
+/* Moves the child toward what the last plan wants. It runs before the child
+ * is reaped, while its PID cannot be reused: a child the plan no longer
+ * wants, or one whose addresses changed, is stopped, not failed, even when
+ * it has just exited, and gets no backoff. */
+static void reconcile(struct wcifsnd *w, long long now) {
+    if (!w->desired) {
+        /* Not logged at shutdown, which keeps the addresses; a diskless
+         * discovery never starts a child. */
+        if (live(w) && !w->eligible) {
+            char had[128];
+            timestamped_fprintf(stderr, "wcifsnd: no SMB link has an address Apple's wcifsnd answers on "
+                                "(the child started with %s); stopping native child\n",
+                                addrs_text(&w->child_addrs, had, sizeof(had)));
+        }
+        /* A later start is a new boot of native NBNS. */
+        w->failed = 0; w->failures = 0; w->patient = 0; w->active_since = -1;
+        stop_child(w, now);
+        if (w->phase == WC_OFF) w->wake = 0;
+    } else if (live(w) && w->validated && !same_addrs(&w->child_addrs, &w->plan_addrs)) {
+        /* Apple's child keeps the addresses it started with: a SIGHUP adds
+         * new ones but never drops a gone one, and with the address it
+         * started with gone it answers nothing or lists the gone address
+         * (F22). ACPd starts wcifsnd again when the LAN address changes;
+         * this does so for any interface, since the child read them all.
+         * Not a failure: the next child starts at once, and nothing more is
+         * sent to this one. */
+        char from[128], to[128];
+        addrs_text(&w->child_addrs, from, sizeof(from));
+        addrs_text(&w->plan_addrs, to, sizeof(to));
+        /* The texts match when only a public address, or one past the first
+         * three, changed. */
+        if (strcmp(from, to))
+            timestamped_fprintf(stderr, "wcifsnd: NBNS addresses changed from %s to %s; restarting native child\n", from, to);
+        else
+            timestamped_fprintf(stderr, "wcifsnd: NBNS addresses changed (a public address, or one past the first "
+                                "three, now %s); restarting native child\n", to);
+        end_generation(w, now);
+    }
 }
 
 void wcifsnd_init(struct wcifsnd *w, const char *name) {
@@ -147,30 +258,15 @@ void wcifsnd_init(struct wcifsnd *w, const char *name) {
         timestamped_fprintf(stderr, "wcifsnd: machine name matches WORKGROUP; omitting duplicate group name\n");
 }
 
-void wcifsnd_apply_plan(struct wcifsnd *w, const struct device_plan *p, long long now) {
-    size_t i;
-    w->eligible = 0;
-    for (i = 0; i < p->link_count; i++) {
-        const struct link_plan *link = &p->links[i];
-        if ((link->mask & SVC_SMB) && addr_link_has_nbns_ipv4(link->link.flags, link->addrs, link->addr_count))
-            w->eligible = 1;
-    }
+void wcifsnd_apply_plan(struct wcifsnd *w, const struct device_plan *p) {
+    w->eligible = plan_nbns_addrs(&w->plan_addrs, p) > 0;
     /* Apple native NBNS is automatic; only live service eligibility gates it.
      * Apple's wcifsnd answers on no address of a device whose SMB links hold
      * only 169.254 beside 0.0.0.0 (no DHCP server), so none is started. */
     w->desired = w->name[0] && !p->options.diskless && w->eligible;
-    /* Incomplete facts may retain a live native child, but every replacement
-     * must pass the same validated-plan gate as initial startup. */
+    /* Incomplete facts may retain a live native child, but every start and
+     * restart must pass the validated-plan gate. */
     w->validated = p->status.validated;
-    if (!w->desired) {
-        w->failed = 0; w->failures = 0; w->patient = 0; w->active_since = -1;
-        stop_child(w, now);
-        if (w->phase == WC_OFF) w->wake = 0;
-    }
-    /* OEM scope after the initial eligibility gate. HUP refreshes addresses
-     * inside Apple; it must not add another reference to any name. */
-    else if (w->phase == WC_ACTIVE && p->status.validated && kill(w->child, SIGHUP))
-        fail(w, "interface refresh failed", now);
 }
 
 void wcifsnd_prepare(struct wcifsnd *w, fd_set *reads, int *maxfd, long long *deadline) {
@@ -183,10 +279,8 @@ void wcifsnd_prepare(struct wcifsnd *w, fd_set *reads, int *maxfd, long long *de
     if (w->fd >= 0 && w->sent && w->phase == WC_REGISTERING) {
         FD_SET(w->fd, reads); if (w->fd > *maxfd) *maxfd = w->fd;
     }
-    if (w->phase != WC_OFF || (w->desired && w->validated) || w->failed) {
-        long long at = w->phase == WC_OFF && w->failed ? 0 : w->wake;
-        if (*deadline < 0 || at < *deadline) *deadline = at;
-    }
+    if ((w->phase != WC_OFF || (w->desired && w->validated)) && (*deadline < 0 || w->wake < *deadline))
+        *deadline = w->wake;
 }
 
 static void spawn_child(struct wcifsnd *w, long long now) {
@@ -209,9 +303,9 @@ static void spawn_child(struct wcifsnd *w, long long now) {
         _exit(127);
     }
     if (child < 0) { fail(w, "fork failed", now); return; }
-    w->child = child; w->phase = WC_STARTING;
+    w->child = child; w->phase = WC_STARTING; w->child_addrs = w->plan_addrs;
     w->deadline = now + WCIFSND_START_MS; w->wake = now + 100; w->inspect_ms = 100;
-    w->record = 0; w->sent = 0; w->active_since = -1;
+    w->record = 0; w->sent = 0; w->slow = 0; w->active_since = -1;
 }
 
 /* The registration client: an ephemeral port connected to the child's
@@ -239,7 +333,9 @@ static int observe_child(struct wcifsnd *w, long long now) {
     }
     int stopping = w->phase == WC_STOPPING;
     w->child = 0; w->phase = WC_OFF; w->wake = 0;
-    if (!stopping) {
+    if (stopping) {
+        if (w->failed) schedule_retry(w, now);
+    } else {
         if (got == child && WIFEXITED(status) && !WEXITSTATUS(status))
             snprintf(reason, sizeof(reason), "child %ld exited with status 0 (Apple wcifsnd exits 0 when UDP 137/138/922/923 is already bound)", (long)child);
         else if (got == child && WIFEXITED(status))
@@ -254,6 +350,7 @@ static int observe_child(struct wcifsnd *w, long long now) {
 }
 
 int wcifsnd_dispatch(struct wcifsnd *w, const fd_set *reads, long long now) {
+    reconcile(w, now);
     if (observe_child(w, now) < 0) return -1;
     if (w->inspection.group) {
         if (tc_child_poll(&w->inspection, now)) {
@@ -293,16 +390,6 @@ int wcifsnd_dispatch(struct wcifsnd *w, const fd_set *reads, long long now) {
         }
     }
     if (w->phase == WC_OFF) {
-        if (w->failed) {
-            /* Apple adds are reference-counted and survive client exit. A
-             * lost ACK must never cause another add to that native child.
-             * Reap it first, then retry with empty native registration state;
-             * Bonjour keeps its independent mDNSResponder connections. */
-            w->failed = 0;
-            if (w->failures < 6) w->failures++;
-            w->wake = now + ((long long)WCIFSND_RETRY_MS << w->failures);
-            timestamped_fprintf(stderr, "wcifsnd: retry in %lld ms\n", w->wake - now);
-        }
         if (!w->inspection.group && w->desired && w->validated && now >= w->wake) spawn_child(w, now);
         return 0;
     }
@@ -349,7 +436,8 @@ int wcifsnd_dispatch(struct wcifsnd *w, const fd_set *reads, long long now) {
                      record_label(w, label, sizeof(label)), reply_ms(w), last);
             fail(w, why, now);
             /* Set after the log line above, which names the wait that just
-             * expired: every later add waits WCIFSND_REPLY_MS. */
+             * expired: later adds wait WCIFSND_REPLY_MS until a child
+             * registers with no slow reply. */
             w->patient = 1;
             return 0;
         }
@@ -386,10 +474,14 @@ int wcifsnd_dispatch(struct wcifsnd *w, const fd_set *reads, long long now) {
                 }
                 w->last_reply = rcode;
             } else if (result > 0) {
+                /* The add went out reply_ms before its deadline: patient
+                 * cannot change while a child registers. */
+                if (now - (w->deadline - reply_ms(w)) >= WCIFSND_FIRST_REPLY_MS) w->slow = 1;
                 w->record++;
                 if (w->record == 1 && !strcmp(w->name, "WORKGROUP")) w->record++;
                 if (w->record == 3) {
                     w->phase = WC_ACTIVE; w->active_since = now;
+                    if (!w->slow) w->patient = 0;
                     timestamped_fprintf(stderr, "wcifsnd: registered %s with Apple's native NetBIOS daemon\n", w->name);
                 } else { request_name(w); w->sent = 0; w->deadline = now + reply_ms(w); }
             }
@@ -402,8 +494,7 @@ int wcifsnd_dispatch(struct wcifsnd *w, const fd_set *reads, long long now) {
 
 void wcifsnd_shutdown(struct wcifsnd *w) {
     int i;
-    w->desired = 0; w->failed = 0;
-    stop_child(w, acp_monotonic_ms());
+    w->desired = 0;  /* the next dispatch stops the child */
     for (i = 0; (w->child > 0 || w->inspection.group) && i < 50; i++) {
         struct timeval pause = {0, 100000};
         if (wcifsnd_dispatch(w, NULL, acp_monotonic_ms()) < 0) break;

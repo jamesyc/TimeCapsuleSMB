@@ -409,7 +409,7 @@ At runtime it:
 
 Apple's firmware `wcifsnd`, run by `service discovery`, provides NBNS. It cannot be turned off. Old `NBNS_ENABLED` flash values and saved app preferences are ignored, and the removed `--no-nbns` CLI flag is rejected.
 
-Discovery starts `wcifsnd` only when an SMB link has an IPv4 address Apple's daemon answers on: anything except `0.0.0.0`, and a 169.254 address only when the interface has no other IPv4 address. Without a DHCP server, the firmware leaves `0.0.0.0` beside the 169.254 address, so the device answers NBNS nowhere. The title then says `nbns=none`, and doctor reports NBNS as off and skips its NBNS query. A DHCP lease starts it. NBNS gives name registration and conflict handling. It does not give SMB1, NetBIOS sessions, or every legacy Windows browsing feature.
+Discovery starts `wcifsnd` only when an SMB link has an IPv4 address Apple's daemon answers on: anything except `0.0.0.0`, and a 169.254 address only when the interface has no other IPv4 address. Without a DHCP server, the firmware leaves `0.0.0.0` beside the 169.254 address, so the device answers NBNS nowhere. The title then says `nbns=none`, and doctor reports NBNS as off and skips its NBNS query. A DHCP lease starts it. Apple's `wcifsnd` reads the device's IPv4 addresses only when it starts, so discovery starts it again whenever they change on any interface (a new lease, an alias added or removed). The firmware does the same when the LAN address changes. NBNS gives name registration and conflict handling. It does not give SMB1, NetBIOS sessions, or every legacy Windows browsing feature.
 
 `uninstall` stops discovery and its `wcifsnd`. Apple's own NBNS comes back with the next reboot.
 

@@ -100,6 +100,11 @@ STOP_MS = 500
 GRACE_MS = 500
 # Starting the Python fake child and its fake fstat on a loaded runner.
 CHILD_START_MS = 600
+# How often discovery reads the facts file (device 30 s, or 2 s after a
+# route event).
+PLAN_POLL_MS = 200
+# Discovery's line once Apple's daemon has accepted all three names.
+REGISTERED = "wcifsnd: registered MACHINE with Apple's native NetBIOS daemon"
 
 
 def first_retry_ms(retry_ms, failures=1):
@@ -133,7 +138,7 @@ def build_rig(retry_ms):
         f"-DWCIFSND_PORT={port}", f"-DWCIFSND_START_MS={START_MS}", f"-DWCIFSND_INSPECT_MS={INSPECT_MS}",
         f"-DTC_CHILD_GRACE_MS={GRACE_MS}", f"-DWCIFSND_FIRST_REPLY_MS={FIRST_REPLY_MS}",
         f"-DWCIFSND_REPLY_MS={REPLY_MS}",
-        f"-DWCIFSND_STOP_MS={STOP_MS}", "-DTC_PLAN_POLL_MS=200", "-DREG_BACKOFF_MIN_MS=100",
+        f"-DWCIFSND_STOP_MS={STOP_MS}", f"-DTC_PLAN_POLL_MS={PLAN_POLL_MS}", "-DREG_BACKOFF_MIN_MS=100",
         "-DREG_BACKOFF_MAX_MS=200", "-DREG_IPC_ALARM_SECONDS=1", "-D_DNS_SD_LIBDISPATCH=0",
         f"-DWCIFSND_RETRY_MS={retry_ms}"])
     # The new binary's first-exec check belongs to setup, not a startup deadline.
@@ -200,9 +205,18 @@ class Discovery:
             os.set_blocking(fd, True)
         return self.log.decode()
 
-    def wait_incomplete_passes(self, count):
-        # wcifsnd_apply_plan precedes this existing registrant debug event.
-        assert wait_for(lambda: self.read_log().count('registrant: plan incomplete') >= count, timeout=10)
+    def passes(self, kind):
+        """Plan passes of this kind (validated or incomplete) so far; with
+        --debug-logging the registrant logs every pass."""
+        return self.read_log().count(f'registrant: plan {kind} mode=')
+
+    def wait_passes(self, kind, count):
+        # wcifsnd_apply_plan precedes this registrant debug event, and the
+        # wcifsnd dispatch that acts on a plan runs before the next is logged.
+        assert wait_for(lambda: self.passes(kind) >= count, timeout=10)
+
+    def wait_registered(self, count=1, timeout=8):
+        assert wait_for(lambda: self.read_log().count(REGISTERED) >= count, timeout=timeout)
 
     def stop(self, timeout=3):
         if self.proc.poll() is None:
@@ -390,8 +404,8 @@ def test_ineligible_cold_start_does_not_spawn(rig, dnssd, facts, diskless):
         discovery.stop()
 
 
-def test_startup_hup_ipv4_loss_and_child_death_lifecycle(rig, dnssd):
-    discovery = Discovery(rig)
+def test_startup_ipv4_loss_and_child_death_lifecycle(rig, dnssd):
+    discovery = Discovery(rig, debug=True)
     try:
         assert wait_for(lambda: len(adds(discovery)) == 3)
         assert [decode_name(packet) for packet in adds(discovery)] == [
@@ -402,8 +416,13 @@ def test_startup_hup_ipv4_loss_and_child_death_lifecycle(rig, dnssd):
         lines = event_lines(discovery.events)
         inspections = [i for i, line in enumerate(lines) if line.startswith("FSTAT ")]
         assert inspections and inspections[-1] < next(i for i, line in enumerate(lines) if line.startswith("ADD "))
-        assert wait_for(lambda: event_lines(discovery.events).count("HUP") >= 1)
-        assert len(adds(discovery)) == 3
+        # Plan passes with the same addresses leave a registered child alone:
+        # no SIGHUP, no restart.
+        discovery.wait_registered()
+        child = first_added_child(discovery)
+        discovery.wait_passes('validated', discovery.passes('validated') + 3)
+        assert children(discovery)[-1] == child and len(adds(discovery)) == 3
+        assert "HUP" not in event_lines(discovery.events)
 
         discovery.replace(NAT_OK.replace("family=inet addr=", "family=inet6 addr=::ffff:"))
         assert wait_for(lambda: "STOP" in event_lines(discovery.events))
@@ -463,7 +482,7 @@ def test_failed_child_retries_without_withdrawing_bonjour(rig, dnssd, mode, requ
         assert 'STOP' in lines
         assert_bonjour_unchanged(discovery, dnssd, connections)
         discovery.mode.write_text('success')
-        assert wait_for(lambda: any(line == 'HUP' for line in event_lines(discovery.events)), timeout=20)
+        discovery.wait_registered(timeout=20)
         assert_bonjour_unchanged(discovery, dnssd, connections)
     finally:
         discovery.stop()
@@ -503,7 +522,7 @@ def test_defended_names_register_without_resend_or_replacement(rig, dnssd):
     discovery = Discovery(rig, mode="defended", shares=True)
     try:
         connections = bonjour_connections(dnssd)
-        assert wait_for(lambda: "HUP" in event_lines(discovery.events), timeout=15)
+        discovery.wait_registered(timeout=15)
         assert [decode_name(packet) for packet in adds(discovery)] == [
             ("MACHINE", 0), ("WORKGROUP", 0), ("MACHINE", 0x20)]
         time.sleep(PAST_FIRST_RETRY)
@@ -545,7 +564,7 @@ def test_unanswered_first_add_is_replaced_after_the_short_wait_then_registers(ri
         assert first
         assert wait_for(lambda: "STOP" in generation(discovery, first), timeout=hang_guard(FIRST_REPLY_MS, STOP_MS))
         discovery.mode.write_text("success")
-        assert wait_for(lambda: "HUP" in event_lines(discovery.events), timeout=15)
+        discovery.wait_registered(timeout=15)
         assert_reaped(first, discovery.proc.pid)
         assert set(adds_per_child(discovery).values()) <= {1, 3}
         assert adds_per_child(discovery)[first] == 1
@@ -585,7 +604,7 @@ def test_unanswered_second_record_uses_the_short_wait_then_the_long_one(rig, dns
         second = [pid for pid in adds_per_child(discovery) if pid != first][0]
         assert wait_for(lambda: "STOP" in generation(discovery, second), timeout=hang_guard(REPLY_MS, STOP_MS))
         discovery.mode.write_text("success")
-        assert wait_for(lambda: "HUP" in event_lines(discovery.events), timeout=20)
+        discovery.wait_registered(timeout=20)
     finally:
         log = discovery.stop()[1]
     timeouts = [line.split("wcifsnd: ")[1].split(";")[0] for line in log.splitlines()
@@ -604,7 +623,7 @@ def test_unanswered_second_record_uses_the_short_wait_then_the_long_one(rig, dns
 def test_stale_or_malformed_reply_then_success_registers(rig, dnssd, mode, waiting):
     discovery = Discovery(rig, mode=mode)
     try:
-        assert wait_for(lambda: "HUP" in event_lines(discovery.events), timeout=15)
+        discovery.wait_registered(timeout=15)
         time.sleep(PAST_FIRST_RETRY)
         assert len(children(discovery)) == 1
         assert adds_per_child(discovery) == {children(discovery)[0]: 3}
@@ -861,29 +880,188 @@ def test_failed_term_ignoring_child_is_reaped_before_retry(rig, dnssd):
         assert_reaped(children(discovery)[0], discovery.proc.pid)
         assert_bonjour_unchanged(discovery, dnssd, connections)
         discovery.mode.write_text('success')
-        assert wait_for(lambda: 'HUP' in event_lines(discovery.events), timeout=20)
+        discovery.wait_registered(timeout=20)
         assert_bonjour_unchanged(discovery, dnssd, connections)
     finally:
         discovery.stop()
 
 
-def test_active_generation_retains_child_without_hup_on_incomplete_facts(rig, dnssd):
-    discovery = Discovery(rig, debug=True)
+LEASE_LINE = "addr: link=9 family=inet addr=192.168.1.10 scope=9 prefix=24\n"
+ALIAS_LINE = "addr: link=9 family=inet addr=192.168.1.239 scope=9 prefix=24\n"
+# Issue #439: the router's real lease replaces a fallback one.
+BRIDGE_MOVED = BRIDGE_LEASED.replace("192.168.1.10", "192.168.1.135")
+BRIDGE_ALIASED = BRIDGE_LEASED.replace(LEASE_LINE, LEASE_LINE + ALIAS_LINE)
+# The same two addresses, listed the other way round.
+BRIDGE_ALIASED_SWAPPED = BRIDGE_LEASED.replace(LEASE_LINE, ALIAS_LINE + LEASE_LINE)
+RESTARTING = "; restarting native child"
+# Discovery's line when no SMB link is left with an address to answer on.
+STOPPING = "; stopping native child"
+# A NAT router that does not share disks over its WAN, so the WAN link has no
+# SMB; Apple's wcifsnd still reads its address.
+NAT_NO_WAN_DISKS = NAT_OK.replace("key=usbF status=ok value=0x458", "key=usbF status=ok value=0x450")
+# Restart, reap and register a new child: one plan read, the stop, and the
+# new child's start (its fstat and three adds answer at once).
+RESTART = (PLAN_POLL_MS, STOP_MS, CHILD_START_MS)
+
+
+def test_a_changed_lease_restarts_the_child_on_the_new_address(rig, dnssd):
+    # Apple's wcifsnd keeps the address it started with, and once that one is
+    # gone it answers nothing or lists the gone address; ACPd restarts it when
+    # the LAN address changes, and so does discovery.
+    discovery = Discovery(rig, facts=BRIDGE_LEASED)
+    try:
+        assert wait_for(lambda: len(adds(discovery)) == 3)
+        # The fake logs each add before it replies; discovery's own line
+        # says the reply was read.
+        discovery.wait_registered()
+        first = first_added_child(discovery)
+        discovery.replace(BRIDGE_MOVED)
+        assert wait_for(lambda: len(adds(discovery)) == 6, timeout=hang_guard(*RESTART))
+        discovery.wait_registered(count=2)
+        second = children(discovery)[-1]
+        assert adds_per_child(discovery) == {first: 3, second: 3}
+        assert "STOP" in generation(discovery, first)
+        assert_reaped(first, discovery.proc.pid)
+        assert "HUP" not in event_lines(discovery.events)
+    finally:
+        log = discovery.stop()[1]
+    assert ("wcifsnd: NBNS addresses changed from 192.168.1.10/24 to 192.168.1.135/24" + RESTARTING) in log
+    assert log.count(RESTARTING) == 1
+    # The shutdown stops the child without blaming the addresses.
+    assert STOPPING not in log
+
+
+def test_a_wan_lease_change_restarts_the_child_although_the_wan_has_no_smb(rig, dnssd):
+    # Apple's wcifsnd reads every interface, so a WAN address it started
+    # with goes stale like a LAN one, disk sharing over the WAN or not.
+    assert "key=usbF status=ok value=0x450" in NAT_NO_WAN_DISKS
+    discovery = Discovery(rig, facts=NAT_NO_WAN_DISKS)
+    try:
+        assert wait_for(lambda: len(adds(discovery)) == 3)
+        first = first_added_child(discovery)
+        discovery.replace(NAT_NO_WAN_DISKS.replace("192.168.1.10", "192.168.1.135"))
+        assert wait_for(lambda: len(adds(discovery)) == 6, timeout=hang_guard(*RESTART))
+        assert adds_per_child(discovery)[first] == 3
+        assert_reaped(first, discovery.proc.pid)
+    finally:
+        log = discovery.stop()[1]
+    assert ("from 10.0.1.1/24, 192.168.1.10/24 to 10.0.1.1/24, 192.168.1.135/24" + RESTARTING) in log
+    assert log.count(RESTARTING) == 1
+
+
+def test_a_public_wan_lease_change_restarts_the_child_without_logging_the_address(rig, dnssd):
+    # The log hides a public address, so both sides of the usual line would
+    # read the same; the restart says what it can instead.
+    public = NAT_NO_WAN_DISKS.replace("192.168.1.10", "203.0.113.7")
+    discovery = Discovery(rig, facts=public)
+    try:
+        assert wait_for(lambda: len(adds(discovery)) == 3)
+        first = first_added_child(discovery)
+        discovery.replace(public.replace("203.0.113.7", "203.0.113.8"))
+        assert wait_for(lambda: len(adds(discovery)) == 6, timeout=hang_guard(*RESTART))
+        assert adds_per_child(discovery)[first] == 3
+        assert_reaped(first, discovery.proc.pid)
+    finally:
+        log = discovery.stop()[1]
+    assert log.count("wcifsnd: NBNS addresses changed (a public address, or one past the first three, "
+                     "now 10.0.1.1/24, public/24)" + RESTARTING) == 1
+    assert log.count(RESTARTING) == 1
+    assert "203.0.113" not in log
+
+
+def test_an_alias_added_then_removed_restarts_the_child_each_time(rig, dnssd):
+    # Apple's own refresh would add the alias and never drop it again.
+    discovery = Discovery(rig, facts=BRIDGE_LEASED)
+    try:
+        assert wait_for(lambda: len(adds(discovery)) == 3)
+        discovery.replace(BRIDGE_ALIASED)
+        assert wait_for(lambda: len(adds(discovery)) == 6, timeout=hang_guard(*RESTART))
+        discovery.replace(BRIDGE_LEASED)
+        assert wait_for(lambda: len(adds(discovery)) == 9, timeout=hang_guard(*RESTART))
+        assert sorted(adds_per_child(discovery).values()) == [3, 3, 3]
+        assert "HUP" not in event_lines(discovery.events)
+    finally:
+        log = discovery.stop()[1]
+    assert ("from 192.168.1.10/24 to 192.168.1.10/24, 192.168.1.239/24" + RESTARTING) in log
+    assert ("from 192.168.1.10/24, 192.168.1.239/24 to 192.168.1.10/24" + RESTARTING) in log
+    assert log.count(RESTARTING) == 2
+
+
+def test_the_same_addresses_in_another_order_keep_the_child(rig, dnssd):
+    discovery = Discovery(rig, facts=BRIDGE_ALIASED, debug=True)
+    try:
+        assert wait_for(lambda: len(adds(discovery)) == 3)
+        discovery.wait_registered()
+        child = first_added_child(discovery)
+        discovery.replace(BRIDGE_ALIASED_SWAPPED)
+        discovery.wait_passes('validated', discovery.passes('validated') + 3)
+        assert children(discovery)[-1] == child and len(adds(discovery)) == 3
+    finally:
+        log = discovery.stop()[1]
+    assert RESTARTING not in log
+
+
+def test_incomplete_facts_never_restart_the_child_until_they_validate(rig, dnssd):
+    # Incomplete facts retain a running child, but never start or restart
+    # one: the new address waits for a validated plan.
+    discovery = Discovery(rig, facts=BRIDGE_LEASED, debug=True)
     try:
         assert wait_for(lambda: len(adds(discovery)) == 3)
         child = first_added_child(discovery)
-        incomplete = NAT_OK.replace("key=raNA status=ok value=1", "key=raNA status=abort value=")
-        discovery.replace(incomplete)
-        discovery.wait_incomplete_passes(1)
-        hups = event_lines(discovery.events).count("HUP")
-        passes = discovery.read_log().count('registrant: plan incomplete')
-        discovery.wait_incomplete_passes(passes + 2)
-        lines = event_lines(discovery.events)
-        assert children(discovery)[-1] == child
-        assert lines.count("HUP") == hups
+        discovery.replace(BRIDGE_MOVED.replace("key=raNA status=ok value=0", "key=raNA status=abort value="))
+        discovery.wait_passes('incomplete', 1)
+        discovery.wait_passes('incomplete', discovery.passes('incomplete') + 2)
+        assert children(discovery)[-1] == child and len(adds(discovery)) == 3
+        assert RESTARTING not in discovery.read_log()
+        discovery.replace(BRIDGE_MOVED)
+        assert wait_for(lambda: len(adds(discovery)) == 6, timeout=hang_guard(*RESTART))
+        assert adds_per_child(discovery)[child] == 3
         assert discovery.proc.poll() is None
     finally:
-        discovery.stop()
+        log = discovery.stop()[1]
+    assert log.count(RESTARTING) == 1
+
+
+def test_a_changed_lease_mid_registration_restarts_without_the_reply_wait(rig, dnssd):
+    # The first add goes unanswered; the restart comes from the plan, not
+    # from that add's reply deadline, and nothing more is sent to the child.
+    discovery = Discovery(rig, facts=BRIDGE_LEASED, mode="drop")
+    try:
+        first = wait_for(lambda: first_added_child(discovery), timeout=10)
+        assert first
+        discovery.mode.write_text("success")
+        discovery.replace(BRIDGE_MOVED)
+        assert wait_for(lambda: len(adds(discovery)) == 4, timeout=hang_guard(*RESTART))
+        assert adds_per_child(discovery)[first] == 1
+        assert_reaped(first, discovery.proc.pid)
+    finally:
+        log = discovery.stop()[1]
+    assert log.count(RESTARTING) == 1
+    assert "timed out" not in log
+
+
+def test_a_quick_registration_after_a_lost_reply_brings_back_the_short_wait(rig, dnssd):
+    # A reply lost at boot, then an address change soon after. The child
+    # that registered quickly shows replies are not slow, so the child the
+    # restart starts waits the short time again.
+    discovery = Discovery(rig, facts=BRIDGE_LEASED, mode="drop")
+    timed_out = "registration of MACHINE<00> timed out after "
+    try:
+        first = wait_for(lambda: first_added_child(discovery), timeout=10)
+        assert first
+        assert wait_for(lambda: "STOP" in generation(discovery, first), timeout=hang_guard(FIRST_REPLY_MS, STOP_MS))
+        discovery.mode.write_text("success")
+        discovery.wait_registered(timeout=15)
+        discovery.mode.write_text("drop")
+        discovery.replace(BRIDGE_MOVED)
+        # The guard allows the long wait too, so a regression fails below
+        # with the wait it used.
+        assert wait_for(lambda: discovery.read_log().count(timed_out) == 2, timeout=hang_guard(*RESTART, REPLY_MS))
+    finally:
+        log = discovery.stop()[1]
+    assert log.count(RESTARTING) == 1
+    timeouts = [line.split(timed_out)[1].split(" ms")[0] for line in log.splitlines() if timed_out in line]
+    assert timeouts == [str(FIRST_REPLY_MS), str(FIRST_REPLY_MS)]
 
 
 def test_loss_of_last_eligible_ipv4_stops_and_reenable_starts_fresh_child(rig, dnssd):
@@ -920,7 +1098,11 @@ def test_no_lease_starts_no_child_until_dhcp_replaces_the_zero_address(rig, dnss
         assert len(children(discovery)) == started and len(adds(discovery)) == 3
         assert discovery.proc.poll() is None
     finally:
-        discovery.stop()
+        log = discovery.stop()[1]
+    # The stop says why, once; the shutdown with no child says nothing.
+    assert log.count("wcifsnd: no SMB link has an address Apple's wcifsnd answers on "
+                     "(the child started with 192.168.1.10/24); stopping native child") == 1
+    assert log.count(STOPPING) == 1
 
 
 def test_a_link_local_address_alone_still_registers(rig, dnssd):
@@ -1020,7 +1202,7 @@ def test_retry_waits_for_valid_facts_without_dropping_bonjour(rig, dnssd):
         connections = bonjour_connections(dnssd)
         assert wait_for(lambda: len(adds(discovery)) == 3)
         discovery.replace(NAT_OK.replace('key=raNA status=ok value=1', 'key=raNA status=abort value='))
-        discovery.wait_incomplete_passes(1)
+        discovery.wait_passes('incomplete', 1)
         old = first_added_child(discovery)
         os.kill(old, signal.SIGKILL)
         time.sleep(PAST_FIRST_RETRY)  # The retry deadline expires, but startup is not eligible.
