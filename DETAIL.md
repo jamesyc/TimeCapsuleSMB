@@ -733,7 +733,7 @@ Arguments:
 - `--read-only`: back up and analyze the banks without planning a patch; this is the default
 - `--patch`: write the TimeCapsuleSMB LOGIN hook into the primary bank
 - `--restore`: write Apple's stock firmware to the active bank, to the primary when both look active, or to the secondary when only it is invalid
-- `--check-apple`: check whether the bank or banks match Apple's stock firmware
+- `--check-apple`: compare each bank with every firmware version Apple's update catalog lists for the model. A bank matches when its bytes equal one of them, or equal one with only the LOGIN script replaced by the boot hook. A bank that matches none but passes its checksum holds firmware the catalog does not list, such as the version the device shipped with; the secondary bank often does
 - `--download-only`: back up and analyze the banks, then download and check Apple's firmware without writing it
 - `--yes`: do not ask before a `--patch` or `--restore` write; valid only with those
 - `--no-input`: fail instead of asking; writes then need `--yes`

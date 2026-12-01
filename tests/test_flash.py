@@ -793,7 +793,7 @@ class FlashBackupServiceTests(unittest.TestCase):
     def test_failure_before_planning_leaves_the_manifest_alone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp) / "backup"
-            bundle, _stages, _logs, _inspect = self.save_backup(backup_dir)
+            self.save_backup(backup_dir)
             (backup_dir / "manifest.json").write_text(
                 (backup_dir / "manifest.json").read_text().replace('"syap": "116"', '"syap": ""'),
             )

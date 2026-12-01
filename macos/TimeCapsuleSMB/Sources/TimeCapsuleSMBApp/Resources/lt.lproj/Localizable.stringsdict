@@ -42,46 +42,6 @@
 			<string>Rasta %lld įrenginių.</string>
 		</dict>
 	</dict>
-	<key>backend.summary.flash.apple_some_match</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%1$lld iš %2$#@banks@ atitinka Apple originalią programinę įrangą.</string>
-		<key>banks</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>lld</string>
-			<key>few</key>
-			<string>%lld tikrinamų programinės įrangos bankų</string>
-			<key>many</key>
-			<string>%lld tikrinamo programinės įrangos banko</string>
-			<key>one</key>
-			<string>%lld tikrinamo programinės įrangos banko</string>
-			<key>other</key>
-			<string>%lld tikrinamų programinės įrangos bankų</string>
-		</dict>
-	</dict>
-	<key>backend.summary.flash.apple_some_match_version</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%1$lld iš %2$#@banks@ atitinka Apple originalią programinę įrangą %3$@.</string>
-		<key>banks</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>lld</string>
-			<key>few</key>
-			<string>%lld tikrinamų programinės įrangos bankų</string>
-			<key>many</key>
-			<string>%lld tikrinamo programinės įrangos banko</string>
-			<key>one</key>
-			<string>%lld tikrinamo programinės įrangos banko</string>
-			<key>other</key>
-			<string>%lld tikrinamų programinės įrangos bankų</string>
-		</dict>
-	</dict>
 	<key>backend.summary.hfs_volumes_found</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>

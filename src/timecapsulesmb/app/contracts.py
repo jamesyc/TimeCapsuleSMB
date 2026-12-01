@@ -4,6 +4,7 @@ from typing import Mapping
 
 from timecapsulesmb.checks.models import CheckResult
 from timecapsulesmb.core.summaries import Summary, english_count
+from timecapsulesmb.flash_state import apple_check_result
 from timecapsulesmb.services.app import jsonable
 from timecapsulesmb.services.doctor import doctor_report, doctor_result_details, doctor_status_counts
 from timecapsulesmb.services.maintenance import fsck_crash_signal
@@ -424,64 +425,24 @@ def _flash_plan_warnings(plan: Mapping[str, object]) -> list[str]:
     return [str(warning) for warning in warnings if isinstance(warning, str) and warning.strip()]
 
 
-def _apple_match_count(matches: list[Mapping[str, object]], *, matched: bool) -> int:
-    count = 0
-    for result in matches:
-        match = result.get("match")
-        if isinstance(match, dict) and match.get("matched") is matched:
-            count += 1
-    return count
-
-
 def _nonempty(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def _apple_firmware_summary(
-    mode: str,
-    match: Mapping[str, object] | None,
-    payload: Mapping[str, object] | None,
-    matches: list[Mapping[str, object]],
-) -> Summary | None:
-    # Each variant is a whole sentence so translations never splice fragments.
-    if mode == "check_apple":
-        version = _nonempty(None if match is None else match.get("template_version"))
-        suffix = f" {version}" if version else ""
-        with_version = (version,) if version else ()
-        variant = "_version" if version else ""
-        if len(matches) > 1:
-            matched_count = _apple_match_count(matches, matched=True)
-            if matched_count == len(matches):
-                return Summary(f"flash.apple_all_match{variant}",
-                               f"All candidate firmware banks match Apple stock firmware{suffix}.", with_version)
-            if matched_count == 0:
-                return Summary(f"flash.apple_none_match{variant}",
-                               f"No candidate firmware banks match Apple stock firmware{suffix}.", with_version)
-            return Summary(
-                f"flash.apple_some_match{variant}",
-                f"{matched_count} of {len(matches)} candidate firmware banks {'matches' if matched_count == 1 else 'match'} "
-                f"Apple stock firmware{suffix}.",
-                (matched_count, len(matches), *with_version),
-            )
-        if match is not None and match.get("matched") is True:
-            return Summary(f"flash.apple_stock_match{variant}",
-                           f"Active firmware bank matches Apple stock firmware{suffix}.", with_version)
-        return Summary(f"flash.apple_stock_mismatch{variant}",
-                       f"Active firmware bank does not match Apple stock firmware{suffix}.", with_version)
-    if mode == "download_only":
-        version = _nonempty(None if payload is None else payload.get("template_version"))
-        product = _nonempty(None if payload is None else payload.get("template_product_id"))
-        if version and product:
-            return Summary("flash.apple_restore_validated_version_product",
-                           f"Apple restore firmware validated (version {version}, product {product}).", (version, product))
-        if version:
-            return Summary("flash.apple_restore_validated_version",
-                           f"Apple restore firmware validated (version {version}).", (version,))
-        if product:
-            return Summary("flash.apple_restore_validated_product",
-                           f"Apple restore firmware validated (product {product}).", (product,))
-        return Summary("flash.apple_restore_validated", "Apple restore firmware validated.")
-    return None
+def _download_summary(payload: Mapping[str, object] | None) -> Summary:
+    """Validate Apple Restore Firmware's sentence, naming what the build says about itself."""
+    version = _nonempty(None if payload is None else payload.get("template_version"))
+    product = _nonempty(None if payload is None else payload.get("template_product_id"))
+    if version and product:
+        return Summary("flash.apple_restore_validated_version_product",
+                       f"Apple restore firmware validated (version {version}, product {product}).", (version, product))
+    if version:
+        return Summary("flash.apple_restore_validated_version",
+                       f"Apple restore firmware validated (version {version}).", (version,))
+    if product:
+        return Summary("flash.apple_restore_validated_product",
+                       f"Apple restore firmware validated (product {product}).", (product,))
+    return Summary("flash.apple_restore_validated", "Apple restore firmware validated.")
 
 
 def _flash_summary_fields(key: str | None, text: str) -> dict[str, object]:
@@ -503,9 +464,12 @@ def flash_plan_payload(raw: Mapping[str, object]) -> dict[str, object]:
     firmware_payload_path = _firmware_payload_path(raw, plan)
     apple_firmware_matches = _apple_matches(plan)
     warnings = _flash_plan_warnings(plan)
-    apple_summary = _apple_firmware_summary(mode, apple_firmware_match, firmware_payload, apple_firmware_matches)
-    if apple_summary is not None:
-        summary_fields = apple_summary.fields()
+    # Check Apple Firmware's sentence and the app's title come from one result.
+    apple_check = apple_check_result(plan) if mode == "check_apple" else None
+    if apple_check is not None:
+        summary_fields = apple_check.summary.fields()
+    elif mode == "download_only":
+        summary_fields = _download_summary(firmware_payload).fields()
     elif already_satisfied:
         summary_fields = Summary("flash_plan_already_satisfied", "Flash plan is already satisfied; no write is needed.").fields()
     elif write_requested and mode == "restore" and plan.get("secondary_refresh"):
@@ -527,7 +491,7 @@ def flash_plan_payload(raw: Mapping[str, object]) -> dict[str, object]:
         "already_satisfied": already_satisfied,
         "apple_firmware_match": apple_firmware_match,
         "apple_firmware_matches": apple_firmware_matches,
-        "apple_match_status": plan.get("apple_match_status") if isinstance(plan.get("apple_match_status"), str) else None,
+        "apple_check_outcome": None if apple_check is None else apple_check.outcome.value,
         "firmware_payload": firmware_payload,
         "firmware_payload_path": firmware_payload_path,
         "warnings": warnings,

@@ -16,6 +16,7 @@ enum BootHookState: String, CaseIterable, Equatable {
     case analyzingBanks
     case planAvailable
     case appleCheckComplete
+    case appleCheckIncomplete
     case appleFirmwareMismatch
     case appleFirmwareReady
     case ready
@@ -39,6 +40,8 @@ enum BootHookState: String, CaseIterable, Equatable {
             return L10n.string("workflow.state.plan_available")
         case .appleCheckComplete:
             return L10n.string("workflow.state.apple_check_complete")
+        case .appleCheckIncomplete:
+            return L10n.string("workflow.state.apple_check_incomplete")
         case .appleFirmwareMismatch:
             return L10n.string("workflow.state.apple_firmware_mismatch")
         case .appleFirmwareReady:
@@ -365,7 +368,17 @@ final class BootHookStore: ObservableObject {
     private static func stateAfterPlan(_ plan: FlashPlanPayload) -> BootHookState {
         switch plan.mode {
         case .checkApple:
-            return plan.appleFirmwareMatch?.matched == false ? .appleFirmwareMismatch : .appleCheckComplete
+            // The helper decides the outcome with the rule that picks its
+            // sentence: a bank with the boot hook, or one Apple's catalog no
+            // longer lists, is still Apple firmware.
+            switch plan.appleCheckOutcome {
+            case "mismatch":
+                return .appleFirmwareMismatch
+            case "incomplete":
+                return .appleCheckIncomplete
+            default:
+                return .appleCheckComplete
+            }
         case .downloadOnly:
             return .appleFirmwareReady
         case .patch, .restore:

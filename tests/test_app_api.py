@@ -677,18 +677,23 @@ class AppApiTests(unittest.TestCase):
                 "mode": "check_apple",
                 "write_requested": False,
                 "already_satisfied": True,
-                "apple_match": {
-                    "matched": True,
-                    "template_source": "catalog",
-                    "template_version": "7.8.1",
-                    "template_product_id": "116",
-                    "template_sha256": "template-sha",
-                    "inner_sha256": "inner-sha",
-                    "inner_size": 123,
-                    "key_id": "key-one",
-                    "inner_model": 116,
-                    "inner_version": "0x00070801",
-                },
+                "apple_match": None,
+                "apple_matches": [{
+                    "bank": "primary",
+                    "content": "apple",
+                    "match": {
+                        "matched": True,
+                        "template_source": "catalog",
+                        "template_version": "7.8.1",
+                        "template_product_id": "116",
+                        "template_sha256": "template-sha",
+                        "inner_sha256": "inner-sha",
+                        "inner_size": 123,
+                        "key_id": "key-one",
+                        "inner_model": 116,
+                        "inner_version": "0x00070801",
+                    },
+                }],
             },
         }
         bundle = SimpleNamespace(manifest=manifest)
@@ -714,8 +719,8 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(payload["mode"], "check_apple")
         self.assertFalse(payload["write_requested"])
         self.assertEqual(payload["summary"], "Active firmware bank matches Apple stock firmware 7.8.1.")
-        self.assertEqual(payload["apple_firmware_match"]["matched"], True)
-        self.assertEqual(payload["apple_firmware_match"]["template_version"], "7.8.1")
+        self.assertEqual(payload["apple_check_outcome"], "complete")
+        self.assertEqual(payload["apple_firmware_matches"][0]["match"]["template_version"], "7.8.1")
         self.assertIsNone(payload["firmware_payload"])
 
     def test_flash_plan_failure_is_recorded_in_the_saved_backup(self) -> None:
@@ -799,15 +804,11 @@ class AppApiTests(unittest.TestCase):
                 "target_bank": None,
                 "write_requested": False,
                 "already_satisfied": True,
-                "apple_match_status": "all_candidates_match",
-                "apple_match": {
-                    "matched": True,
-                    "template_source": "catalog",
-                    "template_version": "7.8.1",
-                },
+                "apple_match": None,
                 "apple_matches": [
                     {
                         "bank": "primary",
+                        "content": "apple",
                         "match": {
                             "matched": True,
                             "template_source": "catalog",
@@ -816,6 +817,7 @@ class AppApiTests(unittest.TestCase):
                     },
                     {
                         "bank": "secondary",
+                        "content": "apple",
                         "match": {
                             "matched": True,
                             "template_source": "catalog",
@@ -827,9 +829,8 @@ class AppApiTests(unittest.TestCase):
         })
 
         self.assertEqual(payload["summary"], "All candidate firmware banks match Apple stock firmware 7.8.1.")
-        self.assertEqual(payload["apple_match_status"], "all_candidates_match")
+        self.assertEqual(payload["apple_check_outcome"], "complete")
         self.assertEqual(len(payload["apple_firmware_matches"]), 2)
-        self.assertTrue(payload["apple_firmware_match"]["matched"])
 
     def test_flash_plan_payload_promotes_plan_warnings(self) -> None:
         payload = contracts.flash_plan_payload({

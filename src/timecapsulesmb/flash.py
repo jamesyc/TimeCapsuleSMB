@@ -284,10 +284,49 @@ def find_gzip_member(data: bytes, footer: FooterInfo) -> GzipMemberInfo:
     return matches[0]
 
 
+def _image_member(prefix: bytes) -> GzipMemberInfo:
+    """The gzip member of a firmware image with no footer: Apple's build as a basebinary carries it."""
+    return find_gzip_member(prefix, FooterInfo(offset=len(prefix), checksum=0, end_offset=len(prefix)))
+
+
 def classify_firmware_prefix_login(data: bytes) -> LoginInfo:
-    footer = FooterInfo(offset=len(data), checksum=0, end_offset=len(data))
-    gzip_member = find_gzip_member(data, footer)
-    return classify_login(gzip_member.decompressed)
+    return classify_login(_image_member(data).decompressed)
+
+
+def _hooked_decompressed(decompressed: bytes, login: LoginInfo) -> bytes:
+    """The decompressed image with the boot hook written over the LOGIN script, padded with NULs to its length."""
+    assert login.offset is not None and login.length is not None
+    hooked = PATCHED_LOGIN_SCRIPT + b"\x00" * (login.length - len(PATCHED_LOGIN_SCRIPT))
+    return decompressed[: login.offset] + hooked + decompressed[login.offset + login.length :]
+
+
+def bank_is_build_with_boot_hook(bank: BankAnalysis, build: bytes) -> bool:
+    """Whether this bank is exactly what build_patch makes from this Apple build.
+
+    The patch changes only the LOGIN script inside the gzip member: it writes
+    the boot hook over Apple's script, pads it with NULs to the script's
+    length, and recompresses the member, padding the shorter member with
+    zeros to its old length. So outside the member the bytes are the build's,
+    and inside it the decompressed image is the build's but for the script.
+    """
+    if bank.login.classification != "already_patched" or len(build) != bank.footer.end_offset:
+        return False
+    try:
+        member = _image_member(build)
+    except FlashAnalysisError:
+        return False
+    login = classify_login(member.decompressed)
+    if not login.patchable or member.offset != bank.gzip_member.offset:
+        return False
+    assert login.offset is not None and login.length is not None
+    if bank.gzip_member.end_offset > member.end_offset or len(PATCHED_LOGIN_SCRIPT) > login.length:
+        return False
+    data = bank.data
+    if data[: member.offset] != build[: member.offset] or data[member.end_offset : len(build)] != build[member.end_offset :]:
+        return False
+    if data[bank.gzip_member.end_offset : member.end_offset].strip(b"\x00"):
+        return False
+    return bank.gzip_member.decompressed == _hooked_decompressed(member.decompressed, login)
 
 
 def classify_login(decompressed: bytes) -> LoginInfo:

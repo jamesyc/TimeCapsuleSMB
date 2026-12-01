@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import struct
 import zlib
@@ -24,6 +24,7 @@ from timecapsulesmb.flash_payloads import (
     build_restore_payload_for_bank,
     find_apple_firmware_match,
 )
+from timecapsulesmb.flash_state import APPLE_CONTENTS, BankContent, bank_content
 from timecapsulesmb.integrations.acp import ACPError
 from timecapsulesmb.transport.ssh import SshConnection, SshError
 
@@ -109,11 +110,17 @@ class SecondaryBankRefresh:
 class BankAppleFirmwareMatch:
     bank: str
     match: AppleFirmwareMatch
+    # flash_state.bank_content, for a bank compared with Apple's catalog
+    # (Check Apple Firmware, restore). None when only one downloaded build was
+    # compared byte for byte (Validate Apple Restore Firmware), which says
+    # nothing about the rest of the catalog.
+    content: BankContent | None = None
 
     def to_jsonable(self) -> dict[str, object]:
         return {
             "bank": self.bank,
             "match": self.match.to_jsonable(),
+            "content": None if self.content is None else self.content.value,
         }
 
 
@@ -126,7 +133,6 @@ class FlashPlan:
     already_satisfied: bool
     warnings: tuple[str, ...] = ()
     apple_matches: tuple[BankAppleFirmwareMatch, ...] = ()
-    apple_match_status: str | None = None
     # Set when restore rewrites an invalid secondary bank; it has no analysis.
     secondary_refresh: SecondaryBankRefresh | None = None
 
@@ -151,7 +157,6 @@ class FlashPlan:
             "payload": None if self.payload is None else self.payload.to_jsonable(),
             "apple_match": None if self.apple_match is None else self.apple_match.to_jsonable(),
             "apple_matches": [match.to_jsonable() for match in self.apple_matches],
-            "apple_match_status": self.apple_match_status,
         }
 
 
@@ -336,37 +341,15 @@ def _selected_active_for_read_plan(inspection: FlashInspection) -> BankAnalysis 
     return None
 
 
-def _apple_match_status(matches: tuple[BankAppleFirmwareMatch, ...]) -> str:
-    if not matches:
-        return "not_checked"
-    matched_count = sum(1 for result in matches if result.match.matched)
-    if matched_count == len(matches):
-        return "all_candidates_match"
-    if matched_count == 0:
-        return "no_candidates_match"
-    return "some_candidates_match"
+def _is_apple(result: BankAppleFirmwareMatch) -> bool:
+    # A download-only result has no content: it says only whether the bank
+    # is byte for byte the one build downloaded.
+    return result.match.matched if result.content is None else result.content in APPLE_CONTENTS
 
 
-def _aggregate_apple_match(matches: tuple[BankAppleFirmwareMatch, ...]) -> AppleFirmwareMatch | None:
-    if not matches:
-        return None
-    first = matches[0].match
-    status = _apple_match_status(matches)
-    if status == "all_candidates_match":
-        return first
-    return AppleFirmwareMatch(
-        matched=False,
-        template_source=first.template_source,
-        template_path=first.template_path,
-        template_product_id=first.template_product_id,
-        template_version=first.template_version,
-        template_sha256=first.template_sha256,
-        inner_sha256=first.inner_sha256,
-        inner_size=first.inner_size,
-        key_id=first.key_id,
-        inner_model=first.inner_model,
-        inner_version=first.inner_version,
-    )
+def _all_apple(matches: tuple[BankAppleFirmwareMatch, ...]) -> bool:
+    """Every bank checked is Apple firmware, with or without the boot hook."""
+    return bool(matches) and all(_is_apple(result) for result in matches)
 
 
 def _match_apple_firmware_for_candidates(
@@ -386,7 +369,7 @@ def _match_apple_firmware_for_candidates(
             firmware_version=firmware_version,
             cache_dir=cache_dir,
         )
-        results.append(BankAppleFirmwareMatch(bank=bank.name, match=match))
+        results.append(BankAppleFirmwareMatch(bank=bank.name, match=match, content=bank_content(bank.login.classification, match)))
     return tuple(results)
 
 
@@ -548,19 +531,14 @@ def plan_check_apple(
         firmware_version=firmware_version,
         cache_dir=cache_dir,
     )
-    status = _apple_match_status(matches)
-    active = _selected_active_for_read_plan(inspection)
-    selected_match = next((result.match for result in matches if active is not None and result.bank == active.name), None)
-    match = selected_match if selected_match is not None else _aggregate_apple_match(matches)
+    # Each bank's result is in apple_matches (flash_state reads them); there is no single match.
     return FlashPlan(
         mode="check_apple",
-        target_bank=active,
+        target_bank=_selected_active_for_read_plan(inspection),
         payload=None,
-        apple_match=match,
-        already_satisfied=status == "all_candidates_match",
-        warnings=(),
+        apple_match=None,
+        already_satisfied=_all_apple(matches),
         apple_matches=matches,
-        apple_match_status=status,
     )
 
 
@@ -590,18 +568,18 @@ def plan_download_only(
         )
         for bank in candidates
     )
-    status = _apple_match_status(matches)
+    all_apple = _all_apple(matches)
     selected_match = next((result.match for result in matches if active is not None and result.bank == active.name), None)
-    match = selected_match if selected_match is not None else _aggregate_apple_match(matches)
+    if selected_match is None and matches:
+        # No bank known to start: the first bank's match, matched only when every bank is.
+        selected_match = replace(matches[0].match, matched=all_apple)
     return FlashPlan(
         mode="download_only",
         target_bank=active,
         payload=payload,
-        apple_match=match,
-        already_satisfied=status == "all_candidates_match",
-        warnings=(),
+        apple_match=selected_match,
+        already_satisfied=all_apple,
         apple_matches=matches,
-        apple_match_status=status,
     )
 
 

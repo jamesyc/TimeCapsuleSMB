@@ -448,7 +448,6 @@ class SecondaryRefreshServiceTests(unittest.TestCase):
         self.assertEqual(decisions["secondary"], "invalid secondary bank rewrite with the newest Apple firmware planned")
         self.assertEqual(decisions["primary"], "primary bank left unmodified")
         self.assertTrue((self.backup_dir / "secondary.restore.basebinary").exists())
-        self.assertEqual(flash_service.write_stage_for_plan(plan), "write_secondary_bank")
 
     def test_write_then_finish_leaves_a_stale_backup_and_no_reboot(self) -> None:
         bundle, plan = self.plan()

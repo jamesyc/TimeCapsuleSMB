@@ -215,6 +215,8 @@ Base forms; inflect them naturally rather than splicing them into sentences.
 | runtime | Service status: "services" or "service status". A technical execution environment: "runtime environment". Do not turn every running process into an abstract "runtime". |
 | backend | Progress: "background operation". The app/helper architecture or raw events: `backend`. Lithuanian *foninė operacija* / *pagalbinė programa*, never *serveris* (the helper runs on the Mac). Russian *фоновая операция* / *вспомогательная программа*, never *фоновая служба* (a service on the device). Chinese 后台操作 / 后端 (raw events only). |
 | boot hook | A startup hook or startup mechanism; specialist firmware screens may add `boot hook` in parentheses. Not the bootloader. |
+| boot script | The firmware's own LOGIN startup script, which the boot hook replaces: German *Startskript*, Dutch *opstartscript*, French *script de démarrage*, Spanish *script de arranque*, Italian *script di avvio*, Portuguese *script de inicialização*, Russian *скрипт запуска*, Chinese 启动脚本, Lithuanian *įkrovos scenarijus*. Not the bootloader and not the boot hook itself. |
+| Apple's catalog | The list of firmware Apple publishes for each AirPort model, which Check Apple Firmware compares a bank against: German *Apples Katalog*, Dutch *de catalogus van Apple*, French *le catalogue Apple*, Spanish *el catálogo de Apple*, Italian *il catalogo Apple*, Portuguese *o catálogo da Apple*, Russian *каталог Apple*, Chinese 苹果的固件列表 (目录 names folders elsewhere in the app), Lithuanian *Apple katalogas*. A bank that matches none of it is firmware Apple *no longer lists* or *does not publish*, never "not Apple firmware" or "damaged". |
 | firmware bank | A firmware storage bank or slot; not a financial bank, a disk partition or a memory bank. Keep primary/inactive/active distinct. |
 | advertise | Announce a network service: German *ankündigen*, Dutch *aankondigen*, French *annoncer*, Spanish *anunciar*, Italian *annunciare*, Portuguese *anunciar*, Russian *объявлять*, Chinese 广播. Never a commercial advertising verb. |
 | idle | An inactive or waiting status. The ATA idle timer and ATA standby timer are separate settings; never one sleep timer. |
@@ -366,7 +368,7 @@ Helper results carry an English `summary` plus a stable `summary_key` and positi
 
 ## Plurals
 
-A sentence whose wording depends on a count lives in `Localizable.stringsdict`, not `Localizable.strings`, in all ten languages. The plural keys are the count summaries (`discovered_devices`, `hfs_volumes_found`, `flash.apple_some_match` and its `_version` variant), `bundle_issue.distribution_artifacts_missing_count.message` and `activity.multiple_active`. Never write "(s)", "(-ų)" or "problème(s)"-style forms, and never pick one grammatical form for every count.
+A sentence whose wording depends on a count lives in `Localizable.stringsdict`, not `Localizable.strings`, in all ten languages. The plural keys are the count summaries (`discovered_devices`, `hfs_volumes_found` and the `migration.kept_*` and `migration.skipped_*` counts), `bundle_issue.distribution_artifacts_missing_count.message` and `activity.multiple_active`. Never write "(s)", "(-ų)" or "problème(s)"-style forms, and never pick one grammatical form for every count.
 
 Foundation picks the form from the locale the app formats with, not the system language, so plural sentences follow the app's language setting (verified on macOS 2026-09-25). Its rules are CLDR's, which the tests take from `babel`: every plural variable defines every category CLDR gives its language.
 

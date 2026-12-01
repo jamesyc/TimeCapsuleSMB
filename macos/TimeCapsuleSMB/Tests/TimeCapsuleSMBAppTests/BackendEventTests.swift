@@ -282,25 +282,24 @@ final class BackendEventTests: XCTestCase {
                 args: [.string("/tmp/flash-backup")]
             )
         )
-        let someMatch = BackendEvent(
+        let volumes = BackendEvent(
             type: "result",
-            operation: "flash",
+            operation: "fsck",
             ok: true,
             payload: testSummaryPayload(
-                "1 of 2 candidate firmware banks matches Apple stock firmware 7.8.1.",
-                key: "flash.apple_some_match_version",
-                args: [.number(1), .number(2), .string("7.8.1")]
+                "Found 2 mounted HFS volumes.",
+                key: "hfs_volumes_found",
+                args: [.number(2)]
             )
         )
 
         L10n.apply(language: .english)
         XCTAssertEqual(backup.localizedPayloadSummaryText, "Flash backup saved to /tmp/flash-backup.")
-        XCTAssertEqual(someMatch.localizedPayloadSummaryText, "1 of 2 candidate firmware banks matches Apple stock firmware 7.8.1.")
+        XCTAssertEqual(volumes.localizedPayloadSummaryText, "Found 2 mounted HFS volumes.")
 
         L10n.apply(language: .simplifiedChinese)
         XCTAssertEqual(backup.localizedPayloadSummaryText, "闪存备份已保存到 /tmp/flash-backup。")
-        XCTAssertTrue(someMatch.localizedPayloadSummaryText?.contains("7.8.1") == true)
-        XCTAssertNotEqual(someMatch.localizedPayloadSummaryText, "1 of 2 candidate firmware banks matches Apple stock firmware 7.8.1.")
+        XCTAssertEqual(volumes.localizedPayloadSummaryText, "找到 2 个已挂载的 HFS 卷。")
     }
 
     func testMalformedSummaryArgumentsFallBackToTheEnglishText() {
@@ -308,21 +307,21 @@ final class BackendEventTests: XCTestCase {
         defer { L10n.apply(language: originalLanguage) }
         L10n.apply(language: .simplifiedChinese)
         let cases: [(String, [JSONValue])] = [
-            ("missing argument", [.number(2)]),
-            ("extra argument", [.number(2), .number(1), .number(0)]),
-            ("string for a count", [.string("2"), .number(1)]),
-            ("fractional count", [.number(2.5), .number(1)]),
-            ("bool argument", [.bool(true), .number(1)])
+            ("missing argument", []),
+            ("extra argument", [.number(2), .number(1)]),
+            ("string for a count", [.string("2")]),
+            ("fractional count", [.number(2.5)]),
+            ("bool argument", [.bool(true)])
         ]
 
         for (name, args) in cases {
             let event = BackendEvent(
                 type: "result",
-                operation: "flash",
+                operation: "fsck",
                 ok: true,
-                payload: testSummaryPayload("1 of 2 candidate firmware banks matches Apple stock firmware.", key: "flash.apple_some_match", args: args)
+                payload: testSummaryPayload("Found 2 mounted HFS volumes.", key: "hfs_volumes_found", args: args)
             )
-            XCTAssertEqual(event.localizedPayloadSummaryText, "1 of 2 candidate firmware banks matches Apple stock firmware.", name)
+            XCTAssertEqual(event.localizedPayloadSummaryText, "Found 2 mounted HFS volumes.", name)
         }
         let unknownKey = BackendEvent(
             type: "result",

@@ -41,18 +41,10 @@ enum BootHookPresentation {
         if let plan = store.plan {
             rows.append(PresentationRow(label: L10n.string("flash.row.mode"), value: plan.mode.title))
             rows.append(PresentationRow(label: L10n.string("flash.row.write_requested"), value: plan.writeRequested ? L10n.string("value.yes") : L10n.string("value.no")))
-            if let match = plan.appleFirmwareMatch {
-                if plan.appleFirmwareMatches.count > 1 {
-                    for result in plan.appleFirmwareMatches {
-                        let bank = result.bank.isEmpty ? L10n.string("value.unknown") : result.bank
-                        rows.append(PresentationRow(
-                            label: L10n.format("flash.row.apple_match_bank", bank),
-                            value: result.match.matched ? L10n.string("value.yes") : L10n.string("value.no")
-                        ))
-                    }
-                } else {
-                    rows.append(PresentationRow(label: L10n.string("flash.row.apple_match"), value: match.matched ? L10n.string("value.yes") : L10n.string("value.no")))
-                }
+            if plan.mode == .checkApple, !plan.appleFirmwareMatches.isEmpty {
+                appendAppleCheckRows(&rows, results: plan.appleFirmwareMatches)
+            } else if let match = plan.appleFirmwareMatch {
+                rows.append(PresentationRow(label: L10n.string("flash.row.apple_match"), value: match.matched ? L10n.string("value.yes") : L10n.string("value.no")))
                 appendIfPresent(&rows, label: L10n.string("flash.row.apple_version"), value: match.templateVersion)
                 appendIfPresent(&rows, label: L10n.string("flash.row.apple_product"), value: match.templateProductID)
                 appendIfPresent(&rows, label: L10n.string("flash.row.apple_source"), value: match.templateSource)
@@ -70,10 +62,72 @@ enum BootHookPresentation {
             }
         }
         if let result = store.writeResult {
-            rows.append(PresentationRow(label: L10n.string("flash.row.write_status"), value: result.writeStatus))
+            rows.append(PresentationRow(label: L10n.string("flash.row.write_status"), value: writeStatus(result.writeStatus)))
             rows.append(PresentationRow(label: L10n.string("flash.row.write_validated"), value: result.writeValidated ? L10n.string("value.yes") : L10n.string("value.no")))
         }
         return rows
+    }
+
+    /// Check Apple Firmware: what each bank holds, the builds compared when one
+    /// matched none, and where the matching build came from.
+    private static func appendAppleCheckRows(_ rows: inout [PresentationRow], results: [FlashBankAppleFirmwareMatchPayload]) {
+        let several = results.count > 1
+        for result in results {
+            let bank = result.bank.isEmpty ? L10n.string("value.unknown") : bankName(result.bank)
+            rows.append(PresentationRow(
+                label: several ? L10n.format("flash.row.apple_match_bank", bank) : L10n.string("flash.row.apple_match"),
+                value: appleMatchValue(result)
+            ))
+        }
+        // The full list of builds compared is only on a bank that matched none:
+        // a search stops at its first match.
+        if let compared = results.first(where: { $0.content == .noMatch })?.match.comparedVersions,
+           let newest = compared.first, let oldest = compared.last {
+            rows.append(PresentationRow(
+                label: L10n.string("flash.row.apple_compared"),
+                value: compared.count > 1 ? L10n.format("flash.value.version_range", oldest, newest) : newest
+            ))
+        }
+        if let match = results.first(where: { $0.content == .apple || $0.content == .appleWithBootHook })?.match {
+            appendIfPresent(&rows, label: L10n.string("flash.row.apple_product"), value: match.templateProductID)
+            appendIfPresent(&rows, label: L10n.string("flash.row.apple_source"), value: match.templateSource)
+            appendIfPresent(&rows, label: L10n.string("flash.row.apple_payload_sha256"), value: match.innerSHA256)
+        }
+    }
+
+    private static func appleMatchValue(_ result: FlashBankAppleFirmwareMatchPayload) -> String {
+        let version = result.match.templateVersion.flatMap { $0.isEmpty ? nil : $0 }
+        switch result.content {
+        case .apple:
+            return version.map { L10n.format("flash.apple_match.yes_version", $0) } ?? L10n.string("flash.apple_match.yes")
+        case .appleWithBootHook:
+            return version.map { L10n.format("flash.apple_match.boot_hook_version", $0) } ?? L10n.string("flash.apple_match.boot_hook")
+        case .bootHookNotInCatalog:
+            return L10n.string("flash.apple_match.boot_hook_unpublished")
+        case .noMatch:
+            // "Not in Apple's catalog" only when the whole catalog was compared;
+            // otherwise the bank is not the one build or file named.
+            if result.match.scope == "catalog" {
+                return L10n.string("flash.apple_match.not_published")
+            }
+            return version.map { L10n.format("flash.apple_match.no_version", $0) } ?? L10n.string("flash.apple_match.no")
+        case .unchecked:
+            return L10n.string("flash.apple_match.unchecked")
+        case .unrecognized:
+            return L10n.string("flash.apple_match.unrecognized")
+        }
+    }
+
+    /// The helper's write status: a validated write or one not needed; any other shows as sent.
+    private static func writeStatus(_ status: String) -> String {
+        switch status {
+        case "validated":
+            return L10n.string("flash.write_status.validated")
+        case "not_needed":
+            return L10n.string("flash.write_status.not_needed")
+        default:
+            return status
+        }
     }
 
     private static func bankName(_ name: String) -> String {

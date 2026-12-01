@@ -139,13 +139,38 @@ func testBootHookSecondaryRestorePlanPayload() -> JSONValue {
     helperResultPayload("flash_restore_secondary_write_plan")
 }
 
-/// Check Apple Firmware against 7.8.1: the active bank, or with `allBanks`
-/// both candidate banks, all matching or none.
-func testAppleCheckPayload(matched: Bool, allBanks: Bool = false) -> JSONValue {
-    if allBanks {
-        return helperResultPayload(matched ? "flash_apple_all_match_version" : "flash_apple_none_match_version")
-    }
-    return helperResultPayload(matched ? "flash_apple_stock_match_version" : "flash_apple_stock_mismatch_version")
+/// How Check Apple Firmware against 7.8.1 ended, named by the helper's payload for it.
+enum AppleCheckOutcome: String {
+    /// One candidate bank, byte-identical to Apple's firmware.
+    case activeMatches = "flash_apple_stock_match_version"
+    /// Two candidate banks, both byte-identical.
+    case allMatch = "flash_apple_all_match_version"
+    /// A primary with the boot hook and a secondary byte-identical to Apple's.
+    case bootHook = "flash_apple_check_boot_hook"
+    /// A primary with the boot hook and a secondary Apple's catalog does not list.
+    case secondaryUnpublished = "flash_apple_check_secondary_unpublished"
+    /// A primary Apple's catalog does not list and a byte-identical secondary.
+    case primaryUnpublished = "flash_apple_check_primary_unpublished"
+    /// One bank whose boot script is neither Apple's nor the boot hook.
+    case unrecognized = "flash_apple_check_unrecognized"
+    /// A matching primary and a secondary whose builds could not all be checked.
+    case incomplete = "flash_apple_check_incomplete"
+    /// As `incomplete`, because no known key decrypts a build.
+    case incompleteKey = "flash_apple_check_incomplete_key"
+    /// As `incomplete`, because a build could not be used.
+    case incompleteUnusable = "flash_apple_check_incomplete_unusable"
+    /// One candidate bank, byte-identical to Apple's firmware in a file with no version.
+    case activeMatchesNoVersion = "flash_apple_stock_match"
+    /// As `secondaryUnpublished`, the secondary compared with three builds.
+    case secondaryUnpublishedRange = "flash_apple_check_secondary_unpublished_range"
+    /// One bank that is not the version the user named.
+    case noMatchSelected = "flash_apple_check_no_match_selected"
+    /// A primary patched from firmware outside Apple's catalog, and a byte-identical secondary.
+    case bootHookUnpublished = "flash_apple_check_boot_hook_unpublished"
+}
+
+func testAppleCheckPayload(_ outcome: AppleCheckOutcome) -> JSONValue {
+    helperResultPayload(outcome.rawValue)
 }
 
 /// Validate Apple Restore Firmware for 7.8.1, product 119, with the payload

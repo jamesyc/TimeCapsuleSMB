@@ -1398,22 +1398,12 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": true,
-        "apple_firmware_match": {
-          "inner_model": 119,
-          "inner_sha256": "inner-sha",
-          "inner_size": 123,
-          "inner_version": "0x00070801",
-          "key_id": "key-one",
-          "matched": true,
-          "template_path": null,
-          "template_product_id": "119",
-          "template_sha256": "template-sha",
-          "template_source": "catalog",
-          "template_version": null
-        },
+        "apple_check_outcome": "complete",
+        "apple_firmware_match": null,
         "apple_firmware_matches": [
           {
             "bank": "primary",
+            "content": "apple",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
@@ -1421,38 +1411,35 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": null
+              "template_version": null,
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
             }
           }
         ],
-        "apple_match_status": "all_candidates_match",
         "backup_dir": "/tmp/flash-backup",
         "files": {},
         "firmware_payload": null,
         "firmware_payload_path": null,
         "flash_plan": {
           "already_satisfied": true,
-          "apple_match": {
-            "inner_model": 119,
-            "inner_sha256": "inner-sha",
-            "inner_size": 123,
-            "inner_version": "0x00070801",
-            "key_id": "key-one",
-            "matched": true,
-            "template_path": null,
-            "template_product_id": "119",
-            "template_sha256": "template-sha",
-            "template_source": "catalog",
-            "template_version": null
-          },
-          "apple_match_status": "all_candidates_match",
+          "apple_match": null,
           "apple_matches": [
             {
               "bank": "primary",
+              "content": "apple",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
@@ -1460,11 +1447,21 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": null
+                "template_version": null,
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
               }
             }
           ],
@@ -1495,22 +1492,12 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": true,
-        "apple_firmware_match": {
-          "inner_model": 119,
-          "inner_sha256": "inner-sha",
-          "inner_size": 123,
-          "inner_version": "0x00070801",
-          "key_id": "key-one",
-          "matched": true,
-          "template_path": null,
-          "template_product_id": "119",
-          "template_sha256": "template-sha",
-          "template_source": "catalog",
-          "template_version": "7.8.1"
-        },
+        "apple_check_outcome": "complete",
+        "apple_firmware_match": null,
         "apple_firmware_matches": [
           {
             "bank": "primary",
+            "content": "apple",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
@@ -1518,38 +1505,35 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": "7.8.1"
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
             }
           }
         ],
-        "apple_match_status": "all_candidates_match",
         "backup_dir": "/tmp/flash-backup",
         "files": {},
         "firmware_payload": null,
         "firmware_payload_path": null,
         "flash_plan": {
           "already_satisfied": true,
-          "apple_match": {
-            "inner_model": 119,
-            "inner_sha256": "inner-sha",
-            "inner_size": 123,
-            "inner_version": "0x00070801",
-            "key_id": "key-one",
-            "matched": true,
-            "template_path": null,
-            "template_product_id": "119",
-            "template_sha256": "template-sha",
-            "template_source": "catalog",
-            "template_version": "7.8.1"
-          },
-          "apple_match_status": "all_candidates_match",
+          "apple_match": null,
           "apple_matches": [
             {
               "bank": "primary",
+              "content": "apple",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
@@ -1557,11 +1541,21 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": "7.8.1"
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
               }
             }
           ],
@@ -1593,219 +1587,13 @@
       "ok": true,
       "operation": "flash",
       "payload": {
-        "already_satisfied": false,
-        "apple_firmware_match": {
-          "inner_model": 119,
-          "inner_sha256": "inner-sha",
-          "inner_size": 123,
-          "inner_version": "0x00070801",
-          "key_id": "key-one",
-          "matched": false,
-          "template_path": null,
-          "template_product_id": "119",
-          "template_sha256": "template-sha",
-          "template_source": "catalog",
-          "template_version": null
-        },
-        "apple_firmware_matches": [
-          {
-            "bank": "primary",
-            "match": {
-              "inner_model": 119,
-              "inner_sha256": "inner-sha",
-              "inner_size": 123,
-              "inner_version": "0x00070801",
-              "key_id": "key-one",
-              "matched": false,
-              "template_path": null,
-              "template_product_id": "119",
-              "template_sha256": "template-sha",
-              "template_source": "catalog",
-              "template_version": null
-            }
-          }
-        ],
-        "apple_match_status": "no_candidates_match",
-        "backup_dir": "/tmp/flash-backup",
-        "files": {},
-        "firmware_payload": null,
-        "firmware_payload_path": null,
-        "flash_plan": {
-          "already_satisfied": false,
-          "apple_match": {
-            "inner_model": 119,
-            "inner_sha256": "inner-sha",
-            "inner_size": 123,
-            "inner_version": "0x00070801",
-            "key_id": "key-one",
-            "matched": false,
-            "template_path": null,
-            "template_product_id": "119",
-            "template_sha256": "template-sha",
-            "template_source": "catalog",
-            "template_version": null
-          },
-          "apple_match_status": "no_candidates_match",
-          "apple_matches": [
-            {
-              "bank": "primary",
-              "match": {
-                "inner_model": 119,
-                "inner_sha256": "inner-sha",
-                "inner_size": 123,
-                "inner_version": "0x00070801",
-                "key_id": "key-one",
-                "matched": false,
-                "template_path": null,
-                "template_product_id": "119",
-                "template_sha256": "template-sha",
-                "template_source": "catalog",
-                "template_version": null
-              }
-            }
-          ],
-          "mode": "check_apple",
-          "payload": null,
-          "secondary_refresh": null,
-          "target_bank": "primary",
-          "warnings": [],
-          "write_requested": false
-        },
-        "mode": "check_apple",
-        "schema_version": 1,
-        "summary": "Active firmware bank does not match Apple stock firmware.",
-        "summary_args": [],
-        "summary_key": "flash.apple_stock_mismatch",
-        "warnings": [],
-        "write_requested": false
-      },
-      "request_id": "fixture",
-      "schema_version": 1,
-      "type": "result"
-    },
-    "name": "flash_apple_stock_mismatch"
-  },
-  {
-    "event": {
-      "ok": true,
-      "operation": "flash",
-      "payload": {
-        "already_satisfied": false,
-        "apple_firmware_match": {
-          "inner_model": 119,
-          "inner_sha256": "inner-sha",
-          "inner_size": 123,
-          "inner_version": "0x00070801",
-          "key_id": "key-one",
-          "matched": false,
-          "template_path": null,
-          "template_product_id": "119",
-          "template_sha256": "template-sha",
-          "template_source": "catalog",
-          "template_version": "7.8.1"
-        },
-        "apple_firmware_matches": [
-          {
-            "bank": "primary",
-            "match": {
-              "inner_model": 119,
-              "inner_sha256": "inner-sha",
-              "inner_size": 123,
-              "inner_version": "0x00070801",
-              "key_id": "key-one",
-              "matched": false,
-              "template_path": null,
-              "template_product_id": "119",
-              "template_sha256": "template-sha",
-              "template_source": "catalog",
-              "template_version": "7.8.1"
-            }
-          }
-        ],
-        "apple_match_status": "no_candidates_match",
-        "backup_dir": "/tmp/flash-backup",
-        "files": {},
-        "firmware_payload": null,
-        "firmware_payload_path": null,
-        "flash_plan": {
-          "already_satisfied": false,
-          "apple_match": {
-            "inner_model": 119,
-            "inner_sha256": "inner-sha",
-            "inner_size": 123,
-            "inner_version": "0x00070801",
-            "key_id": "key-one",
-            "matched": false,
-            "template_path": null,
-            "template_product_id": "119",
-            "template_sha256": "template-sha",
-            "template_source": "catalog",
-            "template_version": "7.8.1"
-          },
-          "apple_match_status": "no_candidates_match",
-          "apple_matches": [
-            {
-              "bank": "primary",
-              "match": {
-                "inner_model": 119,
-                "inner_sha256": "inner-sha",
-                "inner_size": 123,
-                "inner_version": "0x00070801",
-                "key_id": "key-one",
-                "matched": false,
-                "template_path": null,
-                "template_product_id": "119",
-                "template_sha256": "template-sha",
-                "template_source": "catalog",
-                "template_version": "7.8.1"
-              }
-            }
-          ],
-          "mode": "check_apple",
-          "payload": null,
-          "secondary_refresh": null,
-          "target_bank": "primary",
-          "warnings": [],
-          "write_requested": false
-        },
-        "mode": "check_apple",
-        "schema_version": 1,
-        "summary": "Active firmware bank does not match Apple stock firmware 7.8.1.",
-        "summary_args": [
-          "7.8.1"
-        ],
-        "summary_key": "flash.apple_stock_mismatch_version",
-        "warnings": [],
-        "write_requested": false
-      },
-      "request_id": "fixture",
-      "schema_version": 1,
-      "type": "result"
-    },
-    "name": "flash_apple_stock_mismatch_version"
-  },
-  {
-    "event": {
-      "ok": true,
-      "operation": "flash",
-      "payload": {
         "already_satisfied": true,
-        "apple_firmware_match": {
-          "inner_model": 119,
-          "inner_sha256": "inner-sha",
-          "inner_size": 123,
-          "inner_version": "0x00070801",
-          "key_id": "key-one",
-          "matched": true,
-          "template_path": null,
-          "template_product_id": "119",
-          "template_sha256": "template-sha",
-          "template_source": "catalog",
-          "template_version": null
-        },
+        "apple_check_outcome": "complete",
+        "apple_firmware_match": null,
         "apple_firmware_matches": [
           {
             "bank": "primary",
+            "content": "apple",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
@@ -1813,15 +1601,26 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": null
+              "template_version": null,
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
             }
           },
           {
             "bank": "secondary",
+            "content": "apple",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
@@ -1829,38 +1628,35 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": null
+              "template_version": null,
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
             }
           }
         ],
-        "apple_match_status": "all_candidates_match",
         "backup_dir": "/tmp/flash-backup",
         "files": {},
         "firmware_payload": null,
         "firmware_payload_path": null,
         "flash_plan": {
           "already_satisfied": true,
-          "apple_match": {
-            "inner_model": 119,
-            "inner_sha256": "inner-sha",
-            "inner_size": 123,
-            "inner_version": "0x00070801",
-            "key_id": "key-one",
-            "matched": true,
-            "template_path": null,
-            "template_product_id": "119",
-            "template_sha256": "template-sha",
-            "template_source": "catalog",
-            "template_version": null
-          },
-          "apple_match_status": "all_candidates_match",
+          "apple_match": null,
           "apple_matches": [
             {
               "bank": "primary",
+              "content": "apple",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
@@ -1868,15 +1664,26 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": null
+                "template_version": null,
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
               }
             },
             {
               "bank": "secondary",
+              "content": "apple",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
@@ -1884,11 +1691,21 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": null
+                "template_version": null,
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
               }
             }
           ],
@@ -1919,22 +1736,12 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": true,
-        "apple_firmware_match": {
-          "inner_model": 119,
-          "inner_sha256": "inner-sha",
-          "inner_size": 123,
-          "inner_version": "0x00070801",
-          "key_id": "key-one",
-          "matched": true,
-          "template_path": null,
-          "template_product_id": "119",
-          "template_sha256": "template-sha",
-          "template_source": "catalog",
-          "template_version": "7.8.1"
-        },
+        "apple_check_outcome": "complete",
+        "apple_firmware_match": null,
         "apple_firmware_matches": [
           {
             "bank": "primary",
+            "content": "apple",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
@@ -1942,15 +1749,26 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": "7.8.1"
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
             }
           },
           {
             "bank": "secondary",
+            "content": "apple",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
@@ -1958,38 +1776,35 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": "7.8.1"
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
             }
           }
         ],
-        "apple_match_status": "all_candidates_match",
         "backup_dir": "/tmp/flash-backup",
         "files": {},
         "firmware_payload": null,
         "firmware_payload_path": null,
         "flash_plan": {
           "already_satisfied": true,
-          "apple_match": {
-            "inner_model": 119,
-            "inner_sha256": "inner-sha",
-            "inner_size": 123,
-            "inner_version": "0x00070801",
-            "key_id": "key-one",
-            "matched": true,
-            "template_path": null,
-            "template_product_id": "119",
-            "template_sha256": "template-sha",
-            "template_source": "catalog",
-            "template_version": "7.8.1"
-          },
-          "apple_match_status": "all_candidates_match",
+          "apple_match": null,
           "apple_matches": [
             {
               "bank": "primary",
+              "content": "apple",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
@@ -1997,15 +1812,26 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": "7.8.1"
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
               }
             },
             {
               "bank": "secondary",
+              "content": "apple",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
@@ -2013,11 +1839,21 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": "7.8.1"
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
               }
             }
           ],
@@ -2050,38 +1886,39 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": false,
-        "apple_firmware_match": {
-          "inner_model": 119,
-          "inner_sha256": "inner-sha",
-          "inner_size": 123,
-          "inner_version": "0x00070801",
-          "key_id": "key-one",
-          "matched": false,
-          "template_path": null,
-          "template_product_id": "119",
-          "template_sha256": "template-sha",
-          "template_source": "catalog",
-          "template_version": null
-        },
+        "apple_check_outcome": "incomplete",
+        "apple_firmware_match": null,
         "apple_firmware_matches": [
           {
             "bank": "primary",
+            "content": "apple",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
               "inner_size": 123,
               "inner_version": "0x00070801",
               "key_id": "key-one",
-              "matched": false,
+              "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": null
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
             }
           },
           {
             "bank": "secondary",
+            "content": "unchecked",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
@@ -2089,54 +1926,67 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": false,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": null
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [],
+                "kind": "incomplete",
+                "scope": "catalog",
+                "unchecked": [
+                  {
+                    "detail": "download_failed",
+                    "outcome": "download_failed",
+                    "source": "catalog",
+                    "version": "7.8.1"
+                  }
+                ],
+                "unchecked_cause": "download_failed"
+              }
             }
           }
         ],
-        "apple_match_status": "no_candidates_match",
         "backup_dir": "/tmp/flash-backup",
         "files": {},
         "firmware_payload": null,
         "firmware_payload_path": null,
         "flash_plan": {
           "already_satisfied": false,
-          "apple_match": {
-            "inner_model": 119,
-            "inner_sha256": "inner-sha",
-            "inner_size": 123,
-            "inner_version": "0x00070801",
-            "key_id": "key-one",
-            "matched": false,
-            "template_path": null,
-            "template_product_id": "119",
-            "template_sha256": "template-sha",
-            "template_source": "catalog",
-            "template_version": null
-          },
-          "apple_match_status": "no_candidates_match",
+          "apple_match": null,
           "apple_matches": [
             {
               "bank": "primary",
+              "content": "apple",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
                 "inner_size": 123,
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
-                "matched": false,
+                "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": null
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
               }
             },
             {
               "bank": "secondary",
+              "content": "unchecked",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
@@ -2144,11 +1994,26 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": false,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": null
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [],
+                  "kind": "incomplete",
+                  "scope": "catalog",
+                  "unchecked": [
+                    {
+                      "detail": "download_failed",
+                      "outcome": "download_failed",
+                      "source": "catalog",
+                      "version": "7.8.1"
+                    }
+                  ],
+                  "unchecked_cause": "download_failed"
+                }
               }
             }
           ],
@@ -2161,9 +2026,9 @@
         },
         "mode": "check_apple",
         "schema_version": 1,
-        "summary": "No candidate firmware banks match Apple stock firmware.",
+        "summary": "Some of Apple's firmware for this model could not be downloaded, so this check is incomplete. Try again later.",
         "summary_args": [],
-        "summary_key": "flash.apple_none_match",
+        "summary_key": "flash.apple_check_incomplete",
         "warnings": [],
         "write_requested": false
       },
@@ -2171,7 +2036,7 @@
       "schema_version": 1,
       "type": "result"
     },
-    "name": "flash_apple_none_match"
+    "name": "flash_apple_check_incomplete"
   },
   {
     "event": {
@@ -2179,153 +2044,12 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": false,
-        "apple_firmware_match": {
-          "inner_model": 119,
-          "inner_sha256": "inner-sha",
-          "inner_size": 123,
-          "inner_version": "0x00070801",
-          "key_id": "key-one",
-          "matched": false,
-          "template_path": null,
-          "template_product_id": "119",
-          "template_sha256": "template-sha",
-          "template_source": "catalog",
-          "template_version": "7.8.1"
-        },
+        "apple_check_outcome": "incomplete",
+        "apple_firmware_match": null,
         "apple_firmware_matches": [
           {
             "bank": "primary",
-            "match": {
-              "inner_model": 119,
-              "inner_sha256": "inner-sha",
-              "inner_size": 123,
-              "inner_version": "0x00070801",
-              "key_id": "key-one",
-              "matched": false,
-              "template_path": null,
-              "template_product_id": "119",
-              "template_sha256": "template-sha",
-              "template_source": "catalog",
-              "template_version": "7.8.1"
-            }
-          },
-          {
-            "bank": "secondary",
-            "match": {
-              "inner_model": 119,
-              "inner_sha256": "inner-sha",
-              "inner_size": 123,
-              "inner_version": "0x00070801",
-              "key_id": "key-one",
-              "matched": false,
-              "template_path": null,
-              "template_product_id": "119",
-              "template_sha256": "template-sha",
-              "template_source": "catalog",
-              "template_version": "7.8.1"
-            }
-          }
-        ],
-        "apple_match_status": "no_candidates_match",
-        "backup_dir": "/tmp/flash-backup",
-        "files": {},
-        "firmware_payload": null,
-        "firmware_payload_path": null,
-        "flash_plan": {
-          "already_satisfied": false,
-          "apple_match": {
-            "inner_model": 119,
-            "inner_sha256": "inner-sha",
-            "inner_size": 123,
-            "inner_version": "0x00070801",
-            "key_id": "key-one",
-            "matched": false,
-            "template_path": null,
-            "template_product_id": "119",
-            "template_sha256": "template-sha",
-            "template_source": "catalog",
-            "template_version": "7.8.1"
-          },
-          "apple_match_status": "no_candidates_match",
-          "apple_matches": [
-            {
-              "bank": "primary",
-              "match": {
-                "inner_model": 119,
-                "inner_sha256": "inner-sha",
-                "inner_size": 123,
-                "inner_version": "0x00070801",
-                "key_id": "key-one",
-                "matched": false,
-                "template_path": null,
-                "template_product_id": "119",
-                "template_sha256": "template-sha",
-                "template_source": "catalog",
-                "template_version": "7.8.1"
-              }
-            },
-            {
-              "bank": "secondary",
-              "match": {
-                "inner_model": 119,
-                "inner_sha256": "inner-sha",
-                "inner_size": 123,
-                "inner_version": "0x00070801",
-                "key_id": "key-one",
-                "matched": false,
-                "template_path": null,
-                "template_product_id": "119",
-                "template_sha256": "template-sha",
-                "template_source": "catalog",
-                "template_version": "7.8.1"
-              }
-            }
-          ],
-          "mode": "check_apple",
-          "payload": null,
-          "secondary_refresh": null,
-          "target_bank": null,
-          "warnings": [],
-          "write_requested": false
-        },
-        "mode": "check_apple",
-        "schema_version": 1,
-        "summary": "No candidate firmware banks match Apple stock firmware 7.8.1.",
-        "summary_args": [
-          "7.8.1"
-        ],
-        "summary_key": "flash.apple_none_match_version",
-        "warnings": [],
-        "write_requested": false
-      },
-      "request_id": "fixture",
-      "schema_version": 1,
-      "type": "result"
-    },
-    "name": "flash_apple_none_match_version"
-  },
-  {
-    "event": {
-      "ok": true,
-      "operation": "flash",
-      "payload": {
-        "already_satisfied": false,
-        "apple_firmware_match": {
-          "inner_model": 119,
-          "inner_sha256": "inner-sha",
-          "inner_size": 123,
-          "inner_version": "0x00070801",
-          "key_id": "key-one",
-          "matched": false,
-          "template_path": null,
-          "template_product_id": "119",
-          "template_sha256": "template-sha",
-          "template_source": "catalog",
-          "template_version": null
-        },
-        "apple_firmware_matches": [
-          {
-            "bank": "primary",
+            "content": "apple",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
@@ -2333,15 +2057,26 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": null
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
             }
           },
           {
             "bank": "secondary",
+            "content": "unchecked",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
@@ -2349,38 +2084,40 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": false,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": null
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [],
+                "kind": "key_unsupported",
+                "scope": "catalog",
+                "unchecked": [
+                  {
+                    "detail": "key_missing",
+                    "outcome": "key_missing",
+                    "source": "catalog",
+                    "version": "7.8.1"
+                  }
+                ],
+                "unchecked_cause": "key_missing"
+              }
             }
           }
         ],
-        "apple_match_status": "some_candidates_match",
         "backup_dir": "/tmp/flash-backup",
         "files": {},
         "firmware_payload": null,
         "firmware_payload_path": null,
         "flash_plan": {
           "already_satisfied": false,
-          "apple_match": {
-            "inner_model": 119,
-            "inner_sha256": "inner-sha",
-            "inner_size": 123,
-            "inner_version": "0x00070801",
-            "key_id": "key-one",
-            "matched": false,
-            "template_path": null,
-            "template_product_id": "119",
-            "template_sha256": "template-sha",
-            "template_source": "catalog",
-            "template_version": null
-          },
-          "apple_match_status": "some_candidates_match",
+          "apple_match": null,
           "apple_matches": [
             {
               "bank": "primary",
+              "content": "apple",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
@@ -2388,15 +2125,26 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": null
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
               }
             },
             {
               "bank": "secondary",
+              "content": "unchecked",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
@@ -2404,11 +2152,26 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": false,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": null
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [],
+                  "kind": "key_unsupported",
+                  "scope": "catalog",
+                  "unchecked": [
+                    {
+                      "detail": "key_missing",
+                      "outcome": "key_missing",
+                      "source": "catalog",
+                      "version": "7.8.1"
+                    }
+                  ],
+                  "unchecked_cause": "key_missing"
+                }
               }
             }
           ],
@@ -2421,12 +2184,9 @@
         },
         "mode": "check_apple",
         "schema_version": 1,
-        "summary": "1 of 2 candidate firmware banks matches Apple stock firmware.",
-        "summary_args": [
-          1,
-          2
-        ],
-        "summary_key": "flash.apple_some_match",
+        "summary": "Some of Apple's firmware for this model could not be decrypted with any known key, so this check is incomplete. Report it so the key can be added.",
+        "summary_args": [],
+        "summary_key": "flash.apple_check_incomplete_key",
         "warnings": [],
         "write_requested": false
       },
@@ -2434,7 +2194,7 @@
       "schema_version": 1,
       "type": "result"
     },
-    "name": "flash_apple_some_match"
+    "name": "flash_apple_check_incomplete_key"
   },
   {
     "event": {
@@ -2442,22 +2202,12 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": false,
-        "apple_firmware_match": {
-          "inner_model": 119,
-          "inner_sha256": "inner-sha",
-          "inner_size": 123,
-          "inner_version": "0x00070801",
-          "key_id": "key-one",
-          "matched": false,
-          "template_path": null,
-          "template_product_id": "119",
-          "template_sha256": "template-sha",
-          "template_source": "catalog",
-          "template_version": "7.8.1"
-        },
+        "apple_check_outcome": "incomplete",
+        "apple_firmware_match": null,
         "apple_firmware_matches": [
           {
             "bank": "primary",
+            "content": "apple",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
@@ -2465,15 +2215,26 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": "7.8.1"
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
             }
           },
           {
             "bank": "secondary",
+            "content": "unchecked",
             "match": {
               "inner_model": 119,
               "inner_sha256": "inner-sha",
@@ -2481,38 +2242,40 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": false,
+              "matched_with_boot_hook": false,
               "template_path": null,
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": "7.8.1"
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [],
+                "kind": "incomplete",
+                "scope": "catalog",
+                "unchecked": [
+                  {
+                    "detail": "unusable",
+                    "outcome": "unusable",
+                    "source": "catalog",
+                    "version": "7.8.1"
+                  }
+                ],
+                "unchecked_cause": "unusable"
+              }
             }
           }
         ],
-        "apple_match_status": "some_candidates_match",
         "backup_dir": "/tmp/flash-backup",
         "files": {},
         "firmware_payload": null,
         "firmware_payload_path": null,
         "flash_plan": {
           "already_satisfied": false,
-          "apple_match": {
-            "inner_model": 119,
-            "inner_sha256": "inner-sha",
-            "inner_size": 123,
-            "inner_version": "0x00070801",
-            "key_id": "key-one",
-            "matched": false,
-            "template_path": null,
-            "template_product_id": "119",
-            "template_sha256": "template-sha",
-            "template_source": "catalog",
-            "template_version": "7.8.1"
-          },
-          "apple_match_status": "some_candidates_match",
+          "apple_match": null,
           "apple_matches": [
             {
               "bank": "primary",
+              "content": "apple",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
@@ -2520,15 +2283,26 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": "7.8.1"
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
               }
             },
             {
               "bank": "secondary",
+              "content": "unchecked",
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "inner-sha",
@@ -2536,11 +2310,26 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": false,
+                "matched_with_boot_hook": false,
                 "template_path": null,
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": "7.8.1"
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [],
+                  "kind": "incomplete",
+                  "scope": "catalog",
+                  "unchecked": [
+                    {
+                      "detail": "unusable",
+                      "outcome": "unusable",
+                      "source": "catalog",
+                      "version": "7.8.1"
+                    }
+                  ],
+                  "unchecked_cause": "unusable"
+                }
               }
             }
           ],
@@ -2553,13 +2342,9 @@
         },
         "mode": "check_apple",
         "schema_version": 1,
-        "summary": "1 of 2 candidate firmware banks matches Apple stock firmware 7.8.1.",
-        "summary_args": [
-          1,
-          2,
-          "7.8.1"
-        ],
-        "summary_key": "flash.apple_some_match_version",
+        "summary": "A firmware file to compare with could not be used, so this check is incomplete.",
+        "summary_args": [],
+        "summary_key": "flash.apple_check_incomplete_unusable",
         "warnings": [],
         "write_requested": false
       },
@@ -2567,7 +2352,643 @@
       "schema_version": 1,
       "type": "result"
     },
-    "name": "flash_apple_some_match_version"
+    "name": "flash_apple_check_incomplete_unusable"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": false,
+        "apple_check_outcome": "mismatch",
+        "apple_firmware_match": null,
+        "apple_firmware_matches": [
+          {
+            "bank": "primary",
+            "content": "unrecognized",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": false,
+              "matched_with_boot_hook": false,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "no_match",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          }
+        ],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {},
+        "firmware_payload": null,
+        "firmware_payload_path": null,
+        "flash_plan": {
+          "already_satisfied": false,
+          "apple_match": null,
+          "apple_matches": [
+            {
+              "bank": "primary",
+              "content": "unrecognized",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": false,
+                "matched_with_boot_hook": false,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "no_match",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            }
+          ],
+          "mode": "check_apple",
+          "payload": null,
+          "secondary_refresh": null,
+          "target_bank": "primary",
+          "warnings": [],
+          "write_requested": false
+        },
+        "mode": "check_apple",
+        "schema_version": 1,
+        "summary": "A firmware bank matches no Apple firmware for this model, and its boot script is not recognized.",
+        "summary_args": [],
+        "summary_key": "flash.apple_check_unrecognized",
+        "warnings": [],
+        "write_requested": false
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_apple_check_unrecognized"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": false,
+        "apple_check_outcome": "mismatch",
+        "apple_firmware_match": null,
+        "apple_firmware_matches": [
+          {
+            "bank": "primary",
+            "content": "no_match",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": false,
+              "matched_with_boot_hook": false,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "no_match",
+                "scope": "version",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          }
+        ],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {},
+        "firmware_payload": null,
+        "firmware_payload_path": null,
+        "flash_plan": {
+          "already_satisfied": false,
+          "apple_match": null,
+          "apple_matches": [
+            {
+              "bank": "primary",
+              "content": "no_match",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": false,
+                "matched_with_boot_hook": false,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "no_match",
+                  "scope": "version",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            }
+          ],
+          "mode": "check_apple",
+          "payload": null,
+          "secondary_refresh": null,
+          "target_bank": "primary",
+          "warnings": [],
+          "write_requested": false
+        },
+        "mode": "check_apple",
+        "schema_version": 1,
+        "summary": "A firmware bank does not match the Apple firmware you selected.",
+        "summary_args": [],
+        "summary_key": "flash.apple_check_no_match_selected",
+        "warnings": [],
+        "write_requested": false
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_apple_check_no_match_selected"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": false,
+        "apple_check_outcome": "complete",
+        "apple_firmware_match": null,
+        "apple_firmware_matches": [
+          {
+            "bank": "primary",
+            "content": "no_match",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": false,
+              "matched_with_boot_hook": false,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "no_match",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          },
+          {
+            "bank": "secondary",
+            "content": "apple",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": true,
+              "matched_with_boot_hook": false,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          }
+        ],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {},
+        "firmware_payload": null,
+        "firmware_payload_path": null,
+        "flash_plan": {
+          "already_satisfied": false,
+          "apple_match": null,
+          "apple_matches": [
+            {
+              "bank": "primary",
+              "content": "no_match",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": false,
+                "matched_with_boot_hook": false,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "no_match",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            },
+            {
+              "bank": "secondary",
+              "content": "apple",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": true,
+                "matched_with_boot_hook": false,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            }
+          ],
+          "mode": "check_apple",
+          "payload": null,
+          "secondary_refresh": null,
+          "target_bank": null,
+          "warnings": [],
+          "write_requested": false
+        },
+        "mode": "check_apple",
+        "schema_version": 1,
+        "summary": "The primary bank matches none of the firmware Apple publishes for this model. It passes its checksum, so it is not damaged, but it can't be patched until you update the firmware in AirPort Utility.",
+        "summary_args": [],
+        "summary_key": "flash.apple_check_primary_unpublished",
+        "warnings": [],
+        "write_requested": false
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_apple_check_primary_unpublished"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": false,
+        "apple_check_outcome": "complete",
+        "apple_firmware_match": null,
+        "apple_firmware_matches": [
+          {
+            "bank": "primary",
+            "content": "apple",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": true,
+              "matched_with_boot_hook": false,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          },
+          {
+            "bank": "secondary",
+            "content": "no_match",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": false,
+              "matched_with_boot_hook": false,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1",
+                  "7.6.9",
+                  "7.5.2"
+                ],
+                "kind": "no_match",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          }
+        ],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {},
+        "firmware_payload": null,
+        "firmware_payload_path": null,
+        "flash_plan": {
+          "already_satisfied": false,
+          "apple_match": null,
+          "apple_matches": [
+            {
+              "bank": "primary",
+              "content": "apple",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": true,
+                "matched_with_boot_hook": false,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            },
+            {
+              "bank": "secondary",
+              "content": "no_match",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": false,
+                "matched_with_boot_hook": false,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1",
+                    "7.6.9",
+                    "7.5.2"
+                  ],
+                  "kind": "no_match",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            }
+          ],
+          "mode": "check_apple",
+          "payload": null,
+          "secondary_refresh": null,
+          "target_bank": null,
+          "warnings": [],
+          "write_requested": false
+        },
+        "mode": "check_apple",
+        "schema_version": 1,
+        "summary": "The secondary (backup) bank matches none of the firmware Apple publishes for this model. It passes its checksum, so it is not damaged: it may hold firmware Apple no longer lists, such as the firmware the device shipped with. It can stay as it is.",
+        "summary_args": [],
+        "summary_key": "flash.apple_check_secondary_unpublished",
+        "warnings": [],
+        "write_requested": false
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_apple_check_secondary_unpublished_range"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": false,
+        "apple_check_outcome": "complete",
+        "apple_firmware_match": null,
+        "apple_firmware_matches": [
+          {
+            "bank": "primary",
+            "content": "apple_with_boot_hook",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": false,
+              "matched_with_boot_hook": true,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          },
+          {
+            "bank": "secondary",
+            "content": "no_match",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": false,
+              "matched_with_boot_hook": false,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "no_match",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          }
+        ],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {},
+        "firmware_payload": null,
+        "firmware_payload_path": null,
+        "flash_plan": {
+          "already_satisfied": false,
+          "apple_match": null,
+          "apple_matches": [
+            {
+              "bank": "primary",
+              "content": "apple_with_boot_hook",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": false,
+                "matched_with_boot_hook": true,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            },
+            {
+              "bank": "secondary",
+              "content": "no_match",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": false,
+                "matched_with_boot_hook": false,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "no_match",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            }
+          ],
+          "mode": "check_apple",
+          "payload": null,
+          "secondary_refresh": null,
+          "target_bank": null,
+          "warnings": [],
+          "write_requested": false
+        },
+        "mode": "check_apple",
+        "schema_version": 1,
+        "summary": "The secondary (backup) bank matches none of the firmware Apple publishes for this model. It passes its checksum, so it is not damaged: it may hold firmware Apple no longer lists, such as the firmware the device shipped with. It can stay as it is.",
+        "summary_args": [],
+        "summary_key": "flash.apple_check_secondary_unpublished",
+        "warnings": [],
+        "write_requested": false
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_apple_check_secondary_unpublished"
   },
   {
     "event": {
@@ -2575,6 +2996,303 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": true,
+        "apple_check_outcome": "complete",
+        "apple_firmware_match": null,
+        "apple_firmware_matches": [
+          {
+            "bank": "primary",
+            "content": "apple_with_boot_hook",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": false,
+              "matched_with_boot_hook": true,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          },
+          {
+            "bank": "secondary",
+            "content": "apple",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": true,
+              "matched_with_boot_hook": false,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          }
+        ],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {},
+        "firmware_payload": null,
+        "firmware_payload_path": null,
+        "flash_plan": {
+          "already_satisfied": true,
+          "apple_match": null,
+          "apple_matches": [
+            {
+              "bank": "primary",
+              "content": "apple_with_boot_hook",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": false,
+                "matched_with_boot_hook": true,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            },
+            {
+              "bank": "secondary",
+              "content": "apple",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": true,
+                "matched_with_boot_hook": false,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            }
+          ],
+          "mode": "check_apple",
+          "payload": null,
+          "secondary_refresh": null,
+          "target_bank": null,
+          "warnings": [],
+          "write_requested": false
+        },
+        "mode": "check_apple",
+        "schema_version": 1,
+        "summary": "Every firmware bank checked is Apple firmware. The one with the boot hook differs from Apple's only in its boot script.",
+        "summary_args": [],
+        "summary_key": "flash.apple_check_boot_hook",
+        "warnings": [],
+        "write_requested": false
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_apple_check_boot_hook"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": false,
+        "apple_check_outcome": "complete",
+        "apple_firmware_match": null,
+        "apple_firmware_matches": [
+          {
+            "bank": "primary",
+            "content": "boot_hook_not_in_catalog",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": false,
+              "matched_with_boot_hook": false,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "no_match",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          },
+          {
+            "bank": "secondary",
+            "content": "apple",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "inner-sha",
+              "inner_size": 123,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": true,
+              "matched_with_boot_hook": false,
+              "template_path": null,
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": {
+                "compared_versions": [
+                  "7.8.1"
+                ],
+                "kind": "matched",
+                "scope": "catalog",
+                "unchecked": [],
+                "unchecked_cause": null
+              }
+            }
+          }
+        ],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {},
+        "firmware_payload": null,
+        "firmware_payload_path": null,
+        "flash_plan": {
+          "already_satisfied": false,
+          "apple_match": null,
+          "apple_matches": [
+            {
+              "bank": "primary",
+              "content": "boot_hook_not_in_catalog",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": false,
+                "matched_with_boot_hook": false,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "no_match",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            },
+            {
+              "bank": "secondary",
+              "content": "apple",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "inner-sha",
+                "inner_size": 123,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": true,
+                "matched_with_boot_hook": false,
+                "template_path": null,
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": {
+                  "compared_versions": [
+                    "7.8.1"
+                  ],
+                  "kind": "matched",
+                  "scope": "catalog",
+                  "unchecked": [],
+                  "unchecked_cause": null
+                }
+              }
+            }
+          ],
+          "mode": "check_apple",
+          "payload": null,
+          "secondary_refresh": null,
+          "target_bank": null,
+          "warnings": [],
+          "write_requested": false
+        },
+        "mode": "check_apple",
+        "schema_version": 1,
+        "summary": "The primary bank has the boot hook, but the firmware it was patched from is not in Apple's catalog, so restore cannot put it back. Update the firmware in AirPort Utility to return to Apple's firmware.",
+        "summary_args": [],
+        "summary_key": "flash.apple_check_boot_hook_unpublished",
+        "warnings": [],
+        "write_requested": false
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_apple_check_boot_hook_unpublished"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": true,
+        "apple_check_outcome": null,
         "apple_firmware_match": {
           "inner_model": 119,
           "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -2582,15 +3300,18 @@
           "inner_version": "0x00070801",
           "key_id": "key-one",
           "matched": true,
+          "matched_with_boot_hook": false,
           "template_path": "/tmp/firmware.basebinary",
           "template_product_id": null,
           "template_sha256": "template-sha",
           "template_source": "catalog",
-          "template_version": null
+          "template_version": null,
+          "verdict": null
         },
         "apple_firmware_matches": [
           {
             "bank": "primary",
+            "content": null,
             "match": {
               "inner_model": 119,
               "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -2598,15 +3319,16 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": "/tmp/firmware.basebinary",
               "template_product_id": null,
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": null
+              "template_version": null,
+              "verdict": null
             }
           }
         ],
-        "apple_match_status": "all_candidates_match",
         "backup_dir": "/tmp/flash-backup",
         "files": {
           "primary_download_only_basebinary_payload": "/tmp/flash-backup/primary.download_only.basebinary"
@@ -2637,16 +3359,18 @@
             "inner_version": "0x00070801",
             "key_id": "key-one",
             "matched": true,
+            "matched_with_boot_hook": false,
             "template_path": "/tmp/firmware.basebinary",
             "template_product_id": null,
             "template_sha256": "template-sha",
             "template_source": "catalog",
-            "template_version": null
+            "template_version": null,
+            "verdict": null
           },
-          "apple_match_status": "all_candidates_match",
           "apple_matches": [
             {
               "bank": "primary",
+              "content": null,
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -2654,11 +3378,13 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": "/tmp/firmware.basebinary",
                 "template_product_id": null,
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": null
+                "template_version": null,
+                "verdict": null
               }
             }
           ],
@@ -2704,6 +3430,7 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": true,
+        "apple_check_outcome": null,
         "apple_firmware_match": {
           "inner_model": 119,
           "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -2711,15 +3438,18 @@
           "inner_version": "0x00070801",
           "key_id": "key-one",
           "matched": true,
+          "matched_with_boot_hook": false,
           "template_path": "/tmp/firmware.basebinary",
           "template_product_id": null,
           "template_sha256": "template-sha",
           "template_source": "catalog",
-          "template_version": "7.8.1"
+          "template_version": "7.8.1",
+          "verdict": null
         },
         "apple_firmware_matches": [
           {
             "bank": "primary",
+            "content": null,
             "match": {
               "inner_model": 119,
               "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -2727,15 +3457,16 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": "/tmp/firmware.basebinary",
               "template_product_id": null,
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": "7.8.1"
+              "template_version": "7.8.1",
+              "verdict": null
             }
           }
         ],
-        "apple_match_status": "all_candidates_match",
         "backup_dir": "/tmp/flash-backup",
         "files": {
           "primary_download_only_basebinary_payload": "/tmp/flash-backup/primary.download_only.basebinary"
@@ -2766,16 +3497,18 @@
             "inner_version": "0x00070801",
             "key_id": "key-one",
             "matched": true,
+            "matched_with_boot_hook": false,
             "template_path": "/tmp/firmware.basebinary",
             "template_product_id": null,
             "template_sha256": "template-sha",
             "template_source": "catalog",
-            "template_version": "7.8.1"
+            "template_version": "7.8.1",
+            "verdict": null
           },
-          "apple_match_status": "all_candidates_match",
           "apple_matches": [
             {
               "bank": "primary",
+              "content": null,
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -2783,11 +3516,13 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": "/tmp/firmware.basebinary",
                 "template_product_id": null,
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": "7.8.1"
+                "template_version": "7.8.1",
+                "verdict": null
               }
             }
           ],
@@ -2835,6 +3570,7 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": true,
+        "apple_check_outcome": null,
         "apple_firmware_match": {
           "inner_model": 119,
           "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -2842,15 +3578,18 @@
           "inner_version": "0x00070801",
           "key_id": "key-one",
           "matched": true,
+          "matched_with_boot_hook": false,
           "template_path": "/tmp/firmware.basebinary",
           "template_product_id": "119",
           "template_sha256": "template-sha",
           "template_source": "catalog",
-          "template_version": null
+          "template_version": null,
+          "verdict": null
         },
         "apple_firmware_matches": [
           {
             "bank": "primary",
+            "content": null,
             "match": {
               "inner_model": 119,
               "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -2858,15 +3597,16 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": "/tmp/firmware.basebinary",
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": null
+              "template_version": null,
+              "verdict": null
             }
           }
         ],
-        "apple_match_status": "all_candidates_match",
         "backup_dir": "/tmp/flash-backup",
         "files": {
           "primary_download_only_basebinary_payload": "/tmp/flash-backup/primary.download_only.basebinary"
@@ -2897,16 +3637,18 @@
             "inner_version": "0x00070801",
             "key_id": "key-one",
             "matched": true,
+            "matched_with_boot_hook": false,
             "template_path": "/tmp/firmware.basebinary",
             "template_product_id": "119",
             "template_sha256": "template-sha",
             "template_source": "catalog",
-            "template_version": null
+            "template_version": null,
+            "verdict": null
           },
-          "apple_match_status": "all_candidates_match",
           "apple_matches": [
             {
               "bank": "primary",
+              "content": null,
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -2914,11 +3656,13 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": "/tmp/firmware.basebinary",
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": null
+                "template_version": null,
+                "verdict": null
               }
             }
           ],
@@ -2966,6 +3710,7 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": true,
+        "apple_check_outcome": null,
         "apple_firmware_match": {
           "inner_model": 119,
           "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -2973,15 +3718,18 @@
           "inner_version": "0x00070801",
           "key_id": "key-one",
           "matched": true,
+          "matched_with_boot_hook": false,
           "template_path": "/tmp/firmware.basebinary",
           "template_product_id": "119",
           "template_sha256": "template-sha",
           "template_source": "catalog",
-          "template_version": "7.8.1"
+          "template_version": "7.8.1",
+          "verdict": null
         },
         "apple_firmware_matches": [
           {
             "bank": "primary",
+            "content": null,
             "match": {
               "inner_model": 119,
               "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -2989,15 +3737,16 @@
               "inner_version": "0x00070801",
               "key_id": "key-one",
               "matched": true,
+              "matched_with_boot_hook": false,
               "template_path": "/tmp/firmware.basebinary",
               "template_product_id": "119",
               "template_sha256": "template-sha",
               "template_source": "catalog",
-              "template_version": "7.8.1"
+              "template_version": "7.8.1",
+              "verdict": null
             }
           }
         ],
-        "apple_match_status": "all_candidates_match",
         "backup_dir": "/tmp/flash-backup",
         "files": {
           "primary_download_only_basebinary_payload": "/tmp/flash-backup/primary.download_only.basebinary"
@@ -3028,16 +3777,18 @@
             "inner_version": "0x00070801",
             "key_id": "key-one",
             "matched": true,
+            "matched_with_boot_hook": false,
             "template_path": "/tmp/firmware.basebinary",
             "template_product_id": "119",
             "template_sha256": "template-sha",
             "template_source": "catalog",
-            "template_version": "7.8.1"
+            "template_version": "7.8.1",
+            "verdict": null
           },
-          "apple_match_status": "all_candidates_match",
           "apple_matches": [
             {
               "bank": "primary",
+              "content": null,
               "match": {
                 "inner_model": 119,
                 "inner_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -3045,11 +3796,13 @@
                 "inner_version": "0x00070801",
                 "key_id": "key-one",
                 "matched": true,
+                "matched_with_boot_hook": false,
                 "template_path": "/tmp/firmware.basebinary",
                 "template_product_id": "119",
                 "template_sha256": "template-sha",
                 "template_source": "catalog",
-                "template_version": "7.8.1"
+                "template_version": "7.8.1",
+                "verdict": null
               }
             }
           ],
@@ -3098,9 +3851,9 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": true,
+        "apple_check_outcome": null,
         "apple_firmware_match": null,
         "apple_firmware_matches": [],
-        "apple_match_status": null,
         "backup_dir": "/tmp/flash-backup",
         "files": {},
         "firmware_payload": null,
@@ -3108,7 +3861,6 @@
         "flash_plan": {
           "already_satisfied": true,
           "apple_match": null,
-          "apple_match_status": null,
           "apple_matches": [],
           "mode": "patch",
           "payload": null,
@@ -3137,9 +3889,9 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": false,
+        "apple_check_outcome": null,
         "apple_firmware_match": null,
         "apple_firmware_matches": [],
-        "apple_match_status": null,
         "backup_dir": "/tmp/flash-backup",
         "firmware_payload": null,
         "firmware_payload_path": null,
@@ -3166,9 +3918,9 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": false,
+        "apple_check_outcome": null,
         "apple_firmware_match": null,
         "apple_firmware_matches": [],
-        "apple_match_status": null,
         "backup_dir": "/tmp/flash-backup",
         "firmware_payload": null,
         "firmware_payload_path": null,
@@ -3195,9 +3947,9 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": false,
+        "apple_check_outcome": null,
         "apple_firmware_match": null,
         "apple_firmware_matches": [],
-        "apple_match_status": null,
         "backup_dir": "/tmp/flash-backup",
         "files": {
           "primary_patch_basebinary_payload": "/tmp/flash-backup/primary.patched.basebinary"
@@ -3222,7 +3974,6 @@
         "flash_plan": {
           "already_satisfied": false,
           "apple_match": null,
-          "apple_match_status": null,
           "apple_matches": [],
           "mode": "patch",
           "payload": {
@@ -3266,6 +4017,7 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": false,
+        "apple_check_outcome": null,
         "apple_firmware_match": {
           "inner_model": 119,
           "inner_sha256": "8f48ecba4c2eb1d287dffc18726b8393694bf604e39ed0fdd26a6fed6ef28f28",
@@ -3273,14 +4025,15 @@
           "inner_version": "0x00070801",
           "key_id": "key-one",
           "matched": false,
+          "matched_with_boot_hook": false,
           "template_path": "/tmp/firmware.basebinary",
           "template_product_id": "119",
           "template_sha256": "template-sha",
           "template_source": "catalog",
-          "template_version": "7.8.1"
+          "template_version": "7.8.1",
+          "verdict": null
         },
         "apple_firmware_matches": [],
-        "apple_match_status": null,
         "backup_dir": "/tmp/flash-backup",
         "files": {
           "primary_restore_basebinary_payload": "/tmp/flash-backup/primary.restore.basebinary"
@@ -3311,13 +4064,14 @@
             "inner_version": "0x00070801",
             "key_id": "key-one",
             "matched": false,
+            "matched_with_boot_hook": false,
             "template_path": "/tmp/firmware.basebinary",
             "template_product_id": "119",
             "template_sha256": "template-sha",
             "template_source": "catalog",
-            "template_version": "7.8.1"
+            "template_version": "7.8.1",
+            "verdict": null
           },
-          "apple_match_status": null,
           "apple_matches": [],
           "mode": "restore",
           "payload": {
@@ -3361,6 +4115,7 @@
       "operation": "flash",
       "payload": {
         "already_satisfied": false,
+        "apple_check_outcome": null,
         "apple_firmware_match": {
           "inner_model": 116,
           "inner_sha256": "738d47bcf12a86398ca71e9f6771f277b0394cd5f432a7dd25a5566da63221ab",
@@ -3368,14 +4123,15 @@
           "inner_version": "0x00070801",
           "key_id": "key-one",
           "matched": false,
+          "matched_with_boot_hook": false,
           "template_path": "/tmp/firmware.basebinary",
           "template_product_id": "116",
           "template_sha256": "template-sha",
           "template_source": "catalog",
-          "template_version": "7.8.1"
+          "template_version": "7.8.1",
+          "verdict": null
         },
         "apple_firmware_matches": [],
-        "apple_match_status": null,
         "backup_dir": "/tmp/flash-backup",
         "files": {
           "secondary_restore_basebinary_payload": "/tmp/flash-backup/secondary.restore.basebinary"
@@ -3406,13 +4162,14 @@
             "inner_version": "0x00070801",
             "key_id": "key-one",
             "matched": false,
+            "matched_with_boot_hook": false,
             "template_path": "/tmp/firmware.basebinary",
             "template_product_id": "116",
             "template_sha256": "template-sha",
             "template_source": "catalog",
-            "template_version": "7.8.1"
+            "template_version": "7.8.1",
+            "verdict": null
           },
-          "apple_match_status": null,
           "apple_matches": [],
           "mode": "restore",
           "payload": {

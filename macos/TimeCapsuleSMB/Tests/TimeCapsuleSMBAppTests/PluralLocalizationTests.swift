@@ -80,20 +80,6 @@ final class PluralLocalizationTests: XCTestCase {
             (.russian, "backend.summary.hfs_volumes_found", [.int(1)], "Найден 1 смонтированный том HFS."),
             (.russian, "backend.summary.hfs_volumes_found", [.int(2)], "Найдено 2 смонтированных тома HFS."),
             (.russian, "backend.summary.hfs_volumes_found", [.int(5)], "Найдено 5 смонтированных томов HFS."),
-            (.english, "backend.summary.flash.apple_some_match", [.int(1), .int(2)],
-             "1 of 2 candidate firmware banks matches Apple stock firmware."),
-            (.english, "backend.summary.flash.apple_some_match_version", [.int(2), .int(3), .string("7.8.1")],
-             "2 of 3 candidate firmware banks match Apple stock firmware 7.8.1."),
-            (.german, "backend.summary.flash.apple_some_match", [.int(1), .int(2)],
-             "1 von 2 infrage kommenden Firmware-Bänken entspricht der Apple-Originalfirmware."),
-            (.russian, "backend.summary.flash.apple_some_match", [.int(1), .int(21)],
-             "1 из 21 проверяемого банка прошивки соответствует оригинальной прошивке Apple."),
-            (.russian, "backend.summary.flash.apple_some_match_version", [.int(2), .int(5), .string("7.8.1")],
-             "2 из 5 проверяемых банков прошивки соответствуют оригинальной прошивке Apple 7.8.1."),
-            (.lithuanian, "backend.summary.flash.apple_some_match", [.int(1), .int(21)],
-             "1 iš 21 tikrinamo programinės įrangos banko atitinka Apple originalią programinę įrangą."),
-            (.simplifiedChinese, "backend.summary.flash.apple_some_match_version", [.int(1), .int(2), .string("7.8.1")],
-             "2 个候选固件区中有 1 个与苹果原厂固件 7.8.1 匹配。"),
         ]
 
         for (language, key, arguments, expected) in cases {
@@ -148,7 +134,7 @@ final class PluralLocalizationTests: XCTestCase {
     func testEveryPluralKeyRendersTheExpectedFormAtEveryBoundaryCount() throws {
         let cldr = try loadCLDR()
         let english = try pluralEntries(.english)
-        XCTAssertEqual(english.count, 20)
+        XCTAssertEqual(english.count, 18)
         XCTAssertEqual(Set(cldr.categories.keys), Set(Self.languages.map(\.rawValue)))
         for language in Self.languages {
             let entries = try pluralEntries(language)

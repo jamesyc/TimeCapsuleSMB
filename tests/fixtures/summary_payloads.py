@@ -30,7 +30,9 @@ from timecapsulesmb.core.messages import netbsd4_activation_summary
 from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.deploy.migration import OversizedSummary, OversizedValue, SkippedEntry, SkippedSummary
 from timecapsulesmb.flash import PATCHED_LOGIN_SCRIPT, STOCK_LOGIN_NETBSD4_DUMMY, FlashInspection, inspect_flash_banks
+from timecapsulesmb.flash_catalog import BuildCheck, BuildOutcome, catalog_verdict
 from timecapsulesmb.flash_payloads import AcpFlashPayload, AppleFirmwareMatch
+from timecapsulesmb.flash_state import BankContent
 from timecapsulesmb.flash_workflow import (
     BankAppleFirmwareMatch,
     FlashPlan,
@@ -151,11 +153,24 @@ def _flash_backup(primary: bytes, secondary: bytes, *, live_login: bytes = STOCK
         backup_dir=Path(BACKUP_DIR)))
 
 
-def _apple_firmware_match(matched: bool, version: str | None) -> AppleFirmwareMatch:
+def _apple_firmware_match(matched: bool, version: str | None, *, content: str = "apple", scope: str = "catalog",
+                          compared: tuple[str, ...] = ()) -> AppleFirmwareMatch:
+    """What the search reports for one bank, ending as `content` says; an
+    unchecked bank may name why after a colon ("unchecked:key_missing")."""
+    outcome = {
+        "apple": BuildOutcome.MATCHED,
+        "apple_with_boot_hook": BuildOutcome.MATCHED_WITH_HOOK,
+        "unchecked": BuildOutcome.DOWNLOAD_FAILED,
+        "unchecked:key_missing": BuildOutcome.KEY_MISSING,
+        "unchecked:unusable": BuildOutcome.UNUSABLE,
+    }.get(content, BuildOutcome.CONTENT_MISMATCH)
+    versions = compared if outcome is BuildOutcome.CONTENT_MISMATCH and compared else (version or "7.8.1",)
+    checks = [BuildCheck(source="catalog", version=item, outcome=outcome, detail=outcome.value) for item in versions]
     return AppleFirmwareMatch(
         matched=matched, template_source="catalog", template_path=None, template_product_id=FLASH_SYAP,
         template_version=version, template_sha256="template-sha", inner_sha256="inner-sha", inner_size=123,
         key_id="key-one", inner_model=int(FLASH_SYAP), inner_version=0x00070801,
+        matched_with_boot_hook=content == "apple_with_boot_hook", verdict=catalog_verdict(checks, scope=scope),
     )
 
 
@@ -172,6 +187,7 @@ def _acp_payload(prefix: bytes, *, version: str | None = "7.8.1", product: str |
 
 
 def _flash_plan(mode: str, **plan: object) -> dict[str, object]:
+    """A plan result built from plan JSON alone (tests/test_summaries.py)."""
     return contracts.flash_plan_payload({"backup_dir": BACKUP_DIR, "flash_plan": {"mode": mode, **plan}})
 
 
@@ -227,16 +243,24 @@ def _secondary_refresh_plan() -> FlashPlan:
         return plan_restore_apple(flash_fixtures.inspect_full_banks(), syap="116", firmware_template=None)
 
 
-def _check_apple(matched: list[bool], version: str | None) -> dict[str, object]:
+def _check_apple(contents: list[str], version: str | None, *, scope: str = "catalog",
+                 compared: tuple[str, ...] = ()) -> dict[str, object]:
     """Check Apple Firmware from the real planner: one candidate bank, or two
-    when several results are given, each matching as listed."""
-    second = _flash_bank(b"other") if len(matched) > 1 else _old_flash_bank()
+    when several results are given, each ending with the bank content listed.
+    A bank that matched nothing was compared with the `compared` builds."""
+    second = _flash_bank(b"other") if len(contents) > 1 else _old_flash_bank()
     inspection = _flash_inspection(_flash_inputs(_flash_bank(), second))
 
     def matches(candidates, **_kwargs):
-        assert len(candidates) == len(matched), f"{len(candidates)} candidate banks for {len(matched)} results"
-        return tuple(BankAppleFirmwareMatch(bank=bank.name, match=_apple_firmware_match(result, version))
-                     for bank, result in zip(candidates, matched))
+        assert len(candidates) == len(contents), f"{len(candidates)} candidate banks for {len(contents)} results"
+        return tuple(
+            BankAppleFirmwareMatch(
+                bank=bank.name,
+                match=_apple_firmware_match(content == "apple", version, content=content, scope=scope, compared=compared),
+                content=BankContent(content.split(":")[0]),
+            )
+            for bank, content in zip(candidates, contents)
+        )
 
     with mock.patch("timecapsulesmb.flash_workflow._match_apple_firmware_for_candidates", side_effect=matches):
         return _plan_result(plan_check_apple(inspection, syap=FLASH_SYAP, firmware_template=None,
@@ -393,16 +417,27 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
         # valid footer, which the helper cannot analyze.
         ("flash_backup_unrecognized_banks", result, "flash", True, _flash_backup(
             _flash_bank(login=b""), flash_fixtures.without_footer(_old_flash_bank()))),
-        ("flash_apple_stock_match", result, "flash", True, _check_apple([True], None)),
-        ("flash_apple_stock_match_version", result, "flash", True, _check_apple([True], "7.8.1")),
-        ("flash_apple_stock_mismatch", result, "flash", True, _check_apple([False], None)),
-        ("flash_apple_stock_mismatch_version", result, "flash", True, _check_apple([False], "7.8.1")),
-        ("flash_apple_all_match", result, "flash", True, _check_apple([True, True], None)),
-        ("flash_apple_all_match_version", result, "flash", True, _check_apple([True, True], "7.8.1")),
-        ("flash_apple_none_match", result, "flash", True, _check_apple([False, False], None)),
-        ("flash_apple_none_match_version", result, "flash", True, _check_apple([False, False], "7.8.1")),
-        ("flash_apple_some_match", result, "flash", True, _check_apple([True, False], None)),
-        ("flash_apple_some_match_version", result, "flash", True, _check_apple([True, False], "7.8.1")),
+        ("flash_apple_stock_match", result, "flash", True, _check_apple(["apple"], None)),
+        ("flash_apple_stock_match_version", result, "flash", True, _check_apple(["apple"], "7.8.1")),
+        ("flash_apple_all_match", result, "flash", True, _check_apple(["apple", "apple"], None)),
+        ("flash_apple_all_match_version", result, "flash", True, _check_apple(["apple", "apple"], "7.8.1")),
+        ("flash_apple_check_incomplete", result, "flash", True, _check_apple(["apple", "unchecked"], "7.8.1")),
+        ("flash_apple_check_incomplete_key", result, "flash", True,
+         _check_apple(["apple", "unchecked:key_missing"], "7.8.1")),
+        ("flash_apple_check_incomplete_unusable", result, "flash", True,
+         _check_apple(["apple", "unchecked:unusable"], "7.8.1")),
+        ("flash_apple_check_unrecognized", result, "flash", True, _check_apple(["unrecognized"], "7.8.1")),
+        ("flash_apple_check_no_match_selected", result, "flash", True,
+         _check_apple(["no_match"], "7.8.1", scope="version")),
+        ("flash_apple_check_primary_unpublished", result, "flash", True, _check_apple(["no_match", "apple"], "7.8.1")),
+        # The app shows the range of builds a bank that matched none was compared with.
+        ("flash_apple_check_secondary_unpublished_range", result, "flash", True,
+         _check_apple(["apple", "no_match"], "7.8.1", compared=("7.8.1", "7.6.9", "7.5.2"))),
+        ("flash_apple_check_secondary_unpublished", result, "flash", True,
+         _check_apple(["apple_with_boot_hook", "no_match"], "7.8.1")),
+        ("flash_apple_check_boot_hook", result, "flash", True, _check_apple(["apple_with_boot_hook", "apple"], "7.8.1")),
+        ("flash_apple_check_boot_hook_unpublished", result, "flash", True,
+         _check_apple(["boot_hook_not_in_catalog", "apple"], "7.8.1")),
         ("flash_restore_validated", result, "flash", True, _validate_apple_restore(None, None)),
         ("flash_restore_validated_version", result, "flash", True, _validate_apple_restore("7.8.1", None)),
         ("flash_restore_validated_product", result, "flash", True, _validate_apple_restore(None, FLASH_SYAP)),

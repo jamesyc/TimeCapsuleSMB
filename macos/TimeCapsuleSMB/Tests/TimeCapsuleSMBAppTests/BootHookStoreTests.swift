@@ -12,6 +12,7 @@ final class BootHookStoreTests: XCTestCase {
             .analyzingBanks,
             .planAvailable,
             .appleCheckComplete,
+            .appleCheckIncomplete,
             .appleFirmwareMismatch,
             .appleFirmwareReady,
             .ready,
@@ -344,42 +345,82 @@ final class BootHookStoreTests: XCTestCase {
         XCTAssertEqual(store.state, .planAvailable)
     }
 
-    func testAppleCheckPresentationShowsMatchDetails() async throws {
-        let fixture = try await BootHookTestFixture.afterPlan(testAppleCheckPayload(matched: true))
-        let store = fixture.store
-
-        XCTAssertEqual(store.state, .appleCheckComplete)
-        let presentation = fixture.presentation
-        XCTAssertEqual(presentation.statusMessage, "Active firmware bank matches Apple stock firmware 7.8.1.")
-        XCTAssertTrue(presentation.bootHookRows.contains(PresentationRow(label: "Apple Match", value: "yes")))
-        XCTAssertTrue(presentation.bootHookRows.contains(PresentationRow(label: "Apple Version", value: "7.8.1")))
-        XCTAssertTrue(presentation.bootHookRows.contains(PresentationRow(label: "Apple Payload SHA-256", value: "inner-sha")))
-    }
-
     func testAppleCheckPresentationShowsMultiBankMatchDetails() async throws {
-        let fixture = try await BootHookTestFixture.afterPlan(testAppleCheckPayload(matched: true, allBanks: true))
+        let fixture = try await BootHookTestFixture.afterPlan(testAppleCheckPayload(.allMatch))
         let store = fixture.store
 
         XCTAssertEqual(store.state, .appleCheckComplete)
         let presentation = fixture.presentation
         XCTAssertEqual(presentation.statusMessage, "All candidate firmware banks match Apple stock firmware 7.8.1.")
-        XCTAssertTrue(presentation.bootHookRows.contains(PresentationRow(label: "Apple Match (primary)", value: "yes")))
-        XCTAssertTrue(presentation.bootHookRows.contains(PresentationRow(label: "Apple Match (secondary)", value: "yes")))
+        XCTAssertTrue(presentation.bootHookRows.contains(PresentationRow(label: "Apple Match (Primary)", value: "Yes, 7.8.1")))
+        XCTAssertTrue(presentation.bootHookRows.contains(PresentationRow(label: "Apple Match (Secondary)", value: "Yes, 7.8.1")))
     }
 
-    func testAppleCheckMismatchUsesDedicatedState() async throws {
-        // One candidate bank, and two that both differ from Apple's firmware,
-        // which get a row each.
-        let cases: [(allBanks: Bool, rows: [String])] = [
-            (false, ["Apple Match"]),
-            (true, ["Apple Match (primary)", "Apple Match (secondary)"]),
+    func testAppleCheckNamesWhatEachBankHolds() async throws {
+        // (outcome, the row for each bank, the state)
+        let cases: [(AppleCheckOutcome, [PresentationRow], BootHookState)] = [
+            (.activeMatches, [
+                PresentationRow(label: "Apple Match", value: "Yes, 7.8.1"),
+                PresentationRow(label: "Apple Payload SHA-256", value: "inner-sha"),
+            ], .appleCheckComplete),
+            (.allMatch, [
+                PresentationRow(label: "Apple Match (Primary)", value: "Yes, 7.8.1"),
+                PresentationRow(label: "Apple Match (Secondary)", value: "Yes, 7.8.1"),
+            ], .appleCheckComplete),
+            (.bootHook, [
+                PresentationRow(label: "Apple Match (Primary)", value: "Yes, 7.8.1 with the boot hook"),
+                PresentationRow(label: "Apple Match (Secondary)", value: "Yes, 7.8.1"),
+            ], .appleCheckComplete),
+            (.secondaryUnpublished, [
+                PresentationRow(label: "Apple Match (Primary)", value: "Yes, 7.8.1 with the boot hook"),
+                PresentationRow(label: "Apple Match (Secondary)", value: "No, not in Apple's catalog"),
+                PresentationRow(label: "Apple Firmware Compared", value: "7.8.1"),
+            ], .appleCheckComplete),
+            (.primaryUnpublished, [
+                PresentationRow(label: "Apple Match (Primary)", value: "No, not in Apple's catalog"),
+                PresentationRow(label: "Apple Match (Secondary)", value: "Yes, 7.8.1"),
+                PresentationRow(label: "Apple Firmware Compared", value: "7.8.1"),
+            ], .appleCheckComplete),
+            (.incomplete, [
+                PresentationRow(label: "Apple Match (Primary)", value: "Yes, 7.8.1"),
+                PresentationRow(label: "Apple Match (Secondary)", value: "Not checked"),
+            ], .appleCheckIncomplete),
+            (.bootHookUnpublished, [
+                PresentationRow(label: "Apple Match (Primary)", value: "Boot hook, original not in Apple's catalog"),
+                PresentationRow(label: "Apple Match (Secondary)", value: "Yes, 7.8.1"),
+            ], .appleCheckComplete),
+            // Not the version named: a mismatch, whatever the version.
+            (.noMatchSelected, [
+                PresentationRow(label: "Apple Match", value: "No, not 7.8.1"),
+                PresentationRow(label: "Apple Firmware Compared", value: "7.8.1"),
+            ], .appleFirmwareMismatch),
+            (.incompleteKey, [PresentationRow(label: "Apple Match (Secondary)", value: "Not checked")], .appleCheckIncomplete),
+            (.incompleteUnusable, [PresentationRow(label: "Apple Match (Secondary)", value: "Not checked")], .appleCheckIncomplete),
+            (.activeMatchesNoVersion, [PresentationRow(label: "Apple Match", value: "Yes")], .appleCheckComplete),
+            (.secondaryUnpublishedRange, [
+                PresentationRow(label: "Apple Match (Secondary)", value: "No, not in Apple's catalog"),
+                PresentationRow(label: "Apple Firmware Compared", value: "7.5.2 to 7.8.1"),
+            ], .appleCheckComplete),
+            (.unrecognized, [PresentationRow(label: "Apple Match", value: "No, boot script not recognized")], .appleFirmwareMismatch),
         ]
-        for (allBanks, rows) in cases {
-            let fixture = try await BootHookTestFixture.afterPlan(testAppleCheckPayload(matched: false, allBanks: allBanks))
+        let statusMessages: [AppleCheckOutcome: String] = [
+            .activeMatches: "Active firmware bank matches Apple stock firmware 7.8.1.",
+            .allMatch: "All candidate firmware banks match Apple stock firmware 7.8.1.",
+        ]
+        for (outcome, rows, state) in cases {
+            let fixture = try await BootHookTestFixture.afterPlan(testAppleCheckPayload(outcome))
+            let shown = fixture.presentation.bootHookRows
 
-            XCTAssertEqual(fixture.store.state, .appleFirmwareMismatch, "all banks: \(allBanks)")
-            for label in rows {
-                XCTAssertTrue(fixture.presentation.bootHookRows.contains(PresentationRow(label: label, value: "no")), label)
+            XCTAssertEqual(fixture.store.state, state, outcome.rawValue)
+            for row in rows {
+                XCTAssertTrue(shown.contains(row), "\(outcome.rawValue): \(row)")
+            }
+            // The builds compared show only beside a bank none of them
+            // matched, so a check where every bank matched has no such row.
+            let compared = "Apple Firmware Compared"
+            XCTAssertEqual(shown.contains { $0.label == compared }, rows.contains { $0.label == compared }, outcome.rawValue)
+            if let status = statusMessages[outcome] {
+                XCTAssertEqual(fixture.presentation.statusMessage, status, outcome.rawValue)
             }
         }
     }
@@ -591,6 +632,7 @@ final class BootHookStoreTests: XCTestCase {
         XCTAssertEqual(fixture.runner.calls.count, calls)
         XCTAssertEqual(presentation.title(for: .backUpAndInspectFirmware), "Back Up and Inspect Again")
         XCTAssertTrue(presentation.warnings.contains("The firmware has changed since this backup. Back up and inspect again before planning another flash action."))
+        XCTAssertTrue(presentation.bootHookRows.contains(PresentationRow(label: "Write Status", value: "Verified")))
     }
 
     func testAWriteTheHelperFindsUnneededSaysSoAndDropsThePlan() async throws {
@@ -605,6 +647,7 @@ final class BootHookStoreTests: XCTestCase {
         XCTAssertEqual(store.state, .writeNotNeeded)
         XCTAssertEqual(presentation.stateTitle, "No Write Needed")
         XCTAssertEqual(presentation.statusMessage, "Flash write was not needed.")
+        XCTAssertTrue(presentation.bootHookRows.contains(PresentationRow(label: "Write Status", value: "Not needed")))
         // Nothing was written: the backup still holds, and only its plan goes.
         XCTAssertNil(store.plan)
         XCTAssertFalse(store.backupSnapshotStale)
@@ -631,6 +674,8 @@ final class BootHookStoreTests: XCTestCase {
         XCTAssertNotNil(store.plan)
         XCTAssertFalse(store.backupSnapshotStale)
         XCTAssertEqual(fixture.presentation.statusMessage, "Flash write completed.")
+        // A status the app has no words for shows as the helper sent it.
+        XCTAssertTrue(fixture.presentation.bootHookRows.contains(PresentationRow(label: "Write Status", value: "skipped")))
     }
 
     func testWriteFirmwareRefusesWithoutAPlanItCanWrite() async throws {

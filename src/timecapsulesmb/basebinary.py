@@ -22,6 +22,10 @@ class BasebinaryError(RuntimeError):
     """Raised when an Apple basebinary container cannot be parsed or composed."""
 
 
+class BasebinaryKeyError(BasebinaryError):
+    """An encrypted basebinary that none of the known keys decrypts."""
+
+
 @dataclass(frozen=True)
 class BasebinaryKey:
     key_id: str
@@ -251,7 +255,7 @@ def parse_basebinary(data: bytes, *, keys: tuple[BasebinaryKey, ...] = DEFAULT_B
         return BasebinaryContainer(header=header, payload=raw_payload, checksum=stored_checksum, key=None)
 
     if not keys:
-        raise BasebinaryError(f"basebinary model {header.model} is encrypted, but no candidate keys were provided")
+        raise BasebinaryKeyError(f"basebinary model {header.model} is encrypted, but no candidate keys were provided")
 
     for key in keys:
         payload = decrypt_basebinary_payload(raw_payload, key=key, iv=header.iv)
@@ -259,7 +263,7 @@ def parse_basebinary(data: bytes, *, keys: tuple[BasebinaryKey, ...] = DEFAULT_B
         if checksum == stored_checksum:
             return BasebinaryContainer(header=header, payload=payload, checksum=stored_checksum, key=key)
 
-    raise BasebinaryError(f"no candidate basebinary key validated checksum for model {header.model}")
+    raise BasebinaryKeyError(f"no candidate basebinary key validated checksum for model {header.model}")
 
 
 def compose_basebinary(header: BasebinaryHeader, payload: bytes, *, key: BasebinaryKey | None = None) -> bytes:

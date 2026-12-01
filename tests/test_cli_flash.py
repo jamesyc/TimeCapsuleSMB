@@ -5,6 +5,7 @@ import argparse
 from collections.abc import Iterator
 import io
 import json
+import plistlib
 import struct
 import tempfile
 import unittest
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 from unittest import mock
 import zlib
 import timecapsulesmb.cli.main as cli_main_module
-from timecapsulesmb.apple_firmware import FirmwareTemplateCandidate
+from timecapsulesmb.apple_firmware import APPLE_FIRMWARE_CATALOG_URL, FirmwareTemplateCandidate
 from timecapsulesmb.basebinary import (
     BasebinaryKey,
     parse_nested_basebinary,
@@ -244,14 +245,13 @@ class CliFlashTests(CliTestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp) / "backup"
-            with zopfli_available():
-                with self.flash_cli(command_context, self.make_app_config(self.make_valid_env(TC_AIRPORT_SYAP="113"))):
-                    with mock.patch(
-                        "timecapsulesmb.services.flash.read_flash_inputs",
-                        return_value=flash_inputs(primary, secondary, syap="0"),
-                    ):
-                        with redirect_stdout(output):
-                            rc = cli_flash.main(["--read-only", "--backup-dir", str(backup_dir)])
+            with self.flash_cli(command_context, self.make_app_config(self.make_valid_env(TC_AIRPORT_SYAP="113"))):
+                with mock.patch(
+                    "timecapsulesmb.services.flash.read_flash_inputs",
+                    return_value=flash_inputs(primary, secondary, syap="0"),
+                ):
+                    with redirect_stdout(output):
+                        rc = cli_flash.main(["--read-only", "--backup-dir", str(backup_dir)])
             manifest = json.loads((backup_dir / "manifest.json").read_text())
 
         self.assertEqual(rc, 0)
@@ -767,8 +767,7 @@ class CliFlashTests(CliTestCase):
             template_path.write_bytes(firmware_template(primary, product_id=113))
             with ExitStack() as stack:
                 stack.enter_context(zopfli_available())
-                stack.enter_context(mock.patch("timecapsulesmb.cli.flash.load_env_config", return_value=self.make_app_config(self.make_valid_env())))
-                stack.enter_context(mock.patch("timecapsulesmb.cli.flash.CommandContext", side_effect=command_context.opened_as))
+                stack.enter_context(self.flash_cli(command_context))
                 stack.enter_context(mock.patch(
                     "timecapsulesmb.services.flash.read_flash_inputs",
                     return_value=flash_inputs(primary, secondary),
@@ -1369,7 +1368,8 @@ class CliFlashTests(CliTestCase):
         self.assertIn("Backup firmware bank restored and verified.", text)
         self.assertIn("Run `tcapsule flash --patch` to install the boot hook.", text)
         self.assertNotIn("POWER-CYCLE REQUIRED", text)
-        self.assertNotIn("manually rebooted", text)
+        self.assertNotIn("Unplug the device", text)
+        self.assertNotIn("Restart the device", text)
         self.assertEqual(command_context.result, "success")
 
     def test_flash_restore_write_without_reboot_records_manual_reboot(self) -> None:
@@ -1521,8 +1521,47 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(rc, 0)
         flash_mock.assert_not_called()
         self.assertEqual(manifest["operation"], "check_apple")
-        self.assertTrue(manifest["flash_plan"]["apple_match"]["matched"])
-        self.assertIn("Apple firmware match: matched=True", output.getvalue())
+        self.assertEqual([result["content"] for result in manifest["flash_plan"]["apple_matches"]], ["apple"])
+        self.assertIn(f"Apple firmware check:\n  primary: the Apple firmware in {template_path.resolve()}\n", output.getvalue())
+        self.assertIn("Active firmware bank matches Apple stock firmware.", output.getvalue())
+
+    def test_check_apple_names_the_boot_hook_and_the_unlisted_backup(self) -> None:
+        # A patched primary, and a secondary that is
+        # Apple firmware Apple's catalog does not list.
+        stock = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        # Another build of the running release, so both banks are checked.
+        secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: factory")
+        primary = patched_bank(stock)
+        template = firmware_template(stock, product_id=113)
+        catalog = plistlib.dumps({"firmwareUpdates": [{
+            "productID": "113", "version": "7.8.1", "location": "http://example.invalid/7.8.1.basebinary",
+            "sizeInBytes": len(template), "newest": True,
+        }]})
+
+        def fake_get(url: str, **_kwargs: object) -> bytes:
+            return catalog if url == APPLE_FIRMWARE_CATALOG_URL else template
+
+        command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_dir = Path(tmp) / "backup"
+            with self.flash_cli(command_context), \
+                    mock.patch("timecapsulesmb.services.flash.read_flash_inputs",
+                               return_value=flash_inputs(primary, secondary, live_login=PATCHED_LOGIN_SCRIPT)), \
+                    mock.patch("timecapsulesmb.apple_firmware.default_firmware_template_cache_root",
+                               return_value=Path(tmp) / "cache"), \
+                    mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_get), \
+                    redirect_stdout(output):
+                rc = cli_flash.main(["--check-apple", "--backup-dir", str(backup_dir)])
+            manifest = json.loads((backup_dir / "manifest.json").read_text())
+
+        self.assertEqual(rc, 0)
+        text = output.getvalue()
+        self.assertIn("Apple firmware check:\n  primary: Apple firmware 7.8.1, with the boot hook\n", text)
+        self.assertIn("  secondary: does not match the firmware Apple publishes for syAP 113 (7.8.1)\n", text)
+        self.assertIn("The secondary (backup) bank matches none of the firmware Apple publishes for this model.", text)
+        self.assertEqual([result["content"] for result in manifest["flash_plan"]["apple_matches"]],
+                         ["apple_with_boot_hook", "no_match"])
 
     def test_flash_check_apple_checks_all_ambiguous_active_candidates(self) -> None:
         output = io.StringIO()
@@ -1556,14 +1595,13 @@ class CliFlashTests(CliTestCase):
         self.assertIsNone(manifest["active_bank"])
         self.assertEqual(manifest["active_selection"]["status"], "multiple_candidates")
         self.assertEqual(manifest["flash_plan"]["target_bank"], None)
-        self.assertEqual(manifest["flash_plan"]["apple_match_status"], "all_candidates_match")
-        self.assertTrue(manifest["flash_plan"]["apple_match"]["matched"])
         self.assertEqual(
             [(result["bank"], result["match"]["matched"]) for result in manifest["flash_plan"]["apple_matches"]],
             [("primary", True), ("secondary", True)],
         )
-        self.assertIn("Apple firmware match (primary): matched=True", output.getvalue())
-        self.assertIn("Apple firmware match (secondary): matched=True", output.getvalue())
+        self.assertIn(f"  primary: the Apple firmware in {template_path.resolve()}\n", output.getvalue())
+        self.assertIn(f"  secondary: the Apple firmware in {template_path.resolve()}\n", output.getvalue())
+        self.assertIn("All candidate firmware banks match Apple stock firmware.", output.getvalue())
 
     def test_flash_download_only_validates_firmware_without_write(self) -> None:
         output = io.StringIO()
@@ -1629,7 +1667,6 @@ class CliFlashTests(CliTestCase):
         flash_mock.assert_not_called()
         self.assertIsNone(manifest["active_bank"])
         self.assertEqual(manifest["flash_plan"]["target_bank"], None)
-        self.assertEqual(manifest["flash_plan"]["apple_match_status"], "all_candidates_match")
         self.assertEqual(manifest["files"]["download_only_basebinary_payload"], str((backup_dir / "download_only.basebinary").resolve()))
         self.assertEqual(manifest["flash_plan"]["payload"]["key_id"], "observed-k30a-78100")
         self.assertTrue(payload_exists)
@@ -2051,11 +2088,10 @@ class CliFlashTests(CliTestCase):
 
     def test_flash_rejects_non_netbsd4_before_dumping_banks(self) -> None:
         command_context = FakeCommandContext(compatibility=self.make_supported_compatibility())
-        with zopfli_available():
-            with self.flash_cli(command_context):
-                with mock.patch("timecapsulesmb.services.flash.read_flash_inputs") as read_mock:
-                    with self.assertRaises(SystemExit) as raised:
-                        cli_flash.main(["--read-only"])
+        with self.flash_cli(command_context):
+            with mock.patch("timecapsulesmb.services.flash.read_flash_inputs") as read_mock:
+                with self.assertRaises(SystemExit) as raised:
+                    cli_flash.main(["--read-only"])
 
         message = str(raised.exception)
         self.assertIn("flash is only supported for NetBSD 4", message)

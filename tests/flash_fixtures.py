@@ -275,9 +275,8 @@ def newest_firmware_prefix() -> bytes:
     return make_full_bank(b"NetBSD 4.0_STABLE #0: newest")[:100] + bytes(range(256)) * (13 * 1024)
 
 
-def newest_firmware_payload(prefix: bytes | None = None) -> AcpFlashPayload:
-    if prefix is None:
-        prefix = newest_firmware_prefix()
+def newest_firmware_payload() -> AcpFlashPayload:
+    prefix = newest_firmware_prefix()
     return AcpFlashPayload(
         data=b"basebinary",
         expected_prefix=prefix,

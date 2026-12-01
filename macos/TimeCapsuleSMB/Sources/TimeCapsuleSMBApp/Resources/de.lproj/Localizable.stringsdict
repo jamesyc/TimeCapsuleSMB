@@ -34,38 +34,6 @@
 			<string>%lld Geräte</string>
 		</dict>
 	</dict>
-	<key>backend.summary.flash.apple_some_match</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%1$lld von %2$lld infrage kommenden Firmware-Bänken %1$#@verb@ der Apple-Originalfirmware.</string>
-		<key>verb</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>lld</string>
-			<key>one</key>
-			<string>entspricht</string>
-			<key>other</key>
-			<string>entsprechen</string>
-		</dict>
-	</dict>
-	<key>backend.summary.flash.apple_some_match_version</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%1$lld von %2$lld infrage kommenden Firmware-Bänken %1$#@verb@ der Apple-Originalfirmware %3$@.</string>
-		<key>verb</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>lld</string>
-			<key>one</key>
-			<string>entspricht</string>
-			<key>other</key>
-			<string>entsprechen</string>
-		</dict>
-	</dict>
 	<key>backend.summary.hfs_volumes_found</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>

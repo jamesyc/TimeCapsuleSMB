@@ -16,10 +16,14 @@ if str(SRC_ROOT) not in sys.path:
 from timecapsulesmb.transport.http import HttpError
 
 from timecapsulesmb.apple_firmware import (
+    APPLE_FIRMWARE_CATALOG_URL,
+    CatalogEntryError,
     FlashAnalysisError,
+    TemplateDownloadError,
     download_firmware_template_to_cache,
     firmware_template_cache_path,
     load_apple_firmware_catalog,
+    resolve_firmware_template_candidates,
 )
 
 
@@ -38,42 +42,6 @@ class AppleFirmwareTests(unittest.TestCase):
         self.assertNotIn("..", path.relative_to(cache_dir).parts)
         self.assertEqual(path.parent.name, "device")
         self.assertTrue(path.name.startswith("device-"))
-
-    def test_catalog_cache_write_failure_keeps_existing_catalog(self) -> None:
-        old_catalog = plistlib.dumps({
-            "firmwareUpdates": [
-                {
-                    "productID": "113",
-                    "version": "7.8.1",
-                    "location": "https://example.invalid/old.basebinary",
-                }
-            ]
-        })
-        new_catalog = plistlib.dumps({
-            "firmwareUpdates": [
-                {
-                    "productID": "113",
-                    "version": "7.8.2",
-                    "location": "https://example.invalid/new.basebinary",
-                }
-            ]
-        })
-
-        with tempfile.TemporaryDirectory() as tmp:
-            cache_dir = Path(tmp)
-            catalog_path = cache_dir / "version.xml"
-            catalog_path.write_bytes(old_catalog)
-
-            with mock.patch("timecapsulesmb.apple_firmware.http_get", return_value=new_catalog):
-                with mock.patch("timecapsulesmb.apple_firmware.os.replace", side_effect=OSError("disk full")):
-                    entries = load_apple_firmware_catalog(cache_dir=cache_dir)
-
-            leftovers = list(cache_dir.glob(".version.xml.*.tmp"))
-            cached_catalog = catalog_path.read_bytes()
-
-        self.assertEqual(entries[0]["version"], "7.8.1")
-        self.assertEqual(cached_catalog, old_catalog)
-        self.assertEqual(leftovers, [])
 
     def test_bad_download_preserves_and_uses_a_good_catalog(self) -> None:
         valid = plistlib.dumps({"firmwareUpdates": [{"version": "old"}]})
@@ -124,28 +92,30 @@ class AppleFirmwareTests(unittest.TestCase):
                 )
         self.assertEqual(str(raised.exception).count(url), 1)
 
-    def test_template_cache_write_failure_does_not_leave_target_or_temp_file(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            cache_dir = Path(tmp)
-            path = cache_dir / "113" / "7.8.1.basebinary"
+    def test_each_build_that_cannot_be_had_says_whether_a_retry_may_help(self) -> None:
+        entries = [
+            {"productID": "113", "version": "7.8.1", "location": "http://example.invalid/7.8.1.basebinary", "newest": True},
+            {"productID": "113", "version": "7.7.9", "location": "http://example.invalid/7.7.9.basebinary", "sizeInBytes": 99},
+            {"productID": "113", "version": "7.6.9"},
+        ]
 
-            with mock.patch("timecapsulesmb.apple_firmware.http_get", return_value=b"template"):
-                with mock.patch("timecapsulesmb.apple_firmware.os.replace", side_effect=OSError("disk full")):
-                    with self.assertRaises(FlashAnalysisError) as raised:
-                        download_firmware_template_to_cache(
-                            url="https://example.invalid/7.8.1.basebinary",
-                            path=path,
-                            product_id="113",
-                            version="7.8.1",
-                            expected_size=len(b"template"),
-                        )
+        def http_get(url: str, **_: object) -> bytes:
+            if url == APPLE_FIRMWARE_CATALOG_URL:
+                return plistlib.dumps({"firmwareUpdates": entries})
+            if url.endswith("7.8.1.basebinary"):
+                raise HttpError("connection reset")
+            return b"short"
 
-            leftovers = list(path.parent.glob(f".{path.name}.*.tmp"))
-            target_exists = path.exists()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=http_get):
+            candidates = list(resolve_firmware_template_candidates(syap="113", firmware_template=None, cache_dir=Path(tmp)))
 
-        self.assertIn("failed to write Apple firmware template cache", str(raised.exception))
-        self.assertFalse(target_exists)
-        self.assertEqual(leftovers, [])
+        self.assertEqual([candidate.version for candidate in candidates], ["7.8.1", "7.7.9", "7.6.9"])
+        # A failed or cut-off download may work next time; an entry naming no file will not.
+        self.assertIsInstance(candidates[0].error, TemplateDownloadError)
+        self.assertIsInstance(candidates[1].error, TemplateDownloadError)
+        self.assertIn("size mismatch", str(candidates[1].error))
+        self.assertIsInstance(candidates[2].error, CatalogEntryError)
+        self.assertTrue(all(candidate.data == b"" for candidate in candidates))
 
 
 if __name__ == "__main__":

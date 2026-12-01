@@ -754,6 +754,10 @@ struct FlashAppleFirmwareMatchPayload: Decodable, Equatable {
     let keyID: String?
     let innerModel: Int?
     let innerVersion: String?
+    /// Which builds the search covered: "catalog", "version" or "file".
+    var scope: String? = nil
+    /// The versions compared, newest first.
+    var comparedVersions: [String] = []
 
     enum CodingKeys: String, CodingKey {
         case matched
@@ -767,11 +771,22 @@ struct FlashAppleFirmwareMatchPayload: Decodable, Equatable {
         case keyID = "key_id"
         case innerModel = "inner_model"
         case innerVersion = "inner_version"
+        case verdict
+    }
+
+    private enum VerdictKeys: String, CodingKey {
+        case scope
+        case comparedVersions = "compared_versions"
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.matched = try container.decodeIfPresent(Bool.self, forKey: .matched) ?? false
+        if (try? container.decodeNil(forKey: .verdict)) == false,
+           let verdict = try? container.nestedContainer(keyedBy: VerdictKeys.self, forKey: .verdict) {
+            self.scope = try verdict.decodeIfPresent(String.self, forKey: .scope)
+            self.comparedVersions = try verdict.decodeIfPresent([String].self, forKey: .comparedVersions) ?? []
+        }
         self.templateSource = try container.decodeIfPresent(String.self, forKey: .templateSource) ?? ""
         self.templatePath = try container.decodeIfPresent(String.self, forKey: .templatePath)
         self.templateProductID = try container.decodeIfPresent(String.self, forKey: .templateProductID)
@@ -785,13 +800,25 @@ struct FlashAppleFirmwareMatchPayload: Decodable, Equatable {
     }
 }
 
+/// What a bank holds, as the helper's flash_state.BankContent names it.
+enum FlashBankContent: String, Equatable {
+    case apple
+    case appleWithBootHook = "apple_with_boot_hook"
+    case bootHookNotInCatalog = "boot_hook_not_in_catalog"
+    case noMatch = "no_match"
+    case unchecked
+    case unrecognized
+}
+
 struct FlashBankAppleFirmwareMatchPayload: Decodable, Equatable {
     let bank: String
     let match: FlashAppleFirmwareMatchPayload
+    let content: FlashBankContent
 
     enum CodingKeys: String, CodingKey {
         case bank
         case match
+        case content
     }
 
     init(from decoder: Decoder) throws {
@@ -799,6 +826,8 @@ struct FlashBankAppleFirmwareMatchPayload: Decodable, Equatable {
         self.bank = try container.decodeIfPresent(String.self, forKey: .bank) ?? ""
         self.match = try container.decodeIfPresent(FlashAppleFirmwareMatchPayload.self, forKey: .match)
             ?? FlashAppleFirmwareMatchPayload.empty
+        let content = try container.decodeIfPresent(String.self, forKey: .content).flatMap(FlashBankContent.init(rawValue:))
+        self.content = content ?? (match.matched ? .apple : .noMatch)
     }
 }
 
@@ -906,7 +935,9 @@ struct FlashPlanPayload: Decodable, Equatable {
     let flashPlan: JSONValue?
     let appleFirmwareMatch: FlashAppleFirmwareMatchPayload?
     let appleFirmwareMatches: [FlashBankAppleFirmwareMatchPayload]
-    let appleMatchStatus: String?
+    /// Check Apple Firmware's outcome (`complete`, `incomplete`, `mismatch`),
+    /// decided with the same rule as its summary (the helper's flash_state).
+    let appleCheckOutcome: String?
     let firmwarePayload: FlashFirmwarePayload?
     let firmwarePayloadPath: String?
     let warnings: [String]
@@ -924,7 +955,7 @@ struct FlashPlanPayload: Decodable, Equatable {
         case flashPlan = "flash_plan"
         case appleFirmwareMatch = "apple_firmware_match"
         case appleFirmwareMatches = "apple_firmware_matches"
-        case appleMatchStatus = "apple_match_status"
+        case appleCheckOutcome = "apple_check_outcome"
         case firmwarePayload = "firmware_payload"
         case firmwarePayloadPath = "firmware_payload_path"
         case warnings
@@ -944,7 +975,7 @@ struct FlashPlanPayload: Decodable, Equatable {
         self.flashPlan = try container.decodeIfPresent(JSONValue.self, forKey: .flashPlan)
         self.appleFirmwareMatch = try container.decodeIfPresent(FlashAppleFirmwareMatchPayload.self, forKey: .appleFirmwareMatch)
         self.appleFirmwareMatches = try container.decodeIfPresent([FlashBankAppleFirmwareMatchPayload].self, forKey: .appleFirmwareMatches) ?? []
-        self.appleMatchStatus = try container.decodeIfPresent(String.self, forKey: .appleMatchStatus)
+        self.appleCheckOutcome = try container.decodeIfPresent(String.self, forKey: .appleCheckOutcome)
         self.firmwarePayload = try container.decodeIfPresent(FlashFirmwarePayload.self, forKey: .firmwarePayload)
         self.firmwarePayloadPath = try container.decodeIfPresent(String.self, forKey: .firmwarePayloadPath)
         self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []

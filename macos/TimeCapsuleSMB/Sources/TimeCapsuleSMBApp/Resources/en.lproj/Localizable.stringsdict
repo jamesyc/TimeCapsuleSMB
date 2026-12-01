@@ -34,38 +34,6 @@
 			<string>%lld devices</string>
 		</dict>
 	</dict>
-	<key>backend.summary.flash.apple_some_match</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%1$lld of %2$lld candidate firmware banks %1$#@verb@ Apple stock firmware.</string>
-		<key>verb</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>lld</string>
-			<key>one</key>
-			<string>matches</string>
-			<key>other</key>
-			<string>match</string>
-		</dict>
-	</dict>
-	<key>backend.summary.flash.apple_some_match_version</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%1$lld of %2$lld candidate firmware banks %1$#@verb@ Apple stock firmware %3$@.</string>
-		<key>verb</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>lld</string>
-			<key>one</key>
-			<string>matches</string>
-			<key>other</key>
-			<string>match</string>
-		</dict>
-	</dict>
 	<key>backend.summary.hfs_volumes_found</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>

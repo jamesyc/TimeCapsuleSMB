@@ -28,6 +28,7 @@ from timecapsulesmb.flash import (
     require_zopfli_gzip_available,
     sha256_hex,
 )
+from timecapsulesmb.flash_state import apple_check_bank_line, apple_check_result
 from timecapsulesmb.flash_workflow import (
     FlashPlan,
 )
@@ -174,6 +175,14 @@ def print_flash_summary(manifest: dict[str, object]) -> None:
                 f"Firmware payload: source={payload['template_source']} "
                 f"version={payload['template_version']} sha256={payload['payload_sha256']}"
             )
+        if plan.get("mode") == "check_apple":
+            # Each bank's result, then the sentence the app leads with.
+            print("Apple firmware check:")
+            for result in plan.get("apple_matches") or []:
+                if isinstance(result, dict):
+                    print(f"  {apple_check_bank_line(result, syap=manifest.get('syap'))}")
+            print(apple_check_result(plan).summary.text)
+            return
         if isinstance(apple_match, dict):
             print(
                 f"Apple firmware match: matched={apple_match['matched']} "

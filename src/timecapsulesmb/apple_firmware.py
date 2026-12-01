@@ -26,6 +26,14 @@ UNSUPPORTED_FIRMWARE_KEY_MESSAGE = (
 )
 
 
+class TemplateDownloadError(FlashAnalysisError):
+    """A build could not be downloaded or saved to the cache; trying again may work."""
+
+
+class CatalogEntryError(FlashAnalysisError):
+    """Apple's catalog entry for a build names no file to download; trying again does not help."""
+
+
 @dataclass(frozen=True)
 class FirmwareTemplateCandidate:
     data: bytes
@@ -35,6 +43,10 @@ class FirmwareTemplateCandidate:
     version: str | None
     expected_size: int | None = None
     from_cache: bool = False
+    # Why this catalog build could not be had (TemplateDownloadError or
+    # CatalogEntryError); `data` is then empty. The search goes on to the
+    # next build instead of stopping.
+    error: FlashAnalysisError | None = None
 
 
 def default_firmware_template_cache_root() -> Path:
@@ -120,7 +132,7 @@ def read_cached_or_download_template(entry: dict[str, object], *, cache_dir: Pat
     version = str(entry.get("version") or "")
     url = str(entry.get("location") or "")
     if not product_id or not version or not url:
-        raise FlashAnalysisError("Apple firmware catalog entry is missing productID, version, or location")
+        raise CatalogEntryError("Apple firmware catalog entry is missing productID, version, or location")
     expected_size_raw = entry.get("sizeInBytes")
     expected_size = expected_size_raw if isinstance(expected_size_raw, int) else None
     path = firmware_template_cache_path(cache_dir=cache_dir, product_id=product_id, version=version, url=url)
@@ -154,20 +166,20 @@ def download_firmware_template_to_cache(
     version: str,
     expected_size: int | None,
 ) -> FirmwareTemplateCandidate:
-    path.parent.mkdir(parents=True, exist_ok=True)
     try:
         data = http_get(url, timeout=120, max_bytes=APPLE_FIRMWARE_TEMPLATE_MAX_BYTES)
     except Exception as exc:
-        raise FlashAnalysisError(f"failed to download Apple firmware template: {exc}") from exc
+        raise TemplateDownloadError(f"failed to download Apple firmware template: {exc}") from exc
+    # A short or long file is a download cut off or garbled on the way.
     if expected_size is not None and len(data) != expected_size:
-        raise FlashAnalysisError(
+        raise TemplateDownloadError(
             f"downloaded Apple firmware template size mismatch for {url}: "
             f"got {len(data)}, expected {expected_size}"
         )
     try:
         _atomic_write_bytes(path, data)
     except OSError as exc:
-        raise FlashAnalysisError(f"failed to write Apple firmware template cache {path}: {exc}") from exc
+        raise TemplateDownloadError(f"failed to write Apple firmware template cache {path}: {exc}") from exc
     return FirmwareTemplateCandidate(
         data=data,
         source=url,
@@ -245,8 +257,23 @@ def resolve_firmware_template_candidates(
         version_detail = "" if firmware_version is None else f" version {firmware_version}"
         raise FlashAnalysisError(f"Apple firmware catalog has no basebinary templates for syAP {normalized_syap}{version_detail}")
     for entry in _sorted_firmware_entries(entries):
-        yield read_cached_or_download_template(entry, cache_dir=resolved_cache_dir)
+        try:
+            yield read_cached_or_download_template(entry, cache_dir=resolved_cache_dir)
+        except (TemplateDownloadError, CatalogEntryError) as exc:
+            yield FirmwareTemplateCandidate(
+                data=b"",
+                source=str(entry.get("location") or ""),
+                path=None,
+                product_id=str(entry.get("productID") or "") or None,
+                version=str(entry.get("version") or "") or None,
+                error=exc,
+            )
 
 
-def is_missing_key_error(message: str) -> bool:
-    return "no candidate basebinary key validated checksum" in message or "no candidate keys were provided" in message
+def firmware_template_scope(*, firmware_template: Path | None, firmware_version: str | None) -> str:
+    """Which builds a search covers: one template file, one named version, or the model's whole catalog."""
+    if firmware_template is not None:
+        return "file"
+    if firmware_version is not None:
+        return "version"
+    return "catalog"

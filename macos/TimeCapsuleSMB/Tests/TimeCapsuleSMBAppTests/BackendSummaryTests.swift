@@ -77,9 +77,9 @@ final class BackendSummaryTests: XCTestCase {
 
     func testSummaryRoundTripsThroughCodable() throws {
         let summary = BackendSummary(
-            key: "backend.summary.flash.apple_some_match_version",
-            arguments: [.int(1), .int(2), .string("7.8.1")],
-            text: "1 of 2 candidate firmware banks matches Apple stock firmware 7.8.1."
+            key: "backend.summary.discovered_devices",
+            arguments: [.int(2)],
+            text: "Discovered 2 devices."
         )
 
         let decoded = try JSONDecoder().decode(BackendSummary.self, from: JSONEncoder().encode(summary))

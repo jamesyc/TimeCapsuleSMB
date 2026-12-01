@@ -178,14 +178,26 @@ class SummaryProducerTests(unittest.TestCase):
         "doctor_fatal": ("doctor_found_fatal", [], "Doctor found one or more fatal problems."),
         "flash_backup": ("flash_backup_saved", ["/tmp/flash-backup"], "Flash backup saved to /tmp/flash-backup."),
         "flash_apple_stock_match": ("flash.apple_stock_match", [], "Active firmware bank matches Apple stock firmware."),
-        "flash_apple_stock_mismatch_version": (
-            "flash.apple_stock_mismatch_version", ["7.8.1"], "Active firmware bank does not match Apple stock firmware 7.8.1."),
         "flash_apple_all_match": ("flash.apple_all_match", [], "All candidate firmware banks match Apple stock firmware."),
-        "flash_apple_none_match_version": (
-            "flash.apple_none_match_version", ["7.8.1"], "No candidate firmware banks match Apple stock firmware 7.8.1."),
-        "flash_apple_some_match": ("flash.apple_some_match", [1, 2], "1 of 2 candidate firmware banks matches Apple stock firmware."),
-        "flash_apple_some_match_version": (
-            "flash.apple_some_match_version", [1, 2, "7.8.1"], "1 of 2 candidate firmware banks matches Apple stock firmware 7.8.1."),
+        "flash_apple_check_incomplete": (
+            "flash.apple_check_incomplete", [],
+            "Some of Apple's firmware for this model could not be downloaded, so this check is incomplete. Try again later."),
+        "flash_apple_check_incomplete_key": (
+            "flash.apple_check_incomplete_key", [],
+            "Some of Apple's firmware for this model could not be decrypted with any known key, so this check is "
+            "incomplete. Report it so the key can be added."),
+        "flash_apple_check_incomplete_unusable": (
+            "flash.apple_check_incomplete_unusable", [],
+            "A firmware file to compare with could not be used, so this check is incomplete."),
+        "flash_apple_check_secondary_unpublished": (
+            "flash.apple_check_secondary_unpublished", [],
+            "The secondary (backup) bank matches none of the firmware Apple publishes for this model. It passes its "
+            "checksum, so it is not damaged: it may hold firmware Apple no longer lists, such as the firmware the "
+            "device shipped with. It can stay as it is."),
+        "flash_apple_check_boot_hook": (
+            "flash.apple_check_boot_hook", [],
+            "Every firmware bank checked is Apple firmware. The one with the boot hook differs from Apple's only in "
+            "its boot script."),
         "flash_restore_validated": ("flash.apple_restore_validated", [], "Apple restore firmware validated."),
         "flash_restore_validated_version": (
             "flash.apple_restore_validated_version", ["7.8.1"], "Apple restore firmware validated (version 7.8.1)."),
@@ -265,14 +277,16 @@ class SummaryProducerTests(unittest.TestCase):
         self.assertEqual(alone["summary"], "Discovered 0 devices.")
         self.assertEqual(alone["counts"]["devices"], 1)
 
-    def test_some_banks_match_agrees_with_the_matched_count(self) -> None:
-        def some_match(matched: list[bool]) -> str:
-            matches = [{"bank": f"bank{i}", "match": {"matched": m, "template_version": None}} for i, m in enumerate(matched)]
-            return summary_payloads._flash_plan(
-                "check_apple", apple_match=matches[0]["match"], apple_matches=matches)["summary"]
+    def test_check_apple_names_a_version_only_when_every_bank_holds_it(self) -> None:
+        def summary(versions: list[str | None]) -> tuple[str, list[object]]:
+            matches = [{"bank": bank, "content": "apple", "match": {"matched": True, "template_version": version}}
+                       for bank, version in zip(["primary", "secondary"], versions)]
+            plan = summary_payloads._flash_plan("check_apple", apple_match=matches[0]["match"], apple_matches=matches)
+            return plan["summary_key"], plan["summary_args"]
 
-        self.assertEqual(some_match([True, False]), "1 of 2 candidate firmware banks matches Apple stock firmware.")
-        self.assertEqual(some_match([True, True, False]), "2 of 3 candidate firmware banks match Apple stock firmware.")
+        self.assertEqual(summary(["7.8.1", "7.8.1"]), ("flash.apple_all_match_version", ["7.8.1"]))
+        self.assertEqual(summary(["7.8.1", "7.6.1"]), ("flash.apple_all_match", []))
+        self.assertEqual(summary(["7.8.1", None]), ("flash.apple_all_match", []))
 
     def test_unknown_flash_modes_keep_english_without_a_key(self) -> None:
         from timecapsulesmb.app import contracts
