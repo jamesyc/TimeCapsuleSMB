@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from timecapsulesmb.core.summaries import Summary
+from timecapsulesmb.flash_boot import KNOWN_LOGINS
 from timecapsulesmb.flash_catalog import UNCHECKED_CAUSE_ORDER, BuildOutcome, VerdictKind
 from timecapsulesmb.flash_payloads import AppleFirmwareMatch
 
@@ -81,7 +82,7 @@ def bank_content(login_classification: str | None, match: AppleFirmwareMatch) ->
     if verdict is not None and verdict.scope != "catalog":
         # One named build says nothing about the rest of the catalog.
         return BankContent.NO_MATCH
-    if login_classification not in {"stock", "already_patched"}:
+    if login_classification not in KNOWN_LOGINS:
         return BankContent.UNRECOGNIZED
     if login_classification == "already_patched":
         return BankContent.BOOT_HOOK_NOT_IN_CATALOG

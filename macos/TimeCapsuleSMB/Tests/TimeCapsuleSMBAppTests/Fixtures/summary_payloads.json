@@ -1011,30 +1011,20 @@
           "cks2": 103390548
         },
         "active_bank": "primary",
-        "active_selection": {
-          "candidates": [
-            "primary"
-          ],
-          "selected_by": "automatic",
-          "status": "selected"
-        },
         "backup_dir": "/tmp/flash-backup",
         "banks": [
           {
             "acp_checksum": "0x4068a2ea",
             "acp_checksum_matches": true,
-            "active_candidate": true,
-            "active_failures": [],
-            "active_selection_failures": [],
             "analysis_error": null,
             "backup_failures": [],
             "backup_valid": true,
+            "bank_check_failures": [],
             "device": "/dev/rflash0.raw",
             "footer": {
               "checksum": "0x4068a2ea",
               "end_offset": 358,
-              "offset": 374,
-              "valid": true
+              "offset": 374
             },
             "gzip": {
               "consumed_length": 336,
@@ -1044,7 +1034,6 @@
             },
             "kernel_identity_detail": "running OS release '4.0_STABLE' found in decompressed image",
             "kernel_identity_match": true,
-            "live_login_match": true,
             "login": {
               "classification": "stock",
               "length": 386,
@@ -1053,6 +1042,7 @@
               "sha256": "348bf84c9b6a8131322934e9a9a5277b92db2afebf42de8498d80023f364d70f"
             },
             "name": "primary",
+            "passes_bank_checks": true,
             "patch": null,
             "patch_error": null,
             "sha256": "bff85367f1e21fc701d833761529039610c619001443418d0ac207037538215b",
@@ -1063,22 +1053,17 @@
           {
             "acp_checksum": "0x06299d54",
             "acp_checksum_matches": true,
-            "active_candidate": false,
-            "active_failures": [
-              "running OS release '4.0_STABLE' not found in decompressed image"
-            ],
-            "active_selection_failures": [
-              "running OS release '4.0_STABLE' not found in decompressed image"
-            ],
             "analysis_error": null,
             "backup_failures": [],
             "backup_valid": true,
+            "bank_check_failures": [
+              "running OS release '4.0_STABLE' not found in decompressed image"
+            ],
             "device": "/dev/rflash1.raw",
             "footer": {
               "checksum": "0x06299d54",
               "end_offset": 355,
-              "offset": 371,
-              "valid": true
+              "offset": 371
             },
             "gzip": {
               "consumed_length": 333,
@@ -1088,7 +1073,6 @@
             },
             "kernel_identity_detail": "running OS release '4.0_STABLE' not found in decompressed image",
             "kernel_identity_match": false,
-            "live_login_match": true,
             "login": {
               "classification": "stock",
               "length": 386,
@@ -1097,6 +1081,7 @@
               "sha256": "348bf84c9b6a8131322934e9a9a5277b92db2afebf42de8498d80023f364d70f"
             },
             "name": "secondary",
+            "passes_bank_checks": false,
             "patch": null,
             "patch_error": null,
             "sha256": "ef0a13e524eca8dbabcf3c0c446c83f69aae4fc486e5de41e13c751d03d8a8e6",
@@ -1105,6 +1090,10 @@
             "write_decision": "backup only; no patch candidate built"
           }
         ],
+        "boot": {
+          "needs_attention": false,
+          "state": "in_sync"
+        },
         "counts": {
           "banks": 2
         },
@@ -1114,13 +1103,19 @@
           "primary": "/tmp/flash-backup/primary.raw",
           "secondary": "/tmp/flash-backup/secondary.raw"
         },
+        "footer_slot_rereads": {
+          "primary": null,
+          "secondary": null
+        },
         "host": "10.0.0.2",
         "live_login": {
+          "classification": "stock",
           "sha256": "348bf84c9b6a8131322934e9a9a5277b92db2afebf42de8498d80023f364d70f",
           "size": 386
         },
         "operation": "read_only",
         "os_release": "4.0_STABLE",
+        "running_login": "stock",
         "schema_version": 1,
         "summary": "Flash backup saved to /tmp/flash-backup.",
         "summary_args": [
@@ -1128,7 +1123,7 @@
         ],
         "summary_key": "flash_backup_saved",
         "syap": "119",
-        "write_policy": "active_bank_only"
+        "write_policy": "read_only"
       },
       "request_id": "fixture",
       "schema_version": 1,
@@ -1146,30 +1141,20 @@
           "cks2": 103390548
         },
         "active_bank": "primary",
-        "active_selection": {
-          "candidates": [
-            "primary"
-          ],
-          "selected_by": "automatic",
-          "status": "selected"
-        },
         "backup_dir": "/tmp/flash-backup",
         "banks": [
           {
             "acp_checksum": "0x522c6d3d",
             "acp_checksum_matches": true,
-            "active_candidate": true,
-            "active_failures": [],
-            "active_selection_failures": [],
             "analysis_error": null,
             "backup_failures": [],
             "backup_valid": true,
+            "bank_check_failures": [],
             "device": "/dev/rflash0.raw",
             "footer": {
               "checksum": "0x522c6d3d",
               "end_offset": 246,
-              "offset": 262,
-              "valid": true
+              "offset": 262
             },
             "gzip": {
               "consumed_length": 224,
@@ -1179,7 +1164,6 @@
             },
             "kernel_identity_detail": "running OS release '4.0_STABLE' found in decompressed image",
             "kernel_identity_match": true,
-            "live_login_match": true,
             "login": {
               "classification": "already_patched",
               "length": 219,
@@ -1188,6 +1172,7 @@
               "sha256": "6985bd9cf96750099d1da086fd441ec6a926563c1059e1923c986f6adafae16c"
             },
             "name": "primary",
+            "passes_bank_checks": true,
             "patch": null,
             "patch_error": null,
             "sha256": "d147e8e0c0c51d19928979aaeed7f33e7f85c95b6206a4547bfd53607e2c5866",
@@ -1198,22 +1183,17 @@
           {
             "acp_checksum": "0x06299d54",
             "acp_checksum_matches": true,
-            "active_candidate": false,
-            "active_failures": [
-              "running OS release '4.0_STABLE' not found in decompressed image"
-            ],
-            "active_selection_failures": [
-              "running OS release '4.0_STABLE' not found in decompressed image"
-            ],
             "analysis_error": null,
             "backup_failures": [],
             "backup_valid": true,
+            "bank_check_failures": [
+              "running OS release '4.0_STABLE' not found in decompressed image"
+            ],
             "device": "/dev/rflash1.raw",
             "footer": {
               "checksum": "0x06299d54",
               "end_offset": 355,
-              "offset": 371,
-              "valid": true
+              "offset": 371
             },
             "gzip": {
               "consumed_length": 333,
@@ -1223,7 +1203,6 @@
             },
             "kernel_identity_detail": "running OS release '4.0_STABLE' not found in decompressed image",
             "kernel_identity_match": false,
-            "live_login_match": false,
             "login": {
               "classification": "stock",
               "length": 386,
@@ -1232,6 +1211,7 @@
               "sha256": "348bf84c9b6a8131322934e9a9a5277b92db2afebf42de8498d80023f364d70f"
             },
             "name": "secondary",
+            "passes_bank_checks": false,
             "patch": null,
             "patch_error": null,
             "sha256": "ef0a13e524eca8dbabcf3c0c446c83f69aae4fc486e5de41e13c751d03d8a8e6",
@@ -1240,6 +1220,10 @@
             "write_decision": "backup only; no patch candidate built"
           }
         ],
+        "boot": {
+          "needs_attention": false,
+          "state": "in_sync"
+        },
         "counts": {
           "banks": 2
         },
@@ -1249,13 +1233,19 @@
           "primary": "/tmp/flash-backup/primary.raw",
           "secondary": "/tmp/flash-backup/secondary.raw"
         },
+        "footer_slot_rereads": {
+          "primary": null,
+          "secondary": null
+        },
         "host": "10.0.0.2",
         "live_login": {
+          "classification": "already_patched",
           "sha256": "6985bd9cf96750099d1da086fd441ec6a926563c1059e1923c986f6adafae16c",
           "size": 219
         },
         "operation": "read_only",
         "os_release": "4.0_STABLE",
+        "running_login": "already_patched",
         "schema_version": 1,
         "summary": "Flash backup saved to /tmp/flash-backup.",
         "summary_args": [
@@ -1263,7 +1253,7 @@
         ],
         "summary_key": "flash_backup_saved",
         "syap": "119",
-        "write_policy": "active_bank_only"
+        "write_policy": "read_only"
       },
       "request_id": "fixture",
       "schema_version": 1,
@@ -1281,30 +1271,20 @@
           "cks2": 0
         },
         "active_bank": "primary",
-        "active_selection": {
-          "candidates": [
-            "primary"
-          ],
-          "selected_by": "automatic",
-          "status": "selected"
-        },
         "backup_dir": "/tmp/flash-backup",
         "banks": [
           {
             "acp_checksum": "0x3f2f17d3",
             "acp_checksum_matches": true,
-            "active_candidate": true,
-            "active_failures": [],
-            "active_selection_failures": [],
             "analysis_error": null,
             "backup_failures": [],
             "backup_valid": true,
+            "bank_check_failures": [],
             "device": "/dev/rflash0.raw",
             "footer": {
               "checksum": "0x3f2f17d3",
               "end_offset": 85,
-              "offset": 101,
-              "valid": true
+              "offset": 101
             },
             "gzip": {
               "consumed_length": 63,
@@ -1314,7 +1294,6 @@
             },
             "kernel_identity_detail": "running OS release '4.0_STABLE' found in decompressed image",
             "kernel_identity_match": true,
-            "live_login_match": false,
             "login": {
               "classification": "unknown",
               "length": null,
@@ -1323,6 +1302,7 @@
               "sha256": null
             },
             "name": "primary",
+            "passes_bank_checks": true,
             "patch": null,
             "patch_error": null,
             "sha256": "0ecd4f7d56c8506d9d66f76dd15fd233e88622bc5c78b9466b8299edbd39a21c",
@@ -1333,26 +1313,22 @@
           {
             "acp_checksum": "0x00000000",
             "acp_checksum_matches": null,
-            "active_candidate": false,
-            "active_failures": [
-              "expected exactly one valid footer, found 0"
-            ],
-            "active_selection_failures": [
-              "expected exactly one valid footer, found 0"
-            ],
             "analysis_error": "expected exactly one valid footer, found 0",
             "backup_failures": [
               "expected exactly one valid footer, found 0"
             ],
             "backup_valid": false,
+            "bank_check_failures": [
+              "expected exactly one valid footer, found 0"
+            ],
             "device": "/dev/rflash1.raw",
             "footer": null,
             "gzip": null,
             "kernel_identity_detail": null,
             "kernel_identity_match": false,
-            "live_login_match": null,
             "login": null,
             "name": "secondary",
+            "passes_bank_checks": false,
             "patch": null,
             "patch_error": null,
             "sha256": "353bdcc17616f4ab51672dfa651491e76a296fa73f7c1c029a7000d62975b478",
@@ -1361,6 +1337,10 @@
             "write_decision": "backup only; no patch candidate built"
           }
         ],
+        "boot": {
+          "needs_attention": false,
+          "state": "unknown"
+        },
         "counts": {
           "banks": 2
         },
@@ -1370,13 +1350,19 @@
           "primary": "/tmp/flash-backup/primary.raw",
           "secondary": "/tmp/flash-backup/secondary.raw"
         },
+        "footer_slot_rereads": {
+          "primary": null,
+          "secondary": null
+        },
         "host": "10.0.0.2",
         "live_login": {
+          "classification": "stock",
           "sha256": "348bf84c9b6a8131322934e9a9a5277b92db2afebf42de8498d80023f364d70f",
           "size": 386
         },
         "operation": "read_only",
         "os_release": "4.0_STABLE",
+        "running_login": "stock",
         "schema_version": 1,
         "summary": "Flash backup saved to /tmp/flash-backup.",
         "summary_args": [
@@ -1384,7 +1370,7 @@
         ],
         "summary_key": "flash_backup_saved",
         "syap": "119",
-        "write_policy": "active_bank_only"
+        "write_policy": "read_only"
       },
       "request_id": "fixture",
       "schema_version": 1,
@@ -1465,7 +1451,13 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
           "target_bank": "primary",
@@ -1559,7 +1551,13 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
           "target_bank": "primary",
@@ -1709,10 +1707,16 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
-          "target_bank": null,
+          "target_bank": "primary",
           "warnings": [],
           "write_requested": false
         },
@@ -1857,10 +1861,16 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
-          "target_bank": null,
+          "target_bank": "primary",
           "warnings": [],
           "write_requested": false
         },
@@ -2017,10 +2027,16 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
-          "target_bank": null,
+          "target_bank": "primary",
           "warnings": [],
           "write_requested": false
         },
@@ -2175,10 +2191,16 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
-          "target_bank": null,
+          "target_bank": "primary",
           "warnings": [],
           "write_requested": false
         },
@@ -2333,10 +2355,16 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
-          "target_bank": null,
+          "target_bank": "primary",
           "warnings": [],
           "write_requested": false
         },
@@ -2427,7 +2455,13 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
           "target_bank": "primary",
@@ -2521,7 +2555,13 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
           "target_bank": "primary",
@@ -2669,10 +2709,16 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
-          "target_bank": null,
+          "target_bank": "primary",
           "warnings": [],
           "write_requested": false
         },
@@ -2821,10 +2867,16 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
-          "target_bank": null,
+          "target_bank": "primary",
           "warnings": [],
           "write_requested": false
         },
@@ -2969,10 +3021,16 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
-          "target_bank": null,
+          "target_bank": "primary",
           "warnings": [],
           "write_requested": false
         },
@@ -3117,10 +3175,16 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
-          "target_bank": null,
+          "target_bank": "primary",
           "warnings": [],
           "write_requested": false
         },
@@ -3265,10 +3329,16 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "check_apple",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
-          "target_bank": null,
+          "target_bank": "primary",
           "warnings": [],
           "write_requested": false
         },
@@ -3285,6 +3355,238 @@
       "type": "result"
     },
     "name": "flash_apple_check_boot_hook_unpublished"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": true,
+        "apple_check_outcome": null,
+        "apple_firmware_match": null,
+        "apple_firmware_matches": [],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {},
+        "firmware_payload": null,
+        "firmware_payload_path": null,
+        "flash_plan": {
+          "already_satisfied": true,
+          "apple_match": null,
+          "apple_matches": [],
+          "boot": {
+            "needs_attention": true,
+            "state": "hook_waits_for_power_cycle"
+          },
+          "follow_up": "power_cycle",
+          "mode": "patch",
+          "not_in_catalog": false,
+          "payload": null,
+          "secondary_refresh": null,
+          "target_bank": "primary",
+          "warnings": [],
+          "write_requested": false
+        },
+        "mode": "patch",
+        "schema_version": 1,
+        "summary": "The primary bank already has the boot hook. Unplug the device, wait 10 seconds and plug it back in to start it.",
+        "summary_args": [],
+        "summary_key": "flash.patch_satisfied_power_cycle_pending",
+        "warnings": [],
+        "write_requested": false
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_patch_satisfied_power_cycle_pending"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": true,
+        "apple_check_outcome": null,
+        "apple_firmware_match": {
+          "inner_model": 119,
+          "inner_sha256": "d78dab08a22fe0d8b72450b03023ab475f37e027e2d5b76973a6e91a96504358",
+          "inner_size": 358,
+          "inner_version": "0x00070801",
+          "key_id": "key-one",
+          "matched": true,
+          "matched_with_boot_hook": false,
+          "template_path": "/tmp/firmware.basebinary",
+          "template_product_id": "119",
+          "template_sha256": "template-sha",
+          "template_source": "catalog",
+          "template_version": "7.8.1",
+          "verdict": null
+        },
+        "apple_firmware_matches": [
+          {
+            "bank": "primary",
+            "content": "apple",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "d78dab08a22fe0d8b72450b03023ab475f37e027e2d5b76973a6e91a96504358",
+              "inner_size": 358,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": true,
+              "matched_with_boot_hook": false,
+              "template_path": "/tmp/firmware.basebinary",
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": null
+            }
+          }
+        ],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {
+          "primary_restore_basebinary_payload": "/tmp/flash-backup/primary.restore.basebinary"
+        },
+        "firmware_payload": {
+          "expected_login_classification": "stock",
+          "expected_prefix_sha256": "d78dab08a22fe0d8b72450b03023ab475f37e027e2d5b76973a6e91a96504358",
+          "expected_prefix_size": 358,
+          "inner_model": 119,
+          "inner_payload_size": 358,
+          "inner_version": "0x00070801",
+          "key_id": "key-one",
+          "payload_sha256": "payload-sha",
+          "payload_size": 10,
+          "template_path": "/tmp/firmware.basebinary",
+          "template_product_id": "119",
+          "template_sha256": "template-sha",
+          "template_source": "catalog",
+          "template_version": "7.8.1"
+        },
+        "firmware_payload_path": "/tmp/flash-backup/primary.restore.basebinary",
+        "flash_plan": {
+          "already_satisfied": true,
+          "apple_match": {
+            "inner_model": 119,
+            "inner_sha256": "d78dab08a22fe0d8b72450b03023ab475f37e027e2d5b76973a6e91a96504358",
+            "inner_size": 358,
+            "inner_version": "0x00070801",
+            "key_id": "key-one",
+            "matched": true,
+            "matched_with_boot_hook": false,
+            "template_path": "/tmp/firmware.basebinary",
+            "template_product_id": "119",
+            "template_sha256": "template-sha",
+            "template_source": "catalog",
+            "template_version": "7.8.1",
+            "verdict": null
+          },
+          "apple_matches": [
+            {
+              "bank": "primary",
+              "content": "apple",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "d78dab08a22fe0d8b72450b03023ab475f37e027e2d5b76973a6e91a96504358",
+                "inner_size": 358,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": true,
+                "matched_with_boot_hook": false,
+                "template_path": "/tmp/firmware.basebinary",
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": null
+              }
+            }
+          ],
+          "boot": {
+            "needs_attention": true,
+            "state": "unhook_waits_for_restart"
+          },
+          "follow_up": "restart",
+          "mode": "restore",
+          "not_in_catalog": false,
+          "payload": {
+            "expected_login_classification": "stock",
+            "expected_prefix_sha256": "d78dab08a22fe0d8b72450b03023ab475f37e027e2d5b76973a6e91a96504358",
+            "expected_prefix_size": 358,
+            "inner_model": 119,
+            "inner_payload_size": 358,
+            "inner_version": "0x00070801",
+            "key_id": "key-one",
+            "payload_sha256": "payload-sha",
+            "payload_size": 10,
+            "template_path": "/tmp/firmware.basebinary",
+            "template_product_id": "119",
+            "template_sha256": "template-sha",
+            "template_source": "catalog",
+            "template_version": "7.8.1"
+          },
+          "secondary_refresh": null,
+          "target_bank": "primary",
+          "warnings": [],
+          "write_requested": false
+        },
+        "mode": "restore",
+        "schema_version": 1,
+        "summary": "The primary bank already holds Apple's firmware. Restart the device to finish removing the boot hook.",
+        "summary_args": [],
+        "summary_key": "flash.restore_satisfied_restart_pending",
+        "warnings": [],
+        "write_requested": false
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_restore_satisfied_restart_pending"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": true,
+        "apple_check_outcome": null,
+        "apple_firmware_match": null,
+        "apple_firmware_matches": [],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {},
+        "firmware_payload": null,
+        "firmware_payload_path": null,
+        "flash_plan": {
+          "already_satisfied": true,
+          "apple_match": null,
+          "apple_matches": [],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
+          "mode": "restore",
+          "not_in_catalog": true,
+          "payload": null,
+          "secondary_refresh": null,
+          "target_bank": "primary",
+          "warnings": [],
+          "write_requested": false
+        },
+        "mode": "restore",
+        "schema_version": 1,
+        "summary": "The primary bank has Apple's boot script, so there is no boot hook to remove. Its firmware is not in Apple's catalog, so restore has nothing to write.",
+        "summary_args": [],
+        "summary_key": "flash.restore_not_needed_unpublished",
+        "warnings": [],
+        "write_requested": false
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_restore_not_needed_unpublished"
   },
   {
     "event": {
@@ -3388,7 +3690,13 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "download_only",
+          "not_in_catalog": false,
           "payload": {
             "expected_login_classification": "stock",
             "expected_prefix_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -3526,7 +3834,13 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "download_only",
+          "not_in_catalog": false,
           "payload": {
             "expected_login_classification": "stock",
             "expected_prefix_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -3666,7 +3980,13 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "download_only",
+          "not_in_catalog": false,
           "payload": {
             "expected_login_classification": "stock",
             "expected_prefix_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -3806,7 +4126,13 @@
               }
             }
           ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "download_only",
+          "not_in_catalog": false,
           "payload": {
             "expected_login_classification": "stock",
             "expected_prefix_sha256": "b5f7217b8480e6c8bc10c23a3c8994c36cfb982afbbce5cdd10c80448a722cdd",
@@ -3862,7 +4188,13 @@
           "already_satisfied": true,
           "apple_match": null,
           "apple_matches": [],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "none",
           "mode": "patch",
+          "not_in_catalog": false,
           "payload": null,
           "secondary_refresh": null,
           "target_bank": "primary",
@@ -3975,7 +4307,13 @@
           "already_satisfied": false,
           "apple_match": null,
           "apple_matches": [],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "power_cycle",
           "mode": "patch",
+          "not_in_catalog": false,
           "payload": {
             "expected_login_classification": "already_patched",
             "expected_prefix_sha256": "6473d723bc68992424dc599fb24f5db284b35c243ae9a23f35fd9fbb51137d6a",
@@ -4025,7 +4363,7 @@
           "inner_version": "0x00070801",
           "key_id": "key-one",
           "matched": false,
-          "matched_with_boot_hook": false,
+          "matched_with_boot_hook": true,
           "template_path": "/tmp/firmware.basebinary",
           "template_product_id": "119",
           "template_sha256": "template-sha",
@@ -4033,7 +4371,27 @@
           "template_version": "7.8.1",
           "verdict": null
         },
-        "apple_firmware_matches": [],
+        "apple_firmware_matches": [
+          {
+            "bank": "primary",
+            "content": "apple_with_boot_hook",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "8f48ecba4c2eb1d287dffc18726b8393694bf604e39ed0fdd26a6fed6ef28f28",
+              "inner_size": 64,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": false,
+              "matched_with_boot_hook": true,
+              "template_path": "/tmp/firmware.basebinary",
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": null
+            }
+          }
+        ],
         "backup_dir": "/tmp/flash-backup",
         "files": {
           "primary_restore_basebinary_payload": "/tmp/flash-backup/primary.restore.basebinary"
@@ -4064,7 +4422,7 @@
             "inner_version": "0x00070801",
             "key_id": "key-one",
             "matched": false,
-            "matched_with_boot_hook": false,
+            "matched_with_boot_hook": true,
             "template_path": "/tmp/firmware.basebinary",
             "template_product_id": "119",
             "template_sha256": "template-sha",
@@ -4072,8 +4430,34 @@
             "template_version": "7.8.1",
             "verdict": null
           },
-          "apple_matches": [],
+          "apple_matches": [
+            {
+              "bank": "primary",
+              "content": "apple_with_boot_hook",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "8f48ecba4c2eb1d287dffc18726b8393694bf604e39ed0fdd26a6fed6ef28f28",
+                "inner_size": 64,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": false,
+                "matched_with_boot_hook": true,
+                "template_path": "/tmp/firmware.basebinary",
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": null
+              }
+            }
+          ],
+          "boot": {
+            "needs_attention": false,
+            "state": "in_sync"
+          },
+          "follow_up": "restart",
           "mode": "restore",
+          "not_in_catalog": false,
           "payload": {
             "expected_login_classification": "stock",
             "expected_prefix_sha256": "8f48ecba4c2eb1d287dffc18726b8393694bf604e39ed0fdd26a6fed6ef28f28",
@@ -4116,21 +4500,7 @@
       "payload": {
         "already_satisfied": false,
         "apple_check_outcome": null,
-        "apple_firmware_match": {
-          "inner_model": 116,
-          "inner_sha256": "738d47bcf12a86398ca71e9f6771f277b0394cd5f432a7dd25a5566da63221ab",
-          "inner_size": 3407972,
-          "inner_version": "0x00070801",
-          "key_id": "key-one",
-          "matched": false,
-          "matched_with_boot_hook": false,
-          "template_path": "/tmp/firmware.basebinary",
-          "template_product_id": "116",
-          "template_sha256": "template-sha",
-          "template_source": "catalog",
-          "template_version": "7.8.1",
-          "verdict": null
-        },
+        "apple_firmware_match": null,
         "apple_firmware_matches": [],
         "backup_dir": "/tmp/flash-backup",
         "files": {
@@ -4155,23 +4525,15 @@
         "firmware_payload_path": "/tmp/flash-backup/secondary.restore.basebinary",
         "flash_plan": {
           "already_satisfied": false,
-          "apple_match": {
-            "inner_model": 116,
-            "inner_sha256": "738d47bcf12a86398ca71e9f6771f277b0394cd5f432a7dd25a5566da63221ab",
-            "inner_size": 3407972,
-            "inner_version": "0x00070801",
-            "key_id": "key-one",
-            "matched": false,
-            "matched_with_boot_hook": false,
-            "template_path": "/tmp/firmware.basebinary",
-            "template_product_id": "116",
-            "template_sha256": "template-sha",
-            "template_source": "catalog",
-            "template_version": "7.8.1",
-            "verdict": null
-          },
+          "apple_match": null,
           "apple_matches": [],
+          "boot": {
+            "needs_attention": false,
+            "state": "unknown"
+          },
+          "follow_up": "none",
           "mode": "restore",
+          "not_in_catalog": false,
           "payload": {
             "expected_login_classification": "stock",
             "expected_prefix_sha256": "738d47bcf12a86398ca71e9f6771f277b0394cd5f432a7dd25a5566da63221ab",
@@ -4286,6 +4648,306 @@
       "type": "result"
     },
     "name": "flash_patch_write_validated"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "backup_dir": "/tmp/flash-backup",
+        "mode": "patch",
+        "post_write_action": "none",
+        "reboot_requested": false,
+        "rebooted": false,
+        "schema_version": 1,
+        "summary": "Flash patch write validated; the device already runs the boot hook.",
+        "summary_args": [],
+        "summary_key": "flash_patch_write_validated_running",
+        "waited_after_reboot": false,
+        "write_outcome": {
+          "bank": "primary",
+          "device": "/dev/rflash0.raw",
+          "expected_prefix_sha256": "6473d723bc68992424dc599fb24f5db284b35c243ae9a23f35fd9fbb51137d6a",
+          "expected_prefix_size": 64,
+          "firmware_payload_sha256": "payload-sha",
+          "firmware_payload_size": 10,
+          "mode": "patch",
+          "post_write_action": "none",
+          "reboot_requested": false,
+          "rebooted": false,
+          "status": "validated",
+          "waited_after_reboot": false,
+          "write_may_have_modified_device": true,
+          "write_validated": true
+        },
+        "write_status": "validated",
+        "write_validated": true
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_patch_write_validated_running"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "backup_dir": "/tmp/flash-backup",
+        "mode": "restore",
+        "post_write_action": "none",
+        "reboot_requested": false,
+        "rebooted": false,
+        "schema_version": 1,
+        "summary": "Flash restore write validated; the device already runs Apple's boot script.",
+        "summary_args": [],
+        "summary_key": "flash_restore_write_validated_running",
+        "waited_after_reboot": false,
+        "write_outcome": {
+          "bank": "primary",
+          "device": "/dev/rflash0.raw",
+          "expected_prefix_sha256": "8f48ecba4c2eb1d287dffc18726b8393694bf604e39ed0fdd26a6fed6ef28f28",
+          "expected_prefix_size": 64,
+          "firmware_payload_sha256": "payload-sha",
+          "firmware_payload_size": 10,
+          "mode": "restore",
+          "post_write_action": "none",
+          "reboot_requested": false,
+          "rebooted": false,
+          "status": "validated",
+          "waited_after_reboot": false,
+          "write_may_have_modified_device": true,
+          "write_validated": true
+        },
+        "write_status": "validated",
+        "write_validated": true
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_restore_write_validated_running"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": false,
+        "apple_check_outcome": null,
+        "apple_firmware_match": null,
+        "apple_firmware_matches": [],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {
+          "primary_patch_basebinary_payload": "/tmp/flash-backup/primary.patched.basebinary"
+        },
+        "firmware_payload": {
+          "expected_login_classification": "already_patched",
+          "expected_prefix_sha256": "6473d723bc68992424dc599fb24f5db284b35c243ae9a23f35fd9fbb51137d6a",
+          "expected_prefix_size": 64,
+          "inner_model": 119,
+          "inner_payload_size": 64,
+          "inner_version": "0x00070801",
+          "key_id": "key-one",
+          "payload_sha256": "payload-sha",
+          "payload_size": 10,
+          "template_path": "/tmp/firmware.basebinary",
+          "template_product_id": "119",
+          "template_sha256": "template-sha",
+          "template_source": "catalog",
+          "template_version": "7.8.1"
+        },
+        "firmware_payload_path": "/tmp/flash-backup/primary.patched.basebinary",
+        "flash_plan": {
+          "already_satisfied": false,
+          "apple_match": null,
+          "apple_matches": [],
+          "boot": {
+            "needs_attention": true,
+            "state": "unhook_waits_for_restart"
+          },
+          "follow_up": "none",
+          "mode": "patch",
+          "not_in_catalog": false,
+          "payload": {
+            "expected_login_classification": "already_patched",
+            "expected_prefix_sha256": "6473d723bc68992424dc599fb24f5db284b35c243ae9a23f35fd9fbb51137d6a",
+            "expected_prefix_size": 64,
+            "inner_model": 119,
+            "inner_payload_size": 64,
+            "inner_version": "0x00070801",
+            "key_id": "key-one",
+            "payload_sha256": "payload-sha",
+            "payload_size": 10,
+            "template_path": "/tmp/firmware.basebinary",
+            "template_product_id": "119",
+            "template_sha256": "template-sha",
+            "template_source": "catalog",
+            "template_version": "7.8.1"
+          },
+          "secondary_refresh": null,
+          "target_bank": "primary",
+          "warnings": [],
+          "write_requested": true
+        },
+        "mode": "patch",
+        "schema_version": 1,
+        "summary": "Patch will put the boot hook back in the primary bank. The device still runs it, so no power cycle is needed after the write.",
+        "summary_args": [],
+        "summary_key": "flash.patch_write_plan_running",
+        "warnings": [],
+        "write_requested": true
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_patch_write_plan_running"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "flash",
+      "payload": {
+        "already_satisfied": false,
+        "apple_check_outcome": null,
+        "apple_firmware_match": {
+          "inner_model": 119,
+          "inner_sha256": "8f48ecba4c2eb1d287dffc18726b8393694bf604e39ed0fdd26a6fed6ef28f28",
+          "inner_size": 64,
+          "inner_version": "0x00070801",
+          "key_id": "key-one",
+          "matched": false,
+          "matched_with_boot_hook": true,
+          "template_path": "/tmp/firmware.basebinary",
+          "template_product_id": "119",
+          "template_sha256": "template-sha",
+          "template_source": "catalog",
+          "template_version": "7.8.1",
+          "verdict": null
+        },
+        "apple_firmware_matches": [
+          {
+            "bank": "primary",
+            "content": "apple_with_boot_hook",
+            "match": {
+              "inner_model": 119,
+              "inner_sha256": "8f48ecba4c2eb1d287dffc18726b8393694bf604e39ed0fdd26a6fed6ef28f28",
+              "inner_size": 64,
+              "inner_version": "0x00070801",
+              "key_id": "key-one",
+              "matched": false,
+              "matched_with_boot_hook": true,
+              "template_path": "/tmp/firmware.basebinary",
+              "template_product_id": "119",
+              "template_sha256": "template-sha",
+              "template_source": "catalog",
+              "template_version": "7.8.1",
+              "verdict": null
+            }
+          }
+        ],
+        "backup_dir": "/tmp/flash-backup",
+        "files": {
+          "primary_restore_basebinary_payload": "/tmp/flash-backup/primary.restore.basebinary"
+        },
+        "firmware_payload": {
+          "expected_login_classification": "stock",
+          "expected_prefix_sha256": "8f48ecba4c2eb1d287dffc18726b8393694bf604e39ed0fdd26a6fed6ef28f28",
+          "expected_prefix_size": 64,
+          "inner_model": 119,
+          "inner_payload_size": 64,
+          "inner_version": "0x00070801",
+          "key_id": "key-one",
+          "payload_sha256": "payload-sha",
+          "payload_size": 10,
+          "template_path": "/tmp/firmware.basebinary",
+          "template_product_id": "119",
+          "template_sha256": "template-sha",
+          "template_source": "catalog",
+          "template_version": "7.8.1"
+        },
+        "firmware_payload_path": "/tmp/flash-backup/primary.restore.basebinary",
+        "flash_plan": {
+          "already_satisfied": false,
+          "apple_match": {
+            "inner_model": 119,
+            "inner_sha256": "8f48ecba4c2eb1d287dffc18726b8393694bf604e39ed0fdd26a6fed6ef28f28",
+            "inner_size": 64,
+            "inner_version": "0x00070801",
+            "key_id": "key-one",
+            "matched": false,
+            "matched_with_boot_hook": true,
+            "template_path": "/tmp/firmware.basebinary",
+            "template_product_id": "119",
+            "template_sha256": "template-sha",
+            "template_source": "catalog",
+            "template_version": "7.8.1",
+            "verdict": null
+          },
+          "apple_matches": [
+            {
+              "bank": "primary",
+              "content": "apple_with_boot_hook",
+              "match": {
+                "inner_model": 119,
+                "inner_sha256": "8f48ecba4c2eb1d287dffc18726b8393694bf604e39ed0fdd26a6fed6ef28f28",
+                "inner_size": 64,
+                "inner_version": "0x00070801",
+                "key_id": "key-one",
+                "matched": false,
+                "matched_with_boot_hook": true,
+                "template_path": "/tmp/firmware.basebinary",
+                "template_product_id": "119",
+                "template_sha256": "template-sha",
+                "template_source": "catalog",
+                "template_version": "7.8.1",
+                "verdict": null
+              }
+            }
+          ],
+          "boot": {
+            "needs_attention": true,
+            "state": "hook_waits_for_power_cycle"
+          },
+          "follow_up": "none",
+          "mode": "restore",
+          "not_in_catalog": false,
+          "payload": {
+            "expected_login_classification": "stock",
+            "expected_prefix_sha256": "8f48ecba4c2eb1d287dffc18726b8393694bf604e39ed0fdd26a6fed6ef28f28",
+            "expected_prefix_size": 64,
+            "inner_model": 119,
+            "inner_payload_size": 64,
+            "inner_version": "0x00070801",
+            "key_id": "key-one",
+            "payload_sha256": "payload-sha",
+            "payload_size": 10,
+            "template_path": "/tmp/firmware.basebinary",
+            "template_product_id": "119",
+            "template_sha256": "template-sha",
+            "template_source": "catalog",
+            "template_version": "7.8.1"
+          },
+          "secondary_refresh": null,
+          "target_bank": "primary",
+          "warnings": [],
+          "write_requested": true
+        },
+        "mode": "restore",
+        "schema_version": 1,
+        "summary": "Restore will put Apple's firmware back in the primary bank. The device still runs Apple's boot script, so no restart is needed after the write.",
+        "summary_args": [],
+        "summary_key": "flash.restore_write_plan_running",
+        "warnings": [],
+        "write_requested": true
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "flash_restore_write_plan_running"
   },
   {
     "event": {
@@ -4418,7 +5080,7 @@
         "reboot_requested": false,
         "rebooted": false,
         "schema_version": 1,
-        "summary": "Secondary (backup) firmware bank restored and verified; no reboot needed.",
+        "summary": "Secondary (backup) firmware bank restored and verified.",
         "summary_args": [],
         "summary_key": "flash_restore_secondary_write_validated",
         "waited_after_reboot": false,

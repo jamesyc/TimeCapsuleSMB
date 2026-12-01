@@ -203,6 +203,28 @@ final class PendingConfirmationTests: XCTestCase {
         XCTAssertEqual(confirmation.actionTitle, "写入固件")
     }
 
+    func testAWriteTheDeviceAlreadyRunsTheResultOfSaysNoRestartFollows() throws {
+        let cases: [(id: String, values: [String: JSONValue], message: String)] = [
+            ("flash.patch_write_running", ["host": .string("capsule.example")],
+             "The device still runs the boot hook, so no power cycle is needed after the write. Patch the primary firmware bank boot hook on capsule.example?"),
+            ("flash.restore_write_running", ["target_bank": .string("primary"), "host": .string("capsule.example")],
+             "The device still runs Apple's boot script, so no restart is needed after the write. Restore Apple stock firmware to the primary firmware bank on capsule.example?"),
+        ]
+        for testCase in cases {
+            let event = BackendEvent(
+                type: "error", operation: "flash", code: "confirmation_required",
+                details: .object([
+                    "confirmation_id": .string("running-confirmation"),
+                    "presentation_id": .string(testCase.id),
+                    "presentation_values": .object(testCase.values)
+                ])
+            )
+            let confirmation = try XCTUnwrap(PendingConfirmation(confirmationEvent: event, originalParams: [:]), testCase.id)
+            XCTAssertEqual(confirmation.message, testCase.message, testCase.id)
+            XCTAssertEqual(confirmation.actionTitle, "Write Firmware", testCase.id)
+        }
+    }
+
     func testPendingConfirmationBuildsFromBackendEvent() throws {
         let event = BackendEvent(
             type: "error",
@@ -458,7 +480,7 @@ final class PendingConfirmationTests: XCTestCase {
         XCTAssertEqual(
             confirmation.message,
             "The backup (secondary) firmware bank on capsule.example is damaged. Rewrite it with Apple stock firmware? "
-                + "The primary bank is not changed and no reboot is needed; keep the device powered for a few minutes."
+                + "The primary bank is not changed, so the device keeps running it; keep the device powered for a few minutes."
         )
         XCTAssertEqual(confirmation.actionTitle, "Write Firmware")
     }

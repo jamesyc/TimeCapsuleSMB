@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 import struct
@@ -7,23 +8,27 @@ import zlib
 
 from timecapsulesmb.apple_firmware import normalize_syap
 from timecapsulesmb.core.error_codes import ErrorCode
+from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.flash import (
     BankAnalysis,
     FlashAnalysisError,
     FlashInspection,
-    active_selection_error_message,
+    bank_checks_error_message,
     analyze_bank,
     bank_inspection_status_line,
+    footer_reads,
     sha256_hex,
 )
 from timecapsulesmb.flash_payloads import (
     AcpFlashPayload,
     AppleFirmwareMatch,
+    FirmwareNotPublishedError,
     build_download_payload_for_syap,
     build_patch_payload_for_bank,
     build_restore_payload_for_bank,
     find_apple_firmware_match,
 )
+from timecapsulesmb.flash_boot import BootInfo, BootState, FollowUp, after_primary_write, follow_up
 from timecapsulesmb.flash_state import APPLE_CONTENTS, BankContent, bank_content
 from timecapsulesmb.integrations.acp import ACPError
 from timecapsulesmb.transport.ssh import SshConnection, SshError
@@ -35,8 +40,10 @@ from timecapsulesmb.transport.ssh import SshConnection, SshError
 # the bank and dd writes it through the same raw device ACPd programs a bank
 # through. On both kernels below an erase of this unit cannot reach any other
 # unit, and a raw write is cut off at the end of the bank. The image's footer
-# is written last, so an interrupted write leaves an erased footer, which the
-# bootloader and ACPd both skip; the primary is never touched.
+# is written last, so an interrupted write leaves an erased footer, which ACPd
+# will not copy over the primary. The bootloader does not check the secondary
+# (flash_boot), but it starts it only when the primary fails, and the primary
+# is never touched.
 SECONDARY_BANK_DEVICE = "/dev/rflash1.raw"
 # flashctl reads no input, but </dev/null keeps it from ever taking image
 # bytes off the stdin that dd must get whole.
@@ -77,6 +84,81 @@ class SecondaryBankReadMismatchError(FlashAnalysisError):
     """This backup's read of the secondary bank and ACPd's own read disagree about its footer."""
 
     code = ErrorCode.SECONDARY_BANK_READ_MISMATCH
+
+
+# The boot states no write may start from, even a forced one (flash_boot).
+_UNSAFE_BOOT_STATES = {
+    BootState.READS_DISAGREE: (
+        ErrorCode.FLASH_READS_DISAGREE,
+        "reads of a firmware bank disagree, so it is not clear which bank the device starts from",
+    ),
+    BootState.NOTHING_BOOTABLE: (
+        ErrorCode.FLASH_NO_BOOTABLE_BANK,
+        "neither firmware bank holds firmware the device can start from",
+    ),
+    BootState.PRIMARY_DAMAGED: (
+        ErrorCode.FLASH_PRIMARY_DAMAGED,
+        "the primary firmware bank fails its checksum, so the device starts from the secondary (backup) bank",
+    ),
+}
+
+
+class PrimaryBankDamagedError(FlashAnalysisError):
+    """The primary fails the bootloader's check; a restart starts the secondary, which ACPd copies over it."""
+
+    code = ErrorCode.FLASH_PRIMARY_DAMAGED
+
+
+def unsafe_boot_state_code(state: BootState) -> ErrorCode | None:
+    """The code a refusal over `state` carries; None when the state refuses nothing."""
+    unsafe = _UNSAFE_BOOT_STATES.get(state)
+    return None if unsafe is None else unsafe[0]
+
+
+class NoBootableBankError(FlashAnalysisError):
+    """Neither bank passes its checksum: the device may not start again."""
+
+    code = ErrorCode.FLASH_NO_BOOTABLE_BANK
+
+
+class ReadsDisagreeError(FlashAnalysisError):
+    """Reads of a firmware bank disagree, so which bank the device starts is not known."""
+
+    code = ErrorCode.FLASH_READS_DISAGREE
+
+
+class RestoreUnrecognizedError(FlashAnalysisError):
+    """The primary's boot script is neither Apple's nor the boot hook, and no build in Apple's catalog is the bank."""
+
+    code = ErrorCode.FLASH_RESTORE_UNRECOGNIZED
+
+
+class PatchedFirmwareNotPublishedError(FlashAnalysisError):
+    """Restore cannot find the build the primary was patched from in Apple's catalog."""
+
+    code = ErrorCode.FLASH_PATCHED_FIRMWARE_NOT_PUBLISHED
+
+
+def _refuse_unsafe_boot_state(inspection: FlashInspection, action: str) -> None:
+    """Refuse a write, even a forced one, while the primary would not start or the reads disagree (flash_boot)."""
+    state = inspection.boot.state
+    if state is BootState.READS_DISAGREE:
+        raise ReadsDisagreeError(
+            f"Refusing to {action}: reads of a firmware bank disagree, so it is not clear which bank the device "
+            "starts from",
+            detail=_bank_status(inspection),
+        )
+    if state is BootState.NOTHING_BOOTABLE:
+        raise NoBootableBankError(
+            f"Refusing to {action}: neither firmware bank holds firmware the device can start from",
+            detail=_bank_status(inspection),
+        )
+    if state is BootState.PRIMARY_DAMAGED:
+        raise PrimaryBankDamagedError(
+            f"Refusing to {action}: the primary firmware bank fails its checksum, so the device starts "
+            "from the secondary (backup) bank",
+            detail=_bank_status(inspection),
+        )
 
 
 @dataclass(frozen=True)
@@ -135,6 +217,13 @@ class FlashPlan:
     apple_matches: tuple[BankAppleFirmwareMatch, ...] = ()
     # Set when restore rewrites an invalid secondary bank; it has no analysis.
     secondary_refresh: SecondaryBankRefresh | None = None
+    # flash_boot: what the device starts and runs as this plan was made.
+    boot: BootInfo | None = None
+    # flash_boot.follow_up: what the device needs once the write is validated,
+    # or now, when there is nothing to write.
+    follow_up: FollowUp = FollowUp.NONE
+    # Restore found a stock primary that matches no build in Apple's catalog.
+    not_in_catalog: bool = False
 
     @property
     def write_requested(self) -> bool:
@@ -146,6 +235,12 @@ class FlashPlan:
             return "secondary"
         return None if self.target_bank is None else self.target_bank.name
 
+    @property
+    def restart_follows(self) -> bool:
+        """A restart finishes what this plan leaves. A secondary rewrite never asks for one: its
+        confirmation promises none, even while the primary still waits for one."""
+        return self.follow_up is FollowUp.RESTART and self.secondary_refresh is None
+
     def to_jsonable(self) -> dict[str, object]:
         return {
             "mode": self.mode,
@@ -153,6 +248,9 @@ class FlashPlan:
             "secondary_refresh": None if self.secondary_refresh is None else self.secondary_refresh.to_jsonable(),
             "write_requested": self.write_requested,
             "already_satisfied": self.already_satisfied,
+            "boot": None if self.boot is None else self.boot.to_jsonable(),
+            "follow_up": self.follow_up.value,
+            "not_in_catalog": self.not_in_catalog,
             "warnings": list(self.warnings),
             "payload": None if self.payload is None else self.payload.to_jsonable(),
             "apple_match": None if self.apple_match is None else self.apple_match.to_jsonable(),
@@ -160,9 +258,66 @@ class FlashPlan:
         }
 
 
-RESTORE_PRIMARY_AMBIGUOUS_WARNING = (
-    "restore targets primary because multiple firmware banks passed active selection checks"
-)
+def _follow_up(inspection: FlashInspection, *, writes: str | None, when_unknown: FollowUp) -> FollowUp:
+    """What the device needs once the plan is done (flash_boot): after a
+    validated primary write of the boot script `writes` (classify_login's
+    name), or in the current state when the primary is not written."""
+    boot = inspection.boot if writes is None else after_primary_write(
+        written_login=writes, running_login=inspection.running_login,
+    )
+    return follow_up(boot.state, when_unknown=when_unknown)
+
+
+def write_plan_summary(plan: Mapping[str, object]) -> Summary:
+    """The sentence a patch or restore plan leads with, from its JSON; the CLI
+    prints it and the app shows it.
+
+    What the device still needs comes first, before "nothing to write" or
+    "not in the catalog"; a write the device already runs the result of says
+    that no power cycle or restart follows.
+    """
+    mode = plan.get("mode")
+    follow = plan.get("follow_up")
+    if plan.get("already_satisfied"):
+        if mode == "patch" and follow == FollowUp.POWER_CYCLE.value:
+            return Summary(
+                "flash.patch_satisfied_power_cycle_pending",
+                "The primary bank already has the boot hook. Unplug the device, wait 10 seconds and plug it back in to "
+                "start it.",
+            )
+        if mode == "restore" and follow == FollowUp.RESTART.value:
+            return Summary(
+                "flash.restore_satisfied_restart_pending",
+                "The primary bank already holds Apple's firmware. Restart the device to finish removing the boot hook.",
+            )
+        if mode == "restore" and plan.get("not_in_catalog") is True:
+            return Summary(
+                "flash.restore_not_needed_unpublished",
+                "The primary bank has Apple's boot script, so there is no boot hook to remove. Its firmware is not in "
+                "Apple's catalog, so restore has nothing to write.",
+            )
+        return Summary("flash_plan_already_satisfied", "Flash plan is already satisfied; no write is needed.")
+    if mode == "restore" and plan.get("secondary_refresh"):
+        return Summary(
+            "flash.restore_secondary_write_plan_generated",
+            "Restore will rewrite the invalid secondary (backup) firmware bank with Apple firmware; "
+            "the primary bank is not changed.",
+        )
+    if mode == "patch" and follow == FollowUp.NONE.value:
+        return Summary(
+            "flash.patch_write_plan_running",
+            "Patch will put the boot hook back in the primary bank. The device still runs it, so no power cycle is "
+            "needed after the write.",
+        )
+    if mode == "restore" and follow == FollowUp.NONE.value:
+        return Summary(
+            "flash.restore_write_plan_running",
+            "Restore will put Apple's firmware back in the primary bank. The device still runs Apple's boot script, "
+            "so no restart is needed after the write.",
+        )
+    if not plan.get("write_requested"):
+        return Summary(f"flash.{mode}_plan_generated", f"Flash {mode} plan generated.")
+    return Summary(f"flash.{mode}_write_plan_generated", f"Flash {mode} write plan generated.")
 
 
 def _bank_status(inspection: FlashInspection) -> str:
@@ -178,55 +333,22 @@ def _only_secondary_invalid(inspection: FlashInspection) -> bool:
     """The primary is a valid backup and the bank this device runs; the secondary is not a valid backup."""
     return (
         inspection.primary.backup_valid
-        and inspection.primary.active_candidate
+        and inspection.primary.passes_bank_checks
         and not inspection.secondary.backup_valid
     )
 
 
-def _secondary_reads(inspection: FlashInspection) -> tuple[str, str | None]:
-    """Compare this backup's read of the secondary footer with ACPd's own read.
-
-    ACPd's cks2 is the adler32 of its own read of the bank, up to the end
-    offset in the footer it reads, and 0 when it finds no footer. Returns
-    "damaged" when both reads fail the footer at bank end - 32 (where ACPd and
-    the bootloader read it), "intact" when both pass, and "mismatch" with the
-    disagreement otherwise. Some units' flash reads differently from one read
-    to the next: when either read passes, the bank on the chip may be a good
-    fallback, and rewriting it would only open a window without one.
-    """
-    bank = inspection.secondary
-    cks2 = bank.acp_checksum
-    footer = bank.stored_footer_checksum
-    if cks2 is None:
-        return "mismatch", "this backup has no ACP checksum (cks2) for the secondary bank"
-    if footer is None:
-        if cks2 == 0:
-            return "damaged", None
-        return "mismatch", f"this backup's read found no footer, but ACPd's own read found one (cks2 0x{cks2:08x})"
-    acpd_intact = cks2 == footer
-    if bank.stored_footer_matches_data == acpd_intact:
-        return ("intact" if acpd_intact else "damaged"), None
-    if acpd_intact:
-        return "mismatch", (
-            f"this backup's read does not match the footer checksum 0x{footer:08x}, "
-            f"but ACPd's own read does (cks2 0x{cks2:08x})"
-        )
-    return "mismatch", (
-        f"this backup's read matches the footer checksum 0x{footer:08x}, "
-        f"but ACPd's own read does not (cks2 0x{cks2:08x})"
-    )
-
-
 def _secondary_needs_refresh(inspection: FlashInspection) -> bool:
-    """Only the secondary is bad, and both reads of it fail its footer."""
-    return _only_secondary_invalid(inspection) and _secondary_reads(inspection)[0] == "damaged"
+    """Only the secondary is bad, and every read of it fails its footer. When any
+    read passes, the bank on the chip may be a good fallback, and rewriting it
+    would only open a window without one."""
+    return _only_secondary_invalid(inspection) and footer_reads(inspection.secondary)[0] == "damaged"
 
 
 def _secondary_read_mismatch_reason(action: str, inspection: FlashInspection) -> str | None:
-    """The refusal reason when only the secondary is invalid but its two reads disagree."""
-    if not _only_secondary_invalid(inspection):
-        return None
-    state, detail = _secondary_reads(inspection)
+    """The refusal reason when the reads of the secondary disagree: it may not be a bank to start from
+    if the write stops, and it may still be a good one, so it is not rewritten either."""
+    state, detail = footer_reads(inspection.secondary)
     if state != "mismatch":
         return None
     return (
@@ -239,18 +361,17 @@ def _force_warnings(inspection: FlashInspection) -> tuple[str, ...]:
     warnings: list[str] = []
     if not _both_backup_banks_valid(inspection):
         warnings.append("patch forced despite one or more invalid backup banks")
-    if not inspection.primary.active_candidate:
+    if not inspection.primary.passes_bank_checks:
         warnings.append("patch forced even though the primary bank did not pass active-candidate checks")
     return tuple(warnings)
 
 
 def require_primary_patch_ready(inspection: FlashInspection, *, force: bool = False) -> BankAnalysis:
+    # Even forced: a bank the bootloader skips is not one to patch.
+    _refuse_unsafe_boot_state(inspection, "patch primary")
     primary = inspection.primary
     if primary.analysis is None:
-        raise FlashAnalysisError(
-            "Refusing to patch primary because the primary firmware bank could not be analyzed",
-            detail=_bank_status(inspection),
-        )
+        raise _unreadable_bank("patch primary", "primary", inspection)
 
     mismatch = _secondary_read_mismatch_reason("patch primary", inspection)
     if not force and mismatch is not None:
@@ -269,7 +390,7 @@ def require_primary_patch_ready(inspection: FlashInspection, *, force: bool = Fa
             detail=_bank_status(inspection),
         )
 
-    if not force and not primary.active_candidate:
+    if not force and not primary.passes_bank_checks:
         raise FlashAnalysisError(
             "Refusing to patch primary because primary is not an active firmware candidate",
             code=ErrorCode.FLASH_PATCH_REFUSED,
@@ -289,27 +410,30 @@ def require_primary_patch_ready(inspection: FlashInspection, *, force: bool = Fa
     return analysis
 
 
-def require_restore_target_bank(inspection: FlashInspection) -> tuple[BankAnalysis, tuple[str, ...]]:
-    if not _both_backup_banks_valid(inspection):
-        raise FlashAnalysisError(
-            "Refusing to restore because both firmware banks must be valid backups",
-            detail=_bank_status(inspection),
-        )
+def require_restore_primary(inspection: FlashInspection) -> BankAnalysis:
+    """Restore writes the primary: the bank the device starts, and the only one ACPd can write.
 
-    active = _selected_active_for_read_plan(inspection)
-    if active is not None:
-        return active, ()
+    The caller has refused the unsafe boot states, a secondary whose reads
+    disagree and one to rewrite, so a bank with no analysis passes its
+    checksum but holds firmware this program cannot read. The secondary must
+    be read too: a footer that passes says only that its bytes are whole, and
+    only its analysis says they are firmware the bootloader can start if the
+    write stops. A bank with an analysis whose footer every read passes is a
+    valid backup (flash.footer_reads), so both banks are then valid backups.
+    """
+    for bank in (inspection.primary, inspection.secondary):
+        if bank.analysis is None:
+            raise _unreadable_bank("restore", bank.name, inspection)
+    assert inspection.primary.analysis is not None
+    return inspection.primary.analysis
 
-    if inspection.active_selection.status == "multiple_candidates":
-        primary = inspection.primary
-        if primary.analysis is not None and primary.active_candidate:
-            return primary.analysis, (RESTORE_PRIMARY_AMBIGUOUS_WARNING,)
 
-    analysis = inspection.strict_analysis
-    if analysis is not None:
-        raise FlashAnalysisError(active_selection_error_message(analysis, write=True))
-    raise FlashAnalysisError(
-        "Refusing to restore because firmware bank inspection failed",
+def _unreadable_bank(action: str, bank: str, inspection: FlashInspection) -> FlashAnalysisError:
+    """Firmware this program cannot read is left to AirPort Utility: neither
+    what a write changes nor its read-back can be checked against it."""
+    return FlashAnalysisError(
+        f"Refusing to {action} because the {bank} firmware bank could not be analyzed",
+        code=ErrorCode.FLASH_BANK_UNREADABLE,
         detail=_bank_status(inspection),
     )
 
@@ -317,7 +441,7 @@ def require_restore_target_bank(inspection: FlashInspection) -> tuple[BankAnalys
 def _candidate_analyses(inspection: FlashInspection) -> tuple[BankAnalysis, ...]:
     candidates: list[BankAnalysis] = []
     for bank in (inspection.primary, inspection.secondary):
-        if bank.active_candidate and bank.analysis is not None:
+        if bank.passes_bank_checks and bank.analysis is not None:
             candidates.append(bank.analysis)
     return tuple(candidates)
 
@@ -326,9 +450,11 @@ def _require_read_candidates(inspection: FlashInspection) -> tuple[BankAnalysis,
     candidates = _candidate_analyses(inspection)
     if candidates:
         return candidates
+    # No bank passes its checks: what that means for starting the device comes first.
+    _refuse_unsafe_boot_state(inspection, "check the firmware banks")
     analysis = inspection.strict_analysis
     if analysis is not None:
-        raise FlashAnalysisError(active_selection_error_message(analysis, write=False))
+        raise FlashAnalysisError(bank_checks_error_message(analysis))
     raise FlashAnalysisError("No firmware bank could be checked against Apple firmware")
 
 
@@ -387,6 +513,8 @@ def plan_patch_primary(
     if primary.login.classification == "already_patched":
         return FlashPlan(
             mode="patch",
+            boot=inspection.boot,
+            follow_up=_follow_up(inspection, writes=None, when_unknown=FollowUp.NONE),
             target_bank=primary,
             payload=None,
             apple_match=None,
@@ -402,6 +530,8 @@ def plan_patch_primary(
     )
     return FlashPlan(
         mode="patch",
+        boot=inspection.boot,
+        follow_up=_follow_up(inspection, writes="already_patched", when_unknown=FollowUp.POWER_CYCLE),
         target_bank=primary,
         payload=payload,
         apple_match=None,
@@ -418,7 +548,8 @@ def plan_restore_apple(
     firmware_version: str | None = None,
     cache_dir: Path | None = None,
 ) -> FlashPlan:
-    mismatch = _secondary_read_mismatch_reason("rewrite the secondary bank", inspection)
+    _refuse_unsafe_boot_state(inspection, "restore")
+    mismatch = _secondary_read_mismatch_reason("restore", inspection)
     if mismatch is not None:
         raise SecondaryBankReadMismatchError(mismatch, detail=_bank_status(inspection))
     if _secondary_needs_refresh(inspection):
@@ -429,23 +560,63 @@ def plan_restore_apple(
             firmware_version=firmware_version,
             cache_dir=cache_dir,
         )
-    target, warnings = require_restore_target_bank(inspection)
-    payload = build_restore_payload_for_bank(
-        target,
-        syap=syap,
-        firmware_template=firmware_template,
-        firmware_version=firmware_version,
-        cache_dir=cache_dir,
-    )
+    target = require_restore_primary(inspection)
+    try:
+        payload = build_restore_payload_for_bank(
+            target,
+            syap=syap,
+            firmware_template=firmware_template,
+            firmware_version=firmware_version,
+            cache_dir=cache_dir,
+        )
+    except FirmwareNotPublishedError as exc:
+        if target.login.classification == "already_patched":
+            # Patched from a file outside the catalog: only that file, or an
+            # AirPort Utility update, can take the boot hook back off.
+            raise PatchedFirmwareNotPublishedError(
+                "Refusing to restore: the primary firmware bank has the boot hook, but the firmware it was patched "
+                "from is not in Apple's catalog",
+                detail=exc.detail,
+            ) from exc
+        if target.login.classification != "stock":
+            raise RestoreUnrecognizedError(
+                "Refusing to restore: the primary firmware bank's boot script is neither Apple's nor the boot hook, "
+                "and its firmware matches none of the firmware Apple publishes for this model, so there is no Apple "
+                "build to put back",
+                detail=exc.detail,
+            ) from exc
+        # Apple's own boot script and a build Apple's catalog does not list:
+        # there is no boot hook to remove, and no build to put back.
+        return FlashPlan(
+            mode="restore",
+            boot=inspection.boot,
+            follow_up=_follow_up(inspection, writes=None, when_unknown=FollowUp.NONE),
+            target_bank=target,
+            payload=None,
+            apple_match=None,
+            already_satisfied=True,
+            not_in_catalog=True,
+        )
+    # The payload is the bank's own build, so a bank that differs from it is
+    # that build with the boot hook.
     already_satisfied = target.data[: len(payload.expected_prefix)] == payload.expected_prefix
-    match = apple_match_from_restore_payload(payload=payload, matched=already_satisfied)
+    match = apple_match_from_restore_payload(
+        payload=payload, matched=already_satisfied, matched_with_boot_hook=not already_satisfied,
+    )
     return FlashPlan(
         mode="restore",
+        boot=inspection.boot,
+        follow_up=(
+            _follow_up(inspection, writes=None, when_unknown=FollowUp.NONE) if already_satisfied
+            else _follow_up(inspection, writes="stock", when_unknown=FollowUp.RESTART)
+        ),
         target_bank=target,
         payload=payload,
         apple_match=match,
         already_satisfied=already_satisfied,
-        warnings=warnings,
+        apple_matches=(
+            BankAppleFirmwareMatch(bank=target.name, match=match, content=bank_content(target.login.classification, match)),
+        ),
     )
 
 
@@ -500,9 +671,13 @@ def plan_refresh_secondary(
     assert primary_analysis is not None  # a valid backup has an analysis
     return FlashPlan(
         mode="restore",
+        boot=inspection.boot,
+        # The primary is not written: whatever it still needs, it needs after this.
+        follow_up=_follow_up(inspection, writes=None, when_unknown=FollowUp.NONE),
         target_bank=None,
         payload=payload,
-        apple_match=apple_match_from_restore_payload(payload=payload, matched=False),
+        # The build to write is compared with no bank.
+        apple_match=None,
         already_satisfied=False,
         secondary_refresh=SecondaryBankRefresh(
             image=image,
@@ -534,6 +709,7 @@ def plan_check_apple(
     # Each bank's result is in apple_matches (flash_state reads them); there is no single match.
     return FlashPlan(
         mode="check_apple",
+        boot=inspection.boot,
         target_bank=_selected_active_for_read_plan(inspection),
         payload=None,
         apple_match=None,
@@ -575,6 +751,7 @@ def plan_download_only(
         selected_match = replace(matches[0].match, matched=all_apple)
     return FlashPlan(
         mode="download_only",
+        boot=inspection.boot,
         target_bank=active,
         payload=payload,
         apple_match=selected_match,
@@ -583,9 +760,12 @@ def plan_download_only(
     )
 
 
-def apple_match_from_restore_payload(*, payload: AcpFlashPayload, matched: bool) -> AppleFirmwareMatch:
+def apple_match_from_restore_payload(
+    *, payload: AcpFlashPayload, matched: bool, matched_with_boot_hook: bool = False,
+) -> AppleFirmwareMatch:
     return AppleFirmwareMatch(
         matched=matched,
+        matched_with_boot_hook=matched_with_boot_hook,
         template_source=payload.template_source,
         template_path=payload.template_path,
         template_product_id=payload.template_product_id,
@@ -597,14 +777,6 @@ def apple_match_from_restore_payload(*, payload: AcpFlashPayload, matched: bool)
         inner_model=payload.inner_model,
         inner_version=payload.inner_version,
     )
-
-
-def active_checksum_property(bank_name: str) -> str:
-    if bank_name == "primary":
-        return "cks1"
-    if bank_name == "secondary":
-        return "cks2"
-    raise FlashAnalysisError(f"Unknown active bank: {bank_name}")
 
 
 def expected_bank_after_write(active: BankAnalysis, payload: AcpFlashPayload) -> tuple[bytes, int]:
@@ -634,15 +806,12 @@ def write_and_validate_plan(
     if plan.target_bank is None or plan.payload is None:
         raise FlashAnalysisError("Flash plan has no write payload")
     active = plan.target_bank
+    if active.name != "primary":
+        # Shipping units' ACPd writes only the primary (see integrations.acp).
+        raise FlashAnalysisError(f"Refusing to write the {active.name} bank through ACP: ACPd writes only the primary")
     payload = plan.payload
     try:
-        result = flash_firmware_bank_func(
-            acp_host,
-            connection.password,
-            active.name,
-            payload.data,
-            timeout=timeout,
-        )
+        result = flash_firmware_bank_func(acp_host, connection.password, payload.data, timeout=timeout)
     except ACPError as exc:
         raise FlashAnalysisError(f"ACP flash command failed: {exc}") from exc
 
@@ -664,7 +833,7 @@ def write_and_validate_plan(
             detail=f"Got {readback_sha256}, expected {expected_bank_sha256}.",
         )
 
-    checksum_property = active_checksum_property(active.name)
+    checksum_property = "cks1"
     try:
         acp_checksum = get_property_int_func(acp_host, connection.password, checksum_property)
     except ACPError as exc:
@@ -677,8 +846,7 @@ def write_and_validate_plan(
         os_release=os_release,
         build_patch_candidate=False,
     )
-    if not readback_analysis.footer_valid:
-        raise FlashAnalysisError("Read-back firmware bank footer checksum is invalid after ACP write")
+    # written_bank_problem has checked the footer slot holds the image's checksum and length.
     if readback_analysis.acp_checksum_matches is not True:
         raise FlashAnalysisError(f"ACP {checksum_property} does not match read-back firmware footer after write")
     if payload.expected_login_classification is not None and readback_analysis.login.classification != payload.expected_login_classification:

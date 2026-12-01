@@ -25,8 +25,10 @@ ACP_STATIC_KEY = bytes.fromhex("5b6faf5d9d5b0e1351f2da1de7e8d673")
 
 COMMAND_GETPROP = 0x14
 COMMAND_SETPROP = 0x15
+# ACPd also has command 5 for the secondary bank (and 6 for the bootloader),
+# but both need the factory `diag` unlock, which shipping units cannot set.
+# The secondary is rewritten through flashctl and dd instead (flash_workflow).
 COMMAND_FLASH_PRIMARY = 0x03
-COMMAND_FLASH_SECONDARY = 0x05
 
 # Minimal Python 3 ACP packet framing. Keep this file stdlib-only so configure
 # can enable SSH without bootstrapping extra dependencies.
@@ -431,20 +433,9 @@ def get_property_int(
     return property_uint32(name, value)
 
 
-def flash_firmware_bank(
-    host: str,
-    password: str,
-    bank_name: str,
-    payload: bytes,
-    *,
-    timeout: float = 120.0,
-) -> ACPFlashResult:
-    if bank_name == "primary":
-        command = COMMAND_FLASH_PRIMARY
-    elif bank_name == "secondary":
-        command = COMMAND_FLASH_SECONDARY
-    else:
-        raise ACPProtocolError(f"unsupported flash bank name: {bank_name!r}")
+def flash_firmware_bank(host: str, password: str, payload: bytes, *, timeout: float = 120.0) -> ACPFlashResult:
+    """Write `payload` into the primary bank: the only bank ACPd writes on shipping units."""
+    command = COMMAND_FLASH_PRIMARY
     sock = _send_message(host, password, command, payload, timeout=timeout)
     try:
         header = _read_reply_header(sock, expected_command=command)

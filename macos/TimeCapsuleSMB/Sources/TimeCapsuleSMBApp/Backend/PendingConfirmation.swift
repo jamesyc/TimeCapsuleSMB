@@ -104,12 +104,12 @@ private struct ConfirmationPresentation {
                 return nil
             }
             return format(template, deviceName)
-        case "flash.patch_write", "flash.restore_secondary_write":
+        case "flash.patch_write", "flash.patch_write_running", "flash.restore_secondary_write":
             guard let host = stringValue(values, "host") else {
                 return nil
             }
             return format(template, host)
-        case "flash.restore_write":
+        case "flash.restore_write", "flash.restore_write_running":
             guard let host = stringValue(values, "host") else {
                 return nil
             }

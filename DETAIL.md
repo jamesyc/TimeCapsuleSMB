@@ -724,26 +724,30 @@ Arguments:
 
 ### `flash`
 
-`tcapsule flash` manages the NetBSD 4 firmware banks. By default it only reads: it backs up and analyzes both flash banks, saves a manifest, and prints the firmware state. Writing needs an explicit mode. `--patch` writes the TimeCapsuleSMB boot hook into the primary bank. `--restore` writes Apple's stock firmware to the active bank, or to the primary bank with a warning when both banks look active.
+`tcapsule flash` manages the NetBSD 4 firmware banks. By default it only reads: it backs up and analyzes both flash banks, saves a manifest, and prints the firmware state. Writing needs an explicit mode. `--patch` writes the TimeCapsuleSMB boot hook into the primary bank. `--restore` writes the primary bank back to the Apple firmware it held before the patch.
 
-Without `--force`, `--patch` refuses unless both banks are valid backups, so a write that stops halfway always leaves a bank to start from. When only the secondary bank is invalid and the device runs from a valid primary, `--restore` rewrites the secondary with the newest Apple firmware for the model. This works only on models whose flash drivers were checked for it (syAP 106, 109, 113 and 116), and needs no reboot. Back up again before patching.
+Without `--force`, `--patch` refuses unless both banks are valid backups, so a write that stops halfway always leaves a bank to start from. It also refuses, and `--restore` with it, when two reads of the secondary bank disagree, even if the bank otherwise checks out. When only the secondary bank is invalid and the device runs from a valid primary, `--restore` rewrites the secondary with the newest Apple firmware for the model. This works only on models whose flash drivers were checked for it (syAP 106, 109, 113 and 116), and needs no reboot. Back up again before patching.
+
+Every run prints which bank the device starts from, read from the bank footers the way Apple's bootloader reads them, and says when the device still needs a power cycle or restart after a write. Each footer is read twice over SSH and once more by ACPd. If the primary bank fails its checksum, a restart lets Apple's firmware copy the backup bank over it. If neither bank passes its checksum, the run says not to restart the device. Patch and restore refuse to write, even with `--force`, while the primary fails its checksum or two reads of the primary disagree.
+
+A write can leave the device already running what the bank then holds: a patch written after a restore and before the restart, or a restore written after a patch and before the power cycle. Nothing follows such a write, and `--reboot` is skipped.
 
 Arguments:
 - `--config PATH`: use another config
 - `--read-only`: back up and analyze the banks without planning a patch; this is the default
 - `--patch`: write the TimeCapsuleSMB LOGIN hook into the primary bank
-- `--restore`: write Apple's stock firmware to the active bank, to the primary when both look active, or to the secondary when only it is invalid
+- `--restore`: write the primary back to the Apple firmware it was patched from, or rewrite the secondary when only it is invalid
 - `--check-apple`: compare each bank with every firmware version Apple's update catalog lists for the model. A bank matches when its bytes equal one of them, or equal one with only the LOGIN script replaced by the boot hook. A bank that matches none but passes its checksum holds firmware the catalog does not list, such as the version the device shipped with; the secondary bank often does
 - `--download-only`: back up and analyze the banks, then download and check Apple's firmware without writing it
 - `--yes`: do not ask before a `--patch` or `--restore` write; valid only with those
 - `--no-input`: fail instead of asking; writes then need `--yes`
-- `--reboot`: after a verified `--restore` write to the active bank, request a software reboot
+- `--reboot`: after a verified `--restore` write to the primary bank, request a software reboot, unless the device already runs Apple's boot script. A restore with nothing to write still reboots a device that runs the boot hook its primary no longer holds
 - `--no-wait`: with `--restore --reboot`, return after requesting the reboot
 - `--json`: print the analysis and plan as JSON; read-only modes only
 - `--backup-dir PATH`: back up into exactly `PATH` instead of a new timestamped directory
-- `--force`: with `--patch`, skip the backup and active-bank checks and write the primary bank
+- `--force`: with `--patch`, write the primary bank even when the banks are not both valid backups, the primary is not the bank this device runs, or the reads of the secondary disagree. It never writes while the primary fails its checksum or its reads disagree
 - `--firmware-template PATH`: use a local Apple `.basebinary` file instead of picking one from Apple's catalog
-- `--firmware-version VERSION`: pick an Apple firmware version, for example `7.8.1`
+- `--firmware-version VERSION`: pick an Apple firmware version, for example `7.8.1`. `--restore` puts back only the version the bank was patched from, so any other version fails. A bank patched from a firmware file outside Apple's catalog is restored with `--firmware-template` and that file
 
 Hidden argument:
 - `--poweroff`: rejected; after a patch, power-cycle the device by hand

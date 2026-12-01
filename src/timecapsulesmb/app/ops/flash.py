@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from timecapsulesmb.app.context import AppOperationContext
@@ -14,7 +15,8 @@ from timecapsulesmb.app.ops.deploy import device_operation_error
 from timecapsulesmb.core.config import AppConfig
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.errors import DeviceError
-from timecapsulesmb.flash import FlashAnalysisError
+from timecapsulesmb.flash import FlashAnalysisError, FlashInspection
+from timecapsulesmb.flash_boot import FollowUp
 from timecapsulesmb.flash_workflow import FlashPlan
 from timecapsulesmb.services.app import (
     AppOperationError,
@@ -29,10 +31,12 @@ from timecapsulesmb.services.flash import (
     FlashTarget,
     backup_flash,
     finish_validated_write,
+    inspection_fields,
     plan_flash_from_backup,
+    record_follow_up_without_reboot,
     record_write_outcome,
     require_netbsd4_flash_target,
-    validate_live_target_matches_backup,
+    validate_live_device_matches_backup,
     write_flash_plan,
     write_stage_for_plan,
 )
@@ -140,6 +144,7 @@ def _backup_operation(params: dict[str, object], context: AppOperationContext) -
         raise AppOperationError(str(exc), code=ErrorCode.VALIDATION_FAILED) from exc
     except TransportError as exc:
         raise AppOperationError(f"SSH flash read failed: {exc}", code=ErrorCode.REMOTE_ERROR) from exc
+    context.update_fields(**inspection_fields(bundle.inspection))
     return OperationResult(True, flash_backup_payload(bundle.manifest))
 
 
@@ -165,32 +170,49 @@ def _plan_operation(params: dict[str, object], context: AppOperationContext) -> 
             force=force,
             firmware_template=firmware_template,
             firmware_version=firmware_version,
+            on_inspected=_record_inspection(context),
         )
     except FlashAnalysisError as exc:
         raise AppOperationError(str(exc), code=exc.code or ErrorCode.VALIDATION_FAILED) from exc
     return OperationResult(True, flash_plan_payload(bundle.manifest))
 
 
-def _confirmation_message(
-    target: FlashTarget,
-    mode: str,
-    bank: str | None,
-    *,
-    reboot_after_write: bool,
-    secondary_refresh: bool = False,
-) -> str:
-    if secondary_refresh:
+def _record_inspection(context: AppOperationContext) -> Callable[[FlashInspection], None]:
+    """Record the device's firmware state as soon as it is known, refused plans included."""
+    return lambda inspection: context.update_fields(**inspection_fields(inspection))
+
+
+def _presentation_id(plan: FlashPlan) -> str:
+    """The app's confirmation for this write: a "running" one when the device already runs what it leaves."""
+    if plan.secondary_refresh is not None:
+        return "flash.restore_secondary_write"
+    running = "_running" if plan.follow_up is FollowUp.NONE else ""
+    return f"flash.{plan.mode}_write{running}"
+
+
+def _confirmation_message(target: FlashTarget, plan: FlashPlan, *, reboot_after_write: bool) -> str:
+    if plan.secondary_refresh is not None:
         return (
             f"The backup (secondary) firmware bank on {target.acp_host} is invalid. The primary bank is not "
-            "changed and no reboot is needed; keep the device powered for a few minutes. "
+            "changed, so the device keeps running it; keep the device powered for a few minutes. "
             "Rewrite the backup bank with Apple stock firmware?"
         )
-    if mode == "patch":
+    if plan.mode == "patch":
+        if plan.follow_up is FollowUp.NONE:
+            return (
+                "The device still runs the boot hook, so no power cycle is needed after the write. "
+                f"Patch the primary firmware bank boot hook on {target.acp_host}?"
+            )
         return (
             f"Patch the primary firmware bank boot hook on {target.acp_host} "
             "and acknowledge that manual power cycle is required after a successful write?"
         )
-    bank_text = bank or "target"
+    bank_text = plan.target_name or "target"
+    if plan.follow_up is FollowUp.NONE:
+        return (
+            "The device still runs Apple's boot script, so no restart is needed after the write. "
+            f"Restore Apple stock firmware to the {bank_text} firmware bank on {target.acp_host}?"
+        )
     if reboot_after_write:
         return (
             f"Restore Apple stock firmware to the {bank_text} firmware bank on {target.acp_host} "
@@ -233,6 +255,7 @@ def _write_operation(params: dict[str, object], context: AppOperationContext) ->
             force=force,
             firmware_template=firmware_template,
             firmware_version=firmware_version,
+            on_inspected=_record_inspection(context),
         )
     except FlashAnalysisError as exc:
         raise AppOperationError(str(exc), code=exc.code or ErrorCode.VALIDATION_FAILED) from exc
@@ -246,11 +269,15 @@ def _write_operation(params: dict[str, object], context: AppOperationContext) ->
             write_validated=False,
             write_may_have_modified_device=False,
         )
+        # Nothing was confirmed, so no restart is asked for, as the CLI asks
+        # only under --reboot; the plan's summary says what the device needs.
+        record_follow_up_without_reboot(bundle=bundle, plan=plan)
         return OperationResult(True, flash_write_payload(bundle.manifest))
 
     secondary_refresh = plan.secondary_refresh is not None
-    if secondary_refresh:
-        # The device keeps running the primary it booted; a restart adds nothing.
+    if not plan.restart_follows:
+        # Nothing to restart for: the device already runs what the write
+        # leaves, it needs unplugging, or only the secondary is rewritten.
         reboot_after_write = False
         wait_after_reboot = False
         context.update_fields(reboot_after_write=False, wait_after_reboot=False)
@@ -258,7 +285,7 @@ def _write_operation(params: dict[str, object], context: AppOperationContext) ->
     target = _resolve_flash_target(config, context, restarts=reboot_after_write)
     bank = plan.target_name
     context.update_fields(target_bank=bank)
-    presentation_id = "flash.restore_secondary_write" if secondary_refresh else f"flash.{plan_operation}_write"
+    presentation_id = _presentation_id(plan)
     context.stage("confirm_write")
     require_confirmation(
         params,
@@ -266,13 +293,7 @@ def _write_operation(params: dict[str, object], context: AppOperationContext) ->
             operation="flash",
             params=params,
             title="Confirm firmware flash write",
-            message=_confirmation_message(
-                target,
-                plan_operation,
-                bank,
-                reboot_after_write=reboot_after_write,
-                secondary_refresh=secondary_refresh,
-            ),
+            message=_confirmation_message(target, plan, reboot_after_write=reboot_after_write),
             action_title="Write Firmware",
             risk="destructive",
             summary=f"Flash {plan_operation} firmware write",
@@ -300,8 +321,9 @@ def _write_operation(params: dict[str, object], context: AppOperationContext) ->
 
     try:
         context.stage("pre_write_validation")
-        validate_live_target_matches_backup(
+        validate_live_device_matches_backup(
             connection=target.connection,
+            bundle=bundle,
             plan=plan,
             log=context.log,
         )

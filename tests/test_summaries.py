@@ -222,8 +222,19 @@ class SummaryProducerTests(unittest.TestCase):
             "the primary bank is not changed."),
         "flash_restore_secondary_write_validated": (
             "flash_restore_secondary_write_validated", [],
-            "Secondary (backup) firmware bank restored and verified; no reboot needed."),
+            "Secondary (backup) firmware bank restored and verified."),
         "flash_write_completed": ("flash_write_completed", [], "Flash write completed."),
+        "flash_restore_write_validated_running": (
+            "flash_restore_write_validated_running", [],
+            "Flash restore write validated; the device already runs Apple's boot script."),
+        "flash_patch_write_plan_running": (
+            "flash.patch_write_plan_running", [],
+            "Patch will put the boot hook back in the primary bank. The device still runs it, so no power cycle is "
+            "needed after the write."),
+        "flash_restore_write_plan_running": (
+            "flash.restore_write_plan_running", [],
+            "Restore will put Apple's firmware back in the primary bank. The device still runs Apple's boot script, "
+            "so no restart is needed after the write."),
     }
 
     def test_each_branch_emits_its_key_arguments_and_unchanged_english(self) -> None:

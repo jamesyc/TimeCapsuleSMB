@@ -20,6 +20,7 @@ from timecapsulesmb.basebinary import (
     compose_nested_basebinary,
     parse_nested_basebinary,
 )
+from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.flash import (
     BankAnalysis,
     FlashAnalysisError,
@@ -28,6 +29,7 @@ from timecapsulesmb.flash import (
     sha256_hex,
 )
 from timecapsulesmb.flash_catalog import (
+    BuildCheck,
     BuildOutcome,
     CatalogVerdict,
     TemplateBuildError,
@@ -213,18 +215,27 @@ def build_restore_payload_from_template(
             f"template={len(template.inner.payload)}, target_end_offset={bank.footer.end_offset}",
             outcome=BuildOutcome.LENGTH_MISMATCH,
         )
-    login = classify_firmware_prefix_login(template.inner.payload)
-    if login.classification != "stock":
-        raise FlashAnalysisError(
-            f"Apple firmware template LOGIN classification is {login.classification}; expected stock"
+    # Restore puts back the build the bank is: the bank is that build, or that
+    # build with the boot hook. Any other build would change the firmware.
+    prefix = bank.data[: bank.footer.end_offset]
+    if prefix == template.inner.payload:
+        if bank.login.classification != "already_patched":
+            # The bank already is the build, so restore writes nothing, even
+            # when Apple's boot script in it is not the one this program knows.
+            return _payload_from_template(
+                candidate=candidate,
+                template=template,
+                data=candidate.data,
+                expected_prefix=template.inner.payload,
+                expected_login_classification=None,
+            )
+        # A build file that holds the boot hook is not Apple's: _stock_payload refuses it.
+    elif not bank_is_build_with_boot_hook(bank, template.inner.payload):
+        raise TemplateMismatchError(
+            "Apple firmware payload is not the build in the target bank, with or without the boot hook",
+            outcome=BuildOutcome.CONTENT_MISMATCH,
         )
-    return _payload_from_template(
-        candidate=candidate,
-        template=template,
-        data=candidate.data,
-        expected_prefix=template.inner.payload,
-        expected_login_classification="stock",
-    )
+    return _stock_payload(candidate, template)
 
 
 def build_download_payload_from_template(
@@ -232,7 +243,16 @@ def build_download_payload_from_template(
     syap: str | int | None,
     candidate: FirmwareTemplateCandidate,
 ) -> AcpFlashPayload:
-    template = parse_firmware_template_for_syap(candidate=candidate, syap=syap)
+    return _stock_payload(candidate, parse_firmware_template_for_syap(candidate=candidate, syap=syap))
+
+
+def _stock_payload(candidate: FirmwareTemplateCandidate, template: NestedBasebinary) -> AcpFlashPayload:
+    """Apple's build as Apple ships it, to write as it is.
+
+    The file parsed and decrypted, so a boot script other than Apple's is one
+    this program does not recognize, not a damaged file: TemplateBuildError
+    stops the search instead of downloading the build again.
+    """
     login = classify_firmware_prefix_login(template.inner.payload)
     if login.classification != "stock":
         raise FlashAnalysisError(
@@ -283,21 +303,90 @@ def search_firmware_templates(
     return check_builds(candidates, compare, scope=scope)
 
 
-def verdict_error(verdict: CatalogVerdict[object], *, syap: str | int | None, target_label: str) -> FlashAnalysisError:
-    """The refusal for a search that found no build to use."""
+class FirmwareNotPublishedError(FlashAnalysisError):
+    """Every build in Apple's catalog was compared and the bank is none of them."""
+
+    code = ErrorCode.FLASH_FIRMWARE_NOT_PUBLISHED
+
+
+class FirmwareUncheckedError(FlashAnalysisError):
+    """Nothing matched, and a build could not be downloaded: trying again may help."""
+
+    code = ErrorCode.FLASH_FIRMWARE_UNCHECKED
+
+
+class FirmwareKeyMissingError(FlashAnalysisError):
+    """Nothing matched, and no known key decrypts a build, even freshly downloaded."""
+
+    code = ErrorCode.FLASH_FIRMWARE_KEY_MISSING
+
+
+class FirmwareUnusableError(FlashAnalysisError):
+    """Nothing matched, and a build or the file given is not usable firmware for this model."""
+
+    code = ErrorCode.FLASH_FIRMWARE_UNUSABLE
+
+
+class FirmwareNotSelectedError(FlashAnalysisError):
+    """The one build or file the user named was compared, and the bank is not it."""
+
+    code = ErrorCode.FLASH_FIRMWARE_NOT_SELECTED
+
+
+def verdict_error(
+    verdict: CatalogVerdict[object], *, syap: str | int | None, target_label: str | None,
+) -> FlashAnalysisError:
+    """The refusal for a search that found no build to use (flash_catalog has the verdicts).
+
+    One error, with its own code, per reason, so the guidance says whether
+    trying again can help. `target_label` names the bank compared, or is None
+    when the search only picked a build to download.
+
+        verdict, unchecked_cause            error
+        uncompared: download_failed         FirmwareUncheckedError: try again
+        uncompared: key_missing             FirmwareKeyMissingError: report the key
+        uncompared: unusable                FirmwareUnusableError: names the file
+        no_match over the whole catalog     FirmwareNotPublishedError
+        no_match for a named build or file  FirmwareNotSelectedError
+    """
     normalized_syap = normalize_syap(syap)
-    if verdict.kind is VerdictKind.KEY_UNSUPPORTED:
-        return FlashAnalysisError(UNSUPPORTED_FIRMWARE_KEY_MESSAGE, detail=f"syAP={normalized_syap}")
-    return FlashAnalysisError(
-        f"No firmware template matched the {target_label}",
-        detail=f"syAP {normalized_syap}: {verdict.failure_detail()}",
-    )
+    detail = f"syAP {normalized_syap}: {verdict.failure_detail()}"
+    cause = verdict.unchecked_cause
+    if cause is not None:
+        check = next(item for item in verdict.unchecked if item.outcome is cause)
+        what = _build_name(check, verdict.scope)
+        if target_label is None:
+            what = f"{what} for syAP {normalized_syap}"
+        after = "" if target_label is None else f", so the {target_label} could not be compared with it"
+        if cause is BuildOutcome.DOWNLOAD_FAILED:
+            return FirmwareUncheckedError(f"{what} could not be downloaded{after}", detail=detail)
+        if cause is BuildOutcome.KEY_MISSING:
+            if verdict.kind is VerdictKind.KEY_UNSUPPORTED:
+                return FirmwareKeyMissingError(UNSUPPORTED_FIRMWARE_KEY_MESSAGE, detail=detail)
+            return FirmwareKeyMissingError(f"No known key decrypts {_lowered(what)}{after}", detail=detail)
+        return FirmwareUnusableError(f"{what} could not be used{after}", detail=detail)
+    label = target_label or "bank"
+    if verdict.scope == "catalog":
+        return FirmwareNotPublishedError(f"The {label} matches none of the firmware Apple publishes for this model", detail=detail)
+    named = "the firmware file given" if verdict.scope == "file" else f"Apple firmware {verdict.checks[0].version}"
+    return FirmwareNotSelectedError(f"The {label} does not match {named}", detail=detail)
+
+
+def _build_name(check: BuildCheck[object], scope: str) -> str:
+    if scope == "file":
+        return "The firmware file given"
+    return f"Apple firmware {check.version}" if check.version else f"The Apple firmware at {check.source}"
+
+
+def _lowered(what: str) -> str:
+    return what[0].lower() + what[1:] if what.startswith("The ") else what
 
 
 def _require_match(verdict: CatalogVerdict[T], *, syap: str | int | None, target_label: str) -> T:
     match = verdict.match
-    if match is None or match.result is None:
+    if match is None:
         raise verdict_error(verdict, syap=syap, target_label=target_label)
+    assert match.result is not None  # a matching build carries what compare returned
     return match.result
 
 
@@ -331,12 +420,8 @@ def find_apple_firmware_match(
     )
     reported = verdict.match or next(iter(verdict.compared), None)
     if reported is None or reported.result is None:
-        if verdict.kind is VerdictKind.KEY_UNSUPPORTED:
-            raise verdict_error(verdict, syap=syap, target_label="bank")
-        raise FlashAnalysisError(
-            "No Apple firmware template could be checked",
-            detail=f"syAP {normalize_syap(syap)}: {verdict.failure_detail()}",
-        )
+        # Not one build was compared, so there is no build to report the bank against.
+        raise verdict_error(verdict, syap=syap, target_label="bank")
     return replace(reported.result, verdict=verdict)
 
 
@@ -360,7 +445,7 @@ def build_patch_payload_for_bank(
         firmware_version=firmware_version,
         cache_dir=cache_dir,
     )
-    return _require_match(verdict, syap=syap, target_label="target bank")
+    return _require_match(verdict, syap=syap, target_label="primary firmware bank")
 
 
 def build_restore_payload_for_bank(
@@ -378,7 +463,7 @@ def build_restore_payload_for_bank(
         firmware_version=firmware_version,
         cache_dir=cache_dir,
     )
-    return _require_match(verdict, syap=syap, target_label="active bank")
+    return _require_match(verdict, syap=syap, target_label="primary firmware bank")
 
 
 def build_download_payload_for_syap(
@@ -408,15 +493,4 @@ def build_download_payload_for_syap(
     match = verdict.match
     if match is not None and match.result is not None:
         return match.result
-    raise download_error(verdict, syap=syap)
-
-
-def download_error(verdict: CatalogVerdict[object], *, syap: str | int | None) -> FlashAnalysisError:
-    """Why the one build to download could not be had, as it happened."""
-    normalized_syap = normalize_syap(syap)
-    if verdict.kind is VerdictKind.KEY_UNSUPPORTED:
-        return FlashAnalysisError(UNSUPPORTED_FIRMWARE_KEY_MESSAGE, detail=f"syAP={normalized_syap}")
-    check = verdict.checks[0]
-    build = f"Apple firmware {check.version}" if check.version else "The Apple firmware file"
-    verb = "downloaded" if check.outcome is BuildOutcome.DOWNLOAD_FAILED else "used"
-    return FlashAnalysisError(f"{build} for syAP {normalized_syap} could not be {verb}", detail=check.detail)
+    raise verdict_error(verdict, syap=syap, target_label=None)

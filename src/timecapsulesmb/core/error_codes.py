@@ -195,6 +195,28 @@ class ErrorCode(str, Enum):
     FLASH_PATCH_REFUSED = "flash_patch_refused"
     # The live bank no longer matches the saved backup a write was planned from.
     FLASH_BACKUP_OUTDATED = "flash_backup_outdated"
+    # The primary fails the bootloader's checksum: the device starts the secondary.
+    FLASH_PRIMARY_DAMAGED = "flash_primary_damaged"
+    # Neither bank passes its checksum: the device may not start again.
+    FLASH_NO_BOOTABLE_BANK = "flash_no_bootable_bank"
+    # Reads of a firmware bank disagree, so which bank the device starts is not known.
+    FLASH_READS_DISAGREE = "flash_reads_disagree"
+    # The primary matches none of the firmware in Apple's catalog for the model.
+    FLASH_FIRMWARE_NOT_PUBLISHED = "flash_firmware_not_published"
+    # The bank is not the one build or file the user named.
+    FLASH_FIRMWARE_NOT_SELECTED = "flash_firmware_not_selected"
+    # Some of Apple's firmware for the model could not be downloaded.
+    FLASH_FIRMWARE_UNCHECKED = "flash_firmware_unchecked"
+    # No known key decrypts some of Apple's firmware for the model.
+    FLASH_FIRMWARE_KEY_MISSING = "flash_firmware_key_missing"
+    # A build, or the firmware file given, is not usable firmware for the model.
+    FLASH_FIRMWARE_UNUSABLE = "flash_firmware_unusable"
+    # A bank passes its checksum but holds firmware this program cannot read.
+    FLASH_BANK_UNREADABLE = "flash_bank_unreadable"
+    # The primary has the boot hook, and the build it was patched from is not in Apple's catalog.
+    FLASH_PATCHED_FIRMWARE_NOT_PUBLISHED = "flash_patched_firmware_not_published"
+    # The primary's boot script is neither Apple's nor the boot hook, and it matches no catalog build.
+    FLASH_RESTORE_UNRECOGNIZED = "flash_restore_unrecognized"
 
 
 # Codes that only say something failed, so their guidance cannot be specific.

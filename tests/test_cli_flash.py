@@ -25,6 +25,7 @@ from timecapsulesmb.cli import flash as cli_flash
 from timecapsulesmb.cli.runtime import NonInteractivePromptError
 from timecapsulesmb.services import flash as flash_service
 from timecapsulesmb.device.compat import DeviceCompatibility
+from timecapsulesmb.flash_boot import BOOT_STATE_NOTES, BootInfo, BootState, FollowUp
 from timecapsulesmb.flash import (
     FlashAnalysisError,
     PATCHED_LOGIN_SCRIPT,
@@ -36,6 +37,7 @@ from timecapsulesmb.integrations.acp import ACPAuthError, ACPConnectionError
 from timecapsulesmb.core.config import AppConfig
 
 from tests.cli_support import CliTestCase, FakeCommandContext
+from timecapsulesmb.core.error_codes import ErrorCode
 from tests.reboot_support import FakeAcpDevice
 from timecapsulesmb.services.reboot import reboot_device
 from timecapsulesmb.device.acpd import RestartVerdict
@@ -45,7 +47,10 @@ from tests.flash_fixtures import (
     firmware_template,
     flash_inputs,
     make_bank,
+    acpd_checksum,
     patched_bank,
+    with_flipped_byte,
+    without_footer,
     zopfli_available,
 )
 
@@ -104,7 +109,7 @@ class CliFlashTests(CliTestCase):
             manifest = json.loads((backup_dir / "manifest.json").read_text())
 
         self.assertEqual(manifest["active_bank"], "primary")
-        self.assertEqual(manifest["write_policy"], "active_bank_only")
+        self.assertEqual(manifest["write_policy"], "read_only")
         self.assertEqual(manifest["syap"], "113")
         self.assertNotIn("primary_patched", manifest["files"])
         self.assertNotIn("secondary_patched", manifest["files"])
@@ -331,7 +336,7 @@ class CliFlashTests(CliTestCase):
         self.assertIsNone(manifest["banks"][1]["patch"])
         self.assertNotIn("secondary: patch", output.getvalue())
 
-    def test_flash_read_only_saves_no_patch_when_secondary_is_active(self) -> None:
+    def test_flash_read_only_saves_no_patch_when_only_the_secondary_has_the_running_kernel(self) -> None:
         output = io.StringIO()
         primary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
         secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -352,7 +357,8 @@ class CliFlashTests(CliTestCase):
             secondary_patched_exists = (backup_dir / "secondary.patched.raw").is_file()
 
         self.assertEqual(rc, 0)
-        self.assertEqual(manifest["active_bank"], "secondary")
+        # The bootloader starts the primary whatever kernel the device runs.
+        self.assertEqual(manifest["active_bank"], "primary")
         self.assertNotIn("primary_patched", manifest["files"])
         self.assertFalse(primary_patched_exists)
         self.assertFalse(secondary_patched_exists)
@@ -363,9 +369,9 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(manifest["banks"][1]["write_decision"], "backup only; no patch candidate built")
         self.assertIn("secondary: size=", output.getvalue())
         self.assertNotIn("patch file=", output.getvalue())
-        self.assertIn("Active bank: secondary\n", output.getvalue())
+        self.assertIn("Starts from: primary\n", output.getvalue())
 
-    def test_flash_read_only_saves_no_patch_when_active_bank_is_unknown(self) -> None:
+    def test_flash_read_only_saves_no_patch_when_both_banks_pass(self) -> None:
         output = io.StringIO()
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -386,7 +392,7 @@ class CliFlashTests(CliTestCase):
             secondary_patched_exists = (backup_dir / "secondary.patched.raw").exists()
 
         self.assertEqual(rc, 0)
-        self.assertIsNone(manifest["active_bank"])
+        self.assertEqual(manifest["active_bank"], "primary")
         self.assertNotIn("primary_patched", manifest["files"])
         self.assertNotIn("secondary_patched", manifest["files"])
         self.assertFalse(primary_patched_exists)
@@ -398,14 +404,10 @@ class CliFlashTests(CliTestCase):
         self.assertIsNone(manifest["banks"][0]["patch"])
         self.assertIsNone(manifest["banks"][1]["patch"])
         self.assertNotIn("patch file=", output.getvalue())
-        # Both banks passing is the normal state, not an unknown one.
-        self.assertIn(
-            "Active bank: not determined (both banks valid; patch writes primary)\n",
-            output.getvalue(),
-        )
-        self.assertNotIn("Active bank: unknown", output.getvalue())
+        # Both banks passing is the normal state: the bootloader starts the primary.
+        self.assertIn("Starts from: primary\n", output.getvalue())
 
-    def test_flash_read_only_reports_unknown_active_bank_when_no_bank_passes(self) -> None:
+    def test_flash_read_only_names_the_bank_the_bootloader_starts_when_no_bank_passes(self) -> None:
         output = io.StringIO()
         primary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
         secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
@@ -424,43 +426,77 @@ class CliFlashTests(CliTestCase):
             manifest = json.loads((backup_dir / "manifest.json").read_text())
 
         self.assertEqual(rc, 0)
-        self.assertEqual(manifest["active_selection"]["status"], "no_candidates")
-        self.assertIn("Active bank: unknown\n", output.getvalue())
-        self.assertNotIn("not determined", output.getvalue())
+        # Neither kernel is the running one, but the primary's footer passes.
+        self.assertFalse(any(bank["passes_bank_checks"] for bank in manifest["banks"]))
+        self.assertIn("Starts from: primary\n", output.getvalue())
 
-    def test_flash_read_only_uses_live_login_to_select_between_active_candidates(self) -> None:
+    def test_flash_read_only_records_the_running_login_and_boot_state(self) -> None:
         output = io.StringIO()
         stock_primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp) / "backup"
-            with zopfli_available():
-                patched_primary = patched_bank(stock_primary)
-                with self.flash_cli(command_context):
-                    with mock.patch(
-                        "timecapsulesmb.services.flash.read_flash_inputs",
-                        return_value=flash_inputs(
-                            patched_primary,
-                            secondary,
-                            live_login=PATCHED_LOGIN_SCRIPT,
-                        ),
-                    ):
-                        with redirect_stdout(output):
-                            rc = cli_flash.main(["--read-only", "--backup-dir", str(backup_dir)])
+            patched_primary = patched_bank(stock_primary)
+            with self.flash_cli(command_context):
+                with mock.patch(
+                    "timecapsulesmb.services.flash.read_flash_inputs",
+                    return_value=flash_inputs(
+                        patched_primary,
+                        secondary,
+                        live_login=PATCHED_LOGIN_SCRIPT,
+                    ),
+                ):
+                    with redirect_stdout(output):
+                        rc = cli_flash.main(["--read-only", "--backup-dir", str(backup_dir)])
 
             manifest = json.loads((backup_dir / "manifest.json").read_text())
 
         self.assertEqual(rc, 0)
         self.assertEqual(manifest["active_bank"], "primary")
-        self.assertEqual(manifest["active_selection"]["status"], "selected")
-        self.assertEqual(manifest["active_selection"]["selected_by"], "live_login")
-        self.assertEqual(manifest["active_selection"]["candidates"], ["primary"])
-        self.assertEqual(manifest["banks"][0]["live_login_match"], True)
-        self.assertEqual(manifest["banks"][1]["live_login_match"], False)
-        self.assertIn("Active bank: primary\n", output.getvalue())
+        self.assertEqual(manifest["live_login"]["classification"], "already_patched")
+        self.assertEqual(manifest["boot"], {"state": "in_sync", "needs_attention": False})
+        self.assertIn("Starts from: primary\n", output.getvalue())
+        self.assertNotIn("Unplug the device", output.getvalue())
 
-    def test_flash_patch_targets_primary_when_both_banks_are_active_candidates(self) -> None:
+    def test_flash_read_only_says_what_a_waiting_or_unbootable_device_needs(self) -> None:
+        stock = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        cases = [
+            # Patched, not yet power-cycled.
+            (patched_bank(stock), stock, STOCK_LOGIN_NETBSD4_DUMMY, "Starts from: primary\n",
+             "The primary bank has the boot hook, but the device still runs the firmware it started with."),
+            (stock, stock, PATCHED_LOGIN_SCRIPT, "Starts from: primary\n",
+             "The primary bank holds Apple's firmware again, but the device still runs the boot hook."),
+            (without_footer(stock), stock, STOCK_LOGIN_NETBSD4_DUMMY, "Starts from: secondary\n",
+             "Restart the device: Apple's firmware then copies the backup bank over the primary. If the primary bank "
+             "still fails its checksum after the restart, update the firmware in AirPort Utility."),
+            (without_footer(stock), b"\xff" * len(stock), STOCK_LOGIN_NETBSD4_DUMMY,
+             "Starts from: no bank passes its checksum\n", "Do not restart or unplug the device."),
+            # One flipped bit in this read while ACPd's read passes: no alarm.
+            (with_flipped_byte(stock), b"\xff" * len(stock), STOCK_LOGIN_NETBSD4_DUMMY, "Starts from: unknown\n",
+             "Two reads of a firmware bank disagree"),
+        ]
+        for primary, secondary, live_login, starts, note in cases:
+            # ACPd reads the unflipped bank.
+            cks1 = acpd_checksum(stock if primary == with_flipped_byte(stock) else primary)
+            with self.subTest(note=note), tempfile.TemporaryDirectory() as tmp:
+                output = io.StringIO()
+                command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+                with self.flash_cli(command_context), mock.patch(
+                    "timecapsulesmb.services.flash.read_flash_inputs",
+                    return_value=flash_inputs(primary, secondary, cks1=cks1,
+                                              cks2=acpd_checksum(secondary), live_login=live_login),
+                ), redirect_stdout(output):
+                    rc = cli_flash.main(["--read-only", "--backup-dir", str(Path(tmp) / "backup")])
+
+                self.assertEqual(rc, 0)
+                self.assertIn(starts, output.getvalue())
+                self.assertIn(note, output.getvalue())
+                if "disagree" in note:
+                    # Reads that disagree claim nothing about starting, so they raise no alarm.
+                    self.assertNotIn("Do not restart", output.getvalue())
+
+    def test_flash_patch_targets_primary_when_both_banks_pass_their_checks(self) -> None:
         output = io.StringIO()
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -489,10 +525,11 @@ class CliFlashTests(CliTestCase):
 
         self.assertEqual(rc, 0)
         flash_mock.assert_not_called()
-        self.assertEqual(manifest["active_selection"]["status"], "multiple_candidates")
-        self.assertEqual(manifest["active_selection"]["candidates"], ["primary", "secondary"])
+        self.assertEqual(manifest["active_bank"], "primary")
+        self.assertTrue(all(bank["passes_bank_checks"] for bank in manifest["banks"]))
         self.assertEqual(manifest["write_policy"], "primary_bank_patch")
         self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
+        self.assertEqual(manifest["flash_plan"]["warnings"], [])
         self.assertTrue(manifest["banks"][0]["would_write"])
         self.assertFalse(manifest["banks"][1]["would_write"])
         self.assertEqual(manifest["banks"][0]["write_decision"], "primary bank patch planned")
@@ -520,18 +557,19 @@ class CliFlashTests(CliTestCase):
 
         self.assertEqual(rc, 1)
         flash_mock.assert_not_called()
-        self.assertEqual(manifest["active_selection"]["status"], "no_candidates")
-        self.assertEqual(manifest["active_selection"]["candidates"], [])
+        # The bootloader starts the primary; neither bank passes the checks a patch needs.
+        self.assertEqual(manifest["active_bank"], "primary")
+        self.assertFalse(any(bank["passes_bank_checks"] for bank in manifest["banks"]))
         self.assertIn("Refusing to patch primary because primary is not an active firmware candidate", output.getvalue())
-        self.assertIn("primary: backup=valid; active=not_candidate", output.getvalue())
-        self.assertIn("secondary: backup=valid; active=not_candidate", output.getvalue())
+        self.assertIn("primary: backup=valid; checks=fail", output.getvalue())
+        self.assertIn("secondary: backup=valid; checks=fail", output.getvalue())
         self.assertIn("`tcapsule flash --patch --force` patches the primary bank anyway", output.getvalue())
         self.assertEqual(manifest["flash_plan_error"]["stage"], "plan_flash")
         self.assertIn("Refusing to patch primary", manifest["flash_plan_error"]["message"])
         self.assertNotIn("flash_plan", manifest)
         self.assertEqual(manifest["operation"], "patch")
 
-    def test_flash_patch_refuses_when_only_secondary_is_active_candidate(self) -> None:
+    def test_flash_patch_refuses_when_only_the_secondary_passes_the_checks(self) -> None:
         output = io.StringIO()
         primary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
         secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -551,11 +589,11 @@ class CliFlashTests(CliTestCase):
 
         self.assertEqual(rc, 1)
         flash_mock.assert_not_called()
-        self.assertEqual(manifest["active_selection"]["status"], "selected")
-        self.assertEqual(manifest["active_selection"]["candidates"], ["secondary"])
+        self.assertEqual(manifest["active_bank"], "primary")
+        self.assertEqual([bank["passes_bank_checks"] for bank in manifest["banks"]], [False, True])
         self.assertIn("Refusing to patch primary because primary is not an active firmware candidate", output.getvalue())
-        self.assertIn("primary: backup=valid; active=not_candidate", output.getvalue())
-        self.assertIn("secondary: backup=valid; active=candidate", output.getvalue())
+        self.assertIn("primary: backup=valid; checks=fail", output.getvalue())
+        self.assertIn("secondary: backup=valid; checks=pass", output.getvalue())
 
     def test_flash_patch_force_bypasses_invalid_secondary_backup_and_targets_primary(self) -> None:
         output = io.StringIO()
@@ -598,7 +636,7 @@ class CliFlashTests(CliTestCase):
         self.assertTrue(manifest["banks"][0]["would_write"])
         self.assertEqual(manifest["write_outcome"]["status"], "cancelled")
 
-    def test_flash_patch_force_bypasses_secondary_only_candidate_and_targets_primary(self) -> None:
+    def test_flash_patch_force_bypasses_the_primarys_failed_checks(self) -> None:
         output = io.StringIO()
         primary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
         secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -628,7 +666,10 @@ class CliFlashTests(CliTestCase):
 
         self.assertEqual(rc, 0)
         flash_mock.assert_not_called()
-        self.assertEqual(manifest["active_selection"]["candidates"], ["secondary"])
+        # The primary's kernel is not the running one, so it fails the
+        # active-candidate checks; the bootloader still starts it.
+        self.assertEqual(manifest["active_bank"], "primary")
+        self.assertFalse(manifest["banks"][0]["passes_bank_checks"])
         self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
         self.assertEqual(
             manifest["flash_plan"]["warnings"],
@@ -643,19 +684,18 @@ class CliFlashTests(CliTestCase):
         secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         with tempfile.TemporaryDirectory() as tmp:
-            with zopfli_available():
-                with self.flash_cli(command_context):
-                    with mock.patch(
-                        "timecapsulesmb.services.flash.read_flash_inputs",
-                        return_value=flash_inputs(primary, secondary),
-                    ):
-                        with redirect_stdout(output):
-                            rc = cli_flash.main(["--read-only", "--json", "--backup-dir", str(Path(tmp) / "backup")])
+            with self.flash_cli(command_context):
+                with mock.patch(
+                    "timecapsulesmb.services.flash.read_flash_inputs",
+                    return_value=flash_inputs(primary, secondary),
+                ):
+                    with redirect_stdout(output):
+                        rc = cli_flash.main(["--read-only", "--json", "--backup-dir", str(Path(tmp) / "backup")])
 
         self.assertEqual(rc, 0)
         payload = json.loads(output.getvalue())
         self.assertEqual(payload["active_bank"], "primary")
-        self.assertEqual(payload["write_policy"], "active_bank_only")
+        self.assertEqual(payload["write_policy"], "read_only")
         self.assertEqual(payload["banks"][0]["login"]["classification"], "stock")
         self.assertFalse(payload["banks"][0]["would_write"])
         self.assertFalse(payload["banks"][1]["would_write"])
@@ -679,6 +719,33 @@ class CliFlashTests(CliTestCase):
                 cli_flash.main(["--read-only", "--force"])
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("--force is only valid with --patch", stderr.getvalue())
+
+    def test_a_failed_plan_still_says_what_the_boot_state_means_for_a_restart(self) -> None:
+        # No summary follows a failed plan, so the boot note comes with the
+        # error, unless the refusal is that boot state's own and its next steps say it.
+        refused = FlashAnalysisError("Refusing to check the firmware banks", code=ErrorCode.FLASH_NO_BOOTABLE_BANK)
+        cases = [
+            (BootState.HOOK_WAITS_FOR_POWER_CYCLE, FlashAnalysisError("Failed to download Apple firmware catalog"), False, True),
+            (BootState.NOTHING_BOOTABLE, FlashAnalysisError("syAP is missing"), False, True),
+            (BootState.NOTHING_BOOTABLE, refused, False, False),
+            (BootState.HOOK_WAITS_FOR_POWER_CYCLE, FlashAnalysisError("syAP is missing"), True, False),
+        ]
+        for state, error, json_output, noted in cases:
+            with self.subTest(state=state.value, error=str(error), json=json_output):
+                command_context = FakeCommandContext()
+                args = argparse.Namespace(json=json_output, force=False, firmware_template=None, firmware_version=None)
+                backup = SimpleNamespace(backup_dir=Path("backup"), inspection=SimpleNamespace(boot=BootInfo(state, None)))
+                output = io.StringIO()
+                with mock.patch.object(cli_flash, "plan_flash_from_backup", side_effect=error), redirect_stdout(output):
+                    planned = cli_flash._plan_flash(
+                        command_context, args=args, operation="check_apple", backup=backup,
+                        inputs=SimpleNamespace(live_login=b""), log=lambda _message: None,
+                    )
+
+                self.assertIsNone(planned)
+                self.assertEqual(command_context.result, "failure")
+                self.assertEqual(BOOT_STATE_NOTES[state] in output.getvalue(), noted)
+                self.assertIn(str(error), output.getvalue())
 
     def test_flash_patch_missing_zopfli_fails_before_config_or_device_reads(self) -> None:
         output = io.StringIO()
@@ -799,9 +866,9 @@ class CliFlashTests(CliTestCase):
         flash_mock.assert_not_called()
         builds = [call.kwargs.get("build_primary_patch_candidate", False) for call in inspect.call_args_list]
         self.assertEqual(builds, [False, True])
-        # The first pass sees the live LOGIN; planning reads its saved evidence back.
+        # The first pass reads the live LOGIN; planning reads its saved classification back.
         self.assertIn("live_login", inspect.call_args_list[0].kwargs)
-        self.assertIn("saved_live_login_matches", inspect.call_args_list[1].kwargs)
+        self.assertIn("running_login", inspect.call_args_list[1].kwargs)
         self.assertIn("[flash] Building patched gzip candidate...", text)
         self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
         self.assertEqual(manifest["flash_plan_params"]["operation"], "patch")
@@ -823,7 +890,7 @@ class CliFlashTests(CliTestCase):
         self.assertNotIn("write_outcome", manifest)
         self.assertEqual(command_context.finish.call_args.kwargs["result"], "failure")
 
-    def test_flash_check_apple_uses_the_live_login_bank_choice_from_the_saved_backup(self) -> None:
+    def test_flash_check_apple_records_the_boot_state_from_the_saved_backup(self) -> None:
         output = io.StringIO()
         stock_primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -831,8 +898,7 @@ class CliFlashTests(CliTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp) / "backup"
             template_path = Path(tmp) / "7.8.1.basebinary"
-            with zopfli_available():
-                patched_primary = patched_bank(stock_primary)
+            patched_primary = patched_bank(stock_primary)
             template_path.write_bytes(firmware_template(stock_primary, product_id=113))
             with self.flash_cli(command_context):
                 with mock.patch(
@@ -851,20 +917,13 @@ class CliFlashTests(CliTestCase):
 
         self.assertEqual(rc, 0)
         self.assertEqual(manifest["active_bank"], "primary")
-        self.assertEqual(manifest["active_selection"]["selected_by"], "live_login")
         self.assertEqual(manifest["flash_plan"]["mode"], "check_apple")
-        # Every candidate is still compared; the live LOGIN picks which one is the target.
+        # Every candidate is compared; the bootloader's bank is the target.
         self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
         self.assertEqual([result["bank"] for result in manifest["flash_plan"]["apple_matches"]], ["primary", "secondary"])
-        self.assertEqual(command_context.finish.call_args.kwargs["active_selection_selected_by"], "live_login")
-
-    def test_flash_yes_without_write_mode_rejects(self) -> None:
-        stderr = io.StringIO()
-        with redirect_stderr(stderr):
-            with self.assertRaises(SystemExit) as raised:
-                cli_flash.main(["--yes"])
-        self.assertEqual(raised.exception.code, 2)
-        self.assertIn("--yes is only valid with --patch or --restore", stderr.getvalue())
+        self.assertEqual(manifest["flash_plan"]["boot"], {"state": "in_sync", "needs_attention": False})
+        finished = command_context.finish.call_args.kwargs
+        self.assertEqual(finished["boot_state"], "in_sync")
 
     def test_flash_write_refuses_unsupported_firmware_key_before_acp(self) -> None:
         output = io.StringIO()
@@ -915,8 +974,7 @@ class CliFlashTests(CliTestCase):
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         written: dict[str, bytes] = {}
 
-        def fake_flash(_host: str, _password: str, bank_name: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
-            written["bank_name"] = bank_name.encode()
+        def fake_flash(_host: str, _password: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
             written["payload"] = payload
             return SimpleNamespace(command=0x03, reply_body=b"")
 
@@ -965,7 +1023,6 @@ class CliFlashTests(CliTestCase):
 
         self.assertEqual(rc, 0)
         flash_mock.assert_called_once()
-        self.assertEqual(written["bank_name"], b"primary")
         reparsed_payload = parse_nested_basebinary(written["payload"])
         self.assertEqual(reparsed_payload.inner.payload, fake_readback(None, "")[: bank_end_offset(primary)])
         self.assertTrue(payload_file_exists)
@@ -977,7 +1034,7 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(manifest["write_result"]["expected_bank_sha256"], manifest["write_result"]["readback_sha256"])
         self.assertEqual(manifest["flash_plan"]["payload"]["key_id"], "observed-k30a-78100")
         self.assertIn("POWER-CYCLE REQUIRED", output.getvalue())
-        self.assertIn("Patch write successful.\x1b[0m The device needs to be manually rebooted.", output.getvalue())
+        self.assertIn("Patch write successful.\x1b[0m Unplug the device to start the boot hook.", output.getvalue())
         self.assertEqual(command_context.finish.call_args.kwargs["result"], "success")
 
     def test_flash_patch_writes_primary_when_both_banks_are_active_candidates(self) -> None:
@@ -987,8 +1044,7 @@ class CliFlashTests(CliTestCase):
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         written: dict[str, bytes] = {}
 
-        def fake_flash(_host: str, _password: str, bank_name: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
-            written["bank_name"] = bank_name.encode()
+        def fake_flash(_host: str, _password: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
             written["payload"] = payload
             return SimpleNamespace(command=0x03, reply_body=b"")
 
@@ -1034,11 +1090,8 @@ class CliFlashTests(CliTestCase):
             manifest = json.loads((backup_dir / "manifest.json").read_text())
 
         self.assertEqual(rc, 0)
-        self.assertEqual(written["bank_name"], b"primary")
-        self.assertIsNone(manifest["active_bank"])
-        self.assertEqual(manifest["active_selection"]["status"], "multiple_candidates")
-        self.assertIsNone(manifest["active_selection"]["selected_by"])
-        self.assertEqual(manifest["active_selection"]["candidates"], ["primary", "secondary"])
+        self.assertEqual(manifest["active_bank"], "primary")
+        self.assertTrue(all(bank["passes_bank_checks"] for bank in manifest["banks"]))
         self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
         self.assertEqual(manifest["flash_plan"]["warnings"], [])
 
@@ -1076,10 +1129,34 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
         self.assertEqual(manifest["write_outcome"]["status"], "not_needed")
         self.assertFalse(manifest["write_outcome"]["write_may_have_modified_device"])
-        self.assertIn("Primary firmware bank is already patched; no write needed.", output.getvalue())
+        # The bank's write decision says why; the plan's sentence says nothing follows.
+        self.assertIn("write decision=primary bank already patched; no write needed", output.getvalue())
+        self.assertIn("Flash plan is already satisfied; no write is needed.", output.getvalue())
         self.assertEqual(command_context.finish.call_args.kwargs["result"], "success")
 
-    def test_flash_restore_targets_primary_when_both_banks_are_active_candidates(self) -> None:
+    def test_a_patch_plan_says_what_the_boot_state_means_for_it_instead_of_the_note(self) -> None:
+        # Patched, never unplugged: the patch is already done and waits for the power cycle.
+        stock_primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+        command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, zopfli_available():
+            patched_primary = patched_bank(stock_primary, secondary)
+            with self.flash_cli(command_context), mock.patch(
+                "timecapsulesmb.services.flash.read_flash_inputs",
+                return_value=flash_inputs(patched_primary, secondary, live_login=STOCK_LOGIN_NETBSD4_DUMMY),
+            ), mock.patch("timecapsulesmb.services.flash.flash_firmware_bank") as flash_mock, redirect_stdout(output):
+                rc = cli_flash.main(["--patch", "--yes", "--backup-dir", str(Path(tmp) / "backup")])
+
+        self.assertEqual(rc, 0)
+        flash_mock.assert_not_called()
+        text = output.getvalue()
+        self.assertIn("The primary bank already has the boot hook. Unplug the device, wait 10 seconds and plug it back "
+                      "in to start it.", text)
+        self.assertNotIn(BOOT_STATE_NOTES[BootState.HOOK_WAITS_FOR_POWER_CYCLE], text)
+        self.assertEqual(text.count("Unplug the device"), 1)
+
+    def test_flash_restore_targets_primary_when_both_banks_pass(self) -> None:
         output = io.StringIO()
         stock_primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         stock_secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -1114,21 +1191,17 @@ class CliFlashTests(CliTestCase):
 
         self.assertEqual(rc, 0)
         flash_mock.assert_not_called()
-        self.assertIsNone(manifest["active_bank"])
-        self.assertEqual(manifest["active_selection"]["status"], "multiple_candidates")
-        self.assertEqual(manifest["active_selection"]["candidates"], ["primary", "secondary"])
+        self.assertEqual(manifest["active_bank"], "primary")
         self.assertEqual(manifest["write_policy"], "target_bank_restore")
         self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
-        self.assertEqual(
-            manifest["flash_plan"]["warnings"],
-            ["restore targets primary because multiple firmware banks passed active selection checks"],
-        )
+        # Restore always writes the primary, so there is nothing to warn about.
+        self.assertEqual(manifest["flash_plan"]["warnings"], [])
         self.assertTrue(manifest["banks"][0]["would_write"])
         self.assertEqual(manifest["banks"][0]["write_decision"], "primary bank restore from Apple firmware planned")
         self.assertFalse(manifest["banks"][1]["would_write"])
         self.assertEqual(manifest["banks"][1]["write_decision"], "secondary bank left unmodified")
         self.assertEqual(manifest["write_outcome"]["status"], "cancelled")
-        self.assertIn("Warning: restore targets primary because multiple firmware banks passed active selection checks", output.getvalue())
+        self.assertNotIn("Warning:", output.getvalue())
 
     def test_flash_patch_rejects_poweroff(self) -> None:
         stderr = io.StringIO()
@@ -1155,8 +1228,7 @@ class CliFlashTests(CliTestCase):
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         written: dict[str, bytes] = {}
 
-        def fake_flash(_host: str, _password: str, bank_name: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
-            written["bank_name"] = bank_name.encode()
+        def fake_flash(_host: str, _password: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
             written["payload"] = payload
             return SimpleNamespace(command=0x03, reply_body=b"")
 
@@ -1204,7 +1276,6 @@ class CliFlashTests(CliTestCase):
 
         self.assertEqual(rc, 0)
         flash_mock.assert_called_once()
-        self.assertEqual(written["bank_name"], b"primary")
         self.assertEqual(written["payload"], template)
         self.assertTrue(payload_file_exists)
         self.assertEqual(reboot_mock.calls, [])
@@ -1220,7 +1291,7 @@ class CliFlashTests(CliTestCase):
         self.assertTrue(manifest["write_outcome"]["write_validated"])
         self.assertEqual(manifest["write_result"]["login_classification"], "stock")
         self.assertEqual(manifest["write_result"]["expected_bank_sha256"], manifest["write_result"]["readback_sha256"])
-        self.assertIn("Restore write successful.\x1b[0m The device needs to be manually rebooted.", output.getvalue())
+        self.assertIn("Restore write successful.\x1b[0m Restart the device to finish removing the boot hook.", output.getvalue())
         self.assertNotIn("Reboot not requested", output.getvalue())
 
     def test_flash_restore_reboot_asks_acpd_over_ssh_not_network_acp(self) -> None:
@@ -1232,8 +1303,7 @@ class CliFlashTests(CliTestCase):
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         written: dict[str, bytes] = {}
 
-        def fake_flash(_host: str, _password: str, bank_name: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
-            written["bank_name"] = bank_name.encode()
+        def fake_flash(_host: str, _password: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
             written["payload"] = payload
             return SimpleNamespace(command=0x03, reply_body=b"")
 
@@ -1286,7 +1356,6 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(write_outcome["post_write_action"], "ssh_reboot")
         self.assertTrue(write_outcome["rebooted"])
         self.assertTrue(write_outcome["waited_after_reboot"])
-        self.assertEqual(written["bank_name"], b"primary")
         self.assertEqual(device.calls[:3], ["read", "sleep 1", "request"])
         self.assertTrue(device.served_new_boot)
         network_acp_set_mock.assert_not_called()
@@ -1310,7 +1379,18 @@ class CliFlashTests(CliTestCase):
         no_wait: bool,
         device: FakeAcpDevice | None = None,
         secondary_refresh: bool = False,
+        follow_up: FollowUp | None = None,
+        boot: BootState | None = None,
+        wrote: bool = True,
+        running_login: str | None = "stock",
     ) -> tuple[int, str, dict[str, object], FakeCommandContext, FakeAcpDevice]:
+        """_finish_write after a validated write, or after a plan with nothing to
+        write (`wrote` False). The follow-up defaults to what the operation needs
+        from a device in sync: a patch a power cycle, a restore a restart, a
+        secondary rewrite nothing."""
+        if follow_up is None:
+            follow_up = FollowUp.NONE if secondary_refresh else (
+                FollowUp.POWER_CYCLE if operation == "patch" else FollowUp.RESTART)
         output = io.StringIO()
         command_context = FakeCommandContext()
         debug_fields: dict[str, object] = {}
@@ -1323,6 +1403,7 @@ class CliFlashTests(CliTestCase):
             bundle = SimpleNamespace(
                 manifest={"write_outcome": {"status": "validated", "mode": operation}},
                 backup_dir=backup_dir,
+                inspection=SimpleNamespace(running_login=running_login),
             )
             with (device or FakeAcpDevice()).patched() as device:
                 with mock.patch("timecapsulesmb.integrations.acp.set_property_int", side_effect=AssertionError("flash must not set other ACP properties")):
@@ -1336,10 +1417,117 @@ class CliFlashTests(CliTestCase):
                             plan=SimpleNamespace(
                                 mode=operation,
                                 secondary_refresh=SimpleNamespace(primary_login="stock") if secondary_refresh else None,
+                                follow_up=follow_up,
+                                restart_follows=follow_up is FollowUp.RESTART and not secondary_refresh,
+                                boot=None if boot is None else BootInfo(boot, "primary"),
                             ),
+                            wrote=wrote,
                         )
             saved = json.loads((backup_dir / "manifest.json").read_text())
         return rc, output.getvalue(), saved["write_outcome"], command_context, device
+
+    def test_a_patch_over_an_unrestarted_restore_needs_no_power_cycle(self) -> None:
+        # The device still runs the boot hook the restore took off the flash.
+        rc, text, outcome, _context, device = self.run_finish_write(
+            operation="patch", reboot=False, no_wait=False, follow_up=FollowUp.NONE,
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertIn("The device already runs the boot hook, so it needs no restart.", text)
+        self.assertNotIn("POWER-CYCLE REQUIRED", text)
+        self.assertEqual(outcome["post_write_action"], "none")
+        self.assertEqual(device.calls, [])
+
+    def test_a_restore_before_the_patch_power_cycle_needs_no_restart_even_when_asked(self) -> None:
+        # The device never started the boot hook: the restore puts back what it runs.
+        rc, text, outcome, _context, device = self.run_finish_write(
+            operation="restore", reboot=True, no_wait=False, follow_up=FollowUp.NONE,
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(device.calls, [])
+        self.assertIn("Restore write successful.", text)
+        self.assertIn(" The device already runs Apple's boot script, so it needs no restart.", text)
+        self.assertNotIn("Device returned after reboot", text)
+        self.assertEqual(outcome["post_write_action"], "none")
+        self.assertFalse(outcome["reboot_requested"])
+
+    def test_reboot_finishes_a_restart_a_restore_with_nothing_to_write_waits_for(self) -> None:
+        cases = [
+            # (--reboot, rebooted, post-write action)
+            (True, True, "ssh_reboot"),
+            (False, False, "manual_reboot"),
+        ]
+        for reboot, rebooted, action in cases:
+            with self.subTest(reboot=reboot):
+                rc, text, outcome, _context, device = self.run_finish_write(
+                    operation="restore", reboot=reboot, no_wait=False, follow_up=FollowUp.RESTART, wrote=False,
+                )
+
+                self.assertEqual(rc, 0)
+                self.assertNotIn("write successful", text)
+                self.assertEqual(outcome["post_write_action"], action)
+                self.assertEqual(outcome.get("rebooted", False), rebooted)
+                self.assertEqual("Device returned after reboot" in text, rebooted)
+                self.assertEqual(bool(device.calls), rebooted)
+
+    def test_reboot_says_why_it_is_skipped_when_the_device_needs_no_restart(self) -> None:
+        runs_apple = "--reboot skipped: the device already runs Apple's boot script"
+        not_known = "--reboot skipped: nothing was written, and the boot script the device runs is not known"
+        cases = [
+            # (follow-up, running boot script, wrote, the line printed, or None for a reboot)
+            (FollowUp.NONE, "stock", True, runs_apple),
+            (FollowUp.NONE, "stock", False, runs_apple),
+            # A restore with nothing to write beside a script neither Apple's nor
+            # the hook: nothing says the device runs Apple's.
+            (FollowUp.NONE, "unknown", False, not_known),
+            (FollowUp.RESTART, "stock", True, None),
+        ]
+        for follow_up, running_login, wrote, line in cases:
+            with self.subTest(follow_up=follow_up.value, running_login=running_login, wrote=wrote):
+                rc, text, outcome, _context, device = self.run_finish_write(
+                    operation="restore", reboot=True, no_wait=True, follow_up=follow_up, wrote=wrote,
+                    running_login=running_login,
+                )
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(runs_apple in text, line == runs_apple)
+                self.assertEqual(not_known in text, line == not_known)
+                self.assertEqual(bool(device.calls), line is None)
+                self.assertEqual(outcome["post_write_action"], "none" if line else "ssh_reboot")
+
+    def test_a_secondary_rewrite_leaves_a_pending_restart_pending(self) -> None:
+        # Only the secondary was written: what the primary waited for, it still waits for.
+        rc, text, outcome, _context, device = self.run_finish_write(
+            operation="restore", reboot=True, no_wait=False, secondary_refresh=True,
+            follow_up=FollowUp.RESTART, boot=BootState.UNHOOK_WAITS_FOR_RESTART,
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(device.calls, [])
+        self.assertIn(" The primary firmware was not changed.\n", text)
+        self.assertIn(BOOT_STATE_NOTES[BootState.UNHOOK_WAITS_FOR_RESTART], text)
+        self.assertEqual(outcome["post_write_action"], "manual_reboot")
+        # The restart takes the boot hook out; patching before it would undo that.
+        self.assertNotIn("tcapsule flash --patch", text)
+
+    def test_a_secondary_rewrite_plan_keeps_the_boot_note(self) -> None:
+        # Its summary says nothing about the primary, which still waits for its power cycle.
+        boot = BootInfo(BootState.HOOK_WAITS_FOR_POWER_CYCLE, "primary")
+        note = BOOT_STATE_NOTES[BootState.HOOK_WAITS_FOR_POWER_CYCLE]
+        plans = [
+            ({"mode": "restore", "write_requested": True, "secondary_refresh": {"end_offset": 4}}, True),
+            # A primary write's summary says what the write leaves the device needing.
+            ({"mode": "restore", "write_requested": True, "secondary_refresh": None, "follow_up": "restart"}, False),
+            ({"mode": "patch", "write_requested": True, "follow_up": "power_cycle"}, False),
+        ]
+        for plan, noted in plans:
+            with self.subTest(plan=plan):
+                output = io.StringIO()
+                manifest = {"backup_dir": "backup", "operation": plan["mode"], "banks": [], "flash_plan": plan}
+                with redirect_stdout(output):
+                    cli_flash.print_flash_summary(manifest, boot)
+                self.assertEqual(note in output.getvalue(), noted, output.getvalue())
 
     def test_flash_patch_write_records_manual_power_cycle_without_rebooting(self) -> None:
         rc, text, outcome, command_context, device = self.run_finish_write(
@@ -1396,7 +1584,9 @@ class CliFlashTests(CliTestCase):
         self.assertTrue(outcome["reboot_requested"])
         self.assertTrue(outcome["rebooted"])
         self.assertTrue(outcome["waited_after_reboot"])
-        self.assertIn("Device returned after reboot.", text)
+        # The write's result comes first, then how the reboot went.
+        self.assertLess(text.index("Restore write successful."), text.index("Device returned after reboot."))
+        self.assertNotIn("Restart the device", text)
         self.assertEqual(command_context.debug_fields["reboot_request_strategy"], "network_acp")
 
     def test_flash_restore_reboot_that_never_goes_down_asks_for_power_cycle(self) -> None:
@@ -1489,7 +1679,42 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(manifest["banks"][0]["write_decision"], "primary bank already matches requested Apple stock firmware; no write needed")
         self.assertEqual(manifest["write_outcome"]["status"], "not_needed")
         self.assertFalse(manifest["write_outcome"]["write_may_have_modified_device"])
-        self.assertIn("already matches the requested Apple stock firmware", output.getvalue())
+        self.assertIn("write decision=primary bank already matches requested Apple stock firmware", output.getvalue())
+        self.assertIn("Flash plan is already satisfied; no write is needed.", output.getvalue())
+
+    def test_restore_reboot_finishes_a_restore_the_device_has_not_restarted_from(self) -> None:
+        # The primary already holds Apple's build, but the device still runs
+        # the boot hook: nothing is written, and --reboot sends the one restart.
+        output = io.StringIO()
+        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+        command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_dir = Path(tmp) / "backup"
+            template_path = Path(tmp) / "7.8.1.basebinary"
+            template_path.write_bytes(firmware_template(primary, product_id=113))
+            with self.flash_cli(command_context), mock.patch(
+                "timecapsulesmb.services.flash.read_flash_inputs",
+                return_value=flash_inputs(primary, secondary, live_login=PATCHED_LOGIN_SCRIPT),
+            ), mock.patch("timecapsulesmb.services.flash.flash_firmware_bank") as flash_mock, \
+                    FakeAcpDevice().patched() as device, redirect_stdout(output):
+                rc = cli_flash.main([
+                    "--restore", "--yes", "--reboot", "--firmware-template", str(template_path),
+                    "--backup-dir", str(backup_dir),
+                ])
+            manifest = json.loads((backup_dir / "manifest.json").read_text())
+
+        self.assertEqual(rc, 0)
+        flash_mock.assert_not_called()
+        self.assertEqual(manifest["flash_plan"]["follow_up"], "restart")
+        outcome = manifest["write_outcome"]
+        self.assertEqual((outcome["status"], outcome["post_write_action"]), ("not_needed", "ssh_reboot"))
+        self.assertTrue(outcome["rebooted"])
+        self.assertEqual(device.calls.count("request"), 1)
+        text = output.getvalue()
+        self.assertIn("Restart the device to finish removing the boot hook.", text)
+        self.assertNotIn("write successful", text)
+        self.assertIn("Device returned after reboot.", text)
 
     def test_flash_check_apple_reports_match_without_zopfli_or_write(self) -> None:
         output = io.StringIO()
@@ -1563,7 +1788,42 @@ class CliFlashTests(CliTestCase):
         self.assertEqual([result["content"] for result in manifest["flash_plan"]["apple_matches"]],
                          ["apple_with_boot_hook", "no_match"])
 
-    def test_flash_check_apple_checks_all_ambiguous_active_candidates(self) -> None:
+    def test_flash_patch_refuses_a_primary_apple_does_not_list_and_says_what_to_do(self) -> None:
+        # A stock primary of a build Apple's catalog does not list: the patch
+        # needs that exact build, which an AirPort Utility update writes.
+        listed = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        unlisted = make_bank(release=b"NetBSD 4.0_STABLE #0: factory")
+        template = firmware_template(listed, product_id=113)
+        catalog = plistlib.dumps({"firmwareUpdates": [{
+            "productID": "113", "version": "7.8.1", "location": "http://example.invalid/7.8.1.basebinary",
+            "sizeInBytes": len(template), "newest": True,
+        }]})
+
+        def fake_get(url: str, **_kwargs: object) -> bytes:
+            return catalog if url == APPLE_FIRMWARE_CATALOG_URL else template
+
+        command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with zopfli_available(), self.flash_cli(command_context), \
+                    mock.patch("timecapsulesmb.services.flash.read_flash_inputs",
+                               return_value=flash_inputs(unlisted, listed)), \
+                    mock.patch("timecapsulesmb.apple_firmware.default_firmware_template_cache_root",
+                               return_value=Path(tmp) / "cache"), \
+                    mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_get), \
+                    mock.patch("timecapsulesmb.services.flash.flash_firmware_bank") as flash_mock, \
+                    redirect_stdout(output):
+                rc = cli_flash.main(["--patch", "--yes", "--backup-dir", str(Path(tmp) / "backup")])
+
+        self.assertEqual(rc, 1)
+        flash_mock.assert_not_called()
+        text = output.getvalue()
+        self.assertIn("The primary firmware bank matches none of the firmware Apple publishes for this model", text)
+        self.assertIn("Update the firmware in AirPort Utility.", text)
+        self.assertIn("Run the same `tcapsule flash` command again: it backs up the banks first.", text)
+        self.assertEqual(command_context.finish.call_args.kwargs["result"], "failure")
+
+    def test_flash_check_apple_checks_both_banks_that_pass_their_checks(self) -> None:
         output = io.StringIO()
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -1592,9 +1852,9 @@ class CliFlashTests(CliTestCase):
 
         self.assertEqual(rc, 0)
         flash_mock.assert_not_called()
-        self.assertIsNone(manifest["active_bank"])
-        self.assertEqual(manifest["active_selection"]["status"], "multiple_candidates")
-        self.assertEqual(manifest["flash_plan"]["target_bank"], None)
+        # Both banks pass, and both are checked; the bootloader starts the primary.
+        self.assertEqual(manifest["active_bank"], "primary")
+        self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
         self.assertEqual(
             [(result["bank"], result["match"]["matched"]) for result in manifest["flash_plan"]["apple_matches"]],
             [("primary", True), ("secondary", True)],
@@ -1636,7 +1896,7 @@ class CliFlashTests(CliTestCase):
         self.assertTrue(manifest["flash_plan"]["already_satisfied"])
         self.assertTrue(manifest["flash_plan"]["apple_match"]["matched"])
 
-    def test_flash_download_only_validates_template_without_selected_active_bank(self) -> None:
+    def test_flash_download_only_validates_template_for_the_bank_the_device_starts(self) -> None:
         output = io.StringIO()
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -1661,13 +1921,14 @@ class CliFlashTests(CliTestCase):
                                 str(backup_dir),
                             ])
             manifest = json.loads((backup_dir / "manifest.json").read_text())
-            payload_exists = Path(manifest["files"]["download_only_basebinary_payload"]).exists()
+            payload_exists = Path(manifest["files"]["primary_download_only_basebinary_payload"]).exists()
 
         self.assertEqual(rc, 0)
         flash_mock.assert_not_called()
-        self.assertIsNone(manifest["active_bank"])
-        self.assertEqual(manifest["flash_plan"]["target_bank"], None)
-        self.assertEqual(manifest["files"]["download_only_basebinary_payload"], str((backup_dir / "download_only.basebinary").resolve()))
+        self.assertEqual(manifest["active_bank"], "primary")
+        self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
+        self.assertEqual(manifest["files"]["primary_download_only_basebinary_payload"],
+                         str((backup_dir / "primary.download_only.basebinary").resolve()))
         self.assertEqual(manifest["flash_plan"]["payload"]["key_id"], "observed-k30a-78100")
         self.assertTrue(payload_exists)
         self.assertIn("Firmware payload: source=", output.getvalue())
@@ -1751,7 +2012,8 @@ class CliFlashTests(CliTestCase):
             with self.flash_cli(command_context):
                 with mock.patch(
                     "timecapsulesmb.services.flash.read_flash_inputs",
-                    return_value=flash_inputs(stock_primary, secondary),
+                    # The bank is the template, so only the template's LOGIN check refuses it.
+                    return_value=flash_inputs(patched_primary, secondary, live_login=PATCHED_LOGIN_SCRIPT),
                 ):
                     with mock.patch("timecapsulesmb.services.flash.flash_firmware_bank") as flash_mock:
                         with redirect_stdout(output):
@@ -1821,8 +2083,7 @@ class CliFlashTests(CliTestCase):
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         written: dict[str, bytes] = {}
 
-        def fake_flash(_host: str, _password: str, bank_name: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
-            written["bank_name"] = bank_name.encode()
+        def fake_flash(_host: str, _password: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
             written["payload"] = payload
             return SimpleNamespace(command=0x03, reply_body=b"")
 
@@ -1958,8 +2219,7 @@ class CliFlashTests(CliTestCase):
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         written: dict[str, bytes] = {}
 
-        def fake_flash(_host: str, _password: str, bank_name: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
-            written["bank_name"] = bank_name.encode()
+        def fake_flash(_host: str, _password: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
             written["payload"] = payload
             return SimpleNamespace(command=0x03, reply_body=b"")
 

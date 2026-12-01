@@ -7,7 +7,6 @@ from unittest import mock
 
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.flash import (
-    ActiveSelectionInfo,
     BankAnalysis,
     BankInspection,
     FlashAnalysisError,
@@ -18,10 +17,12 @@ from timecapsulesmb.flash import (
     PatchBuildInfo,
     sha256_hex,
 )
+from timecapsulesmb.flash_boot import BootInfo, BootState
 from timecapsulesmb.flash_payloads import AcpFlashPayload, AppleFirmwareMatch
 from timecapsulesmb.flash_workflow import (
     FlashPlan,
-    RESTORE_PRIMARY_AMBIGUOUS_WARNING,
+    NoBootableBankError,
+    PrimaryBankDamagedError,
     expected_bank_after_write,
     plan_check_apple,
     plan_patch_primary,
@@ -39,7 +40,6 @@ def make_bank(
     name: str = "primary",
     *,
     classification: str = "stock",
-    footer_valid: bool = True,
     acp_checksum_matches: bool | None = True,
     patch: PatchBuildInfo | None = None,
     patch_error: str | None = None,
@@ -53,7 +53,6 @@ def make_bank(
         sha256=sha256_hex(data),
         size=len(data),
         footer=FooterInfo(offset=12, checksum=0x12345678, end_offset=8),
-        footer_valid=footer_valid,
         acp_checksum=0x12345678,
         acp_checksum_matches=acp_checksum_matches,
         gzip_member=GzipMemberInfo(offset=0, consumed_length=8, decompressed=b"login"),
@@ -61,7 +60,7 @@ def make_bank(
         login=LoginInfo(classification=classification, offset=0, length=5, sha256=sha256_hex(b"login"), match_count=1),
         kernel_identity_match=True,
         kernel_identity_detail="matched",
-        active_selection_failures=(),
+        bank_check_failures=(),
         patch=patch,
         patch_error=patch_error,
     )
@@ -86,43 +85,35 @@ def make_inspection(
     secondary: BankAnalysis | None = None,
     primary_backup_valid: bool = True,
     secondary_backup_valid: bool = True,
-    primary_active_candidate: bool = True,
-    secondary_active_candidate: bool = False,
-    active_selection: ActiveSelectionInfo | None = None,
+    primary_passes_bank_checks: bool = True,
+    secondary_passes_bank_checks: bool = False,
+    boot: BootState = BootState.IN_SYNC,
+    starts_from: str = "primary",
 ) -> FlashInspection:
     primary = primary or make_bank("primary", patch=make_patch(make_bank("primary")))
     secondary = secondary or make_bank("secondary")
-    active_selection = active_selection or ActiveSelectionInfo("single_candidate", ("primary",), "test")
+
+    def inspection(bank: BankAnalysis, valid: bool, candidate: bool) -> BankInspection:
+        return BankInspection(
+            name=bank.name,
+            device=f"/dev/{bank.name}",
+            size=bank.size,
+            sha256=bank.sha256,
+            acp_checksum=bank.acp_checksum,
+            analysis=bank,
+            backup_valid=valid,
+            backup_failures=() if valid else (f"bad {bank.name}",),
+            passes_bank_checks=candidate,
+            bank_check_failures=() if candidate else ("not active",),
+            error=None,
+            stored_footer_matches_data=valid,
+            stored_footer_checksum=bank.footer.checksum,
+        )
+
     return FlashInspection(
-        primary=BankInspection(
-            "primary",
-            "/dev/primary",
-            primary.size,
-            primary.sha256,
-            primary.acp_checksum,
-            primary,
-            primary_backup_valid,
-            () if primary_backup_valid else ("bad primary",),
-            primary_active_candidate,
-            () if primary_active_candidate else ("not active",),
-            None,
-            None,
-        ),
-        secondary=BankInspection(
-            "secondary",
-            "/dev/secondary",
-            secondary.size,
-            secondary.sha256,
-            secondary.acp_checksum,
-            secondary,
-            secondary_backup_valid,
-            () if secondary_backup_valid else ("bad secondary",),
-            secondary_active_candidate,
-            () if secondary_active_candidate else ("inactive",),
-            None,
-            None,
-        ),
-        active_selection=active_selection,
+        primary=inspection(primary, primary_backup_valid, primary_passes_bank_checks),
+        secondary=inspection(secondary, secondary_backup_valid, secondary_passes_bank_checks),
+        boot=BootInfo(boot, None if boot is BootState.NOTHING_BOOTABLE else starts_from),
     )
 
 
@@ -147,7 +138,7 @@ def make_payload(*, expected_prefix: bytes = b"PATCHED!") -> AcpFlashPayload:
 class FlashWorkflowTests(unittest.TestCase):
     def test_require_primary_patch_ready_rejects_primary_that_is_not_active(self) -> None:
         with self.assertRaisesRegex(FlashAnalysisError, "primary is not an active firmware candidate"):
-            require_primary_patch_ready(make_inspection(primary_active_candidate=False))
+            require_primary_patch_ready(make_inspection(primary_passes_bank_checks=False))
 
     def test_require_primary_patch_ready_rejects_bad_backup_bank(self) -> None:
         # Only the secondary is bad, in both its reads: restore can rewrite
@@ -165,7 +156,7 @@ class FlashWorkflowTests(unittest.TestCase):
 
     def test_require_primary_patch_ready_force_skips_selection_checks(self) -> None:
         primary = make_bank("primary", patch=make_patch(make_bank("primary")))
-        inspection = make_inspection(primary=primary, secondary_backup_valid=False, primary_active_candidate=False)
+        inspection = make_inspection(primary=primary, secondary_backup_valid=False, primary_passes_bank_checks=False)
 
         self.assertIs(require_primary_patch_ready(inspection, force=True), primary)
 
@@ -182,7 +173,7 @@ class FlashWorkflowTests(unittest.TestCase):
     def test_plan_patch_primary_respects_force_warnings_and_noop(self) -> None:
         patched = make_bank("primary", classification="already_patched")
         plan = plan_patch_primary(
-            make_inspection(primary=patched, secondary_backup_valid=False, primary_active_candidate=False),
+            make_inspection(primary=patched, secondary_backup_valid=False, primary_passes_bank_checks=False),
             force=True,
             syap="116",
             firmware_template=None,
@@ -221,55 +212,70 @@ class FlashWorkflowTests(unittest.TestCase):
         self.assertTrue(check_plan.already_satisfied)
         self.assertFalse(check_plan.write_requested)
 
-    def test_plan_restore_targets_primary_when_multiple_candidates_pass(self) -> None:
+    def test_plan_restore_writes_the_primary_whichever_bank_runs(self) -> None:
+        # The bank the device starts, and the only one ACPd can write: after a
+        # patch the running LOGIN can match only the secondary, and restore
+        # still puts back the primary.
         payload = make_payload()
-        inspection = make_inspection(
-            secondary_active_candidate=True,
-            active_selection=ActiveSelectionInfo("multiple_candidates", ("primary", "secondary"), None),
-        )
+        for active in ("primary", "secondary"):
+            with self.subTest(active=active):
+                inspection = make_inspection(
+                    secondary_passes_bank_checks=True,
+                    boot=BootState.HOOK_WAITS_FOR_POWER_CYCLE,
+                    starts_from=active,
+                )
+                with mock.patch("timecapsulesmb.flash_workflow.build_restore_payload_for_bank", return_value=payload) as build:
+                    plan = plan_restore_apple(inspection, syap="116", firmware_template=None)
 
-        with mock.patch("timecapsulesmb.flash_workflow.build_restore_payload_for_bank", return_value=payload) as build:
-            plan = plan_restore_apple(inspection, syap="116", firmware_template=None)
+                self.assertEqual(plan.target_bank.name, "primary")
+                self.assertEqual(plan.warnings, ())
+                self.assertIs(plan.boot, inspection.boot)
+                build.assert_called_once_with(
+                    inspection.primary.analysis, syap="116", firmware_template=None, firmware_version=None, cache_dir=None,
+                )
 
-        self.assertEqual(plan.target_bank.name, "primary")
-        self.assertEqual(plan.warnings, (RESTORE_PRIMARY_AMBIGUOUS_WARNING,))
-        build.assert_called_once_with(
-            inspection.primary.analysis,
-            syap="116",
-            firmware_template=None,
-            firmware_version=None,
-            cache_dir=None,
-        )
-
-    def test_plan_restore_preserves_selected_secondary_target(self) -> None:
+    def test_plan_restore_does_not_need_the_primary_to_pass_its_kernel_check(self) -> None:
+        # A primary whose kernel differs from the running one is still the bank to restore.
         payload = make_payload()
-        inspection = make_inspection(
-            primary_active_candidate=False,
-            secondary_active_candidate=True,
-            active_selection=ActiveSelectionInfo("single_candidate", ("secondary",), "test"),
-        )
+        inspection = make_inspection(primary_passes_bank_checks=False)
 
         with mock.patch("timecapsulesmb.flash_workflow.build_restore_payload_for_bank", return_value=payload):
             plan = plan_restore_apple(inspection, syap="116", firmware_template=None)
 
-        self.assertEqual(plan.target_bank.name, "secondary")
-        self.assertEqual(plan.warnings, ())
+        self.assertEqual(plan.target_bank.name, "primary")
 
-    def test_plan_restore_rejects_invalid_backup_bank(self) -> None:
-        # An invalid primary; an invalid secondary alone is rewritten (test_flash_secondary).
-        inspection = make_inspection(primary_backup_valid=False)
+    def test_writes_refuse_a_primary_that_would_not_start(self) -> None:
+        cases = [
+            (BootState.PRIMARY_DAMAGED, PrimaryBankDamagedError, ErrorCode.FLASH_PRIMARY_DAMAGED),
+            (BootState.NOTHING_BOOTABLE, NoBootableBankError, ErrorCode.FLASH_NO_BOOTABLE_BANK),
+        ]
+        for state, error, code in cases:
+            inspection = make_inspection(boot=state)
+            plans = [
+                ("patch", lambda: plan_patch_primary(inspection, syap="116", firmware_template=None)),
+                # Not even forced: the bootloader skips that bank.
+                ("forced patch", lambda: plan_patch_primary(inspection, force=True, syap="116", firmware_template=None)),
+                ("restore", lambda: plan_restore_apple(inspection, syap="116", firmware_template=None)),
+            ]
+            for name, plan in plans:
+                with self.subTest(state=state.value, plan=name):
+                    with mock.patch("timecapsulesmb.flash_workflow.build_restore_payload_for_bank") as restore_build, \
+                            mock.patch("timecapsulesmb.flash_workflow.build_patch_payload_for_bank") as patch_build:
+                        with self.assertRaises(error) as raised:
+                            plan()
+                    self.assertEqual(raised.exception.code, code)
+                    restore_build.assert_not_called()
+                    patch_build.assert_not_called()
 
-        with self.assertRaisesRegex(FlashAnalysisError, "both firmware banks must be valid backups"):
-            plan_restore_apple(inspection, syap="116", firmware_template=None)
+    def test_plans_for_a_device_waiting_for_a_restart_carry_its_boot_state(self) -> None:
+        patched = make_bank("primary", classification="already_patched")
+        inspection = make_inspection(primary=patched, boot=BootState.HOOK_WAITS_FOR_POWER_CYCLE)
 
-    def test_plan_restore_rejects_when_no_bank_passes_active_selection(self) -> None:
-        inspection = make_inspection(
-            primary_active_candidate=False,
-            active_selection=ActiveSelectionInfo("no_candidates", (), None),
-        )
+        plan = plan_patch_primary(inspection, syap="116", firmware_template=None)
 
-        with self.assertRaisesRegex(FlashAnalysisError, "(?i)no firmware bank passed active selection"):
-            plan_restore_apple(inspection, syap="116", firmware_template=None)
+        self.assertTrue(plan.already_satisfied)
+        self.assertEqual(plan.to_jsonable()["boot"],
+                         {"state": "hook_waits_for_power_cycle", "needs_attention": True})
 
     def write_plan(self, *, payload: AcpFlashPayload | None = None, readback: bytes | None = None) -> tuple[FlashPlan, bytes]:
         active = make_bank("primary")
@@ -290,6 +296,22 @@ class FlashWorkflowTests(unittest.TestCase):
                 get_property_int_func=mock.Mock(),
                 timeout=30,
             )
+
+    def test_write_and_validate_plan_writes_only_the_primary(self) -> None:
+        payload = make_payload()
+        flash = mock.Mock()
+        with self.assertRaisesRegex(FlashAnalysisError, "ACPd writes only the primary"):
+            write_and_validate_plan(
+                connection=SshConnection("root@10.0.0.2", "pw", "-o test"),
+                acp_host="10.0.0.2",
+                plan=FlashPlan("restore", make_bank("secondary"), payload, None, False),
+                os_release="4.0",
+                flash_firmware_bank_func=flash,
+                dump_remote_bank_func=mock.Mock(),
+                get_property_int_func=mock.Mock(),
+                timeout=30,
+            )
+        flash.assert_not_called()
 
     def test_write_and_validate_plan_reports_write_and_readback_failures(self) -> None:
         plan, readback = self.write_plan()
@@ -337,16 +359,14 @@ class FlashWorkflowTests(unittest.TestCase):
 
         cases = [
             (mock.Mock(side_effect=ACPError("no cks")), mock.Mock(), "ACP checksum property cks1 read failed"),
-            (mock.Mock(return_value=0x11111111), mock.Mock(return_value=SimpleNamespace(footer_valid=False)), "footer checksum is invalid"),
             (
                 mock.Mock(return_value=0x11111111),
-                mock.Mock(return_value=SimpleNamespace(footer_valid=True, acp_checksum_matches=False)),
+                mock.Mock(return_value=SimpleNamespace(acp_checksum_matches=False)),
                 "ACP cks1 does not match",
             ),
             (
                 mock.Mock(return_value=0x11111111),
                 mock.Mock(return_value=SimpleNamespace(
-                    footer_valid=True,
                     acp_checksum_matches=True,
                     login=SimpleNamespace(classification="stock"),
                     footer=SimpleNamespace(checksum=0x11111111),
@@ -372,7 +392,6 @@ class FlashWorkflowTests(unittest.TestCase):
     def test_write_and_validate_plan_returns_summary_on_success(self) -> None:
         plan, readback = self.write_plan()
         readback_analysis = SimpleNamespace(
-            footer_valid=True,
             acp_checksum_matches=True,
             login=SimpleNamespace(classification="already_patched"),
             footer=SimpleNamespace(checksum=0x11111111),

@@ -5,6 +5,7 @@ from typing import Mapping
 from timecapsulesmb.checks.models import CheckResult
 from timecapsulesmb.core.summaries import Summary, english_count
 from timecapsulesmb.flash_state import apple_check_result
+from timecapsulesmb.flash_workflow import write_plan_summary
 from timecapsulesmb.services.app import jsonable
 from timecapsulesmb.services.doctor import doctor_report, doctor_result_details, doctor_status_counts
 from timecapsulesmb.services.maintenance import fsck_crash_signal
@@ -470,20 +471,13 @@ def flash_plan_payload(raw: Mapping[str, object]) -> dict[str, object]:
         summary_fields = apple_check.summary.fields()
     elif mode == "download_only":
         summary_fields = _download_summary(firmware_payload).fields()
+    elif mode in ("patch", "restore"):
+        summary_fields = write_plan_summary(plan).fields()
     elif already_satisfied:
         summary_fields = Summary("flash_plan_already_satisfied", "Flash plan is already satisfied; no write is needed.").fields()
-    elif write_requested and mode == "restore" and plan.get("secondary_refresh"):
-        summary_fields = Summary(
-            "flash.restore_secondary_write_plan_generated",
-            "Restore will rewrite the invalid secondary (backup) firmware bank with Apple firmware; "
-            "the primary bank is not changed.",
-        ).fields()
-    elif write_requested:
-        key = f"flash.{mode}_write_plan_generated" if mode in ("patch", "restore") else None
-        summary_fields = _flash_summary_fields(key, f"Flash {mode} write plan generated.")
     else:
-        key = f"flash.{mode}_plan_generated" if mode in ("patch", "restore") else None
-        summary_fields = _flash_summary_fields(key, f"Flash {mode} plan generated.")
+        # Only patch and restore plans write, and they have keyed summaries above.
+        summary_fields = _flash_summary_fields(None, f"Flash {mode} plan generated.")
     return _with_schema({
         **raw,
         "mode": mode,
@@ -508,7 +502,9 @@ def flash_write_payload(raw: Mapping[str, object]) -> dict[str, object]:
     reboot_requested = False
     rebooted = False
     waited_after_reboot = False
+    bank = None
     if isinstance(outcome, dict):
+        bank = outcome.get("bank")
         status = str(outcome.get("status") or status)
         mode = str(outcome.get("mode") or mode)
         write_validated = bool(outcome.get("write_validated"))
@@ -518,12 +514,21 @@ def flash_write_payload(raw: Mapping[str, object]) -> dict[str, object]:
         waited_after_reboot = bool(outcome.get("waited_after_reboot"))
     if status == "not_needed":
         summary_fields = Summary("flash_write_not_needed", "Flash write was not needed.").fields()
+    elif write_validated and mode == "patch" and post_write_action == "none":
+        # A patch over a restore the device has not restarted from: it already runs the boot hook.
+        summary_fields = Summary("flash_patch_write_validated_running",
+                                 "Flash patch write validated; the device already runs the boot hook.").fields()
     elif write_validated and mode == "patch":
         summary_fields = Summary("flash_patch_write_validated_power_cycle",
                                  "Flash patch write validated; manual power cycle required.").fields()
-    elif write_validated and mode == "restore" and post_write_action == "none":
+    elif write_validated and mode == "restore" and bank == "secondary":
+        # The primary is as it was: whatever it waited for (post_write_action), it still waits for.
         summary_fields = Summary("flash_restore_secondary_write_validated",
-                                 "Secondary (backup) firmware bank restored and verified; no reboot needed.").fields()
+                                 "Secondary (backup) firmware bank restored and verified.").fields()
+    elif write_validated and mode == "restore" and post_write_action == "none":
+        # A restore before the power cycle a patch waits for: the device already runs Apple's boot script.
+        summary_fields = Summary("flash_restore_write_validated_running",
+                                 "Flash restore write validated; the device already runs Apple's boot script.").fields()
     elif write_validated and mode == "restore":
         if post_write_action == "ssh_reboot" and rebooted:
             summary = Summary("flash_restore_write_validated_rebooted", "Flash restore write validated; device rebooted.")

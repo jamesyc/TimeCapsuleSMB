@@ -26,11 +26,11 @@ enum BootHookPresentation {
             // After a write this backup no longer describes the banks; the
             // stale-snapshot warning asks for a new one.
             if !store.backupSnapshotStale {
-                // The helper names a bank only when one alone passes its checks
-                // (or the running LOGIN script picks it); with both passing
-                // there is none to show.
+                // The bank Apple's bootloader starts (the helper's flash_boot);
+                // none when no bank passes its checksum or the reads disagree,
+                // which the boot warning explains.
                 if let activeBank = backup.activeBank {
-                    rows.append(PresentationRow(label: L10n.string("flash.row.active_bank"), value: bankName(activeBank)))
+                    rows.append(PresentationRow(label: L10n.string("flash.row.starts_from"), value: bankName(activeBank)))
                 }
                 let primary = backup.banks.first { $0.name == "primary" }
                 let secondary = backup.banks.first { $0.name == "secondary" }
@@ -41,7 +41,9 @@ enum BootHookPresentation {
         if let plan = store.plan {
             rows.append(PresentationRow(label: L10n.string("flash.row.mode"), value: plan.mode.title))
             rows.append(PresentationRow(label: L10n.string("flash.row.write_requested"), value: plan.writeRequested ? L10n.string("value.yes") : L10n.string("value.no")))
-            if plan.mode == .checkApple, !plan.appleFirmwareMatches.isEmpty {
+            // Check Apple Firmware reports every bank; a restore reports what its
+            // target bank holds: the build it puts back, with or without the boot hook.
+            if plan.mode == .checkApple || plan.mode == .restore, !plan.appleFirmwareMatches.isEmpty {
                 appendAppleCheckRows(&rows, results: plan.appleFirmwareMatches)
             } else if let match = plan.appleFirmwareMatch {
                 rows.append(PresentationRow(label: L10n.string("flash.row.apple_match"), value: match.matched ? L10n.string("value.yes") : L10n.string("value.no")))
@@ -141,8 +143,8 @@ enum BootHookPresentation {
         }
     }
 
-    // Both banks passing every check is the normal state, and then no bank can
-    // be named active; a patch writes the primary bank either way.
+    // Both banks passing every check is the normal state; the bootloader
+    // starts the primary then ("Starts From"), and a patch writes it.
     private static func bankHealth(_ primaryValid: Bool, _ secondaryValid: Bool) -> String {
         switch (primaryValid, secondaryValid) {
         case (true, true):
@@ -180,8 +182,39 @@ enum BootHookPresentation {
         rows.append(PresentationRow(label: label, value: trimmed))
     }
 
+    /// A patch or restore plan's summary already says what the boot state means
+    /// for it: the device still waits for its power cycle or restart, or the
+    /// write leaves it running what it holds. A secondary rewrite leaves the
+    /// primary, and what it waits for, as they are.
+    private static func planSpeaksForBootState(_ plan: FlashPlanPayload?) -> Bool {
+        guard let plan, plan.mode == .patch || plan.mode == .restore else {
+            return false
+        }
+        if case .object(let raw) = plan.flashPlan, let refresh = raw["secondary_refresh"], refresh != .null {
+            return false
+        }
+        return true
+    }
+
     private static func byteCount(_ value: Int) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .file)
+    }
+
+    /// The code each unsafe boot state refuses a plan with (flash_workflow's
+    /// _UNSAFE_BOOT_STATES). That refusal's card says what the state's warning
+    /// would, so the warning is not shown beside it.
+    static let bootStateRefusalCodes: [String: String] = [
+        "reads_disagree": "flash_reads_disagree",
+        "nothing_bootable": "flash_no_bootable_bank",
+        "primary_damaged": "flash_primary_damaged",
+    ]
+
+    @MainActor
+    private static func refusalCardSaysIt(state: String, store: BootHookStore) -> Bool {
+        guard let code = store.error?.code, let refusal = bootStateRefusalCodes[state] else {
+            return false
+        }
+        return code == refusal
     }
 
     @MainActor
@@ -189,6 +222,10 @@ enum BootHookPresentation {
         var warnings: [String] = []
         if store.backupSnapshotStale {
             warnings.append(L10n.string("flash.warning.snapshot_stale"))
+        } else if let backup = store.backup, backup.bootNeedsAttention, let state = backup.bootState,
+                  !planSpeaksForBootState(store.plan), !refusalCardSaysIt(state: state, store: store) {
+            // What the device needs before anything else (the helper's flash_boot).
+            warnings.append(L10n.string("flash.warning.\(state)"))
         }
         if store.manualPowerCycleRequiredAfterWrite {
             warnings.append(L10n.string("flash.warning.manual_power_cycle"))

@@ -345,15 +345,100 @@ final class BootHookStoreTests: XCTestCase {
         XCTAssertEqual(store.state, .planAvailable)
     }
 
-    func testAppleCheckPresentationShowsMultiBankMatchDetails() async throws {
-        let fixture = try await BootHookTestFixture.afterPlan(testAppleCheckPayload(.allMatch))
-        let store = fixture.store
+    func testABackupWarnsWhatTheDeviceNeedsBeforeAnything() async throws {
+        let cases: [(String?, String?)] = [
+            ("in_sync", nil),
+            ("unknown", nil),
+            // The helper's own backup payload, as it reports a device in sync.
+            (nil, nil),
+            ("hook_waits_for_power_cycle", "The primary bank has the boot hook, but the device still runs the firmware it started with. Unplug the device, wait 10 seconds and plug it back in to start the boot hook."),
+            ("unhook_waits_for_restart", "The primary bank holds Apple's firmware again, but the device still runs the boot hook. Restart the device to finish removing the boot hook."),
+            ("primary_damaged", "The primary bank fails its checksum, so the device starts from the secondary (backup) bank. Restart the device: Apple's firmware then copies the backup bank over the primary. If the primary bank still fails its checksum after the restart, update the firmware in AirPort Utility."),
+            ("nothing_bootable", "Neither firmware bank passes its checksum, so the device may not start again. Do not restart or unplug the device. Install the firmware again with AirPort Utility now."),
+            ("reads_disagree", "Two reads of a firmware bank disagree, so it is not clear which bank the device starts from. Back up and inspect again. If the reads keep disagreeing, leave the firmware as it is: this device's flash may be failing."),
+        ]
+        for (state, warning) in cases {
+            let fixture = try await BootHookTestFixture.afterBackup(testBootHookBackupPayload(bootState: state))
 
-        XCTAssertEqual(store.state, .appleCheckComplete)
-        let presentation = fixture.presentation
-        XCTAssertEqual(presentation.statusMessage, "All candidate firmware banks match Apple stock firmware 7.8.1.")
-        XCTAssertTrue(presentation.bootHookRows.contains(PresentationRow(label: "Apple Match (Primary)", value: "Yes, 7.8.1")))
-        XCTAssertTrue(presentation.bootHookRows.contains(PresentationRow(label: "Apple Match (Secondary)", value: "Yes, 7.8.1")))
+            if let state {
+                XCTAssertEqual(fixture.store.backup?.bootState, state)
+            }
+            XCTAssertEqual(bootWarnings(fixture.presentation), warning.map { [$0] } ?? [], state ?? "none")
+        }
+    }
+
+    func testABackupWarnsOnlyWhenTheHelperSaysTheBootStateNeedsAttention() async throws {
+        // The helper decides which states have a next step; the app shows its sentence for those only.
+        let quiet = try await BootHookTestFixture.afterBackup(
+            testBootHookBackupPayload(bootState: "hook_waits_for_power_cycle", needsAttention: false)
+        )
+        XCTAssertEqual(bootWarnings(quiet.presentation), [])
+    }
+
+    func testARefusalOverTheBootStateIsNotRepeatedAsAWarning() async throws {
+        // The refusal's card says what the device needs, so the boot warning would say it twice.
+        // (backup boot state, the code the plan is refused with, whether the state's warning shows)
+        let cases: [(String, String, Bool)] = [
+            ("nothing_bootable", "flash_no_bootable_bank", false),
+            ("primary_damaged", "flash_primary_damaged", false),
+            ("reads_disagree", "flash_reads_disagree", false),
+            ("nothing_bootable", "flash_firmware_unchecked", true),
+            ("primary_damaged", "flash_no_bootable_bank", true),
+        ]
+        for (state, code, warned) in cases {
+            let refused = BackendEvent(type: "error", operation: "flash", code: code, message: "Refusing to plan")
+            let fixture = try BootHookTestFixture(responses: testBootHookResponses(
+                backup: testBootHookBackupPayload(bootState: state), failure: [refused]
+            ))
+            try await fixture.run(.backup)
+            XCTAssertEqual(bootWarnings(fixture.presentation).count, 1, state)
+            fixture.maintenanceStore.planFirmware(mode: .patch, profile: fixture.profile)
+            try await waitUntilStoreState { fixture.store.error != nil && !fixture.store.isBusy }
+
+            XCTAssertEqual(fixture.store.error?.code, code, state)
+            XCTAssertEqual(bootWarnings(fixture.presentation).count, warned ? 1 : 0, "\(state) \(code)")
+        }
+    }
+
+    func testTheBootStateRefusalCodesAreTheHelpers() throws {
+        // flash_workflow's _UNSAFE_BOOT_STATES names the code each unsafe state refuses with.
+        let repo = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(
+            contentsOf: repo.appendingPathComponent("src/timecapsulesmb/flash_workflow.py"), encoding: .utf8
+        )
+        let pattern = try NSRegularExpression(pattern: #"BootState\.([A-Z_]+): \(\s*ErrorCode\.([A-Z_]+),"#)
+        var helper: [String: String] = [:]
+        for match in pattern.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
+            let state = String(source[Range(match.range(at: 1), in: source)!]).lowercased()
+            helper[state] = String(source[Range(match.range(at: 2), in: source)!]).lowercased()
+        }
+        XCTAssertEqual(helper, BootHookPresentation.bootStateRefusalCodes)
+    }
+
+    private func bootWarnings(_ presentation: MaintenanceWorkflowDetailPresentation) -> [String] {
+        presentation.warnings.filter { $0.hasPrefix("The primary bank") || $0.hasPrefix("Neither") || $0.hasPrefix("Two reads") }
+    }
+
+    func testRestorePlanSaysWhatTheBankHoldsInsteadOfNoMatch() async throws {
+        // Restore puts back the bank's own build, so its bank is that build with the boot hook.
+        let fixture = try await BootHookTestFixture.afterPlan(testBootHookPlanPayload(mode: .restore))
+
+        XCTAssertEqual(fixture.store.state, .planAvailable)
+        let rows = fixture.presentation.bootHookRows
+        XCTAssertTrue(rows.contains(PresentationRow(label: "Apple Match", value: "Yes, 7.8.1 with the boot hook")))
+        XCTAssertFalse(rows.contains(PresentationRow(label: "Apple Match", value: "No")))
+        XCTAssertTrue(rows.contains(PresentationRow(label: "Apple Source", value: "catalog")))
+    }
+
+    func testASecondaryRewritePlanComparesNoBankSoHasNoAppleMatchRow() async throws {
+        // It writes Apple's newest build into the secondary; no bank was compared with it.
+        let fixture = try await BootHookTestFixture.afterPlan(testBootHookNamedPlanPayload("flash_restore_secondary_write_plan"))
+
+        let rows = fixture.presentation.bootHookRows
+        XCTAssertFalse(rows.contains { $0.label == "Apple Match" })
+        XCTAssertTrue(rows.contains { $0.label == "Firmware Version" })
     }
 
     func testAppleCheckNamesWhatEachBankHolds() async throws {
@@ -585,6 +670,27 @@ final class BootHookStoreTests: XCTestCase {
         XCTAssertFalse(store.showsManualPowerCycleNotice)
     }
 
+    func testAPatchOverAnUnrestartedRestoreShowsNoPowerCycleNotice() async throws {
+        // The device still runs the boot hook the restore took off the flash.
+        let fixture = try await BootHookTestFixture.afterWrite(.patch, .patchAlreadyRunning)
+        let store = fixture.store
+
+        XCTAssertEqual(store.state, .writeValidatedSnapshotStale)
+        XCTAssertFalse(store.showsManualPowerCycleNotice)
+        XCTAssertFalse(fixture.presentation.warnings.contains(
+            "Unplug the device, wait 10 seconds, then plug it back in."
+        ))
+    }
+
+    func testARestoreBeforeThePatchPowerCycleShowsNoPowerCycleNotice() async throws {
+        // The device never started the boot hook: it already runs what the restore put back.
+        let fixture = try await BootHookTestFixture.afterWrite(.restore, .restoreAlreadyRunning)
+
+        XCTAssertEqual(fixture.store.state, .writeValidatedSnapshotStale)
+        XCTAssertFalse(fixture.store.showsManualPowerCycleNotice)
+        XCTAssertEqual(fixture.presentation.statusMessage, "Flash restore write validated; the device already runs Apple's boot script.")
+    }
+
     func testValidatedRestoreWriteWithDefaultRebootDoesNotShowManualPowerCycleNotice() async throws {
         let fixture = try await BootHookTestFixture.afterWrite(.restore)
         let store = fixture.store
@@ -615,6 +721,20 @@ final class BootHookStoreTests: XCTestCase {
         XCTAssertTrue(store.backupSnapshotStale)
         XCTAssertFalse(store.canPlan)
         XCTAssertTrue(fixture.maintenanceStore.canBackUpFirmware)
+    }
+
+    func testASecondaryRewriteBesideAPendingPowerCycleStillAsksForIt() async throws {
+        // The primary still waits for the power cycle its patch needs; rewriting the
+        // secondary leaves that as it was, so the notice says so.
+        let fixture = try BootHookTestFixture(responses: testBootHookResponses(
+            plan: testBootHookNamedPlanPayload("flash_restore_secondary_write_plan"),
+            write: testBootHookWritePayload(.restoredSecondaryBank, ["post_write_action": .string("manual_power_cycle")])
+        ))
+        try await fixture.run(.backup, .plan(.restore), .write(.restore))
+
+        XCTAssertEqual(fixture.store.state, .writeValidatedSnapshotStale)
+        XCTAssertTrue(fixture.store.showsManualPowerCycleNotice)
+        XCTAssertEqual(fixture.presentation.statusMessage, "Secondary (backup) firmware bank restored and verified.")
     }
 
     func testValidatedWriteMarksSnapshotStaleAndDisablesPlanning() async throws {
@@ -682,7 +802,7 @@ final class BootHookStoreTests: XCTestCase {
         let cases: [(name: String, plan: JSONValue?, mode: FlashPlanMode)] = [
             ("no plan", nil, .patch),
             ("a patch plan asked to restore", testBootHookPlanPayload(mode: .patch), .restore),
-            ("a plan that writes nothing", testBootHookSatisfiedPatchPlanPayload(), .patch),
+            ("a plan that writes nothing", testBootHookNamedPlanPayload("flash_plan_satisfied"), .patch),
         ]
         for (name, plan, mode) in cases {
             let fixture = try BootHookTestFixture(responses: testBootHookResponses(plan: plan ?? testBootHookPlanPayload(mode: .patch)))
@@ -754,26 +874,52 @@ final class BootHookStoreTests: XCTestCase {
         }
     }
 
-    func testActiveBankRowShowsOnlyABankTheHelperPicked() async throws {
-        let cases: [(activeBank: String?, primaryCandidate: Bool, secondaryCandidate: Bool, expected: String?)] = [
-            // Both banks passing: the normal state, with no bank to name.
-            (nil, true, true, nil),
-            ("primary", true, false, "Primary"),
-            // Both banks valid but only the secondary matches the running
-            // kernel: the reason a patch of the primary is refused.
-            ("secondary", false, true, "Secondary")
+    func testStartsFromRowNamesTheBankTheBootloaderStarts() async throws {
+        let cases: [(activeBank: String?, bootState: String, expected: String?)] = [
+            ("primary", "in_sync", "Primary"),
+            ("secondary", "primary_damaged", "Secondary"),
+            // Nothing is claimed when no bank passes its checksum or the reads
+            // disagree: the warning says so instead.
+            (nil, "nothing_bootable", nil),
+            (nil, "reads_disagree", nil),
         ]
         for testCase in cases {
-            let fixture = try await BootHookTestFixture.afterBackup(testBootHookBackupPayload(activeBank: testCase.activeBank, banks: [
-                testBootHookBank(name: "primary", backupValid: true, activeCandidate: testCase.primaryCandidate, login: "stock"),
-                testBootHookBank(name: "secondary", backupValid: true, activeCandidate: testCase.secondaryCandidate, login: "stock")
-            ]))
+            let fixture = try await BootHookTestFixture.afterBackup(
+                testBootHookBackupPayload(activeBank: testCase.activeBank, bootState: testCase.bootState)
+            )
 
-            let presentation = fixture.presentation
-
-            XCTAssertEqual(row("Active Bank", in: presentation), testCase.expected, "\(testCase)")
-            XCTAssertEqual(row("Firmware Banks", in: presentation), "Both valid", "\(testCase)")
+            XCTAssertEqual(row("Starts From", in: fixture.presentation), testCase.expected, "\(testCase)")
+            XCTAssertNil(row("Active Bank", in: fixture.presentation), "\(testCase)")
         }
+    }
+
+    func testAPatchOrRestorePlanSpeaksForTheBootStateInsteadOfTheWarning() async throws {
+        let waiting = testBootHookBackupPayload(bootState: "hook_waits_for_power_cycle")
+        let warning = "The primary bank has the boot hook, but the device still runs the firmware it started with. Unplug the device, wait 10 seconds and plug it back in to start the boot hook."
+
+        let patch = try await BootHookTestFixture.afterPlan(
+            testBootHookNamedPlanPayload("flash_patch_satisfied_power_cycle_pending"), backup: waiting
+        )
+        XCTAssertFalse(patch.presentation.warnings.contains(warning))
+        XCTAssertEqual(
+            patch.presentation.statusMessage,
+            "The primary bank already has the boot hook. Unplug the device, wait 10 seconds and plug it back in to start it."
+        )
+
+        let restore = try await BootHookTestFixture.afterPlan(
+            testBootHookNamedPlanPayload("flash_restore_write_plan_running"), backup: waiting
+        )
+        XCTAssertFalse(restore.presentation.warnings.contains(warning))
+
+        // Check Apple Firmware says nothing about restarting: the warning stays.
+        let check = try await BootHookTestFixture.afterPlan(testAppleCheckPayload(.bootHook), backup: waiting)
+        XCTAssertTrue(check.presentation.warnings.contains(warning))
+
+        // Nor does a secondary rewrite, which leaves the primary waiting.
+        let secondary = try await BootHookTestFixture.afterPlan(
+            testBootHookNamedPlanPayload("flash_restore_secondary_write_plan"), backup: waiting
+        )
+        XCTAssertTrue(secondary.presentation.warnings.contains(warning))
     }
 
     func testBootHookRowFollowsThePrimaryBankLoginScript() async throws {
@@ -910,7 +1056,6 @@ final class BootHookStoreTests: XCTestCase {
             ("pre_write_validation", .readbackValidating),
             ("post_write_validation", .readbackValidating),
             ("write_primary_bank", .writing),
-            ("write_active_bank", .writing),
             ("write_secondary_bank", .writing),
             ("reboot", .restoreRebooting),
             ("wait_for_reboot_down", .restoreRebooting),
@@ -942,7 +1087,6 @@ final class BootHookStoreTests: XCTestCase {
             ("confirm_write", false),
             ("pre_write_validation", false),
             ("write_primary_bank", true),
-            ("write_active_bank", true),
             ("write_secondary_bank", true),
             ("post_write_validation", true),
             ("reboot", true),
@@ -1142,7 +1286,7 @@ final class BootHookStoreTests: XCTestCase {
     func testPlansThatCannotWriteAPatchKeepTheirOwnSummary() async throws {
         let cases: [(plan: JSONValue, expected: String)] = [
             (testBootHookPlanPayload(mode: .restore), "Flash restore write plan generated."),
-            (testBootHookSatisfiedPatchPlanPayload(), "Flash plan is already satisfied; no write is needed.")
+            (testBootHookNamedPlanPayload("flash_plan_satisfied"), "Flash plan is already satisfied; no write is needed.")
         ]
         for testCase in cases {
             let fixture = try await BootHookTestFixture.afterPlan(testCase.plan)

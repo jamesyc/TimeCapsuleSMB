@@ -79,10 +79,24 @@ private func helperBanks(_ name: String) -> [JSONValue] {
 }
 
 /// A backup of a stock primary bank, the active one, and an older stock
-/// secondary bank, as the helper reports it; `activeBank` and `banks` replace
-/// its own.
-func testBootHookBackupPayload(activeBank: String? = "primary", banks: [JSONValue]? = nil) -> JSONValue {
+/// secondary bank, as the helper reports it; `activeBank`, `banks` and the
+/// helper's flash_boot `bootState` replace its own. `needsAttention` defaults
+/// to what the helper says for each state: every state but in_sync and
+/// unknown has a next step.
+func testBootHookBackupPayload(
+    activeBank: String? = "primary",
+    banks: [JSONValue]? = nil,
+    bootState: String? = nil,
+    needsAttention: Bool? = nil
+) -> JSONValue {
     var overrides: [String: JSONValue] = ["active_bank": activeBank.map(JSONValue.string) ?? .null]
+    if let bootState {
+        overrides["boot"] = .object([
+            "state": .string(bootState),
+            "starts_from": activeBank.map(JSONValue.string) ?? .null,
+            "needs_attention": .bool(needsAttention ?? !["in_sync", "unknown"].contains(bootState)),
+        ])
+    }
     if let banks {
         overrides["banks"] = .array(banks)
         overrides["counts"] = .object(["banks": .number(Double(banks.count))])
@@ -92,14 +106,12 @@ func testBootHookBackupPayload(activeBank: String? = "primary", banks: [JSONValu
 
 /// A bank as the helper reports it, taken from its backups by LOGIN
 /// classification: "stock", "already_patched", "unknown", or `nil` for a bank
-/// it could not analyze. `name`, `backupValid` and `activeCandidate` replace
-/// the bank's own, the values the tests vary; the rest stays the source bank's,
-/// whose failure lists the app does not read. A bank is an active candidate
-/// only if it is also a valid backup.
+/// it could not analyze. `name` and `backupValid` replace the bank's own, the
+/// values the tests vary; the rest stays the source bank's, whose failure lists
+/// the app does not read.
 func testBootHookBank(
     name: String,
     backupValid: Bool,
-    activeCandidate: Bool? = nil,
     login: String?
 ) -> JSONValue {
     let source: (backup: String, index: Int)
@@ -118,7 +130,6 @@ func testBootHookBank(
     }
     bank["name"] = .string(name)
     bank["backup_valid"] = .bool(backupValid)
-    bank["active_candidate"] = .bool(activeCandidate ?? backupValid)
     return .object(bank)
 }
 
@@ -128,15 +139,13 @@ func testBootHookPlanPayload(mode: FlashPlanMode) -> JSONValue {
     helperResultPayload("flash_\(mode.rawValue)_write_plan")
 }
 
-/// A patch plan for a primary bank that is already patched: it writes nothing.
-func testBootHookSatisfiedPatchPlanPayload() -> JSONValue {
-    helperResultPayload("flash_plan_satisfied")
-}
-
-/// A restore plan that rewrites the secondary (backup) bank, which is not a
-/// valid backup, with Apple's newest firmware.
-func testBootHookSecondaryRestorePlanPayload() -> JSONValue {
-    helperResultPayload("flash_restore_secondary_write_plan")
+/// The helper's plan payload `name` in summary_payloads.json, such as
+/// "flash_plan_satisfied" (a patch plan for a primary bank that is already
+/// patched: it writes nothing) or "flash_restore_secondary_write_plan" (a
+/// restore plan that rewrites the invalid secondary bank with Apple's newest
+/// firmware).
+func testBootHookNamedPlanPayload(_ name: String) -> JSONValue {
+    helperResultPayload(name)
 }
 
 /// How Check Apple Firmware against 7.8.1 ended, named by the helper's payload for it.
@@ -185,6 +194,10 @@ enum BootHookWriteOutcome: String {
     /// Ended after it began writing but before the write was validated.
     case unvalidated = "flash_write_completed"
     case patchNeedsPowerCycle = "flash_patch_write_validated"
+    /// A patch over a restore the device has not restarted from: it still runs the boot hook.
+    case patchAlreadyRunning = "flash_patch_write_validated_running"
+    /// A restore before the power cycle a patch waits for: it still runs Apple's boot script.
+    case restoreAlreadyRunning = "flash_restore_write_validated_running"
     case restoreRebooted = "flash_restore_write_rebooted"
     case restoreNeedsManualReboot = "flash_restore_write_manual_reboot"
     case restoredSecondaryBank = "flash_restore_secondary_write_validated"
@@ -297,10 +310,10 @@ extension BootHookTestFixture where Runner == StoreTestRunner {
         return fixture
     }
 
-    /// Backs up, then plans in the mode `plan` reports.
-    static func afterPlan(_ plan: JSONValue) async throws -> Self {
+    /// Backs up (`backup`), then plans in the mode `plan` reports.
+    static func afterPlan(_ plan: JSONValue, backup: JSONValue = testBootHookBackupPayload()) async throws -> Self {
         let mode = try XCTUnwrap(plan.stringValue(for: "mode").flatMap(FlashPlanMode.init(rawValue:)), "the plan names no mode")
-        let fixture = try Self(responses: testBootHookResponses(plan: plan))
+        let fixture = try Self(responses: testBootHookResponses(backup: backup, plan: plan))
         try await fixture.run(.backup, .plan(mode))
         return fixture
     }
@@ -309,7 +322,8 @@ extension BootHookTestFixture where Runner == StoreTestRunner {
     static func afterWrite(_ mode: FlashPlanMode, _ outcome: BootHookWriteOutcome? = nil) async throws -> Self {
         let outcome = outcome ?? .usual(for: mode)
         let fixture = try Self(responses: testBootHookResponses(
-            plan: outcome == .restoredSecondaryBank ? testBootHookSecondaryRestorePlanPayload() : testBootHookPlanPayload(mode: mode),
+            plan: outcome == .restoredSecondaryBank
+                ? testBootHookNamedPlanPayload("flash_restore_secondary_write_plan") : testBootHookPlanPayload(mode: mode),
             write: testBootHookWritePayload(outcome)
         ))
         try await fixture.run(.backup, .plan(mode), .write(mode))

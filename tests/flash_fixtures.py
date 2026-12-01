@@ -16,7 +16,19 @@ from timecapsulesmb.basebinary import (
     BasebinaryKey,
     compose_basebinary,
 )
-from timecapsulesmb.flash import STOCK_LOGIN_NETBSD4_DUMMY, find_footer, inspect_flash_banks
+from timecapsulesmb.flash import (
+    STOCK_LOGIN_NETBSD4_DUMMY,
+    BankAnalysis,
+    BankInspection,
+    FlashInspection,
+    FooterInfo,
+    GzipMemberInfo,
+    LoginInfo,
+    find_footer,
+    inspect_flash_banks,
+    sha256_hex,
+)
+from timecapsulesmb.flash_boot import BootInfo, BootState
 from timecapsulesmb.flash_payloads import AcpFlashPayload
 from timecapsulesmb.flash_workflow import plan_restore_apple, require_primary_patch_ready
 from timecapsulesmb.services.flash import FlashInputs
@@ -80,15 +92,20 @@ def flash_inputs(
     cks2: int | None = None,
     syap: str = "113",
     live_login: bytes = STOCK_LOGIN_NETBSD4_DUMMY,
+    primary_footer_reread: bytes | None = None,
+    secondary_footer_reread: bytes | None = None,
 ) -> FlashInputs:
-    """What reading both banks, their ACP checksums and the live LOGIN returns."""
+    """What reading both banks, their ACP checksums (as ACPd reports them,
+    unless given), each footer slot again and the live LOGIN returns."""
     return FlashInputs(
         primary=primary,
         secondary=secondary,
-        cks1=bank_checksum(primary) if cks1 is None else cks1,
-        cks2=bank_checksum(secondary) if cks2 is None else cks2,
+        cks1=acpd_checksum(primary) if cks1 is None else cks1,
+        cks2=acpd_checksum(secondary) if cks2 is None else cks2,
         syap=syap,
         live_login=live_login,
+        primary_footer_reread=primary_footer_reread,
+        secondary_footer_reread=secondary_footer_reread,
     )
 
 
@@ -196,8 +213,10 @@ class FakeFlashDevice:
 
     COMMAND = re.compile(r"^/sbin/flashctl (\S+) erase </dev/null && /bin/dd of=(\S+) ibs=4096 obs=65536$")
 
-    def __init__(self, *, primary: bytes, secondary: bytes) -> None:
+    def __init__(self, *, primary: bytes, secondary: bytes, live_login: bytes = STOCK_LOGIN_NETBSD4_DUMMY) -> None:
         self.banks = {"/dev/rflash0.raw": primary, "/dev/rflash1.raw": secondary}
+        # The running /etc/rc.d/LOGIN: what the device booted.
+        self.live_login = live_login
         self.commands: list[tuple[str, int]] = []
         self.erased: list[str] = []
         self.unlocked = False
@@ -212,6 +231,9 @@ class FakeFlashDevice:
     @property
     def primary(self) -> bytes:
         return self.banks["/dev/rflash0.raw"]
+
+    def read_live_login(self, connection, *, log=None) -> bytes:
+        return self.live_login
 
     @property
     def secondary(self) -> bytes:
@@ -322,3 +344,113 @@ def plan_full_restore(inspection, *, syap: str = "116", firmware_version: str | 
                         return_value=newest_firmware_payload()) as restore:
             plan = plan_restore_apple(inspection, syap=syap, firmware_template=None, firmware_version=firmware_version)
     return plan, download, restore
+
+
+# Made-up analyses, for plan and write tests that do not parse a bank.
+
+def bank_analysis(
+    name: str = "primary",
+    *,
+    classification: str = "stock",
+    acp_checksum_matches: bool | None = True,
+    data: bytes | None = None,
+) -> BankAnalysis:
+    """A bank's analysis with made-up contents, for plan and write tests that do not parse a bank."""
+    data = data or b"abcdefghABCDEFGH" + b"\xff" * 48
+    return BankAnalysis(
+        name=name,
+        device=f"/dev/{name}",
+        data=data,
+        sha256=sha256_hex(data),
+        size=len(data),
+        footer=FooterInfo(offset=12, checksum=0x12345678, end_offset=8),
+        acp_checksum=0x12345678,
+        acp_checksum_matches=acp_checksum_matches,
+        gzip_member=GzipMemberInfo(offset=0, consumed_length=8, decompressed=b"login"),
+        decompressed_sha256=sha256_hex(b"login"),
+        login=LoginInfo(classification=classification, offset=0, length=5, sha256=sha256_hex(b"login"), match_count=1),
+        kernel_identity_match=True,
+        kernel_identity_detail="matched",
+        bank_check_failures=(),
+    )
+
+
+def make_inspection(
+    *,
+    primary: BankAnalysis | None = None,
+    secondary: BankAnalysis | None = None,
+    primary_backup_valid: bool = True,
+    secondary_backup_valid: bool = True,
+    primary_passes_bank_checks: bool = True,
+    secondary_passes_bank_checks: bool = False,
+    boot: BootState = BootState.IN_SYNC,
+    running_login: str | None | object = ...,
+) -> FlashInspection:
+    """An inspection in `boot`, running by default the boot script that state
+    says the device runs, so the pair is one flash_boot.boot_info can give.
+
+    The footer flags come from the arguments as they are, not from `boot`:
+    tests of what the footer reads decide build their banks with
+    inspect_flash_banks instead."""
+    primary = primary or bank_analysis("primary")
+    secondary = secondary or bank_analysis("secondary")
+    if running_login is ...:
+        running_login = primary.login.classification if boot is BootState.IN_SYNC else _RUNNING.get(boot)
+
+    def inspection(bank: BankAnalysis, valid: bool, candidate: bool) -> BankInspection:
+        return BankInspection(
+            name=bank.name,
+            device=f"/dev/{bank.name}",
+            size=bank.size,
+            sha256=bank.sha256,
+            acp_checksum=bank.acp_checksum,
+            analysis=bank,
+            backup_valid=valid,
+            backup_failures=() if valid else (f"bad {bank.name}",),
+            passes_bank_checks=candidate,
+            bank_check_failures=() if candidate else ("not active",),
+            error=None,
+            # A valid bank's footer passes in every read (flash.footer_reads: intact).
+            stored_footer_checksum=bank.footer.checksum,
+            stored_footer_matches_data=valid,
+        )
+
+    return FlashInspection(
+        primary=inspection(primary, primary_backup_valid, primary_passes_bank_checks),
+        secondary=inspection(secondary, secondary_backup_valid, secondary_passes_bank_checks),
+        boot=BootInfo(boot, _STARTS_FROM.get(boot, "primary")),
+        os_release="4.0_STABLE",
+        running_login=running_login,
+    )
+
+
+# What the device runs in each state where it is not the primary's own script.
+_RUNNING = {
+    BootState.HOOK_WAITS_FOR_POWER_CYCLE: "stock",
+    BootState.UNHOOK_WAITS_FOR_RESTART: "already_patched",
+}
+# The bank flash_boot says starts in each state where it is not the primary.
+_STARTS_FROM = {
+    BootState.PRIMARY_DAMAGED: "secondary",
+    BootState.NOTHING_BOOTABLE: None,
+    BootState.READS_DISAGREE: None,
+}
+
+
+def make_payload(*, expected_prefix: bytes = b"PATCHED!") -> AcpFlashPayload:
+    """A patch payload of Apple firmware 7.8.1 whose image is `expected_prefix`."""
+    return AcpFlashPayload(
+        data=b"payload",
+        expected_prefix=expected_prefix,
+        expected_login_classification="already_patched",
+        template_source="template",
+        template_path=Path("/tmp/template.basebinary"),
+        template_product_id="116",
+        template_version="7.8.1",
+        template_sha256=sha256_hex(b"template"),
+        payload_sha256=sha256_hex(b"payload"),
+        key_id="test-key",
+        inner_model=116,
+        inner_version=0x00070801,
+        inner_payload_size=len(expected_prefix),
+    )

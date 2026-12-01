@@ -4,12 +4,12 @@ from dataclasses import dataclass, replace
 import hashlib
 import importlib
 import struct
-from typing import Mapping
 import zlib
 
 from timecapsulesmb.core.error_codes import CodedError
 from timecapsulesmb.core.errors import missing_dependency_message, require_python_module
 from timecapsulesmb.core.install import tcapsule_command
+from timecapsulesmb.flash_boot import BootInfo, boot_info
 
 
 STOCK_LOGIN_NETBSD4_DUMMY = (
@@ -50,6 +50,9 @@ GZIP_MAGIC = b"\x1f\x8b\x08"
 GZIP_RESERVED_FLAG_BITS = 0xE0
 FOOTER_SCAN_BYTES = 4096
 MIN_FOOTER_END_OFFSET = 16
+# The footer slot at the end of a bank, where ACPd and the bootloader read the
+# image checksum and end offset.
+FOOTER_SLOT_SIZE = 32
 
 
 class FlashAnalysisError(CodedError):
@@ -116,8 +119,8 @@ class BankAnalysis:
     data: bytes
     sha256: str
     size: int
+    # find_footer only finds a footer whose checksum matches the data before it.
     footer: FooterInfo
-    footer_valid: bool
     acp_checksum: int | None
     acp_checksum_matches: bool | None
     gzip_member: GzipMemberInfo
@@ -125,36 +128,24 @@ class BankAnalysis:
     login: LoginInfo
     kernel_identity_match: bool
     kernel_identity_detail: str
-    active_selection_failures: tuple[str, ...]
+    # Why the device could not be running this bank: its checksum, ACPd's,
+    # or a kernel other than the running one. Only a bank with none is
+    # compared with Apple's firmware.
+    bank_check_failures: tuple[str, ...]
     patch: PatchBuildInfo | None
     patch_error: str | None
 
     @property
-    def valid_for_active_selection(self) -> bool:
-        return not self.active_selection_failures
-
-
-@dataclass(frozen=True)
-class ActiveSelectionInfo:
-    status: str
-    candidates: tuple[str, ...]
-    selected_by: str | None
+    def passes_bank_checks(self) -> bool:
+        return not self.bank_check_failures
 
 
 @dataclass(frozen=True)
 class FlashAnalysis:
     primary: BankAnalysis
     secondary: BankAnalysis
+    # The bank the bootloader starts (flash_boot), or None.
     active_bank: str | None
-    active_selection: ActiveSelectionInfo
-
-    @property
-    def active(self) -> BankAnalysis | None:
-        if self.active_bank == self.primary.name:
-            return self.primary
-        if self.active_bank == self.secondary.name:
-            return self.secondary
-        return None
 
 
 @dataclass(frozen=True)
@@ -167,9 +158,8 @@ class BankInspection:
     analysis: BankAnalysis | None
     backup_valid: bool
     backup_failures: tuple[str, ...]
-    active_candidate: bool
-    active_failures: tuple[str, ...]
-    live_login_match: bool | None
+    passes_bank_checks: bool
+    bank_check_failures: tuple[str, ...]
     error: str | None
     # The footer slot at bank end - 32, where ACPd and the bootloader read it:
     # its checksum (None when the slot holds no plausible footer) and whether
@@ -177,18 +167,26 @@ class BankInspection:
     # footer, so a bank whose data no longer matches has no analysis.
     stored_footer_checksum: int | None = None
     stored_footer_matches_data: bool = False
+    # An erased first word: the bootloader will not start this bank.
+    first_word_erased: bool = False
+    # Whether a second read of the footer slot alone gave the same 32 bytes
+    # as the dump; None when the slot was not read twice (older backups).
+    footer_reread_agrees: bool | None = None
 
 
 @dataclass(frozen=True)
 class FlashInspection:
     primary: BankInspection
     secondary: BankInspection
-    active_selection: ActiveSelectionInfo
+    # flash_boot: which bank starts and whether the device runs what it holds.
+    boot: BootInfo
+    # classify_login of the device's live /etc/rc.d/LOGIN, None when unread.
+    running_login: str | None = None
 
     @property
     def active_bank(self) -> str | None:
-        candidates = self.active_selection.candidates
-        return candidates[0] if len(candidates) == 1 else None
+        """The bank the bootloader starts; None when no bank passes its checksum or the reads disagree."""
+        return self.boot.starts_from
 
     @property
     def strict_analysis(self) -> FlashAnalysis | None:
@@ -198,17 +196,12 @@ class FlashInspection:
             primary=self.primary.analysis,
             secondary=self.secondary.analysis,
             active_bank=self.active_bank,
-            active_selection=self.active_selection,
         )
 
 
 def write_decision_for_bank(analysis: FlashAnalysis, bank: BankAnalysis) -> str:
     if analysis.active_bank is None:
-        if analysis.active_selection.status == "no_candidates":
-            return "active bank selection failed: no candidates passed; no patched output written"
-        if analysis.active_selection.status == "multiple_candidates":
-            return "active bank selection failed: multiple candidates passed; no patched output written"
-        return "active bank selection failed; no patched output written"
+        return "no bank known to start; no patched output written"
     if bank.name != analysis.active_bank:
         return "inactive bank left unmodified"
     if bank.login.classification == "already_patched":
@@ -375,58 +368,14 @@ def _checksum_property_for_bank(name: str) -> str:
     return "ACP checksum"
 
 
-def _active_selection_failures(
-    *,
-    name: str,
-    footer_valid: bool,
-    footer_checksum: int,
-    acp_checksum: int | None,
-    acp_checksum_matches: bool | None,
-    kernel_identity_match: bool,
-    kernel_identity_detail: str,
-) -> tuple[str, ...]:
-    failures: list[str] = []
-    if not footer_valid:
-        failures.append("footer checksum invalid")
+def _acp_checksum_failures(name: str, footer_checksum: int, acp_checksum: int | None) -> tuple[str, ...]:
+    """Why ACPd's own checksum of the bank (cks1, cks2) does not confirm its footer: what makes a bank a valid backup."""
     checksum_property = _checksum_property_for_bank(name)
-    if acp_checksum_matches is None:
-        failures.append(f"{checksum_property} missing")
-    elif not acp_checksum_matches:
-        detail = "unknown" if acp_checksum is None else f"0x{acp_checksum:08x}"
-        failures.append(
-            f"{checksum_property} mismatch: acp={detail} footer=0x{footer_checksum:08x}"
-        )
-    if not kernel_identity_match:
-        failures.append(kernel_identity_detail)
-    return tuple(failures)
-
-
-def _backup_validation_failures(bank: BankAnalysis) -> tuple[str, ...]:
-    failures: list[str] = []
-    if not bank.footer_valid:
-        failures.append("footer checksum invalid")
-    checksum_property = _checksum_property_for_bank(bank.name)
-    if bank.acp_checksum_matches is None:
-        failures.append(f"{checksum_property} missing")
-    elif not bank.acp_checksum_matches:
-        detail = "unknown" if bank.acp_checksum is None else f"0x{bank.acp_checksum:08x}"
-        failures.append(
-            f"{checksum_property} mismatch: acp={detail} footer=0x{bank.footer.checksum:08x}"
-        )
-    return tuple(failures)
-
-
-def _live_login_match(
-    analysis: BankAnalysis,
-    *,
-    live_login: bytes | None,
-    saved_live_login_match: bool | None,
-) -> bool | None:
-    if live_login is None:
-        return saved_live_login_match
-    if not live_login:
-        return None
-    return live_login in analysis.gzip_member.decompressed
+    if acp_checksum is None:
+        return (f"{checksum_property} missing",)
+    if acp_checksum != footer_checksum:
+        return (f"{checksum_property} mismatch: acp=0x{acp_checksum:08x} footer=0x{footer_checksum:08x}",)
+    return ()
 
 
 def _load_zopfli_gzip() -> object:
@@ -535,21 +484,13 @@ def analyze_bank(
     build_patch_candidate: bool = True,
 ) -> BankAnalysis:
     footer = find_footer(data)
-    data_view = memoryview(data)
-    footer_valid = (zlib.adler32(data_view[: footer.end_offset]) & 0xFFFFFFFF) == footer.checksum
     acp_matches = None if acp_checksum is None else acp_checksum == footer.checksum
     gzip_member = find_gzip_member(data, footer)
     login = classify_login(gzip_member.decompressed)
     identity_match, identity_detail = _identity_matches(gzip_member.decompressed, os_release=os_release)
-    selection_failures = _active_selection_failures(
-        name=name,
-        footer_valid=footer_valid,
-        footer_checksum=footer.checksum,
-        acp_checksum=acp_checksum,
-        acp_checksum_matches=acp_matches,
-        kernel_identity_match=identity_match,
-        kernel_identity_detail=identity_detail,
-    )
+    check_failures = _acp_checksum_failures(name, footer.checksum, acp_checksum)
+    if not identity_match:
+        check_failures += (identity_detail,)
     analysis = BankAnalysis(
         name=name,
         device=device,
@@ -557,7 +498,6 @@ def analyze_bank(
         sha256=sha256_hex(data),
         size=len(data),
         footer=footer,
-        footer_valid=footer_valid,
         acp_checksum=acp_checksum,
         acp_checksum_matches=acp_matches,
         gzip_member=gzip_member,
@@ -565,7 +505,7 @@ def analyze_bank(
         login=login,
         kernel_identity_match=identity_match,
         kernel_identity_detail=identity_detail,
-        active_selection_failures=selection_failures,
+        bank_check_failures=check_failures,
         patch=None,
         patch_error=None,
     )
@@ -579,12 +519,50 @@ def stored_footer(data: bytes) -> tuple[int, bool] | None:
 
     None when the slot holds no plausible end offset (an erased or zeroed slot).
     """
-    if len(data) < 32:
+    if len(data) < FOOTER_SLOT_SIZE:
         return None
-    checksum, end_offset = struct.unpack_from(">II", data, len(data) - 32)
-    if end_offset == 0 or end_offset > len(data) - 32:
+    checksum, end_offset = struct.unpack_from(">II", data, len(data) - FOOTER_SLOT_SIZE)
+    if end_offset == 0 or end_offset > len(data) - FOOTER_SLOT_SIZE:
         return None
     return checksum, (zlib.adler32(memoryview(data)[:end_offset]) & 0xFFFFFFFF) == checksum
+
+
+def footer_reads(bank: BankInspection) -> tuple[str, str | None]:
+    """Judge the bank's footer slot by every read of it: this backup's dump, a
+    second read of the slot alone, and ACPd's own read.
+
+    ACPd's cks1/cks2 is the adler32 of its own read of the bank, up to the end
+    offset in the footer it reads, and 0 when it finds no footer; both of the
+    dump's checks compare against the footer word it read, so the second read
+    of the slot is what shows a footer word misread once. Returns "damaged"
+    when every read fails the footer at bank end - 32 (where ACPd and the
+    bootloader read it), "intact" when all pass, and "mismatch" with the
+    disagreement otherwise. Some units' flash reads differently from one read
+    to the next, so one failing read alone is not damage.
+    """
+    if bank.footer_reread_agrees is False:
+        return "mismatch", f"two reads of the {bank.name} bank's footer slot returned different bytes"
+    name = _checksum_property_for_bank(bank.name)
+    cks = bank.acp_checksum
+    footer = bank.stored_footer_checksum
+    if cks is None:
+        return "mismatch", f"this backup has no ACP checksum ({name}) for the {bank.name} bank"
+    if footer is None:
+        if cks == 0:
+            return "damaged", None
+        return "mismatch", f"this backup's read found no footer, but ACPd's own read found one ({name} 0x{cks:08x})"
+    acpd_intact = cks == footer
+    if bank.stored_footer_matches_data == acpd_intact:
+        return ("intact" if acpd_intact else "damaged"), None
+    if acpd_intact:
+        return "mismatch", (
+            f"this backup's read does not match the footer checksum 0x{footer:08x}, "
+            f"but ACPd's own read does ({name} 0x{cks:08x})"
+        )
+    return "mismatch", (
+        f"this backup's read matches the footer checksum 0x{footer:08x}, "
+        f"but ACPd's own read does not ({name} 0x{cks:08x})"
+    )
 
 
 def inspect_bank(
@@ -595,13 +573,14 @@ def inspect_bank(
     acp_checksum: int | None,
     os_release: str,
     build_patch_candidate: bool = False,
-    live_login: bytes | None = None,
-    saved_live_login_match: bool | None = None,
+    footer_slot_reread: bytes | None = None,
 ) -> BankInspection:
     footer_slot = stored_footer(data)
     footer_fields = {
         "stored_footer_checksum": None if footer_slot is None else footer_slot[0],
         "stored_footer_matches_data": footer_slot is not None and footer_slot[1],
+        "first_word_erased": data[:4] == b"\xff\xff\xff\xff",
+        "footer_reread_agrees": None if footer_slot_reread is None else footer_slot_reread == data[-FOOTER_SLOT_SIZE:],
     }
     try:
         analysis = analyze_bank(
@@ -623,21 +602,13 @@ def inspect_bank(
             analysis=None,
             backup_valid=False,
             backup_failures=(error,),
-            active_candidate=False,
-            active_failures=(error,),
-            live_login_match=None,
+            passes_bank_checks=False,
+            bank_check_failures=(error,),
             error=error,
             **footer_fields,
         )
-    backup_failures = _backup_validation_failures(analysis)
-    active_failures = backup_failures
-    if not analysis.kernel_identity_match:
-        active_failures = active_failures + (analysis.kernel_identity_detail,)
-    live_login_match = _live_login_match(
-        analysis,
-        live_login=live_login,
-        saved_live_login_match=saved_live_login_match,
-    )
+    backup_failures = _acp_checksum_failures(name, analysis.footer.checksum, analysis.acp_checksum)
+    check_failures = analysis.bank_check_failures
     return BankInspection(
         name=name,
         device=device,
@@ -647,12 +618,18 @@ def inspect_bank(
         analysis=analysis,
         backup_valid=not backup_failures,
         backup_failures=backup_failures,
-        active_candidate=not active_failures,
-        active_failures=active_failures,
-        live_login_match=live_login_match,
+        passes_bank_checks=not check_failures,
+        bank_check_failures=check_failures,
         error=None,
         **footer_fields,
     )
+
+
+def classify_live_login(live_login: bytes | None) -> str | None:
+    """The running /etc/rc.d/LOGIN as classify_login names a bank's: None when it was not read."""
+    if not live_login:
+        return None
+    return classify_login(live_login).classification
 
 
 def inspect_flash_banks(
@@ -664,13 +641,14 @@ def inspect_flash_banks(
     os_release: str,
     build_primary_patch_candidate: bool = False,
     live_login: bytes | None = None,
-    saved_live_login_matches: Mapping[str, bool | None] | None = None,
+    running_login: str | None = None,
+    primary_footer_reread: bytes | None = None,
+    secondary_footer_reread: bytes | None = None,
 ) -> FlashInspection:
-    def saved_match(name: str) -> bool | None:
-        if saved_live_login_matches is None:
-            return None
-        return saved_live_login_matches.get(name)
-
+    """Inspect both banks. The running LOGIN script comes from `live_login`,
+    read from the device in this run, or else from `running_login`, the
+    classification a saved backup recorded. The footer rereads are a second
+    read of each bank's last FOOTER_SLOT_SIZE bytes."""
     primary = inspect_bank(
         name="primary",
         device="/dev/rflash0.raw",
@@ -678,8 +656,7 @@ def inspect_flash_banks(
         acp_checksum=cks1,
         os_release=os_release,
         build_patch_candidate=build_primary_patch_candidate,
-        live_login=live_login,
-        saved_live_login_match=saved_match("primary"),
+        footer_slot_reread=primary_footer_reread,
     )
     secondary = inspect_bank(
         name="secondary",
@@ -688,38 +665,18 @@ def inspect_flash_banks(
         acp_checksum=cks2,
         os_release=os_release,
         build_patch_candidate=False,
-        live_login=live_login,
-        saved_live_login_match=saved_match("secondary"),
+        footer_slot_reread=secondary_footer_reread,
     )
-    candidate_banks = tuple(bank for bank in (primary, secondary) if bank.active_candidate)
-    active_candidates = tuple(bank.name for bank in candidate_banks)
-    if len(active_candidates) == 1:
-        active_selection = ActiveSelectionInfo(
-            status="selected",
-            candidates=active_candidates,
-            selected_by="automatic",
-        )
-    elif not active_candidates:
-        active_selection = ActiveSelectionInfo(
-            status="no_candidates",
-            candidates=active_candidates,
-            selected_by=None,
-        )
-    else:
-        live_login_candidates = tuple(bank.name for bank in candidate_banks if bank.live_login_match is True)
-        if len(live_login_candidates) == 1:
-            active_selection = ActiveSelectionInfo(
-                status="selected",
-                candidates=live_login_candidates,
-                selected_by="live_login",
-            )
-        else:
-            active_selection = ActiveSelectionInfo(
-                status="multiple_candidates",
-                candidates=active_candidates,
-                selected_by=None,
-            )
-    return FlashInspection(primary=primary, secondary=secondary, active_selection=active_selection)
+    if live_login is not None:
+        running_login = classify_live_login(live_login)
+    boot = boot_info(
+        primary_reads=footer_reads(primary)[0],
+        secondary_reads=footer_reads(secondary)[0],
+        secondary_erased=secondary.first_word_erased,
+        primary_login=None if primary.analysis is None else primary.analysis.login.classification,
+        running_login=running_login,
+    )
+    return FlashInspection(primary=primary, secondary=secondary, boot=boot, running_login=running_login)
 
 
 def bank_to_jsonable(
@@ -740,7 +697,6 @@ def bank_to_jsonable(
             "offset": bank.footer.offset,
             "checksum": f"0x{bank.footer.checksum:08x}",
             "end_offset": bank.footer.end_offset,
-            "valid": bank.footer_valid,
         },
         "acp_checksum": None if bank.acp_checksum is None else f"0x{bank.acp_checksum:08x}",
         "acp_checksum_matches": bank.acp_checksum_matches,
@@ -759,7 +715,7 @@ def bank_to_jsonable(
         },
         "kernel_identity_match": bank.kernel_identity_match,
         "kernel_identity_detail": bank.kernel_identity_detail,
-        "active_selection_failures": list(bank.active_selection_failures),
+        "bank_check_failures": list(bank.bank_check_failures),
         "patch": None if bank.patch is None else {
             "target_bank_sha256": bank.patch.target_bank_sha256,
             "patched_image_sha256": bank.patch.patched_image_sha256,
@@ -797,12 +753,10 @@ def bank_inspection_to_jsonable(
             "login": None,
             "kernel_identity_match": False,
             "kernel_identity_detail": None,
-            "active_selection_failures": list(bank.active_failures),
             "backup_valid": bank.backup_valid,
             "backup_failures": list(bank.backup_failures),
-            "active_candidate": bank.active_candidate,
-            "active_failures": list(bank.active_failures),
-            "live_login_match": bank.live_login_match,
+            "passes_bank_checks": bank.passes_bank_checks,
+            "bank_check_failures": list(bank.bank_check_failures),
             "analysis_error": bank.error,
             "patch": None,
             "patch_error": None,
@@ -816,9 +770,8 @@ def bank_inspection_to_jsonable(
     payload.update({
         "backup_valid": bank.backup_valid,
         "backup_failures": list(bank.backup_failures),
-        "active_candidate": bank.active_candidate,
-        "active_failures": list(bank.active_failures),
-        "live_login_match": bank.live_login_match,
+        "passes_bank_checks": bank.passes_bank_checks,
+        "bank_check_failures": list(bank.bank_check_failures),
         "analysis_error": bank.error,
     })
     return payload
@@ -827,7 +780,7 @@ def bank_inspection_to_jsonable(
 def inspection_to_jsonable(
     inspection: FlashInspection,
     *,
-    write_policy: str = "active_bank_only",
+    write_policy: str = "read_only",
 ) -> dict[str, object]:
     strict_analysis = inspection.strict_analysis
 
@@ -841,11 +794,8 @@ def inspection_to_jsonable(
     return {
         "active_bank": inspection.active_bank,
         "write_policy": write_policy,
-        "active_selection": {
-            "status": inspection.active_selection.status,
-            "candidates": list(inspection.active_selection.candidates),
-            "selected_by": inspection.active_selection.selected_by,
-        },
+        "boot": inspection.boot.to_jsonable(),
+        "running_login": inspection.running_login,
         "banks": [
             bank_inspection_to_jsonable(inspection.primary, write_decision=decision(inspection.primary)),
             bank_inspection_to_jsonable(inspection.secondary, write_decision=decision(inspection.secondary)),
@@ -853,43 +803,27 @@ def inspection_to_jsonable(
     }
 
 
-def active_selection_error_message(analysis: FlashAnalysis, *, write: bool) -> str:
-    """Why no bank was chosen, as a sentence: an error's message starts it."""
-    text = _active_selection_error_text(analysis, write=write)
-    return text[:1].upper() + text[1:]
-
-
-def _active_selection_error_text(analysis: FlashAnalysis, *, write: bool) -> str:
-    prefix = "refusing to write because " if write else ""
-    selection = analysis.active_selection
-    if selection.status == "no_candidates":
-        return "\n".join((
-            f"{prefix}no firmware bank passed active selection checks",
-            _bank_selection_line(analysis.primary),
-            _bank_selection_line(analysis.secondary),
-        ))
-    if selection.status == "multiple_candidates":
-        candidates = ", ".join(selection.candidates)
-        return "\n".join((
-            f"{prefix}multiple firmware banks passed active selection checks: {candidates}",
-            _bank_selection_line(analysis.primary),
-            _bank_selection_line(analysis.secondary),
-        ))
-    return f"{prefix}active firmware bank selection failed"
+def bank_checks_error_message(analysis: FlashAnalysis) -> str:
+    """Why no bank could be checked, then each bank's result."""
+    return "\n".join((
+        "No firmware bank passed its checksum and kernel checks",
+        _bank_selection_line(analysis.primary),
+        _bank_selection_line(analysis.secondary),
+    ))
 
 
 def _bank_selection_line(bank: BankAnalysis) -> str:
-    if bank.valid_for_active_selection:
+    if bank.passes_bank_checks:
         return f"{bank.name} accepted"
-    return f"{bank.name} rejected: {', '.join(bank.active_selection_failures)}"
+    return f"{bank.name} rejected: {', '.join(bank.bank_check_failures)}"
 
 
 def bank_inspection_status_line(bank: BankInspection) -> str:
     backup_status = "valid" if bank.backup_valid else "invalid"
-    active_status = "candidate" if bank.active_candidate else "not_candidate"
+    checks = "pass" if bank.passes_bank_checks else "fail"
     details = [
         f"{bank.name}: backup={backup_status}",
-        f"active={active_status}",
+        f"checks={checks}",
         f"sha256={bank.sha256}",
     ]
     if bank.analysis is None:
@@ -905,6 +839,6 @@ def bank_inspection_status_line(bank: BankInspection) -> str:
     ))
     if bank.backup_failures:
         details.append(f"backup_failures={', '.join(bank.backup_failures)}")
-    if bank.active_failures:
-        details.append(f"active_failures={', '.join(bank.active_failures)}")
+    if bank.bank_check_failures:
+        details.append(f"check_failures={', '.join(bank.bank_check_failures)}")
     return "; ".join(details)

@@ -31,7 +31,7 @@ from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.deploy.migration import OversizedSummary, OversizedValue, SkippedEntry, SkippedSummary
 from timecapsulesmb.flash import PATCHED_LOGIN_SCRIPT, STOCK_LOGIN_NETBSD4_DUMMY, FlashInspection, inspect_flash_banks
 from timecapsulesmb.flash_catalog import BuildCheck, BuildOutcome, catalog_verdict
-from timecapsulesmb.flash_payloads import AcpFlashPayload, AppleFirmwareMatch
+from timecapsulesmb.flash_payloads import AcpFlashPayload, AppleFirmwareMatch, FirmwareNotPublishedError
 from timecapsulesmb.flash_state import BankContent
 from timecapsulesmb.flash_workflow import (
     BankAppleFirmwareMatch,
@@ -128,11 +128,8 @@ def _old_flash_bank() -> bytes:
     return flash_fixtures.make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
 
 
-def _flash_inputs(primary: bytes, secondary: bytes, *, live_login: bytes = STOCK_LOGIN_NETBSD4_DUMMY) -> FlashInputs:
-    """What reading these banks returns, with the checksums ACPd reports and
-    the LOGIN the running system booted with."""
-    return flash_fixtures.flash_inputs(primary, secondary, syap=FLASH_SYAP, cks1=flash_fixtures.acpd_checksum(primary),
-                                       cks2=flash_fixtures.acpd_checksum(secondary), live_login=live_login)
+# What reading two banks returns: the checksums ACPd reports and the LOGIN the running system booted with.
+_flash_inputs = functools.partial(flash_fixtures.flash_inputs, syap=FLASH_SYAP)
 
 
 def _flash_inspection(inputs: FlashInputs, *, patch_candidate: bool = False) -> FlashInspection:
@@ -221,9 +218,56 @@ def _satisfied_patch_plan() -> FlashPlan:
 
 
 @functools.cache
-def _restore_plan() -> FlashPlan:
-    """Plan Restore for a primary bank that differs from Apple's firmware."""
+def _patch_waits_for_power_cycle_plan() -> FlashPlan:
+    """Plan Patch right after a patch write, before the power cycle: the device still runs Apple's LOGIN."""
+    patched = _flash_bank(login=PATCHED_LOGIN_SCRIPT)
+    inputs = _flash_inputs(patched, _old_flash_bank(), live_login=STOCK_LOGIN_NETBSD4_DUMMY)
+    return plan_patch_primary(_flash_inspection(inputs), syap=FLASH_SYAP, firmware_template=None)
+
+
+@functools.cache
+def _restore_waits_for_restart_plan() -> FlashPlan:
+    """Plan Restore right after a restore write, before the restart: the device still runs the boot hook."""
+    primary = _flash_bank()
+    inputs = _flash_inputs(primary, _old_flash_bank(), live_login=PATCHED_LOGIN_SCRIPT)
+    end = flash_fixtures.bank_end_offset(primary)
+    with mock.patch("timecapsulesmb.flash_workflow.build_restore_payload_for_bank", return_value=_acp_payload(primary[:end])):
+        return plan_restore_apple(_flash_inspection(inputs), syap=FLASH_SYAP, firmware_template=None)
+
+
+@functools.cache
+def _patch_over_unrestarted_restore_plan() -> FlashPlan:
+    """Plan Patch right after a restore write, before the restart: the device still runs the boot hook."""
+    inputs = _flash_inputs(_flash_bank(), _old_flash_bank(), live_login=PATCHED_LOGIN_SCRIPT)
+    patched = _acp_payload(b"PATCHED!" * 8, login="already_patched")
+    with mock.patch("timecapsulesmb.flash_workflow.build_patch_payload_for_bank", return_value=patched):
+        return plan_patch_primary(_flash_inspection(inputs, patch_candidate=True), syap=FLASH_SYAP, firmware_template=None)
+
+
+@functools.cache
+def _restore_before_power_cycle_plan() -> FlashPlan:
+    """Plan Restore right after a patch write, before the power cycle: the device still runs Apple's LOGIN."""
+    patched = _flash_bank(login=PATCHED_LOGIN_SCRIPT)
+    inputs = _flash_inputs(patched, _old_flash_bank(), live_login=STOCK_LOGIN_NETBSD4_DUMMY)
+    with mock.patch("timecapsulesmb.flash_workflow.build_restore_payload_for_bank",
+                    return_value=_acp_payload(b"APPLE!!!" * 8)):
+        return plan_restore_apple(_flash_inspection(inputs), syap=FLASH_SYAP, firmware_template=None)
+
+
+@functools.cache
+def _restore_not_in_catalog_plan() -> FlashPlan:
+    """Plan Restore for a stock primary that matches no build in Apple's catalog: nothing to write."""
     inspection = _flash_inspection(_flash_inputs(_flash_bank(), _old_flash_bank()))
+    with mock.patch("timecapsulesmb.flash_workflow.build_restore_payload_for_bank",
+                    side_effect=FirmwareNotPublishedError("The primary firmware bank matches none of the firmware")):
+        return plan_restore_apple(inspection, syap=FLASH_SYAP, firmware_template=None)
+
+
+@functools.cache
+def _restore_plan() -> FlashPlan:
+    """Plan Restore for a primary bank with the boot hook, which the device runs."""
+    patched = _flash_bank(login=PATCHED_LOGIN_SCRIPT)
+    inspection = _flash_inspection(_flash_inputs(patched, _old_flash_bank(), live_login=PATCHED_LOGIN_SCRIPT))
     with mock.patch("timecapsulesmb.flash_workflow.build_restore_payload_for_bank",
                     return_value=_acp_payload(b"APPLE!!!" * 8)):
         return plan_restore_apple(inspection, syap=FLASH_SYAP, firmware_template=None)
@@ -438,6 +482,9 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
         ("flash_apple_check_boot_hook", result, "flash", True, _check_apple(["apple_with_boot_hook", "apple"], "7.8.1")),
         ("flash_apple_check_boot_hook_unpublished", result, "flash", True,
          _check_apple(["boot_hook_not_in_catalog", "apple"], "7.8.1")),
+        ("flash_patch_satisfied_power_cycle_pending", result, "flash", True, _plan_result(_patch_waits_for_power_cycle_plan())),
+        ("flash_restore_satisfied_restart_pending", result, "flash", True, _plan_result(_restore_waits_for_restart_plan())),
+        ("flash_restore_not_needed_unpublished", result, "flash", True, _plan_result(_restore_not_in_catalog_plan())),
         ("flash_restore_validated", result, "flash", True, _validate_apple_restore(None, None)),
         ("flash_restore_validated_version", result, "flash", True, _validate_apple_restore("7.8.1", None)),
         ("flash_restore_validated_product", result, "flash", True, _validate_apple_restore(None, FLASH_SYAP)),
@@ -453,6 +500,13 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
         ("flash_write_not_needed", result, "flash", True, _flash_write(_satisfied_patch_plan(), "not_needed")),
         ("flash_patch_write_validated", result, "flash", True, _flash_write(
             _patch_plan(), **_no_reboot("manual_power_cycle"))),
+        ("flash_patch_write_validated_running", result, "flash", True, _flash_write(
+            _patch_over_unrestarted_restore_plan(), **_no_reboot("none"))),
+        ("flash_restore_write_validated_running", result, "flash", True, _flash_write(
+            _restore_before_power_cycle_plan(), **_no_reboot("none"))),
+        # Writes that leave the device running what the flash then holds.
+        ("flash_patch_write_plan_running", result, "flash", True, _plan_result(_patch_over_unrestarted_restore_plan())),
+        ("flash_restore_write_plan_running", result, "flash", True, _plan_result(_restore_before_power_cycle_plan())),
         ("flash_restore_write_rebooted", result, "flash", True, _flash_write(
             _restore_plan(), post_write_action="ssh_reboot", reboot_requested=True, rebooted=True,
             waited_after_reboot=True)),

@@ -172,12 +172,15 @@ class CatalogVerdict(Generic[T]):
 
 def catalog_verdict(checks: Iterable[BuildCheck[T]], *, scope: str) -> CatalogVerdict[T]:
     checks = tuple(checks)
+    if not checks:
+        # Every search tries a build: the catalog lists one for the model, or a file was given.
+        raise FlashAnalysisError("No Apple firmware build was tried")
     outcomes = {check.outcome for check in checks}
     if outcomes & MATCH_OUTCOMES:
         kind = VerdictKind.MATCHED
-    elif checks and outcomes == {BuildOutcome.KEY_MISSING}:
+    elif outcomes == {BuildOutcome.KEY_MISSING}:
         kind = VerdictKind.KEY_UNSUPPORTED
-    elif not checks or outcomes & UNCHECKED_OUTCOMES:
+    elif outcomes & UNCHECKED_OUTCOMES:
         kind = VerdictKind.INCOMPLETE
     else:
         kind = VerdictKind.NO_MATCH

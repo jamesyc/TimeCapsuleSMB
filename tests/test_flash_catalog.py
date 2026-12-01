@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from timecapsulesmb import apple_firmware
+from timecapsulesmb import apple_firmware, flash_payloads
+from timecapsulesmb.basebinary import BasebinaryKeyError
 from timecapsulesmb.apple_firmware import (
     APPLE_FIRMWARE_CATALOG_URL,
     CatalogEntryError,
@@ -25,7 +26,13 @@ from timecapsulesmb.flash_catalog import (
     catalog_verdict,
     check_builds,
 )
+from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.flash_payloads import (
+    FirmwareKeyMissingError,
+    FirmwareNotPublishedError,
+    FirmwareNotSelectedError,
+    FirmwareUncheckedError,
+    FirmwareUnusableError,
     build_download_payload_for_syap,
     build_patch_payload_for_bank,
     find_apple_firmware_match,
@@ -68,12 +75,16 @@ class CatalogVerdictTests(unittest.TestCase):
             ([key, gone], VerdictKind.INCOMPLETE),
             ([key], VerdictKind.KEY_UNSUPPORTED),
             ([key, key], VerdictKind.KEY_UNSUPPORTED),
-            ([], VerdictKind.INCOMPLETE),
         ]
         for outcomes, expected in cases:
             with self.subTest(outcomes=[outcome.value for outcome in outcomes]):
                 checks = [check(outcome, f"7.{index}") for index, outcome in enumerate(outcomes)]
                 self.assertIs(catalog_verdict(checks, scope="catalog").kind, expected)
+
+    def test_a_verdict_needs_a_build_tried(self) -> None:
+        # With no build tried, nothing was compared, so no verdict about the catalog is true.
+        with self.assertRaises(FlashAnalysisError):
+            catalog_verdict([], scope="catalog")
 
     def test_verdict_lists_compared_and_unchecked_builds(self) -> None:
         verdict = catalog_verdict(
@@ -318,7 +329,10 @@ class CatalogSearchTests(unittest.TestCase):
             with self.assertRaises(FlashAnalysisError) as raised:
                 build_patch_payload_for_bank(self.primary_analysis(), syap="113", firmware_template=None, cache_dir=self.cache_dir)
 
-        self.assertEqual(raised.exception.message, "No firmware template matched the target bank")
+        self.assertIsInstance(raised.exception, FirmwareNotPublishedError)
+        self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_NOT_PUBLISHED)
+        self.assertEqual(raised.exception.message,
+                         "The primary firmware bank matches none of the firmware Apple publishes for this model")
         self.assertIn("7.8.1.basebinary: firmware template", raised.exception.detail)
         self.assertEqual(self.downloads, [APPLE_FIRMWARE_CATALOG_URL])
 
@@ -355,6 +369,60 @@ class CatalogSearchTests(unittest.TestCase):
                 self.assertEqual(result, expected)
                 self.assertNotIn("http://example.invalid/113/7.6.9.basebinary" if version is None else
                                  "http://example.invalid/113/7.8.1.basebinary", self.downloads)
+
+    def test_patch_refusals_for_each_verdict(self) -> None:
+        newer = firmware_template(self.other, product_id=113)
+        self.cache("7.8.1", newer)
+        unusable = {"http://example.invalid/113/7.6.9.basebinary": b"\x00" * 64}
+        # A build no known key decrypts, even downloaded again (the parser says so for these bytes).
+        undecryptable = b"NOKEY" * 16
+        no_key = {"http://example.invalid/113/7.6.9.basebinary": undecryptable}
+        parse = flash_payloads.parse_nested_basebinary
+
+        def parse_nested_basebinary(data: bytes, **kwargs: object):
+            if data == undecryptable:
+                raise BasebinaryKeyError("no candidate basebinary key validated checksum for model 113")
+            return parse(data, **kwargs)
+        compared = ", so the primary firmware bank could not be compared with it"
+        cases = [
+            # (catalog, what is served, version named, error, code, message start)
+            (catalog_bytes([("7.8.1", newer)]), {}, "7.8.1", FirmwareNotSelectedError,
+             ErrorCode.FLASH_FIRMWARE_NOT_SELECTED, "The primary firmware bank does not match Apple firmware 7.8.1"),
+            # Only a failed download may pass on a retry.
+            (catalog_bytes([("7.8.1", newer), ("7.6.9", b"x" * 64)]), {}, None, FirmwareUncheckedError,
+             ErrorCode.FLASH_FIRMWARE_UNCHECKED, "Apple firmware 7.6.9 could not be downloaded" + compared),
+            # A build that downloads but is not one: retrying cannot help, so no retry card.
+            (catalog_bytes([("7.8.1", newer), ("7.6.9", b"\x00" * 64)]), unusable, None, FirmwareUnusableError,
+             ErrorCode.FLASH_FIRMWARE_UNUSABLE, "Apple firmware 7.6.9 could not be used" + compared),
+            (catalog_bytes([("7.8.1", newer), ("7.6.9", undecryptable)]), no_key, None, FirmwareKeyMissingError,
+             ErrorCode.FLASH_FIRMWARE_KEY_MISSING, "No known key decrypts Apple firmware 7.6.9" + compared),
+        ]
+        for catalog, served, version, error, code, message in cases:
+            with self.subTest(message=message), mock.patch(
+                "timecapsulesmb.flash_payloads.parse_nested_basebinary", side_effect=parse_nested_basebinary,
+            ):
+                with zopfli_available(), self.http(catalog, served):
+                    with self.assertRaises(error) as raised:
+                        build_patch_payload_for_bank(self.primary_analysis(), syap="113", firmware_template=None,
+                                                     firmware_version=version, cache_dir=self.cache_dir)
+                self.assertNotIsInstance(raised.exception, FirmwareNotPublishedError)
+                self.assertEqual(raised.exception.code, code)
+                self.assertTrue(raised.exception.message.startswith(message), raised.exception.message)
+
+    def test_a_firmware_file_for_another_model_is_named_as_unusable(self) -> None:
+        # Chosen in the app or with --firmware-template: retrying never helps.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "other-model.basebinary"
+            path.write_bytes(firmware_template(self.primary, product_id=116))
+            with zopfli_available():
+                with self.assertRaises(FlashAnalysisError) as raised:
+                    build_patch_payload_for_bank(self.primary_analysis(), syap="113", firmware_template=path)
+
+        self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_UNUSABLE)
+        self.assertEqual(raised.exception.message,
+                         "The firmware file given could not be used, so the primary firmware bank could not be compared "
+                         "with it")
+        self.assertIn("firmware template model 116 does not match device syAP 113", raised.exception.detail)
 
     def test_check_apple_reports_every_build_compared(self) -> None:
         newer = firmware_template(self.other, product_id=113)
@@ -396,12 +464,15 @@ class CatalogSearchTests(unittest.TestCase):
         self.assertEqual(match.verdict.scope, "version")
         self.assertNotIn("http://example.invalid/113/7.8.1.basebinary", self.downloads)
 
-    def test_check_apple_with_nothing_compared_raises(self) -> None:
+    def test_check_apple_with_nothing_compared_raises_why(self) -> None:
+        # Not one build to report the bank against: the reason decides the card, a retry here.
         with self.http(catalog_bytes([("7.8.1", b"x" * 64)]), {}):
-            with self.assertRaises(FlashAnalysisError) as raised:
+            with self.assertRaises(FirmwareUncheckedError) as raised:
                 find_apple_firmware_match(self.primary_analysis(), syap="113", firmware_template=None, cache_dir=self.cache_dir)
 
-        self.assertEqual(raised.exception.message, "No Apple firmware template could be checked")
+        self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_UNCHECKED)
+        self.assertEqual(raised.exception.message,
+                         "Apple firmware 7.8.1 could not be downloaded, so the bank could not be compared with it")
         self.assertIn("failed to download Apple firmware template", raised.exception.detail)
 
 

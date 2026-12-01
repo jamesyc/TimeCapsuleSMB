@@ -32,6 +32,7 @@ from timecapsulesmb.flash import (
     classify_login,
     find_gzip_member,
     find_footer,
+    footer_reads,
     sha256_hex,
     inspect_flash_banks,
     inspection_to_jsonable,
@@ -39,20 +40,23 @@ from timecapsulesmb.flash import (
 )
 from timecapsulesmb.integrations.acp import ACPAuthError
 from timecapsulesmb.flash_payloads import AcpFlashPayload
-from timecapsulesmb.flash_workflow import RESTORE_PRIMARY_AMBIGUOUS_WARNING, require_primary_patch_ready
+from timecapsulesmb.flash_boot import BootState
+from timecapsulesmb.flash_workflow import require_primary_patch_ready
 from timecapsulesmb.transport.ssh import SshConnection, SshError
 
-from tests.flash_fixtures import FastFakeZopfliGzip, bank_checksum, firmware_template, make_bank, zopfli_available
+from tests.flash_fixtures import (
+    acpd_checksum,
+    bank_checksum,
+    firmware_template,
+    acpd_checksum,
+    make_bank,
+    with_flipped_byte,
+    without_footer,
+    zopfli_available,
+)
 
 
 class FlashAnalysisTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._zopfli_patch = mock.patch("timecapsulesmb.flash._load_zopfli_gzip", return_value=FastFakeZopfliGzip)
-        self._zopfli_patch.start()
-
-    def tearDown(self) -> None:
-        self._zopfli_patch.stop()
-
     def test_service_read_flash_inputs_normalizes_syap_and_reads_login_last(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
         primary = b"primary"
@@ -349,9 +353,9 @@ class FlashAnalysisTests(unittest.TestCase):
         analysis = analyze_bank(name="primary", device="/dev/rflash0.raw", data=bank, acp_checksum=0, os_release="4.0")
 
         self.assertFalse(analysis.acp_checksum_matches)
-        self.assertFalse(analysis.valid_for_active_selection)
+        self.assertFalse(analysis.passes_bank_checks)
 
-    def test_acp_checksum_mismatch_prevents_active_bank_selection(self) -> None:
+    def test_acp_checksum_mismatch_fails_the_banks_checks(self) -> None:
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
 
@@ -365,12 +369,15 @@ class FlashAnalysisTests(unittest.TestCase):
         analysis = inspection.strict_analysis
         assert analysis is not None
 
+        # ACPd's read finds no footer while this read passes: the two reads
+        # disagree, so no bank is named, and the bank fails a write's checks.
         self.assertIsNone(analysis.active_bank)
+        self.assertIs(inspection.boot.state, BootState.READS_DISAGREE)
         self.assertIsNone(analysis.primary.patch)
         self.assertIsNone(analysis.secondary.patch)
-        self.assertFalse(analysis.primary.valid_for_active_selection)
-        self.assertEqual(analysis.active_selection.status, "no_candidates")
-        self.assertIn("cks1 mismatch", analysis.primary.active_selection_failures[0])
+        self.assertFalse(analysis.primary.passes_bank_checks)
+        self.assertFalse(inspection.primary.passes_bank_checks)
+        self.assertIn("cks1 mismatch", analysis.primary.bank_check_failures[0])
         # The patch preflight refuses a bank whose ACP checksum does not validate.
         with self.assertRaises(FlashAnalysisError):
             require_primary_patch_ready(inspection)
@@ -397,245 +404,147 @@ class FlashAnalysisTests(unittest.TestCase):
         with self.assertRaises(FlashAnalysisError):
             find_footer(bytes(bank))
 
-    def test_active_bank_requires_single_matching_running_identity(self) -> None:
-        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
-        cks1 = find_footer(primary).checksum
-        cks2 = find_footer(secondary).checksum
-
-        inspection = inspect_flash_banks(
-            primary_data=primary,
-            secondary_data=secondary,
-            cks1=cks1,
-            cks2=cks2,
-            os_release="4.0_STABLE",
-        )
-        analysis = inspection.strict_analysis
-        assert analysis is not None
-
-        self.assertEqual(analysis.active_bank, "primary")
-
-    def test_ambiguous_active_bank_is_unknown(self) -> None:
-        primary = make_bank()
-        secondary = make_bank()
-
-        inspection = inspect_flash_banks(
-            primary_data=primary,
-            secondary_data=secondary,
-            cks1=find_footer(primary).checksum,
-            cks2=find_footer(secondary).checksum,
-            os_release="4.0",
-        )
-        analysis = inspection.strict_analysis
-        assert analysis is not None
-
-        self.assertIsNone(analysis.active_bank)
-        self.assertEqual(analysis.active_selection.status, "multiple_candidates")
-        self.assertEqual(analysis.active_selection.candidates, ("primary", "secondary"))
-
-    def test_inspect_flash_banks_marks_both_active_candidates_without_selecting_one(self) -> None:
-        primary = make_bank()
-        secondary = make_bank()
-
-        inspection = inspect_flash_banks(
-            primary_data=primary,
-            secondary_data=secondary,
-            cks1=find_footer(primary).checksum,
-            cks2=find_footer(secondary).checksum,
-            os_release="4.0",
-            build_primary_patch_candidate=True,
-        )
-
-        self.assertIsNone(inspection.active_bank)
-        self.assertEqual(inspection.active_selection.status, "multiple_candidates")
-        self.assertEqual(inspection.active_selection.candidates, ("primary", "secondary"))
-        self.assertTrue(inspection.primary.backup_valid)
-        self.assertTrue(inspection.secondary.backup_valid)
-        self.assertTrue(inspection.primary.active_candidate)
-        self.assertTrue(inspection.secondary.active_candidate)
-        self.assertIsNotNone(inspection.primary.analysis)
-        assert inspection.primary.analysis is not None
-        self.assertIsNotNone(inspection.primary.analysis.patch)
-
-    def test_live_login_disambiguates_multiple_active_candidates(self) -> None:
-        primary = make_bank(login=PATCHED_LOGIN_SCRIPT, release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(login=STOCK_LOGIN_NETBSD4_DUMMY, release=b"NetBSD 4.0_STABLE #0: current")
-
-        inspection = inspect_flash_banks(
-            primary_data=primary,
-            secondary_data=secondary,
-            cks1=find_footer(primary).checksum,
-            cks2=find_footer(secondary).checksum,
-            os_release="4.0_STABLE",
-            live_login=PATCHED_LOGIN_SCRIPT,
-        )
-
-        self.assertEqual(inspection.active_bank, "primary")
-        self.assertEqual(inspection.active_selection.status, "selected")
-        self.assertEqual(inspection.active_selection.candidates, ("primary",))
-        self.assertEqual(inspection.active_selection.selected_by, "live_login")
-        self.assertTrue(inspection.primary.active_candidate)
-        self.assertTrue(inspection.secondary.active_candidate)
-        self.assertTrue(inspection.primary.live_login_match)
-        self.assertFalse(inspection.secondary.live_login_match)
-        payload = inspection_to_jsonable(inspection)
-        self.assertEqual(payload["banks"][0]["live_login_match"], True)
-        self.assertEqual(payload["banks"][1]["live_login_match"], False)
-
-    def test_live_login_keeps_ambiguous_when_multiple_candidates_match(self) -> None:
+    def test_the_active_bank_is_the_one_the_bootloader_starts(self) -> None:
+        # Both banks pass every check, which is the normal state: the
+        # bootloader starts the primary, whatever the running LOGIN says.
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-
-        inspection = inspect_flash_banks(
-            primary_data=primary,
-            secondary_data=secondary,
-            cks1=find_footer(primary).checksum,
-            cks2=find_footer(secondary).checksum,
-            os_release="4.0_STABLE",
-            live_login=STOCK_LOGIN_NETBSD4_DUMMY,
-        )
-
-        self.assertIsNone(inspection.active_bank)
-        self.assertEqual(inspection.active_selection.status, "multiple_candidates")
-        self.assertEqual(inspection.active_selection.candidates, ("primary", "secondary"))
-        self.assertTrue(inspection.primary.live_login_match)
-        self.assertTrue(inspection.secondary.live_login_match)
-
-    def test_plan_from_backup_reuses_saved_live_login_match_evidence(self) -> None:
-        primary = make_bank(login=PATCHED_LOGIN_SCRIPT, release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(login=STOCK_LOGIN_NETBSD4_DUMMY, release=b"NetBSD 4.0_STABLE #0: current")
-        primary_footer = find_footer(primary)
-        secondary_footer = find_footer(secondary)
-        payload = AcpFlashPayload(
-            data=b"payload",
-            expected_prefix=primary[: primary_footer.end_offset],
-            expected_login_classification="stock",
-            template_source="test",
-            template_path=Path("/tmp/template.basebinary"),
-            template_product_id="116",
-            template_version="7.8.1",
-            template_sha256="template-sha",
-            payload_sha256="payload-sha",
-            key_id="test-key",
-            inner_model=116,
-            inner_version=0x00070801,
-            inner_payload_size=primary_footer.end_offset,
-        )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            backup_dir = Path(tmp)
-            flash_service.save_flash_banks(backup_dir=backup_dir, primary=primary, secondary=secondary)
-            flash_service.save_flash_manifest(backup_dir=backup_dir, manifest={
-                "operation": "read_only",
-                "backup_dir": str(backup_dir),
-                "syap": "116",
-                "os_release": "4.0_STABLE",
-                "files": {
-                    "primary": str(backup_dir / "primary.raw"),
-                    "secondary": str(backup_dir / "secondary.raw"),
-                    "manifest": str(backup_dir / "manifest.json"),
-                },
-                "banks": [
-                    {
-                        "name": "primary",
-                        "sha256": flash_module.sha256_hex(primary),
-                        "acp_checksum": f"0x{primary_footer.checksum:08x}",
-                        "live_login_match": True,
-                    },
-                    {
-                        "name": "secondary",
-                        "sha256": flash_module.sha256_hex(secondary),
-                        "acp_checksum": f"0x{secondary_footer.checksum:08x}",
-                        "live_login_match": False,
-                    },
-                ],
-            })
-
-            with mock.patch("timecapsulesmb.flash_workflow.build_restore_payload_for_bank", return_value=payload):
-                bundle, plan = flash_service.plan_flash_from_backup(
-                    backup_dir=backup_dir,
-                    operation="restore",
-                    force=False,
-                    firmware_template=None,
-                    firmware_version=None,
+        for live_login in (None, STOCK_LOGIN_NETBSD4_DUMMY, PATCHED_LOGIN_SCRIPT):
+            with self.subTest(live_login=live_login and live_login[-20:]):
+                inspection = inspect_flash_banks(
+                    primary_data=primary,
+                    secondary_data=secondary,
+                    cks1=find_footer(primary).checksum,
+                    cks2=find_footer(secondary).checksum,
+                    os_release="4.0_STABLE",
+                    build_primary_patch_candidate=True,
+                    live_login=live_login,
                 )
 
-        self.assertIsNotNone(plan)
-        assert plan is not None
-        assert plan.target_bank is not None
-        self.assertEqual(plan.target_bank.name, "primary")
-        self.assertEqual(bundle.manifest["active_bank"], "primary")
-        self.assertEqual(bundle.manifest["active_selection"]["selected_by"], "live_login")
-        self.assertEqual(bundle.inspection.active_selection.selected_by, "live_login")
+                self.assertEqual(inspection.active_bank, "primary")
+                self.assertTrue(inspection.primary.passes_bank_checks)
+                self.assertTrue(inspection.secondary.passes_bank_checks)
+                assert inspection.primary.analysis is not None
+                self.assertIsNotNone(inspection.primary.analysis.patch)
 
-    def test_plan_from_backup_ignores_saved_live_login_match_when_raw_bank_changed(self) -> None:
-        primary = make_bank(login=PATCHED_LOGIN_SCRIPT, release=b"NetBSD 4.0_STABLE #0: current")
-        changed_primary = make_bank(login=PATCHED_LOGIN_SCRIPT, release=b"NetBSD 4.0_STABLE #0: changed")
-        secondary = make_bank(login=STOCK_LOGIN_NETBSD4_DUMMY, release=b"NetBSD 4.0_STABLE #0: current")
-        changed_primary_footer = find_footer(changed_primary)
-        secondary_footer = find_footer(secondary)
-        payload = AcpFlashPayload(
-            data=b"payload",
-            expected_prefix=changed_primary[: changed_primary_footer.end_offset],
-            expected_login_classification="stock",
-            template_source="test",
-            template_path=Path("/tmp/template.basebinary"),
-            template_product_id="116",
-            template_version="7.8.1",
-            template_sha256="template-sha",
-            payload_sha256="payload-sha",
-            key_id="test-key",
-            inner_model=116,
-            inner_version=0x00070801,
-            inner_payload_size=changed_primary_footer.end_offset,
-        )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            backup_dir = Path(tmp)
-            flash_service.save_flash_banks(backup_dir=backup_dir, primary=changed_primary, secondary=secondary)
-            flash_service.save_flash_manifest(backup_dir=backup_dir, manifest={
-                "operation": "read_only",
-                "backup_dir": str(backup_dir),
-                "syap": "116",
-                "os_release": "4.0_STABLE",
-                "files": {
-                    "primary": str(backup_dir / "primary.raw"),
-                    "secondary": str(backup_dir / "secondary.raw"),
-                    "manifest": str(backup_dir / "manifest.json"),
-                },
-                "banks": [
-                    {
-                        "name": "primary",
-                        "sha256": flash_module.sha256_hex(primary),
-                        "acp_checksum": f"0x{changed_primary_footer.checksum:08x}",
-                        "live_login_match": True,
-                    },
-                    {
-                        "name": "secondary",
-                        "sha256": flash_module.sha256_hex(secondary),
-                        "acp_checksum": f"0x{secondary_footer.checksum:08x}",
-                        "live_login_match": False,
-                    },
-                ],
-            })
-
-            with mock.patch("timecapsulesmb.flash_workflow.build_restore_payload_for_bank", return_value=payload):
-                bundle, plan = flash_service.plan_flash_from_backup(
-                    backup_dir=backup_dir,
-                    operation="restore",
-                    force=False,
-                    firmware_template=None,
-                    firmware_version=None,
+    def test_boot_state_for_each_bank_and_running_login(self) -> None:
+        stock = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        hooked = make_bank(login=PATCHED_LOGIN_SCRIPT, release=b"NetBSD 4.0_STABLE #0: current")
+        erased = b"\xff" * len(stock)
+        flaky = with_flipped_byte(stock)
+        cases = [
+            # (primary, secondary, ACPd's reads of them, running LOGIN, state, starts from)
+            (stock, stock, None, STOCK_LOGIN_NETBSD4_DUMMY, BootState.IN_SYNC, "primary"),
+            (hooked, stock, None, PATCHED_LOGIN_SCRIPT, BootState.IN_SYNC, "primary"),
+            # Patched, not yet power-cycled: the case restore once sent to the secondary.
+            (hooked, stock, None, STOCK_LOGIN_NETBSD4_DUMMY, BootState.HOOK_WAITS_FOR_POWER_CYCLE, "primary"),
+            (stock, stock, None, PATCHED_LOGIN_SCRIPT, BootState.UNHOOK_WAITS_FOR_RESTART, "primary"),
+            (stock, stock, None, None, BootState.UNKNOWN, "primary"),
+            (stock, stock, None, b"#!/bin/sh\nexit 0\n", BootState.UNKNOWN, "primary"),
+            # An erased footer (an interrupted write) skips the primary; both reads agree.
+            (without_footer(stock), stock, None, STOCK_LOGIN_NETBSD4_DUMMY, BootState.PRIMARY_DAMAGED, "secondary"),
+            (without_footer(stock), erased, None, STOCK_LOGIN_NETBSD4_DUMMY, BootState.NOTHING_BOOTABLE, None),
+            # Started unchecked, but ACPd would not copy it and it may not
+            # start: no bank is claimed to start.
+            (without_footer(stock), without_footer(stock), None, STOCK_LOGIN_NETBSD4_DUMMY,
+             BootState.NOTHING_BOOTABLE, None),
+            # Both reads fail a changed byte: damage.
+            (flaky, stock, None, STOCK_LOGIN_NETBSD4_DUMMY, BootState.PRIMARY_DAMAGED, "secondary"),
+            # This read flips a bit that ACPd's read does not: no damage is claimed.
+            (flaky, erased, (acpd_checksum(stock), acpd_checksum(erased)), STOCK_LOGIN_NETBSD4_DUMMY,
+             BootState.READS_DISAGREE, None),
+            # A damaged primary beside a secondary whose two reads disagree.
+            (without_footer(stock), flaky, (None, acpd_checksum(stock)), STOCK_LOGIN_NETBSD4_DUMMY,
+             BootState.READS_DISAGREE, None),
+        ]
+        for primary, secondary, acpd, live_login, state, starts_from in cases:
+            with self.subTest(state=state.value, starts_from=starts_from):
+                cks1, cks2 = acpd or (None, None)
+                inspection = inspect_flash_banks(
+                    primary_data=primary,
+                    secondary_data=secondary,
+                    cks1=acpd_checksum(primary) if cks1 is None else cks1,
+                    cks2=acpd_checksum(secondary) if cks2 is None else cks2,
+                    os_release="4.0_STABLE",
+                    live_login=live_login,
                 )
+                self.assertEqual(inspection.boot.state, state)
+                self.assertEqual(inspection.boot.starts_from, starts_from)
+                self.assertEqual(inspection.active_bank, starts_from)
+                payload = inspection_to_jsonable(inspection)
+                self.assertEqual(payload["boot"]["state"], state.value)
+                self.assertEqual(payload["boot"]["needs_attention"],
+                                 state not in (BootState.IN_SYNC, BootState.UNKNOWN))
 
-        self.assertIsNotNone(plan)
-        assert plan is not None
-        assert plan.target_bank is not None
-        self.assertEqual(plan.target_bank.name, "primary")
-        self.assertEqual(plan.warnings, (RESTORE_PRIMARY_AMBIGUOUS_WARNING,))
-        self.assertIsNone(bundle.manifest["active_bank"])
-        self.assertEqual(bundle.manifest["active_selection"]["status"], "multiple_candidates")
-        self.assertIsNone(bundle.inspection.active_selection.selected_by)
+    def test_a_second_read_of_the_footer_slot_decides_whether_the_footer_is_damaged(self) -> None:
+        stock = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        # One bit of the footer's checksum word misread by this read only:
+        # ACPd's own adler32 of the data is still the stored one.
+        misread_footer = with_flipped_byte(stock, len(stock) - 32)
+        cases = [
+            # (the dump, the second read of its footer slot, footer_reads, state)
+            (stock, stock[-32:], "intact", BootState.IN_SYNC),
+            (misread_footer, stock[-32:], "mismatch", BootState.READS_DISAGREE),
+            # The same word twice: the flash itself holds it, so the bootloader skips the bank.
+            (misread_footer, misread_footer[-32:], "damaged", BootState.PRIMARY_DAMAGED),
+            # A second read that came back short counts as a disagreeing one.
+            (stock, b"", "mismatch", BootState.READS_DISAGREE),
+            # Older backups read the slot once: the dump and ACPd's read decide alone.
+            (misread_footer, None, "damaged", BootState.PRIMARY_DAMAGED),
+        ]
+        for primary, reread, reads, state in cases:
+            with self.subTest(reads=reads, state=state.value, reread=None if reread is None else len(reread)):
+                inspection = inspect_flash_banks(
+                    primary_data=primary,
+                    secondary_data=stock,
+                    cks1=acpd_checksum(stock),
+                    cks2=acpd_checksum(stock),
+                    os_release="4.0_STABLE",
+                    live_login=STOCK_LOGIN_NETBSD4_DUMMY,
+                    primary_footer_reread=reread,
+                    secondary_footer_reread=stock[-32:],
+                )
+                self.assertEqual(footer_reads(inspection.primary)[0], reads)
+                self.assertIs(inspection.boot.state, state)
+                if reads == "mismatch" and reread is not None and reread != primary[-32:]:
+                    self.assertIn("two reads of the primary bank's footer slot", footer_reads(inspection.primary)[1])
+
+    def test_planning_from_a_saved_backup_uses_its_recorded_running_login(self) -> None:
+        primary = make_bank(login=PATCHED_LOGIN_SCRIPT, release=b"NetBSD 4.0_STABLE #0: current")
+        secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        cases = [
+            ({"classification": "stock"}, "stock", BootState.HOOK_WAITS_FOR_POWER_CYCLE),
+            ({"classification": "already_patched"}, "already_patched", BootState.IN_SYNC),
+            # A backup saved before the classification was recorded.
+            ({"size": 0}, None, BootState.UNKNOWN),
+        ]
+        for live_login, running, state in cases:
+            with self.subTest(state=state.value), tempfile.TemporaryDirectory() as tmp:
+                backup_dir = Path(tmp)
+                flash_service.save_flash_banks(backup_dir=backup_dir, primary=primary, secondary=secondary)
+                flash_service.save_flash_manifest(backup_dir=backup_dir, manifest={
+                    "operation": "read_only",
+                    "backup_dir": str(backup_dir),
+                    "syap": "116",
+                    "os_release": "4.0_STABLE",
+                    "files": {
+                        "primary": str(backup_dir / "primary.raw"),
+                        "secondary": str(backup_dir / "secondary.raw"),
+                        "manifest": str(backup_dir / "manifest.json"),
+                    },
+                    "live_login": live_login,
+                    "banks": [
+                        {"name": "primary", "acp_checksum": f"0x{acpd_checksum(primary):08x}"},
+                        {"name": "secondary", "acp_checksum": f"0x{acpd_checksum(secondary):08x}"},
+                    ],
+                })
+
+                bundle = flash_service.inspect_backup(backup_dir, operation="check_apple")
+
+                self.assertEqual(bundle.inspection.running_login, running)
+                self.assertEqual(bundle.inspection.boot.state, state)
+                self.assertEqual(bundle.manifest["boot"]["state"], state.value)
+                self.assertEqual(bundle.manifest["active_bank"], "primary")
 
     def test_inspect_flash_banks_keeps_invalid_secondary_status_without_raising(self) -> None:
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -664,7 +573,7 @@ LIVE_LOGIN_SECONDARY = make_bank(login=STOCK_LOGIN_NETBSD4_DUMMY, release=b"NetB
 
 
 def save_live_login_backup(backup_dir: Path, *, log=None, stage=None):
-    """Save a backup whose two active banks are told apart only by the live LOGIN."""
+    """Save a backup of a patched primary the device runs, beside a stock secondary."""
     inputs = flash_service.FlashInputs(
         primary=LIVE_LOGIN_PRIMARY,
         secondary=LIVE_LOGIN_SECONDARY,
@@ -685,9 +594,8 @@ class FlashBackupServiceTests(unittest.TestCase):
     def save_backup(self, backup_dir: Path):
         stages: list[str] = []
         logs: list[str] = []
-        with mock.patch("timecapsulesmb.services.flash.inspect_flash_banks", wraps=inspect_flash_banks) as inspect:
-            bundle = save_live_login_backup(backup_dir, log=logs.append, stage=stages.append)
-        return bundle, stages, logs, inspect
+        bundle = save_live_login_backup(backup_dir, log=logs.append, stage=stages.append)
+        return bundle, stages, logs
 
     def restore_payload(self) -> AcpFlashPayload:
         footer = find_footer(self.PRIMARY)
@@ -717,10 +625,10 @@ class FlashBackupServiceTests(unittest.TestCase):
                 firmware_version=None,
             )
 
-    def test_save_writes_a_read_only_manifest_with_live_login_evidence(self) -> None:
+    def test_save_writes_a_read_only_manifest_with_the_running_login(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp) / "backup"
-            bundle, stages, logs, inspect = self.save_backup(backup_dir)
+            bundle, stages, logs = self.save_backup(backup_dir)
             saved = flash_service.load_flash_manifest(backup_dir)
             raw_primary = (backup_dir / "primary.raw").read_bytes()
 
@@ -734,13 +642,14 @@ class FlashBackupServiceTests(unittest.TestCase):
         self.assertEqual(saved, bundle.manifest)
         self.assertEqual(saved["operation"], "read_only")
         self.assertEqual(saved["syap"], "116")
-        self.assertEqual([bank["live_login_match"] for bank in saved["banks"]], [True, False])
-        self.assertEqual(saved["active_selection"]["selected_by"], "live_login")
+        self.assertEqual(saved["live_login"]["classification"], "already_patched")
+        self.assertEqual(saved["running_login"], "already_patched")
+        self.assertEqual(saved["boot"], {"state": "in_sync", "needs_attention": False})
+        self.assertNotIn("active_selection", saved)
         self.assertEqual([bank["patch"] for bank in saved["banks"]], [None, None])
         self.assertEqual({bank["write_decision"] for bank in saved["banks"]}, {"backup only; no patch candidate built"})
-        self.assertFalse(inspect.call_args.kwargs.get("build_primary_patch_candidate", False))
 
-    def test_planning_from_the_saved_backup_keeps_the_live_login_bank_choice(self) -> None:
+    def test_planning_from_the_saved_backup_keeps_the_running_login(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp) / "backup"
             self.save_backup(backup_dir)
@@ -748,7 +657,8 @@ class FlashBackupServiceTests(unittest.TestCase):
 
         assert plan is not None and plan.target_bank is not None
         self.assertEqual(plan.target_bank.name, "primary")
-        self.assertEqual(bundle.inspection.active_selection.selected_by, "live_login")
+        self.assertEqual(bundle.inspection.running_login, "already_patched")
+        self.assertIs(bundle.inspection.boot.state, BootState.IN_SYNC)
         self.assertEqual(bundle.manifest["operation"], "restore")
         self.assertNotIn("flash_plan_error", bundle.manifest)
 

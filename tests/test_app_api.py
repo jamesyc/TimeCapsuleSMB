@@ -42,7 +42,9 @@ from timecapsulesmb.app.confirmations import (
 from timecapsulesmb.app.stage_policy import stage_policy
 from timecapsulesmb.app import contracts, helper, service
 from timecapsulesmb.flash_workflow import SecondaryBankInvalidError, SecondaryBankReadMismatchError
+from timecapsulesmb.flash_boot import BootState, FollowUp
 from tests.flash_fixtures import inspect_full_banks, plan_full_restore
+from tests.test_flash_workflow import make_inspection
 from tests.device_ps import stuck_stop_output
 from tests.reboot_support import DEVICE_AIRPORT_MAC
 from timecapsulesmb.services.configure import ConfigureFlowError
@@ -271,6 +273,16 @@ def readiness_result(ready: bool, detail: str, lines: tuple[str, ...]) -> Readin
         else:
             steps.append(ProbeStepResult(f"test_{index}", "fail", line))
     return ReadinessProbeResult(ready=ready, detail=detail, steps=tuple(steps))
+
+
+def planned_from(bundle, plan):
+    """A stand-in for plan_flash_from_backup: it shows the caller the inspection, then plans."""
+    def plan_flash_from_backup(**kwargs):
+        on_inspected = kwargs.get("on_inspected")
+        if on_inspected is not None:
+            on_inspected(bundle.inspection)
+        return bundle, plan
+    return plan_flash_from_backup
 
 
 class AppApiTests(unittest.TestCase):
@@ -584,7 +596,7 @@ class AppApiTests(unittest.TestCase):
             "backup_dir": "/tmp/flash-backup",
             "banks": [{"name": "primary"}, {"name": "secondary"}],
         }
-        bundle = SimpleNamespace(manifest=manifest)
+        bundle = SimpleNamespace(manifest=manifest, inspection=make_inspection())
 
         with mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()):
             with mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=object()):
@@ -601,6 +613,28 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(payload["backup_dir"], "/tmp/flash-backup")
         self.assertEqual(payload["counts"], {"banks": 2})
 
+    def test_flash_backup_records_the_boot_state_in_telemetry(self) -> None:
+        collector = CollectingSink()
+        inspection = make_inspection(boot=BootState.HOOK_WAITS_FOR_POWER_CYCLE)
+        bundle = SimpleNamespace(manifest={"backup_dir": "/tmp/flash-backup", "banks": []}, inspection=inspection)
+
+        with mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()):
+            with mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=object()):
+                with mock.patch("timecapsulesmb.app.ops.flash.backup_flash", return_value=bundle):
+                    rc = service.run_api_request(
+                        {"operation": "flash", "params": {"action": "backup", "credentials": {"password": "pw"}}},
+                        collector.sink,
+                    )
+
+        self.assertEqual(rc, 0)
+        finished = self._telemetry_client.emit.call_args_list[-1].kwargs
+        self.assertEqual(finished["result"], "success")
+        self.assertEqual(finished["boot_state"], "hook_waits_for_power_cycle")
+        self.assertEqual(finished["active_bank"], "primary")
+        self.assertIs(finished["primary_backup_valid"], True)
+        self.assertEqual(finished["primary_login"], inspection.primary.analysis.login.classification)
+        self.assertNotIn("active_selection_candidate", finished)
+
     def test_flash_backup_accepts_request_scoped_password(self) -> None:
         collector = CollectingSink()
         config = AppConfig.from_values(
@@ -611,7 +645,7 @@ class AppApiTests(unittest.TestCase):
             "backup_dir": "/tmp/flash-backup",
             "banks": [{"name": "primary"}],
         }
-        bundle = SimpleNamespace(manifest=manifest)
+        bundle = SimpleNamespace(manifest=manifest, inspection=make_inspection())
 
         with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config):
             with mock.patch(
@@ -696,9 +730,12 @@ class AppApiTests(unittest.TestCase):
                 }],
             },
         }
-        bundle = SimpleNamespace(manifest=manifest)
+        bundle = SimpleNamespace(
+            manifest=manifest,
+            inspection=make_inspection(boot=BootState.UNHOOK_WAITS_FOR_RESTART),
+        )
 
-        with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", return_value=(bundle, object())) as plan_mock:
+        with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", side_effect=planned_from(bundle, object())) as plan_mock:
             with mock.patch("timecapsulesmb.app.ops.flash.load_request_config", side_effect=AssertionError("plan should not load device config")):
                 rc = service.run_api_request(
                     {
@@ -722,6 +759,31 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(payload["apple_check_outcome"], "complete")
         self.assertEqual(payload["apple_firmware_matches"][0]["match"]["template_version"], "7.8.1")
         self.assertIsNone(payload["firmware_payload"])
+        # The plan records the boot state of the backup it planned from.
+        finished = self._telemetry_client.emit.call_args_list[-1].kwargs
+        self.assertEqual(finished["boot_state"], "unhook_waits_for_restart")
+        self.assertEqual(finished["active_bank"], "primary")
+
+    def test_a_refused_plan_still_records_the_boot_state(self) -> None:
+        from timecapsulesmb.flash_workflow import NoBootableBankError
+
+        inspection = make_inspection(boot=BootState.NOTHING_BOOTABLE, starts_from=None)
+
+        def refuse(**kwargs):
+            kwargs["on_inspected"](inspection)
+            raise NoBootableBankError("Refusing to patch primary: neither firmware bank passes its checksum")
+
+        with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", side_effect=refuse):
+            rc = service.run_api_request(
+                {"operation": "flash", "params": {"action": "plan", "backup_dir": "/tmp/flash-backup", "mode": "patch"}},
+                CollectingSink().sink,
+            )
+
+        self.assertEqual(rc, 1)
+        finished = self._telemetry_client.emit.call_args_list[-1].kwargs
+        self.assertEqual(finished["error_code"], "flash_no_bootable_bank")
+        self.assertEqual(finished["boot_state"], "nothing_bootable")
+        self.assertNotIn("active_bank", finished)
 
     def test_flash_plan_failure_is_recorded_in_the_saved_backup(self) -> None:
         from timecapsulesmb.flash import FlashAnalysisError
@@ -926,17 +988,21 @@ class AppApiTests(unittest.TestCase):
             target_bank = SimpleNamespace(name="primary", sha256="bank-sha")
             plan = SimpleNamespace(
                 already_satisfied=False, target_bank=target_bank, target_name="primary",
-                secondary_refresh=None, mode="patch",
+                secondary_refresh=None, mode="patch", boot=None, follow_up=FollowUp.POWER_CYCLE,
+                restart_follows=False,
             )
-            bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir)
+            bundle = SimpleNamespace(
+                manifest=manifest, backup_dir=backup_dir,
+                inspection=make_inspection(boot=BootState.HOOK_WAITS_FOR_POWER_CYCLE),
+            )
             target = SimpleNamespace(acp_host="10.0.0.2", connection=SshConnection("root@10.0.0.2", "pw", "-o foo"))
 
             def run(params: dict[str, object]) -> CollectingSink:
                 collector = CollectingSink()
-                with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", return_value=(bundle, plan)):
+                with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", side_effect=planned_from(bundle, plan)):
                     with mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()):
                         with mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=target):
-                            with mock.patch("timecapsulesmb.app.ops.flash.validate_live_target_matches_backup") as validate_mock:
+                            with mock.patch("timecapsulesmb.app.ops.flash.validate_live_device_matches_backup") as validate_mock:
                                 with mock.patch("timecapsulesmb.app.ops.flash.write_flash_plan") as write_mock:
                                     with mock.patch("timecapsulesmb.services.flash.reboot_device", return_value=None) as reboot_mock:
                                         rc = service.run_api_request(
@@ -955,6 +1021,7 @@ class AppApiTests(unittest.TestCase):
             details = self.assert_confirmation(first, "flash.patch_write", {"host": "10.0.0.2", "mode": "patch"})
             first.validate_mock.assert_not_called()  # type: ignore[attr-defined]
             first.write_mock.assert_not_called()  # type: ignore[attr-defined]
+            self.assertEqual(self._telemetry_client.emit.call_args_list[-1].kwargs["boot_state"], "hook_waits_for_power_cycle")
 
             second = run({
                 "action": "write",
@@ -972,6 +1039,10 @@ class AppApiTests(unittest.TestCase):
         self.assertTrue(payload["write_validated"])
         self.assertEqual(payload["post_write_action"], "manual_power_cycle")
         self.assertFalse(payload["reboot_requested"])
+        finished = self._telemetry_client.emit.call_args_list[-1].kwargs
+        self.assertEqual(finished["result"], "success")
+        self.assertEqual(finished["boot_state"], "hook_waits_for_power_cycle")
+        self.assertIs(finished["secondary_backup_valid"], True)
 
     def test_flash_write_reports_a_changed_live_bank_as_an_outdated_backup(self) -> None:
         from timecapsulesmb.flash import FlashAnalysisError
@@ -981,9 +1052,10 @@ class AppApiTests(unittest.TestCase):
             manifest = {"backup_dir": str(backup_dir)}
             plan = SimpleNamespace(
                 already_satisfied=False, target_bank=SimpleNamespace(name="primary", sha256="bank-sha"),
-                target_name="primary", secondary_refresh=None, mode="patch",
+                target_name="primary", secondary_refresh=None, mode="patch", boot=None, follow_up=FollowUp.POWER_CYCLE,
+                restart_follows=False,
             )
-            bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir)
+            bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir, inspection=make_inspection())
             target = SimpleNamespace(acp_host="10.0.0.2", connection=SshConnection("root@10.0.0.2", "pw", "-o foo"))
             changed = FlashAnalysisError(
                 "Refusing to write because the live firmware bank changed since the saved backup",
@@ -992,10 +1064,10 @@ class AppApiTests(unittest.TestCase):
 
             def run(params: dict[str, object]) -> CollectingSink:
                 collector = CollectingSink()
-                with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", return_value=(bundle, plan)), \
+                with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", side_effect=planned_from(bundle, plan)), \
                         mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()), \
                         mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=target), \
-                        mock.patch("timecapsulesmb.app.ops.flash.validate_live_target_matches_backup", side_effect=changed), \
+                        mock.patch("timecapsulesmb.app.ops.flash.validate_live_device_matches_backup", side_effect=changed), \
                         mock.patch("timecapsulesmb.app.ops.flash.write_flash_plan") as write_mock:
                     service.run_api_request({"operation": "flash", "params": params}, collector.sink)
                     collector.write_mock = write_mock  # type: ignore[attr-defined]
@@ -1019,17 +1091,18 @@ class AppApiTests(unittest.TestCase):
             backup_dir = Path(tmp)
             plan = SimpleNamespace(
                 already_satisfied=False, target_bank=SimpleNamespace(name="primary", sha256="bank-sha"),
-                target_name="primary", secondary_refresh=None, mode="patch",
+                target_name="primary", secondary_refresh=None, mode="patch", boot=None, follow_up=FollowUp.POWER_CYCLE,
+                restart_follows=False,
             )
-            bundle = SimpleNamespace(manifest={"backup_dir": str(backup_dir)}, backup_dir=backup_dir)
+            bundle = SimpleNamespace(manifest={"backup_dir": str(backup_dir)}, backup_dir=backup_dir, inspection=make_inspection())
             target = SimpleNamespace(acp_host="10.0.0.2", connection=SshConnection("root@10.0.0.2", "pw", "-o foo"))
 
             def run(params: dict[str, object]) -> CollectingSink:
                 collector = CollectingSink()
-                with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", return_value=(bundle, plan)), \
+                with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", side_effect=planned_from(bundle, plan)), \
                         mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()), \
                         mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=target), \
-                        mock.patch("timecapsulesmb.app.ops.flash.validate_live_target_matches_backup"), \
+                        mock.patch("timecapsulesmb.app.ops.flash.validate_live_device_matches_backup"), \
                         mock.patch("timecapsulesmb.app.ops.flash.write_flash_plan",
                                    side_effect=FlashAnalysisError("Flash write readback did not match")):
                     service.run_api_request({"operation": "flash", "params": params}, collector.sink)
@@ -1050,19 +1123,20 @@ class AppApiTests(unittest.TestCase):
             backup_dir = Path(tmp)
             manifest = {
                 "backup_dir": str(backup_dir),
-                "write_outcome": {"status": "validated", "mode": "restore", "write_validated": True},
+                # As write_flash_plan records it: the bank it wrote.
+                "write_outcome": {"status": "validated", "mode": "restore", "write_validated": True, "bank": "secondary"},
             }
-            bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir)
+            bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir, inspection=make_inspection())
             target = SimpleNamespace(acp_host="10.0.0.2", connection=SshConnection("root@10.0.0.2", "pw", "-o foo"))
             # The app sends its restore default: reboot after the write.
             params = {"action": "write", "backup_dir": str(backup_dir), "mode": "restore", "reboot_after_write": True}
 
             def run(request_params: dict[str, object], planned=plan) -> CollectingSink:
                 collector = CollectingSink()
-                with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", return_value=(bundle, planned)):
+                with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", side_effect=planned_from(bundle, planned)):
                     with mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()):
                         with mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=target):
-                            with mock.patch("timecapsulesmb.app.ops.flash.validate_live_target_matches_backup"):
+                            with mock.patch("timecapsulesmb.app.ops.flash.validate_live_device_matches_backup"):
                                 with mock.patch("timecapsulesmb.app.ops.flash.write_flash_plan") as write_mock:
                                     with mock.patch("timecapsulesmb.services.flash.reboot_device", return_value=None) as reboot_mock:
                                         collector.rc = service.run_api_request(  # type: ignore[attr-defined]
@@ -1133,6 +1207,21 @@ class AppApiTests(unittest.TestCase):
                 self.assertEqual(error["recovery"]["title"], "Backup firmware bank read inconsistently")
                 write_mock.assert_not_called()
 
+    def test_flash_write_payload_patch_over_an_unrestarted_restore_needs_nothing(self) -> None:
+        payload = contracts.flash_write_payload({
+            "backup_dir": "/tmp/flash-backup",
+            "write_outcome": {
+                "status": "validated",
+                "mode": "patch",
+                "write_validated": True,
+                "post_write_action": "none",
+            },
+        })
+
+        self.assertEqual(payload["summary_key"], "flash_patch_write_validated_running")
+        self.assertEqual(payload["summary"], "Flash patch write validated; the device already runs the boot hook.")
+        self.assertEqual(payload["post_write_action"], "none")
+
     def test_flash_write_payload_restore_summary_mentions_manual_reboot_without_reboot_request(self) -> None:
         payload = contracts.flash_write_payload({
             "backup_dir": "/tmp/flash-backup",
@@ -1161,9 +1250,9 @@ class AppApiTests(unittest.TestCase):
             target_bank = SimpleNamespace(name="primary", sha256="bank-sha")
             plan = SimpleNamespace(
                 already_satisfied=False, target_bank=target_bank, target_name="primary",
-                secondary_refresh=None, mode="restore",
+                secondary_refresh=None, mode="restore", follow_up=FollowUp.RESTART, restart_follows=True,
             )
-            bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir)
+            bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir, inspection=make_inspection())
             connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
             target = SimpleNamespace(acp_host="10.0.0.2", connection=connection)
             confirmation_collector = CollectingSink()
@@ -1173,7 +1262,7 @@ class AppApiTests(unittest.TestCase):
                 "backup_dir": str(backup_dir),
                 "mode": "restore",
             }
-            with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", return_value=(bundle, plan)):
+            with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", side_effect=planned_from(bundle, plan)):
                 with mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()):
                     with mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=target):
                         rc = service.run_api_request(
@@ -1208,10 +1297,10 @@ class AppApiTests(unittest.TestCase):
                 },
             )
 
-            with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", return_value=(bundle, plan)):
+            with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", side_effect=planned_from(bundle, plan)):
                 with mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()):
                     with mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=target):
-                        with mock.patch("timecapsulesmb.app.ops.flash.validate_live_target_matches_backup"):
+                        with mock.patch("timecapsulesmb.app.ops.flash.validate_live_device_matches_backup"):
                             with mock.patch("timecapsulesmb.app.ops.flash.write_flash_plan"):
                                 with mock.patch("timecapsulesmb.services.flash.reboot_device", return_value=None) as reboot_wait:
                                     rc = service.run_api_request(
@@ -1233,6 +1322,67 @@ class AppApiTests(unittest.TestCase):
         self.assertTrue(payload["waited_after_reboot"])
         self.assertEqual(payload["summary"], "Flash restore write validated; device rebooted.")
 
+    def test_a_write_the_device_already_runs_the_result_of_asks_for_no_restart(self) -> None:
+        # Patch before the restart a restore waits for, or restore before the
+        # power cycle a patch waits for: the flash then holds what the device runs.
+        cases = [
+            ("patch", "flash.patch_write_running",
+             "The device still runs the boot hook, so no power cycle is needed after the write. Patch the primary "
+             "firmware bank boot hook on 10.0.0.2?",
+             "Flash patch write validated; the device already runs the boot hook."),
+            ("restore", "flash.restore_write_running",
+             "The device still runs Apple's boot script, so no restart is needed after the write. Restore Apple stock "
+             "firmware to the primary firmware bank on 10.0.0.2?",
+             "Flash restore write validated; the device already runs Apple's boot script."),
+        ]
+        for mode, presentation_id, message, summary in cases:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                backup_dir = Path(tmp)
+                manifest = {
+                    "backup_dir": str(backup_dir),
+                    "write_outcome": {"status": "validated", "mode": mode, "write_validated": True, "bank": "primary"},
+                }
+                plan = SimpleNamespace(
+                    already_satisfied=False, target_bank=SimpleNamespace(name="primary", sha256="bank-sha"),
+                    target_name="primary", secondary_refresh=None, mode=mode, follow_up=FollowUp.NONE,
+                    restart_follows=False,
+                )
+                bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir, inspection=make_inspection())
+                target = SimpleNamespace(acp_host="10.0.0.2", connection=SshConnection("root@10.0.0.2", "pw", "-o foo"))
+                # The app's restore default asks for a reboot; nothing needs one.
+                params = {"action": "write", "backup_dir": str(backup_dir), "mode": mode}
+
+                def run(request_params: dict[str, object]):
+                    collector = CollectingSink()
+                    with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup",
+                                    side_effect=planned_from(bundle, plan)), \
+                            mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()), \
+                            mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=target) as resolve, \
+                            mock.patch("timecapsulesmb.app.ops.flash.validate_live_device_matches_backup"), \
+                            mock.patch("timecapsulesmb.app.ops.flash.write_flash_plan"), \
+                            mock.patch("timecapsulesmb.services.flash.reboot_device") as reboot:
+                        rc = service.run_api_request({"operation": "flash", "params": request_params}, collector.sink)
+                    return rc, collector, resolve, reboot
+
+                rc, confirmation, resolve, _reboot = run(params)
+                self.assertEqual(rc, 1)
+                details = self.assert_confirmation(confirmation, presentation_id,
+                                                   {"host": "10.0.0.2", "mode": mode, "target_bank": "primary"})
+                self.assertEqual(details["message"], message)
+                self.assertIs(resolve.call_args.kwargs["restarts"], False)
+                params["confirmation_id"] = self.confirmation_id_for("flash", params, {
+                    "host": "10.0.0.2", "backup_dir": str(backup_dir), "mode": mode, "target_bank": "primary",
+                    "target_sha256": "bank-sha", "reboot_after_write": False, "wait_after_reboot": False,
+                })
+
+                rc, collector, _resolve, reboot = run(params)
+                self.assertEqual(rc, 0)
+                reboot.assert_not_called()
+                payload = self.assert_single_terminal_event(collector, "result")["payload"]
+                self.assertEqual(payload["post_write_action"], "none")
+                self.assertFalse(payload["reboot_requested"])
+                self.assertEqual(payload["summary"], summary)
+
     def test_flash_restore_write_reports_a_reboot_that_never_started(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp)
@@ -1242,9 +1392,9 @@ class AppApiTests(unittest.TestCase):
             }
             plan = SimpleNamespace(
                 already_satisfied=False, target_bank=SimpleNamespace(name="primary", sha256="bank-sha"),
-                target_name="primary", secondary_refresh=None, mode="restore",
+                target_name="primary", secondary_refresh=None, mode="restore", follow_up=FollowUp.RESTART, restart_follows=True,
             )
-            bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir)
+            bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir, inspection=make_inspection())
             target = SimpleNamespace(acp_host="10.0.0.2", connection=SshConnection("root@10.0.0.2", "pw", "-o foo"))
             params: dict[str, object] = {"action": "write", "backup_dir": str(backup_dir), "mode": "restore"}
             params["confirmation_id"] = self.confirmation_id_for(
@@ -1262,10 +1412,10 @@ class AppApiTests(unittest.TestCase):
             )
             collector = CollectingSink()
             failure = RebootFlowError("the device did not restart", code="reboot_not_started")
-            with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", return_value=(bundle, plan)):
+            with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", side_effect=planned_from(bundle, plan)):
                 with mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()):
                     with mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=target):
-                        with mock.patch("timecapsulesmb.app.ops.flash.validate_live_target_matches_backup"):
+                        with mock.patch("timecapsulesmb.app.ops.flash.validate_live_device_matches_backup"):
                             with mock.patch("timecapsulesmb.app.ops.flash.write_flash_plan"):
                                 with mock.patch("timecapsulesmb.services.flash.reboot_device", side_effect=failure):
                                     rc = service.run_api_request({"operation": "flash", "params": params}, collector.sink)
@@ -2087,8 +2237,8 @@ class AppApiTests(unittest.TestCase):
                         "wait_for_reboot_down", "post_reboot_activation"),
              "log", ("migrate_xattrs_cleanup", "install_runtime_config", "enable_boot", "flush_boot_hook", "reboot"),
              "wait_for_reboot_down", "migrate_xattrs_cleanup"),
-            ("flash", ("write_primary_bank", "write_active_bank", "post_write_validation"),
-             "log", ("write_primary_bank", "write_active_bank"), "post_write_validation", "write_primary_bank"),
+            ("flash", ("write_primary_bank", "write_secondary_bank", "post_write_validation"),
+             "log", ("write_primary_bank", "write_secondary_bank"), "post_write_validation", "write_primary_bank"),
             # A stage without a policy can be cancelled in the app.
             ("deploy", ("migrate_xattrs_copy", "unlisted_stage"),
              "log", ("migrate_xattrs_copy",), "unlisted_stage", "migrate_xattrs_copy"),
@@ -8099,7 +8249,7 @@ MaSt = (
     def test_flash_waits_for_a_disk_check_only_before_a_restart(self) -> None:
         # Only a restore's reboot could interrupt a repair: a backup and a patch
         # read or write flash, not the disk, and restart nothing.
-        bundle = SimpleNamespace(manifest={"backup_dir": "/tmp/flash-backup", "banks": []})
+        bundle = SimpleNamespace(manifest={"backup_dir": "/tmp/flash-backup", "banks": []}, inspection=make_inspection())
         with mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()), \
                 mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=object()) as resolve, \
                 mock.patch("timecapsulesmb.app.ops.flash.backup_flash", return_value=bundle):
@@ -8116,10 +8266,12 @@ MaSt = (
         ):
             with self.subTest(mode=mode, params=params), tempfile.TemporaryDirectory() as tmp:
                 plan = SimpleNamespace(
-                    already_satisfied=False, target_bank=bank, target_name="primary", secondary_refresh=None, mode=mode,
+                    already_satisfied=False, target_bank=bank, target_name="primary", secondary_refresh=None, mode=mode, boot=None,
+                    follow_up=FollowUp.POWER_CYCLE if mode == "patch" else FollowUp.RESTART,
+                    restart_follows=mode == "restore",
                 )
-                bundle = SimpleNamespace(manifest={"backup_dir": tmp}, backup_dir=Path(tmp))
-                with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", return_value=(bundle, plan)), \
+                bundle = SimpleNamespace(manifest={"backup_dir": tmp}, backup_dir=Path(tmp), inspection=make_inspection())
+                with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", side_effect=planned_from(bundle, plan)), \
                         mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()), \
                         mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=target) as resolve:
                     service.run_api_request(

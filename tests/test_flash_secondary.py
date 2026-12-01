@@ -21,6 +21,7 @@ from tests.flash_fixtures import (
     FULL_BANK_OS_RELEASE,
     FakeFlashDevice,
     acpd_checksum,
+    flash_inputs,
     full_broken_secondary,
     full_old_secondary,
     full_primary,
@@ -34,6 +35,7 @@ from tests.flash_fixtures import (
 from timecapsulesmb.app.recovery import cli_steps
 from timecapsulesmb.cli import flash as cli_flash
 from timecapsulesmb.core.error_codes import ErrorCode
+from timecapsulesmb.flash_boot import FollowUp
 from timecapsulesmb.device.compat import DeviceCompatibility
 from timecapsulesmb.flash import (
     PATCHED_LOGIN_SCRIPT,
@@ -46,6 +48,7 @@ from timecapsulesmb.flash_workflow import (
     FIRMWARE_BANK_FOOTER_OFFSET,
     FIRMWARE_BANK_SIZE,
     SECONDARY_BANK_WRITE_COMMAND,
+    PrimaryBankDamagedError,
     SecondaryBankInvalidError,
     SecondaryBankReadMismatchError,
     build_secondary_bank_image,
@@ -55,7 +58,6 @@ from timecapsulesmb.flash_workflow import (
 from timecapsulesmb.integrations.acp import ACPError
 from timecapsulesmb.services import flash as flash_service
 from timecapsulesmb.services.callbacks import OperationCallbacks
-from timecapsulesmb.services.flash import FlashInputs
 from timecapsulesmb.transport.ssh import SshConnection, SshError
 
 CONNECTION = SshConnection("root@10.0.0.2", "pw", "-o test")
@@ -204,7 +206,7 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
                 with self.assertRaises(SecondaryBankReadMismatchError) as restore_refusal:
                     plan_full_restore(inspection)
                 restore_text = str(restore_refusal.exception)
-                self.assertIn("Refusing to rewrite the secondary bank because", restore_text)
+                self.assertIn("Refusing to restore because", restore_text)
                 self.assertIn(detail, restore_text)
                 self.assertNotIn("--force", restore_text)
                 with self.assertRaises(SecondaryBankReadMismatchError) as patch_refusal:
@@ -225,7 +227,7 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
         self.assertEqual(inspection.secondary.acp_checksum, checksum)
         self.assertFalse(inspection.secondary.backup_valid)
 
-        with self.assertRaisesRegex(FlashAnalysisError, "both firmware banks must be valid backups") as restore_refusal:
+        with self.assertRaisesRegex(FlashAnalysisError, "the secondary firmware bank could not be analyzed") as restore_refusal:
             plan_full_restore(inspection)
         self.assertNotIsInstance(restore_refusal.exception, SecondaryBankReadMismatchError)
         with self.assertRaisesRegex(FlashAnalysisError, "both firmware banks must be valid backups") as patch_refusal:
@@ -303,12 +305,15 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
         self.assertEqual(steps[0], "Run `tcapsule flash --restore` to rewrite the backup bank with Apple firmware.")
         self.assertNotIn("--force", " ".join(steps))
 
-    def test_patch_refusal_for_a_bad_primary_is_unchanged(self) -> None:
-        with self.assertRaises(FlashAnalysisError) as raised:
+    def test_a_bad_primary_with_a_good_secondary_asks_for_a_restart(self) -> None:
+        # The bootloader starts the secondary, and ACPd copies it over the
+        # primary: Apple's own recovery, not a secondary rewrite.
+        with self.assertRaises(PrimaryBankDamagedError) as raised:
             require_primary_patch_ready(inspect_full_banks(primary=full_broken_secondary(), secondary=full_old_secondary()))
 
         self.assertNotIsInstance(raised.exception, SecondaryBankInvalidError)
-        self.assertIn("primary firmware bank could not be analyzed", str(raised.exception))
+        self.assertEqual(raised.exception.code, ErrorCode.FLASH_PRIMARY_DAMAGED)
+        self.assertIn("the primary firmware bank fails its checksum", str(raised.exception))
 
 
 class SecondaryRefreshWriteTests(unittest.TestCase):
@@ -409,14 +414,7 @@ class SecondaryRefreshServiceTests(unittest.TestCase):
             acp_host="10.0.0.2",
             compatibility=SimpleNamespace(os_release=FULL_BANK_OS_RELEASE),
         )
-        inputs = FlashInputs(
-            primary=full_primary(),
-            secondary=full_broken_secondary(),
-            cks1=acpd_checksum(full_primary()),
-            cks2=acpd_checksum(full_broken_secondary()),
-            syap="116",
-            live_login=STOCK_LOGIN_NETBSD4_DUMMY,
-        )
+        inputs = flash_inputs(full_primary(), full_broken_secondary(), syap="116")
         flash_service.save_flash_backup(target=self.target, inputs=inputs, backup_dir=self.backup_dir)
 
     def plan(self):
@@ -435,6 +433,7 @@ class SecondaryRefreshServiceTests(unittest.TestCase):
             run_ssh_input=flash.run_write,
             dump_remote_bank=flash.dump,
             get_property_int=flash.get_property,
+            read_live_login=flash.read_live_login,
         )
 
     def test_plan_records_the_secondary_rewrite_in_the_manifest(self) -> None:
@@ -453,7 +452,7 @@ class SecondaryRefreshServiceTests(unittest.TestCase):
         bundle, plan = self.plan()
         flash = device()
         with self.patched_device(flash):
-            flash_service.validate_live_target_matches_backup(connection=CONNECTION, plan=plan)
+            flash_service.validate_live_device_matches_backup(connection=CONNECTION, bundle=bundle, plan=plan)
             result = flash_service.write_flash_plan(target=self.target, bundle=bundle, plan=plan)
             flash_service.finish_validated_write(
                 target=self.target, bundle=bundle, plan=plan, reboot=True, wait=True, callbacks=OperationCallbacks(),
@@ -471,12 +470,35 @@ class SecondaryRefreshServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(FlashAnalysisError, "used for a firmware write"):
             flash_service.require_backup_fresh_for_plan(saved)
 
+    def test_a_secondary_rewrite_leaves_the_primarys_power_cycle_to_the_user(self) -> None:
+        # The primary still waits to be unplugged: the rewrite never restarts
+        # the device, even asked to, and the app hears what is still needed.
+        from dataclasses import replace
+
+        from timecapsulesmb.app.contracts import flash_write_payload
+
+        bundle, plan = self.plan()
+        plan = replace(plan, follow_up=FollowUp.POWER_CYCLE)
+        flash = device()
+        with self.patched_device(flash):
+            flash_service.write_flash_plan(target=self.target, bundle=bundle, plan=plan)
+            flash_service.finish_validated_write(
+                target=self.target, bundle=bundle, plan=plan, reboot=True, wait=True, callbacks=OperationCallbacks(),
+            )
+        saved = flash_service.load_flash_manifest(self.backup_dir)
+        payload = flash_write_payload(saved)
+
+        self.assertEqual(saved["write_outcome"]["post_write_action"], "manual_power_cycle")
+        self.assertFalse(saved["write_outcome"]["reboot_requested"])
+        self.assertEqual(payload["summary_key"], "flash_restore_secondary_write_validated")
+        self.assertEqual(payload["post_write_action"], "manual_power_cycle")
+
     def test_pre_write_check_refuses_when_the_live_primary_moved(self) -> None:
-        _bundle, plan = self.plan()
+        bundle, plan = self.plan()
         flash = device(primary=make_full_bank(b"NetBSD 4.0_STABLE #0: changed"))
         with self.patched_device(flash):
             with self.assertRaisesRegex(FlashAnalysisError, "live primary firmware bank changed") as raised:
-                flash_service.validate_live_target_matches_backup(connection=CONNECTION, plan=plan)
+                flash_service.validate_live_device_matches_backup(connection=CONNECTION, bundle=bundle, plan=plan)
         self.assertEqual(flash.commands, [])
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_BACKUP_OUTDATED)
 
@@ -487,13 +509,45 @@ class SecondaryRefreshServiceTests(unittest.TestCase):
         )
         with mock.patch("timecapsulesmb.services.flash.dump_remote_bank", return_value=b"changed bank"):
             with self.assertRaisesRegex(FlashAnalysisError, "live firmware bank changed") as raised:
-                flash_service.validate_live_target_matches_backup(connection=CONNECTION, plan=plan)
+                flash_service.validate_live_device_matches_backup(
+                    connection=CONNECTION, bundle=SimpleNamespace(manifest={}), plan=plan,
+                )
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_BACKUP_OUTDATED)
         # The CLI's own words: each flash run backs up the banks first.
         self.assertEqual(
             cli_steps("flash", raised.exception.code),
             ("Run the same `tcapsule flash` command again: it backs up the banks first.",),
         )
+
+    def test_pre_write_check_refuses_a_backup_from_before_the_device_restarted(self) -> None:
+        # The plan's follow-up came from the running boot script the backup
+        # read; a restart since changes it, and the plan with it.
+        bundle, plan = self.plan()
+        cases = [
+            (STOCK_LOGIN_NETBSD4_DUMMY, None),
+            (PATCHED_LOGIN_SCRIPT, "running boot script changed since the saved backup"),
+        ]
+        for running, refusal in cases:
+            with self.subTest(refused=refusal is not None):
+                flash = device()
+                flash.live_login = running
+                with self.patched_device(flash):
+                    if refusal is None:
+                        flash_service.validate_live_device_matches_backup(connection=CONNECTION, bundle=bundle, plan=plan)
+                        continue
+                    with self.assertRaisesRegex(FlashAnalysisError, refusal) as raised:
+                        flash_service.validate_live_device_matches_backup(connection=CONNECTION, bundle=bundle, plan=plan)
+                self.assertEqual(raised.exception.code, ErrorCode.FLASH_BACKUP_OUTDATED)
+                self.assertIn("may have restarted", str(raised.exception))
+                self.assertEqual(flash.commands, [])
+
+    def test_pre_write_check_skips_the_boot_script_for_a_backup_that_never_recorded_it(self) -> None:
+        bundle, plan = self.plan()
+        flash = device()
+        flash.live_login = PATCHED_LOGIN_SCRIPT
+        older = SimpleNamespace(manifest={key: value for key, value in bundle.manifest.items() if key != "live_login"})
+        with self.patched_device(flash):
+            flash_service.validate_live_device_matches_backup(connection=CONNECTION, bundle=older, plan=plan)
 
     def test_a_failed_write_is_recorded_as_possibly_modifying_the_device(self) -> None:
         bundle, plan = self.plan()
@@ -518,11 +572,7 @@ class SecondaryRestoreCliTests(CliTestCase):
             payload_family="netbsd4le_samba4", device_generation="gen1-4", supported=True,
             reason_code="supported_netbsd4",
         ))
-        inputs = FlashInputs(
-            primary=flash.primary, secondary=flash.secondary, cks1=acpd_checksum(flash.primary),
-            cks2=acpd_checksum(flash.secondary) if cks2 is None else cks2,
-            syap="116", live_login=STOCK_LOGIN_NETBSD4_DUMMY,
-        )
+        inputs = flash_inputs(flash.primary, flash.secondary, cks2=cks2, syap="116")
         output = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             for patch in (
@@ -602,7 +652,7 @@ class SecondaryRestoreCliTests(CliTestCase):
         prompt_text = prompt.call_args.args[0]
         self.assertIn("The secondary (backup) firmware bank is invalid.", prompt_text)
         self.assertIn("Apple firmware 7.8.1 for product 116 to the secondary bank", prompt_text)
-        self.assertIn("The primary bank is not changed and no reboot is needed.", prompt_text)
+        self.assertIn("The primary bank is not changed, so the device keeps running it.", prompt_text)
         self.assertIn("Flash write cancelled.", text)
         self.assertEqual(command_context.result, "cancelled")
 

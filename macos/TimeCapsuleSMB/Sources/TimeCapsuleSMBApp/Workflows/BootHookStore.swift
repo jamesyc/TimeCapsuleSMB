@@ -356,9 +356,11 @@ final class BootHookStore: ObservableObject {
         }
         switch result.mode {
         case .patch:
-            return true
+            // A patch over a restore the device has not restarted from: it already runs the boot hook.
+            return result.postWriteAction != "none"
         case .restore:
-            // A rewritten secondary bank needs nothing: the device keeps running its primary.
+            // After a secondary rewrite, the action is what the primary still
+            // waits for, if anything: the rewrite leaves it as it was.
             return !result.rebootRequested && result.postWriteAction != "none"
         case .checkApple, .downloadOnly:
             return false
@@ -447,7 +449,6 @@ final class BootHookStore: ObservableObject {
 
     private func currentStageMayHaveModifiedFirmware() -> Bool {
         currentStage?.stage == "write_primary_bank"
-            || currentStage?.stage == "write_active_bank"
             || currentStage?.stage == "write_secondary_bank"
             || currentStage?.stage == "post_write_validation"
             || currentStage?.stage == "reboot"
@@ -474,7 +475,7 @@ final class BootHookStore: ObservableObject {
             return .awaitingStrongConfirmation
         case "pre_write_validation", "post_write_validation":
             return .readbackValidating
-        case "write_primary_bank", "write_active_bank", "write_secondary_bank":
+        case "write_primary_bank", "write_secondary_bank":
             return .writing
         case "reboot", "wait_for_reboot_down", "wait_for_reboot_up":
             return .restoreRebooting

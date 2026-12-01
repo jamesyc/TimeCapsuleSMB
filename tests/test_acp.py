@@ -128,7 +128,7 @@ class ACPTests(unittest.TestCase):
         response = acp._compose_header(command=acp.COMMAND_FLASH_PRIMARY, payload=b"accepted") + b"accepted"
         fake_socket = FakeSocket(response)
         with mock.patch("timecapsulesmb.integrations.acp.socket.create_connection", return_value=fake_socket):
-            result = acp.flash_firmware_bank("10.0.0.2", "pw", "primary", b"raw-bank")
+            result = acp.flash_firmware_bank("10.0.0.2", "pw", b"raw-bank")
 
         self.assertEqual(result.command, acp.COMMAND_FLASH_PRIMARY)
         self.assertEqual(result.reply_body, b"accepted")
@@ -139,22 +139,9 @@ class ACPTests(unittest.TestCase):
         fake_socket = FakeSocket(response)
         with mock.patch("timecapsulesmb.integrations.acp.socket.create_connection", return_value=fake_socket):
             with self.assertRaises(acp.ACPProtocolError) as raised:
-                acp.flash_firmware_bank("10.0.0.2", "pw", "primary", b"raw-bank")
+                acp.flash_firmware_bank("10.0.0.2", "pw", b"raw-bank")
 
         self.assertIn("body checksum mismatch", str(raised.exception))
-
-    def test_flash_firmware_bank_sends_secondary_command(self) -> None:
-        response = acp._compose_header(command=acp.COMMAND_FLASH_SECONDARY)
-        fake_socket = FakeSocket(response)
-        with mock.patch("timecapsulesmb.integrations.acp.socket.create_connection", return_value=fake_socket):
-            result = acp.flash_firmware_bank("10.0.0.2", "pw", "secondary", b"raw-bank")
-
-        self.assertEqual(result.command, acp.COMMAND_FLASH_SECONDARY)
-        self.assertIn(b"raw-bank", fake_socket.sent)
-
-    def test_flash_firmware_bank_rejects_unknown_bank_name(self) -> None:
-        with self.assertRaises(acp.ACPProtocolError):
-            acp.flash_firmware_bank("10.0.0.2", "pw", "tertiary", b"raw-bank")
 
     def test_nonzero_acp_response_is_auth_error(self) -> None:
         response = acp._compose_header(command=acp.COMMAND_SETPROP, error_code=-0x1234)

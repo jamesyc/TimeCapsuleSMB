@@ -15,7 +15,7 @@ from timecapsulesmb.core.paths import default_user_data_dir, safe_path_part
 from timecapsulesmb.device.compat import DeviceCompatibility, is_netbsd4_payload_family, payload_family_description
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.flash import (
-    FlashAnalysis,
+    FOOTER_SLOT_SIZE,
     FlashAnalysisError,
     FlashInspection,
     inspection_to_jsonable,
@@ -23,6 +23,7 @@ from timecapsulesmb.flash import (
     require_zopfli_gzip_available,
     sha256_hex,
 )
+from timecapsulesmb.flash_boot import FollowUp
 from timecapsulesmb.flash_workflow import (
     SECONDARY_BANK_DEVICE,
     SECONDARY_BANK_WRITE_COMMAND,
@@ -41,15 +42,14 @@ from timecapsulesmb.transport.ssh import SshConnection, run_ssh_capture_bytes, r
 
 
 FLASH_READ_TIMEOUT_SECONDS = 180
+# Banks are read in blocks of this size: a whole number of them makes a bank.
+FLASH_READ_BLOCK_SIZE = 65536
 # ACPd answers the ACP flash command only after it has erased, written and
 # verified the bank. Field writes took up to 200 s; 300 s cut off replies, and a
 # user told "failed" while ACPd is still writing may power-cycle mid-write.
 FLASH_WRITE_TIMEOUT_SECONDS = 600
 WRITE_OPERATIONS = {"patch", "restore"}
 READ_OPERATIONS = {"read_only", "patch", "restore", "check_apple", "download_only"}
-POWERCYCLE_REQUIRED_MESSAGE = (
-    "POWER-CYCLE REQUIRED: unplug the device, wait 10 seconds, then plug it back in."
-)
 STALE_BACKUP_AFTER_WRITE_MESSAGE = (
     "This flash backup was used for a firmware write. Back up and inspect again before planning another flash action."
 )
@@ -78,12 +78,15 @@ class FlashInputs:
     cks2: int | None
     syap: str
     live_login: bytes
+    # A second read of each bank's footer slot (flash.footer_reads); None when
+    # it was not read.
+    primary_footer_reread: bytes | None = None
+    secondary_footer_reread: bytes | None = None
 
 
 @dataclass(frozen=True)
 class FlashAnalysisBundle:
     inspection: FlashInspection
-    analysis: FlashAnalysis | None
     backup_dir: Path
     manifest: dict[str, object]
 
@@ -128,12 +131,28 @@ def require_netbsd4_flash_target(
 
 
 def dump_remote_bank(connection: SshConnection, device: str, *, log: object | None = None) -> bytes:
-    _emit(log, f"SSH: /bin/dd if={device} bs=65536 2>/dev/null")
+    _emit(log, f"SSH: /bin/dd if={device} bs={FLASH_READ_BLOCK_SIZE} 2>/dev/null")
     return run_ssh_capture_bytes(
         connection,
-        f"/bin/dd if={device} bs=65536 2>/dev/null",
+        f"/bin/dd if={device} bs={FLASH_READ_BLOCK_SIZE} 2>/dev/null",
         timeout=FLASH_READ_TIMEOUT_SECONDS,
     )
+
+
+def read_footer_slot(connection: SshConnection, device: str, bank_size: int, *, log: object | None = None) -> bytes | None:
+    """Read a bank's footer slot again, apart from the dump.
+
+    It reads the bank's last block the way the dump reads every block, and
+    returns the slot at its end: whatever came back when the read was short,
+    so a failed read counts as a disagreeing one. None when the bank is not a
+    whole number of blocks, so no block ends at the slot.
+    """
+    if bank_size < FLASH_READ_BLOCK_SIZE or bank_size % FLASH_READ_BLOCK_SIZE:
+        return None
+    command = f"/bin/dd if={device} bs={FLASH_READ_BLOCK_SIZE} skip={bank_size // FLASH_READ_BLOCK_SIZE - 1} count=1 2>/dev/null"
+    _emit(log, f"SSH: {command}")
+    block = run_ssh_capture_bytes(connection, command, timeout=60)
+    return block[-FOOTER_SLOT_SIZE:] if len(block) == FLASH_READ_BLOCK_SIZE else block
 
 
 def read_live_login(connection: SshConnection, *, log: object | None = None) -> bytes:
@@ -159,6 +178,9 @@ def read_flash_inputs(
     primary = dump_remote_bank(connection, "/dev/rflash0.raw", log=log)
     _emit(log, "Reading secondary firmware bank from /dev/rflash1.raw...")
     secondary = dump_remote_bank(connection, "/dev/rflash1.raw", log=log)
+    _emit(log, "Reading each bank's footer slot again...")
+    primary_footer_reread = read_footer_slot(connection, "/dev/rflash0.raw", len(primary), log=log)
+    secondary_footer_reread = read_footer_slot(connection, "/dev/rflash1.raw", len(secondary), log=log)
     _emit(log, "Reading ACP checksum properties cks1 and cks2...")
     cks1 = read_acp_property_int(acp_host, password, "cks1")
     cks2 = read_acp_property_int(acp_host, password, "cks2")
@@ -166,7 +188,10 @@ def read_flash_inputs(
     syap = normalize_syap(read_acp_property_int(acp_host, password, "syAP"))
     _emit(log, "Reading live /etc/rc.d/LOGIN...")
     live_login = read_live_login(connection, log=log)
-    return FlashInputs(primary=primary, secondary=secondary, cks1=cks1, cks2=cks2, syap=syap, live_login=live_login)
+    return FlashInputs(
+        primary=primary, secondary=secondary, cks1=cks1, cks2=cks2, syap=syap, live_login=live_login,
+        primary_footer_reread=primary_footer_reread, secondary_footer_reread=secondary_footer_reread,
+    )
 
 
 def dump_remote_bank_for_validation(connection: SshConnection, device: str, *, log: object | None = None) -> bytes:
@@ -227,6 +252,8 @@ def apply_flash_plan_to_manifest(manifest: dict[str, object], plan: FlashPlan) -
         elif plan.mode == "restore":
             if plan.write_requested:
                 bank["write_decision"] = f"{target_name} bank restore from Apple firmware planned"
+            elif plan.not_in_catalog:
+                bank["write_decision"] = f"{target_name} bank has no boot hook and is not in Apple's catalog; no write needed"
             else:
                 bank["write_decision"] = (
                     f"{target_name} bank already matches requested Apple stock firmware; no write needed"
@@ -242,7 +269,7 @@ def _write_policy_for_operation(operation: str) -> str:
         return "primary_bank_patch"
     if operation == "restore":
         return "target_bank_restore"
-    return "active_bank_only"
+    return "read_only"
 
 
 def manifest_from_inspection(
@@ -277,12 +304,37 @@ def manifest_from_inspection(
             "cks1": inputs.cks1,
             "cks2": inputs.cks2,
         },
+        # Planning reads the backup back; the footer slots this run read twice
+        # are kept for flash.footer_reads.
+        "footer_slot_rereads": {
+            "primary": None if inputs.primary_footer_reread is None else inputs.primary_footer_reread.hex(),
+            "secondary": None if inputs.secondary_footer_reread is None else inputs.secondary_footer_reread.hex(),
+        },
         "live_login": {
             "size": len(inputs.live_login),
             "sha256": sha256_hex(inputs.live_login),
+            # Planning reads the backup back, and only this run read the live
+            # script, so its classification is kept for flash_boot.
+            "classification": inspection.running_login,
         },
     })
     return payload
+
+
+def inspection_fields(inspection: FlashInspection) -> dict[str, object]:
+    """The telemetry fields of a firmware inspection, the same from the CLI and the app."""
+    primary_analysis = inspection.primary.analysis
+    secondary_analysis = inspection.secondary.analysis
+    return {
+        "active_bank": inspection.active_bank,
+        "boot_state": inspection.boot.state.value,
+        "primary_backup_valid": inspection.primary.backup_valid,
+        "secondary_backup_valid": inspection.secondary.backup_valid,
+        "primary_passes_bank_checks": inspection.primary.passes_bank_checks,
+        "secondary_passes_bank_checks": inspection.secondary.passes_bank_checks,
+        "primary_login": None if primary_analysis is None else primary_analysis.login.classification,
+        "secondary_login": None if secondary_analysis is None else secondary_analysis.login.classification,
+    }
 
 
 def save_flash_banks(*, backup_dir: Path, primary: bytes, secondary: bytes) -> None:
@@ -344,16 +396,21 @@ def _manifest_acp_checksum(manifest: dict[str, object], name: str) -> int | None
     return None
 
 
-def _manifest_live_login_match(manifest: dict[str, object], name: str, data: bytes) -> bool | None:
-    data_sha256 = sha256_hex(data)
-    for bank in _manifest_banks(manifest):
-        if bank.get("name") != name:
-            continue
-        if bank.get("sha256") != data_sha256:
-            return None
-        value = bank.get("live_login_match")
-        return value if isinstance(value, bool) else None
-    return None
+def _manifest_footer_reread(manifest: dict[str, object], name: str) -> bytes | None:
+    rereads = manifest.get("footer_slot_rereads")
+    value = rereads.get(name) if isinstance(rereads, dict) else None
+    if not isinstance(value, str):
+        return None
+    try:
+        return bytes.fromhex(value)
+    except ValueError:
+        return None
+
+
+def _manifest_running_login(manifest: dict[str, object]) -> str | None:
+    live_login = manifest.get("live_login")
+    classification = live_login.get("classification") if isinstance(live_login, dict) else None
+    return classification if isinstance(classification, str) else None
 
 
 def _refresh_manifest_inspection(manifest: dict[str, object], inspection: FlashInspection, *, operation: str) -> None:
@@ -363,7 +420,7 @@ def _refresh_manifest_inspection(manifest: dict[str, object], inspection: FlashI
     )
     if operation != "patch":
         _mark_manifest_no_write(payload, "backup only; no patch candidate built")
-    for key in ("active_bank", "write_policy", "active_selection", "banks"):
+    for key in ("active_bank", "write_policy", "boot", "running_login", "banks"):
         manifest[key] = payload[key]
 
 
@@ -421,15 +478,13 @@ def inspect_backup(
         cks2=_manifest_acp_checksum(manifest, "secondary"),
         os_release=_backup_os_release(manifest),
         build_primary_patch_candidate=operation == "patch",
-        saved_live_login_matches={
-            "primary": _manifest_live_login_match(manifest, "primary", primary),
-            "secondary": _manifest_live_login_match(manifest, "secondary", secondary),
-        },
+        running_login=_manifest_running_login(manifest),
+        primary_footer_reread=_manifest_footer_reread(manifest, "primary"),
+        secondary_footer_reread=_manifest_footer_reread(manifest, "secondary"),
     )
     _refresh_manifest_inspection(manifest, inspection, operation=operation)
     return FlashAnalysisBundle(
         inspection=inspection,
-        analysis=inspection.strict_analysis,
         backup_dir=backup_dir,
         manifest=manifest,
     )
@@ -463,8 +518,8 @@ def save_flash_backup(
 ) -> FlashAnalysisBundle:
     """Save the banks read from the device and a read-only manifest of them.
 
-    Planning reads this backup back, so the live login match of each bank is
-    recorded here: only this run has the live /etc/rc.d/LOGIN.
+    Planning reads this backup back, so the running LOGIN script's
+    classification is recorded here: only this run has the live /etc/rc.d/LOGIN.
     """
     resolved_backup_dir = build_flash_backup_dir(base_dir=backup_dir, host=target.acp_host, syap=inputs.syap)
     if stage is not None:
@@ -481,6 +536,8 @@ def save_flash_backup(
         cks2=inputs.cks2,
         os_release=target.compatibility.os_release,
         live_login=inputs.live_login,
+        primary_footer_reread=inputs.primary_footer_reread,
+        secondary_footer_reread=inputs.secondary_footer_reread,
     )
     manifest = manifest_from_inspection(
         operation="read_only",
@@ -495,7 +552,6 @@ def save_flash_backup(
     save_flash_manifest(backup_dir=resolved_backup_dir, manifest=manifest)
     return FlashAnalysisBundle(
         inspection=inspection,
-        analysis=inspection.strict_analysis,
         backup_dir=resolved_backup_dir,
         manifest=manifest,
     )
@@ -505,7 +561,6 @@ def plan_from_operation(
     *,
     operation: str,
     inspection: FlashInspection,
-    analysis: FlashAnalysis | None,
     force: bool,
     syap: str,
     firmware_template: Path | None,
@@ -576,10 +631,18 @@ def plan_flash_from_backup(
     force: bool,
     firmware_template: Path | None,
     firmware_version: str | None,
+    on_inspected: Callable[[FlashInspection], None] | None = None,
 ) -> tuple[FlashAnalysisBundle, FlashPlan | None]:
+    """Inspect a saved backup again and plan `operation` from it.
+
+    `on_inspected` sees the inspection before planning, so a caller can record
+    the device's state even when the plan is refused.
+    """
     if operation == "patch":
         require_zopfli_gzip_available()
     bundle = inspect_backup(backup_dir, operation=operation)
+    if on_inspected is not None:
+        on_inspected(bundle.inspection)
     syap = _backup_syap(bundle.manifest)
     bundle.manifest.pop("flash_plan_error", None)
     bundle.manifest["operation"] = operation
@@ -593,7 +656,6 @@ def plan_flash_from_backup(
         plan = plan_from_operation(
             operation=operation,
             inspection=bundle.inspection,
-            analysis=bundle.analysis,
             force=force,
             syap=syap,
             firmware_template=firmware_template,
@@ -666,11 +728,10 @@ def write_outcome_payload(
 
 
 def write_stage_for_plan(plan: FlashPlan) -> str:
+    # Patch and restore write the primary; only the secondary rewrite writes the other.
     if plan.secondary_refresh is not None:
         return "write_secondary_bank"
-    if plan.target_bank is not None and plan.target_bank.name == "primary":
-        return "write_primary_bank"
-    return "write_active_bank"
+    return "write_primary_bank"
 
 
 def record_write_outcome(
@@ -718,12 +779,41 @@ def record_post_write_action(
     save_flash_manifest(backup_dir=bundle.backup_dir, manifest=bundle.manifest)
 
 
-def validate_live_target_matches_backup(
+def validate_live_device_matches_backup(
     *,
     connection: SshConnection,
+    bundle: FlashAnalysisBundle,
     plan: FlashPlan,
     log: object | None = None,
 ) -> None:
+    """Refuse a write planned from a saved backup the device no longer matches.
+
+    The bank to be written must still be the one the plan judged, and the
+    running boot script the one the plan's follow-up was worked out from: it
+    changes when the device restarts after a patch or restore.
+    """
+    _validate_live_bank(connection=connection, plan=plan, log=log)
+    saved_sha256 = _manifest_live_login_sha256(bundle.manifest)
+    if saved_sha256 is None:
+        return
+    _emit(log, "Verifying the running boot script still matches the saved backup...")
+    live_sha256 = sha256_hex(read_live_login(connection, log=log))
+    if live_sha256 != saved_sha256:
+        raise FlashAnalysisError(
+            "Refusing to write because the device's running boot script changed since the saved backup; "
+            "the device may have restarted",
+            code=ErrorCode.FLASH_BACKUP_OUTDATED,
+            detail=f"live_login_sha256={live_sha256} backup_live_login_sha256={saved_sha256}",
+        )
+
+
+def _manifest_live_login_sha256(manifest: dict[str, object]) -> str | None:
+    live_login = manifest.get("live_login")
+    value = live_login.get("sha256") if isinstance(live_login, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _validate_live_bank(*, connection: SshConnection, plan: FlashPlan, log: object | None) -> None:
     if plan.secondary_refresh is not None:
         # The secondary is about to be overwritten; what must not have moved
         # is the primary the plan judged valid.
@@ -799,6 +889,25 @@ def write_flash_plan(
     return write_result
 
 
+# What a plan's follow-up leaves the user to do when no reboot is requested.
+_MANUAL_POST_WRITE_ACTIONS = {
+    FollowUp.NONE: "none",
+    FollowUp.POWER_CYCLE: "manual_power_cycle",
+    FollowUp.RESTART: "manual_reboot",
+}
+
+
+def record_follow_up_without_reboot(*, bundle: FlashAnalysisBundle, plan: FlashPlan) -> None:
+    """Record in the manifest what the plan leaves the user to do (flash_boot's follow-up), with no reboot asked."""
+    record_post_write_action(
+        bundle=bundle,
+        post_write_action=_MANUAL_POST_WRITE_ACTIONS[plan.follow_up],
+        reboot_requested=False,
+        rebooted=False,
+        waited_after_reboot=False,
+    )
+
+
 def finish_validated_write(
     *,
     target: FlashTarget,
@@ -808,31 +917,17 @@ def finish_validated_write(
     wait: bool,
     callbacks: OperationCallbacks,
 ) -> None:
-    """Record what follows a validated write in the manifest, and reboot if asked.
+    """Record what follows the plan in the manifest, and reboot if asked and needed.
 
-    A patched bank needs a manual power cycle; a restore asks ACPd to reboot
-    only when requested. A rewritten secondary needs nothing: the device keeps
-    running the primary it booted. Raises RebootFlowError when the reboot
-    request or wait fails.
+    The plan's follow-up (flash_boot) decides: nothing when the device
+    already runs what the primary holds; a manual power cycle to start the
+    boot hook; a restart, which ACPd is asked for only when `reboot` is set
+    and the plan rewrote no secondary (that confirmation promises none).
+    A plan with nothing to write still finishes a restart it is waiting for.
+    Raises RebootFlowError when the reboot request or wait fails.
     """
-    plan_operation = plan.mode
-    if plan.secondary_refresh is not None:
-        record_post_write_action(
-            bundle=bundle,
-            post_write_action="none",
-            reboot_requested=False,
-            rebooted=False,
-            waited_after_reboot=False,
-        )
-        return
-    if plan_operation == "patch" or not reboot:
-        record_post_write_action(
-            bundle=bundle,
-            post_write_action="manual_power_cycle" if plan_operation == "patch" else "manual_reboot",
-            reboot_requested=False,
-            rebooted=False,
-            waited_after_reboot=False,
-        )
+    if not (reboot and plan.restart_follows):
+        record_follow_up_without_reboot(bundle=bundle, plan=plan)
         return
 
     record_post_write_action(

@@ -194,9 +194,6 @@ def download_firmware_template_to_cache(
 def refresh_cached_firmware_template_candidate(candidate: FirmwareTemplateCandidate) -> FirmwareTemplateCandidate | None:
     if not candidate.from_cache or candidate.path is None or candidate.product_id is None or candidate.version is None:
         return None
-    scheme = urlparse(candidate.source).scheme.lower()
-    if scheme not in {"http", "https"}:
-        return None
     return download_firmware_template_to_cache(
         url=candidate.source,
         path=candidate.path,

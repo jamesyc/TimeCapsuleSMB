@@ -193,7 +193,7 @@ Base forms; inflect them naturally rather than splicing them into sentences.
 - **Enable / disable:** one pair per feature everywhere it appears (setting label, confirmation, result summary). It is Apple's enable verb in each language. **Activate** is apart from it (see [App labels](#app-labels)).
 - **Reachable:** a network service or host answers on its port. It is not "available" (usable), "accessible" in the disability sense, or "connected".
 - **Reboot / restart:** the whole device starting over, as the AirPort reboot request does. English uses both words for one thing; translate both with the row's term. Chinese says 重启 (or 重新启动), never a bare 启动, which is **Activate**.
-- **Unplug:** take the device off its power to restart it, when a restart request does not work. Say which plug, as the row does (Spanish may also say *desconectar la alimentación*), not a bare *trennen*, *loskoppelen*, *desconectar* or *отключить*, which can read as unplugging a cable or disconnecting from the network. Older lines that also say to plug it back in (the flash power-cycle steps, the stuck-service error) use the bare forms, which that makes clear.
+- **Unplug:** take the device off its power to restart it, when a restart request does not work. Say which plug, as the row does (Spanish and Portuguese may also say *desconectar la alimentación* and *desconectar a alimentação*), not a bare *trennen*, *loskoppelen*, *desconectar* or *отключить*, which can read as unplugging a cable or disconnecting from the network. Older lines that also say to plug it back in (the flash power-cycle steps, the stuck-service error) use the bare forms, which that makes clear.
 - **Host:** a network host, entered as a name or IP address; not a "server" in the client/server sense, and not the person hosting. An SSH or SMB server is a server (Chinese 服务器, Lithuanian *serveris*).
 - **Flash:** the router's NAND flash storage, or writing to it; never a camera flash or Adobe Flash.
 - **Disk mount:** Chinese 挂载 is our general term even though [Disk Utility's button says 装载](https://support.apple.com/zh-cn/guide/disk-utility/dskutl1027/mac) and [uses 卸载](https://support.apple.com/zh-cn/guide/disk-utility/dskud709f49b/mac); quote Disk Utility's own words when giving Disk Utility instructions.
@@ -218,6 +218,7 @@ Base forms; inflect them naturally rather than splicing them into sentences.
 | boot script | The firmware's own LOGIN startup script, which the boot hook replaces: German *Startskript*, Dutch *opstartscript*, French *script de démarrage*, Spanish *script de arranque*, Italian *script di avvio*, Portuguese *script de inicialização*, Russian *скрипт запуска*, Chinese 启动脚本, Lithuanian *įkrovos scenarijus*. Not the bootloader and not the boot hook itself. |
 | Apple's catalog | The list of firmware Apple publishes for each AirPort model, which Check Apple Firmware compares a bank against: German *Apples Katalog*, Dutch *de catalogus van Apple*, French *le catalogue Apple*, Spanish *el catálogo de Apple*, Italian *il catalogo Apple*, Portuguese *o catálogo da Apple*, Russian *каталог Apple*, Chinese 苹果的固件列表 (目录 names folders elsewhere in the app), Lithuanian *Apple katalogas*. A bank that matches none of it is firmware Apple *no longer lists* or *does not publish*, never "not Apple firmware" or "damaged". |
 | firmware bank | A firmware storage bank or slot; not a financial bank, a disk partition or a memory bank. Keep primary/inactive/active distinct. |
+| checksum | A firmware bank's own checksum, which decides whether the device can start from it: German *Prüfsumme*, Dutch *controlesom*, French *somme de contrôle*, Spanish *suma de comprobación*, Italian *checksum*, Portuguese *soma de verificação*, Russian *контрольная сумма*, Chinese 校验和, Lithuanian *kontrolinė suma*. A bank passes or fails it; French says its checksum *est correcte* or *incorrecte*, never that the bank *échoue à* it. Failing it is damage; matching nothing in Apple's catalog is not. |
 | advertise | Announce a network service: German *ankündigen*, Dutch *aankondigen*, French *annoncer*, Spanish *anunciar*, Italian *annunciare*, Portuguese *anunciar*, Russian *объявлять*, Chinese 广播. Never a commercial advertising verb. |
 | idle | An inactive or waiting status. The ATA idle timer and ATA standby timer are separate settings; never one sleep timer. |
 | root | Filesystem root: the local term. The Unix account: literal `root`. A root certificate: the certificate term. `ShareRoot`: literal. |
@@ -233,6 +234,7 @@ Base forms; inflect them naturally rather than splicing them into sentences.
 - Translate complete sentences. Keeping a technical word does not excuse broken word order or missing agreement.
 - Keep the meaning and severity of every error, above all "not", "only", "before", "after", "may" and "must". "May help" never becomes a guarantee, and a possible cause ("the disk may be failing") never becomes a diagnosis.
 - Do not drop technical detail to shorten a warning, and do not add behavioral claims while translating.
+- A sentence whose English repeats another key's word for word takes that key's translation, unless its context differs (`backend.recovery.reboot_not_requested.action.1` and `backend.recovery.ssh_password_not_applied.action.1`). Search the English catalog for the sentence before translating it.
 - Use sentence case, except for nouns a language capitalizes and exact OS and product names. Do not carry English title case over.
 - A button is an action verb; a status is a state or result. Keep one voice per locale: German and Russian buttons use infinitives, Dutch buttons normally put the verb last. Do not mix polite commands, infinitives and noun phrases at random.
 
@@ -313,6 +315,7 @@ Rules that apply to one language. The vocabulary tables above cover single terms
 ### Russian
 
 - The catalog writes е, never ё (`сохраненное устройство`, `еще`, `все еще`).
+- A sentence inflects AirPort Utility, unquoted: *в Утилите AirPort* (`backend.recovery.reboot_not_requested.action.1`), never *в приложении «Утилита AirPort»*.
 - "Requested; not waiting for X" is *Запрошено …; без ожидания X*. Avoid *X не ожидается*, which reads as "X is not expected".
 - *Доступен* means reachable; it never means "saved" or "available" (`Нет сохраненных хостов для проверки.`). Being unavailable is one word, *недоступен* (`SSH недоступен на %@`); *не доступен* only follows a modifier (`SSH еще не доступен`).
 

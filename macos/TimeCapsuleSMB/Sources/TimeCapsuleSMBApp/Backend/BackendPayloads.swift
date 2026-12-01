@@ -651,7 +651,6 @@ struct FlashBankPayload: Decodable, Equatable, Identifiable {
     let size: Int
     let sha256: String
     let backupValid: Bool
-    let activeCandidate: Bool
     let wouldWrite: Bool
     let writeDecision: String
     let login: JSONValue?
@@ -668,7 +667,6 @@ struct FlashBankPayload: Decodable, Equatable, Identifiable {
         case size
         case sha256
         case backupValid = "backup_valid"
-        case activeCandidate = "active_candidate"
         case wouldWrite = "would_write"
         case writeDecision = "write_decision"
         case login
@@ -685,7 +683,6 @@ struct FlashBankPayload: Decodable, Equatable, Identifiable {
         self.size = try container.decodeIfPresent(Int.self, forKey: .size) ?? 0
         self.sha256 = try container.decodeIfPresent(String.self, forKey: .sha256) ?? ""
         self.backupValid = try container.decodeIfPresent(Bool.self, forKey: .backupValid) ?? false
-        self.activeCandidate = try container.decodeIfPresent(Bool.self, forKey: .activeCandidate) ?? false
         self.wouldWrite = try container.decodeIfPresent(Bool.self, forKey: .wouldWrite) ?? false
         self.writeDecision = try container.decodeIfPresent(String.self, forKey: .writeDecision) ?? ""
         self.login = try container.decodeIfPresent(JSONValue.self, forKey: .login)
@@ -704,6 +701,10 @@ struct FlashBackupPayload: Decodable, Equatable {
     let deviceModel: String?
     let osRelease: String?
     let activeBank: String?
+    /// The helper's flash_boot state: whether the device runs what the bank it starts holds.
+    var bootState: String? = nil
+    /// The state needs the user to do something, said in flash.warning.<state>.
+    var bootNeedsAttention = false
     let banks: [FlashBankPayload]
     let counts: [String: Int]
     let summary: String
@@ -718,6 +719,7 @@ struct FlashBackupPayload: Decodable, Equatable {
         case deviceModel = "device_model"
         case osRelease = "os_release"
         case activeBank = "active_bank"
+        case boot
         case banks
         case counts
         case summary
@@ -734,6 +736,13 @@ struct FlashBackupPayload: Decodable, Equatable {
         self.deviceModel = try container.decodeIfPresent(String.self, forKey: .deviceModel)
         self.osRelease = try container.decodeIfPresent(String.self, forKey: .osRelease)
         self.activeBank = try container.decodeIfPresent(String.self, forKey: .activeBank)
+        if let boot = try container.decodeIfPresent([String: JSONValue].self, forKey: .boot),
+           case .string(let state)? = boot["state"] {
+            self.bootState = state
+            if case .bool(let needsAttention)? = boot["needs_attention"] {
+                self.bootNeedsAttention = needsAttention
+            }
+        }
         self.banks = try container.decodeIfPresent([FlashBankPayload].self, forKey: .banks) ?? []
         self.counts = try container.decodeIfPresent([String: Int].self, forKey: .counts) ?? [:]
         self.summary = try container.decode(String.self, forKey: .summary)
