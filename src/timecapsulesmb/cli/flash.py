@@ -571,14 +571,7 @@ def _write_flash(
         command_context.fail()
         return None
 
-    record_write_outcome(
-        bundle=bundle,
-        plan=plan,
-        status="validated",
-        write_validated=True,
-        write_may_have_modified_device=True,
-        write_result=write_result,
-    )
+    # write_flash_plan has recorded the validated write in the manifest.
     command_context.update_fields(
         wrote_bank=write_result["bank"],
         readback_sha256=write_result["readback_sha256"],

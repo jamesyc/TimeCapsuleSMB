@@ -589,7 +589,7 @@ final class BootHookStoreTests: XCTestCase {
         let responses = testBootHookResponses(
             plan: testBootHookPlanPayload(mode: .patch),
             failure: [
-                BackendEvent(type: "stage", operation: "flash", stage: "pre_write_validation", risk: "remote_write", cancellable: false),
+                testFlashStageEvent("pre_write_validation"),
                 testBootHookError("write failed")
             ]
         )
@@ -958,9 +958,7 @@ final class BootHookStoreTests: XCTestCase {
         let fixture = try BootHookTestFixture(runner: PausingStoreTestRunner(responses: testBootHookResponses(
             plan: testBootHookPlanPayload(mode: .patch)
         ) + [
-            .init(events: [
-                BackendEvent(type: "stage", operation: "flash", stage: "write_primary_bank", risk: "remote_write", cancellable: false)
-            ], pauseAfterEvents: true)
+            .init(events: [testFlashStageEvent("write_primary_bank")], pauseAfterEvents: true)
         ]))
         defer { fixture.runner.finishAll() }
         let store = fixture.store
@@ -995,7 +993,7 @@ final class BootHookStoreTests: XCTestCase {
             let fixture = try BootHookTestFixture(responses: testBootHookResponses(
                 plan: testBootHookPlanPayload(mode: .patch),
                 failure: [
-                    BackendEvent(type: "stage", operation: "flash", stage: testCase.stage, risk: "remote_write", cancellable: false),
+                    testFlashStageEvent(testCase.stage),
                     testBootHookError("write failed")
                 ]
             ))
@@ -1029,7 +1027,7 @@ final class BootHookStoreTests: XCTestCase {
             let fixture = try BootHookTestFixture(responses: testBootHookResponses(
                 plan: testBootHookPlanPayload(mode: .patch),
                 failure: [
-                    BackendEvent(type: "stage", operation: "flash", stage: testCase.stage, risk: "remote_write", cancellable: false),
+                    testFlashStageEvent(testCase.stage),
                     testCase.result
                 ]
             ))
@@ -1080,35 +1078,42 @@ final class BootHookStoreTests: XCTestCase {
         }
     }
 
-    func testAWriteThatFailsMarksTheBackupStaleOnlyOnceItMayHaveWritten() async throws {
-        let cases: [(stage: String, backupStale: Bool)] = [
-            ("inspect_backup", false),
-            ("plan_flash", false),
-            ("confirm_write", false),
-            ("pre_write_validation", false),
-            ("write_primary_bank", true),
-            ("write_secondary_bank", true),
-            ("post_write_validation", true),
-            ("reboot", true),
-            ("wait_for_reboot_down", true),
-            ("wait_for_reboot_up", true),
-        ]
-        for testCase in cases {
-            let fixture = try BootHookTestFixture(responses: testBootHookResponses(
-                plan: testBootHookPlanPayload(mode: .restore),
-                failure: [
-                    BackendEvent(type: "stage", operation: "flash", stage: testCase.stage, risk: "remote_write", cancellable: false),
-                    testBootHookError("write failed")
-                ]
-            ))
-            let store = fixture.store
-            try await fixture.run(.backup, .plan(.restore))
-            fixture.maintenanceStore.writeFirmware(mode: .restore, password: "pw", profile: fixture.profile)
-            try await waitUntilStoreState { store.error != nil && !store.isBusy }
+    func testTheStageEventsComeFromTheHelpersOwnPolicy() {
+        // testFlashStageEvent reads app/stage_policy.py: every flash stage, the
+        // reboot ones its loop adds included, with the file's own risk values.
+        XCTAssertEqual(flashStagePolicies["write_primary_bank"]?.risk, "destructive")
+        XCTAssertEqual(flashStagePolicies["write_primary_bank"]?.cancellable, false)
+        XCTAssertEqual(flashStagePolicies["write_secondary_bank"]?.cancellable, false)
+        XCTAssertEqual(flashStagePolicies["pre_write_validation"]?.risk, "remote_read")
+        XCTAssertEqual(flashStagePolicies["reboot"]?.risk, "reboot")
+        XCTAssertEqual(flashStagePolicies["wait_for_reboot_up"]?.cancellable, true)
+    }
 
-            XCTAssertEqual(store.backupSnapshotStale, testCase.backupStale, testCase.stage)
-            XCTAssertEqual(store.plan == nil, testCase.backupStale, testCase.stage)
-            XCTAssertEqual(fixture.maintenanceStore.canWriteRestore, !testCase.backupStale, testCase.stage)
+    func testAWriteThatFailsMarksTheBackupStaleOnlyOnceItMayHaveWritten() async throws {
+        // A write run's stages in order; the run fails after the last one.
+        let primary = ["inspect_backup", "plan_flash", "confirm_write", "pre_write_validation", "write_primary_bank",
+                       "post_write_validation", "reboot", "wait_for_reboot_down", "wait_for_reboot_up"]
+        let secondary = ["inspect_backup", "plan_flash", "confirm_write", "pre_write_validation", "write_secondary_bank",
+                         "post_write_validation"]
+        for sequence in [primary, secondary] {
+            for count in 1...sequence.count {
+                let stages = Array(sequence.prefix(count))
+                let backupStale = stages.contains("write_primary_bank") || stages.contains("write_secondary_bank")
+                let events = stages.map(testFlashStageEvent)
+                let fixture = try BootHookTestFixture(responses: testBootHookResponses(
+                    plan: testBootHookPlanPayload(mode: .restore),
+                    failure: events + [testBootHookError("write failed")]
+                ))
+                let store = fixture.store
+                try await fixture.run(.backup, .plan(.restore))
+                fixture.maintenanceStore.writeFirmware(mode: .restore, password: "pw", profile: fixture.profile)
+                try await waitUntilStoreState { store.error != nil && !store.isBusy }
+
+                let failedAt = stages.last!
+                XCTAssertEqual(store.backupSnapshotStale, backupStale, failedAt)
+                XCTAssertEqual(store.plan == nil, backupStale, failedAt)
+                XCTAssertEqual(fixture.maintenanceStore.canWriteRestore, !backupStale, failedAt)
+            }
         }
     }
 
@@ -1116,7 +1121,7 @@ final class BootHookStoreTests: XCTestCase {
         let fixture = try BootHookTestFixture(responses: testBootHookResponses(
             plan: testBootHookPlanPayload(mode: .patch),
             failure: [
-                BackendEvent(type: "stage", operation: "flash", stage: "pre_write_validation", risk: "remote_write", cancellable: false),
+                testFlashStageEvent("pre_write_validation"),
                 .error(operation: "flash", code: "flash_backup_outdated", message: "Refusing to write because the live firmware bank changed since the saved backup")
             ]
         ))

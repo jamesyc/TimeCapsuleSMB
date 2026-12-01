@@ -148,6 +148,50 @@ func testBootHookNamedPlanPayload(_ name: String) -> JSONValue {
     helperResultPayload(name)
 }
 
+/// A flash stage event with the risk and cancellability app/stage_policy.py
+/// declares for that stage, which the store reads to tell when a write began.
+func testFlashStageEvent(_ stage: String) -> BackendEvent {
+    guard let entry = flashStagePolicies[stage] else {
+        XCTFail("no stage policy for \(stage)")
+        return BackendEvent(type: "stage", operation: "flash", stage: stage)
+    }
+    return BackendEvent(type: "stage", operation: "flash", stage: stage, risk: entry.risk, cancellable: entry.cancellable)
+}
+
+/// The flash stages of app/stage_policy.py, read from the file itself so the
+/// tests cannot drift from it: each `("flash", "stage"): StagePolicy(RISK,
+/// True|False, …)`, and the stages a `for _operation in (…, "flash", …)` loop
+/// adds, where RISK is one of the file's own constants.
+let flashStagePolicies: [String: (risk: String, cancellable: Bool)] = {
+    let repo = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    guard let source = try? String(
+        contentsOf: repo.appendingPathComponent("src/timecapsulesmb/app/stage_policy.py"), encoding: .utf8
+    ) else {
+        return [:]
+    }
+    func matches(_ pattern: String) -> [[String]] {
+        let regex = try! NSRegularExpression(pattern: pattern, options: .anchorsMatchLines)
+        return regex.matches(in: source, range: NSRange(source.startIndex..., in: source)).map { match in
+            (1..<match.numberOfRanges).map { String(source[Range(match.range(at: $0), in: source)!]) }
+        }
+    }
+    let risks = Dictionary(uniqueKeysWithValues: matches(#"^([A-Z_]+) = "([a-z_]+)"$"#).map { ($0[0], $0[1]) })
+    var policies: [String: (risk: String, cancellable: Bool)] = [:]
+    for entry in matches(#"\("flash", "([a-z_]+)"\): StagePolicy\(([A-Z_]+), (True|False)"#) {
+        policies[entry[0]] = (risks[entry[1]] ?? entry[1], entry[2] == "True")
+    }
+    for loop in matches(#"^for _operation in \(([^)]*)\):\n((?:    _POLICIES.*\n)+)"#) where loop[0].contains("\"flash\"") {
+        let body = try! NSRegularExpression(pattern: #"_POLICIES\[\(_operation, "([a-z_]+)"\)\] = StagePolicy\(([A-Z_]+), (True|False)"#)
+        for match in body.matches(in: loop[1], range: NSRange(loop[1].startIndex..., in: loop[1])) {
+            let field = { String(loop[1][Range(match.range(at: $0), in: loop[1])!]) }
+            policies[field(1)] = (risks[field(2)] ?? field(2), field(3) == "True")
+        }
+    }
+    return policies
+}()
+
 /// How Check Apple Firmware against 7.8.1 ended, named by the helper's payload for it.
 enum AppleCheckOutcome: String {
     /// One candidate bank, byte-identical to Apple's firmware.

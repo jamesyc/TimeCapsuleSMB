@@ -11,6 +11,7 @@ from unittest import mock
 
 from timecapsulesmb.apple_firmware import APPLE_FIRMWARE_CATALOG_URL
 from timecapsulesmb.app import contracts
+from timecapsulesmb.app.stage_policy import DESTRUCTIVE, stage_policy
 from timecapsulesmb.cli.flash import print_flash_summary
 from timecapsulesmb.flash import PATCHED_LOGIN_SCRIPT, STOCK_LOGIN_NETBSD4_DUMMY, inspect_flash_banks
 from timecapsulesmb.core.error_codes import ErrorCode
@@ -33,6 +34,7 @@ from timecapsulesmb.flash_workflow import (
     plan_patch_primary,
     plan_restore_apple,
 )
+from timecapsulesmb.services.flash import write_stage_for_plan
 from tests.flash_fixtures import (
     acpd_checksum,
     bank_checksum,
@@ -351,6 +353,25 @@ class RestoreAfterPatchTests(unittest.TestCase):
         payload = contracts.flash_plan_payload({"flash_plan": plan.to_jsonable()})
 
         self.assertEqual(payload["summary_key"], "flash_plan_already_satisfied")
+
+
+
+class WriteStagePolicyTests(unittest.TestCase):
+    """The app treats a failed write as one that may have changed the firmware once it has
+    seen a destructive stage that cannot be cancelled (BootHookStore.writeMayHaveBegun)."""
+
+    def test_only_the_stages_that_write_flash_are_destructive_and_uncancellable(self) -> None:
+        refresh_plan = mock.Mock(secondary_refresh=object())
+        primary_plan = mock.Mock(secondary_refresh=None)
+        writes = {write_stage_for_plan(refresh_plan), write_stage_for_plan(primary_plan)}
+        self.assertEqual(writes, {"write_secondary_bank", "write_primary_bank"})
+        for stage in writes:
+            policy = stage_policy("flash", stage)
+            self.assertEqual((policy.risk, policy.cancellable), (DESTRUCTIVE, False), stage)
+        for stage in ("load_config", "resolve_connection", "check_compatibility", "read_flash", "inspect_backup",
+                      "analyze_flash", "plan_flash", "save_backup", "confirm_write", "pre_write_validation"):
+            policy = stage_policy("flash", stage)
+            self.assertFalse(policy.risk == DESTRUCTIVE and not policy.cancellable, stage)
 
 
 if __name__ == "__main__":

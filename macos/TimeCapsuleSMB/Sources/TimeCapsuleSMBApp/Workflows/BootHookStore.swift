@@ -107,6 +107,10 @@ final class BootHookStore: ObservableObject {
     private(set) var lastRunConnectsToDevice = false
     private let operation: MaintenanceWorkflowOperation
     private var runKind: RunKind?
+    /// A write run has reached a stage the helper declares destructive and
+    /// not cancellable (app/stage_policy.py): from then on the firmware may
+    /// have changed, however the run ends.
+    private var writeMayHaveBegun = false
     private var pendingFirmwareSelection: BootHookFirmwareSelection?
     private var plannedFirmwareSelection: BootHookFirmwareSelection?
 
@@ -261,6 +265,9 @@ final class BootHookStore: ObservableObject {
         if let stage = OperationStageState(event: event) {
             currentStage = stage
             state = stateForStage(stage.stage)
+            if runKind == .write, stage.risk == "destructive", stage.cancellable == false {
+                writeMayHaveBegun = true
+            }
             return
         }
 
@@ -333,7 +340,7 @@ final class BootHookStore: ObservableObject {
     /// However a write fails, once it may have started writing the backup
     /// no longer describes the banks.
     private func markSnapshotStaleIfFailedWriteMayHaveModifiedFirmware() {
-        if runKind == .write, currentStageMayHaveModifiedFirmware() {
+        if runKind == .write, writeMayHaveBegun {
             markBackupStale()
         }
     }
@@ -447,15 +454,6 @@ final class BootHookStore: ObservableObject {
         }
     }
 
-    private func currentStageMayHaveModifiedFirmware() -> Bool {
-        currentStage?.stage == "write_primary_bank"
-            || currentStage?.stage == "write_secondary_bank"
-            || currentStage?.stage == "post_write_validation"
-            || currentStage?.stage == "reboot"
-            || currentStage?.stage == "wait_for_reboot_down"
-            || currentStage?.stage == "wait_for_reboot_up"
-    }
-
     private func applyFalseResult(_ event: BackendEvent) {
         markSnapshotStaleIfFailedWriteMayHaveModifiedFirmware()
         error = operation.falseResultError(from: event)
@@ -520,6 +518,7 @@ final class BootHookStore: ObservableObject {
         currentStage = nil
         passwordInvalidProfileID = nil
         runKind = nil
+        writeMayHaveBegun = false
     }
 
     private func finishRun() {
