@@ -292,6 +292,16 @@ jobs:
       - name: Install helper integration dependencies
         run: make install
 
+      # SwiftPM keeps its clone of Sparkle and Sparkle's binary package here.
+      # Without the cache every run downloads that package from GitHub's
+      # release host, and an error there fails the job. SwiftPM checks the
+      # package against the checksum in Sparkle's manifest, cached or not.
+      - name: Cache SwiftPM downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('macos/TimeCapsuleSMB/Package.resolved') }}
+
       - name: Run Swift tests
         run: swift test --parallel --package-path macos/TimeCapsuleSMB
 
@@ -327,6 +337,14 @@ jobs:
           key: package-app-v3-${{ runner.os }}-${{ runner.arch }}-
           restore-keys: |
             package-app-v3-${{ runner.os }}-${{ runner.arch }}-
+
+      # The Swift tests' SwiftPM cache: packaging builds in its own scratch
+      # path but resolves Sparkle through the same shared folder.
+      - name: Cache SwiftPM downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('macos/TimeCapsuleSMB/Package.resolved') }}
 
       - name: Package and validate universal app
         run: |
