@@ -432,9 +432,15 @@ final class BootHookStore: ObservableObject {
         finishRun()
     }
 
+    /// A template file is the build it holds, so a version applies only
+    /// without one; the helper refuses both.
+    var firmwareVersionApplies: Bool {
+        firmwareTemplatePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var currentFirmwareSelection: BootHookFirmwareSelection {
         BootHookFirmwareSelection(
-            version: firmwareVersion.trimmingCharacters(in: .whitespacesAndNewlines),
+            version: firmwareVersionApplies ? firmwareVersion.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             templatePath: firmwareTemplatePath.trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }

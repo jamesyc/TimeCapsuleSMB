@@ -379,6 +379,7 @@ private struct BootHookFirmwareOptionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             TextField(L10n.string("field.firmware_version"), text: $store.firmwareVersion)
+                .disabled(!store.firmwareVersionApplies)
             HStack {
                 TextField(L10n.string("field.firmware_template"), text: $store.firmwareTemplatePath)
                 Button {

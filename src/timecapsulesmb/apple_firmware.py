@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
+from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.paths import default_user_data_dir, safe_path_part
 from timecapsulesmb.flash import FlashAnalysisError, sha256_hex
 from timecapsulesmb.transport.http import http_get
@@ -47,6 +48,11 @@ class FirmwareTemplateCandidate:
     # CatalogEntryError); `data` is then empty. The search goes on to the
     # next build instead of stopping.
     error: FlashAnalysisError | None = None
+
+
+def firmware_source_field(source: str) -> str:
+    """A firmware source for errors and telemetry: Apple's URL, or only the name of a file on this Mac."""
+    return source if source.startswith(("http://", "https://")) else Path(source).name
 
 
 def default_firmware_template_cache_root() -> Path:
@@ -233,13 +239,14 @@ def resolve_firmware_template_candidates(
         try:
             data = path.read_bytes()
         except OSError as exc:
-            raise FlashAnalysisError(f"failed to read firmware template {path}: {exc}") from exc
+            # The file's name only: errors reach telemetry.
+            raise FlashAnalysisError(f"failed to read firmware template {path.name}: {exc.strerror or exc}") from exc
         yield FirmwareTemplateCandidate(
             data=data,
             source=str(path),
             path=path,
             product_id=None,
-            version=firmware_version,
+            version=None,
             expected_size=None,
             from_cache=False,
         )
@@ -249,10 +256,16 @@ def resolve_firmware_template_candidates(
     catalog = load_apple_firmware_catalog(cache_dir=resolved_cache_dir)
     entries = [entry for entry in catalog if str(entry.get("productID") or "") == normalized_syap]
     if firmware_version is not None:
+        listed = sorted({str(entry.get("version") or "") for entry in entries} - {""}, key=_version_key)
         entries = [entry for entry in entries if str(entry.get("version") or "") == firmware_version]
+        if not entries:
+            raise FlashAnalysisError(
+                f"Apple's catalog has no firmware {firmware_version} for syAP {normalized_syap}",
+                code=ErrorCode.FLASH_FIRMWARE_VERSION_UNLISTED,
+                detail=f"Versions listed for syAP {normalized_syap}: {', '.join(listed) or 'none'}",
+            )
     if not entries:
-        version_detail = "" if firmware_version is None else f" version {firmware_version}"
-        raise FlashAnalysisError(f"Apple firmware catalog has no basebinary templates for syAP {normalized_syap}{version_detail}")
+        raise FlashAnalysisError(f"Apple firmware catalog has no basebinary templates for syAP {normalized_syap}")
     for entry in _sorted_firmware_entries(entries):
         try:
             yield read_cached_or_download_template(entry, cache_dir=resolved_cache_dir)
@@ -268,8 +281,16 @@ def resolve_firmware_template_candidates(
 
 
 def firmware_template_scope(*, firmware_template: Path | None, firmware_version: str | None) -> str:
-    """Which builds a search covers: one template file, one named version, or the model's whole catalog."""
+    """Which builds a search covers: one template file, one named version, or the model's whole catalog.
+
+    A file is the build it holds, so a version cannot name it as well.
+    """
     if firmware_template is not None:
+        if firmware_version is not None:
+            raise FlashAnalysisError(
+                "A firmware file and a firmware version cannot both be given: the file is the build",
+                code=ErrorCode.VALIDATION_FAILED,
+            )
         return "file"
     if firmware_version is not None:
         return "version"

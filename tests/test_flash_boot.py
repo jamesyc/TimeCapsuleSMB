@@ -13,7 +13,7 @@ from timecapsulesmb.apple_firmware import APPLE_FIRMWARE_CATALOG_URL
 from timecapsulesmb.app import contracts
 from timecapsulesmb.app.stage_policy import DESTRUCTIVE, stage_policy
 from timecapsulesmb.cli.flash import print_flash_summary
-from timecapsulesmb.flash import PATCHED_LOGIN_SCRIPT, STOCK_LOGIN_NETBSD4_DUMMY, inspect_flash_banks
+from timecapsulesmb.flash import PATCHED_LOGIN_SCRIPT, STOCK_LOGIN_NETBSD4_DUMMY, hook_image, inspect_flash_banks
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.flash_boot import (
     BOOT_STATE_NOTES,
@@ -25,9 +25,15 @@ from timecapsulesmb.flash_boot import (
     follow_up,
     starts_from_text,
 )
-from timecapsulesmb.flash_payloads import FirmwareNotPublishedError, FirmwareNotSelectedError
+from timecapsulesmb.flash_payloads import (
+    FirmwareNotPublishedError,
+    FirmwareNotSelectedError,
+    FirmwareUncheckedError,
+    TemplateBuildError,
+)
 from timecapsulesmb.flash_state import BankContent
 from timecapsulesmb.flash_workflow import (
+    PatchChange,
     PatchedFirmwareNotPublishedError,
     ReadsDisagreeError,
     RestoreUnrecognizedError,
@@ -38,7 +44,9 @@ from timecapsulesmb.services.flash import write_stage_for_plan
 from tests.flash_fixtures import (
     acpd_checksum,
     bank_checksum,
+    bank_end_offset,
     firmware_template,
+    inspect_banks,
     make_bank,
     patched_bank,
     with_flipped_byte,
@@ -129,6 +137,14 @@ class FollowUpTests(unittest.TestCase):
                 self.assertIs(after.state, state)
                 self.assertEqual(after.starts_from, "primary")
 
+    def test_a_patch_of_another_build_waits_for_the_power_cycle_whatever_runs(self) -> None:
+        # The device runs the build it started with until it starts again,
+        # even when it already runs the boot hook.
+        for running in ("stock", "already_patched", "unknown", None):
+            with self.subTest(running=running):
+                after = after_primary_write(written_login="already_patched", running_login=running, replaces_build=True)
+                self.assertEqual(after, BootInfo(BootState.HOOK_WAITS_FOR_POWER_CYCLE, "primary"))
+
     def test_what_each_state_needs(self) -> None:
         cases = [
             (BootState.IN_SYNC, FollowUp.NONE),
@@ -181,7 +197,6 @@ def inspect(primary: bytes, secondary: bytes, live_login: bytes):
         cks1=bank_checksum(primary),
         cks2=bank_checksum(secondary),
         os_release="4.0_STABLE",
-        build_primary_patch_candidate=True,
         live_login=live_login,
     )
 
@@ -214,7 +229,7 @@ class RestoreAfterPatchTests(unittest.TestCase):
         self.addCleanup(http.stop)
 
     def test_restore_writes_the_build_the_patch_came_from_into_the_primary(self) -> None:
-        inspection = inspect(patched_bank(STOCK), FACTORY, STOCK_LOGIN_NETBSD4_DUMMY)
+        inspection = inspect_banks(patched_bank(STOCK), FACTORY, live_login=STOCK_LOGIN_NETBSD4_DUMMY)
         self.assertIs(inspection.boot.state, BootState.HOOK_WAITS_FOR_POWER_CYCLE)
 
         plan = plan_restore_apple(inspection, syap="113", firmware_template=None, cache_dir=self.cache_dir)
@@ -236,7 +251,7 @@ class RestoreAfterPatchTests(unittest.TestCase):
         self.assertNotIn("matched=", text)
 
     def test_restore_of_an_unbooted_restore_is_already_done_and_asks_for_a_restart(self) -> None:
-        inspection = inspect(STOCK, FACTORY, PATCHED_LOGIN_SCRIPT)
+        inspection = inspect_banks(STOCK, FACTORY, live_login=PATCHED_LOGIN_SCRIPT)
         self.assertIs(inspection.boot.state, BootState.UNHOOK_WAITS_FOR_RESTART)
 
         plan = plan_restore_apple(inspection, syap="113", firmware_template=None, cache_dir=self.cache_dir)
@@ -249,7 +264,7 @@ class RestoreAfterPatchTests(unittest.TestCase):
         self.assertIn("  primary: Apple firmware 7.8.1\n", printed_plan(plan))
 
     def test_a_patch_before_a_restores_restart_leaves_nothing_to_restart(self) -> None:
-        inspection = inspect(STOCK, FACTORY, PATCHED_LOGIN_SCRIPT)
+        inspection = inspect_banks(STOCK, FACTORY, live_login=PATCHED_LOGIN_SCRIPT)
         self.assertIs(inspection.boot.state, BootState.UNHOOK_WAITS_FOR_RESTART)
 
         with zopfli_available():
@@ -263,10 +278,10 @@ class RestoreAfterPatchTests(unittest.TestCase):
 
     def test_a_write_from_a_device_in_sync_needs_what_the_operation_needs(self) -> None:
         with zopfli_available():
-            patch = plan_patch_primary(inspect(STOCK, FACTORY, STOCK_LOGIN_NETBSD4_DUMMY), syap="113",
-                                       firmware_template=None, cache_dir=self.cache_dir)
-        restore = plan_restore_apple(inspect(patched_bank(STOCK), FACTORY, PATCHED_LOGIN_SCRIPT), syap="113",
-                                     firmware_template=None, cache_dir=self.cache_dir)
+            patch = plan_patch_primary(inspect_banks(STOCK, FACTORY, live_login=STOCK_LOGIN_NETBSD4_DUMMY),
+                                       syap="113", firmware_template=None, cache_dir=self.cache_dir)
+        restore = plan_restore_apple(inspect_banks(patched_bank(STOCK), FACTORY, live_login=PATCHED_LOGIN_SCRIPT),
+                                     syap="113", firmware_template=None, cache_dir=self.cache_dir)
 
         self.assertIs(patch.follow_up, FollowUp.POWER_CYCLE)
         self.assertIs(restore.follow_up, FollowUp.RESTART)
@@ -276,7 +291,7 @@ class RestoreAfterPatchTests(unittest.TestCase):
 
     def test_a_restart_still_pending_leads_over_nothing_in_the_catalog(self) -> None:
         # Restored from a file outside the catalog and not restarted: the restart comes first.
-        inspection = inspect(FACTORY, STOCK, PATCHED_LOGIN_SCRIPT)
+        inspection = inspect_banks(FACTORY, STOCK, live_login=PATCHED_LOGIN_SCRIPT)
 
         plan = plan_restore_apple(inspection, syap="113", firmware_template=None, cache_dir=self.cache_dir)
         payload = contracts.flash_plan_payload({"flash_plan": plan.to_jsonable()})
@@ -298,7 +313,7 @@ class RestoreAfterPatchTests(unittest.TestCase):
     def test_restore_of_a_stock_primary_apple_does_not_list_has_nothing_to_write(self) -> None:
         # Apple's boot script and a build the catalog does not list: writing
         # the catalog build would change the firmware, not put it back.
-        inspection = inspect(FACTORY, STOCK, STOCK_LOGIN_NETBSD4_DUMMY)
+        inspection = inspect_banks(FACTORY, STOCK, live_login=STOCK_LOGIN_NETBSD4_DUMMY)
 
         plan = plan_restore_apple(inspection, syap="113", firmware_template=None, cache_dir=self.cache_dir)
         payload = contracts.flash_plan_payload({"flash_plan": plan.to_jsonable()})
@@ -318,7 +333,7 @@ class RestoreAfterPatchTests(unittest.TestCase):
         self.assertNotIsInstance(raised.exception, FirmwareNotPublishedError)
 
     def test_restore_of_a_bank_patched_from_a_file_uses_that_file(self) -> None:
-        inspection = inspect(patched_bank(FACTORY), STOCK, PATCHED_LOGIN_SCRIPT)
+        inspection = inspect_banks(patched_bank(FACTORY), STOCK, live_login=PATCHED_LOGIN_SCRIPT)
         path = self.cache_dir / "factory.basebinary"
         path.write_bytes(firmware_template(FACTORY, product_id=113))
 
@@ -338,7 +353,7 @@ class RestoreAfterPatchTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_NOT_SELECTED)
 
     def test_patch_of_an_unbooted_patch_is_already_done_and_asks_for_a_power_cycle(self) -> None:
-        inspection = inspect(patched_bank(STOCK), FACTORY, STOCK_LOGIN_NETBSD4_DUMMY)
+        inspection = inspect_banks(patched_bank(STOCK), FACTORY, live_login=STOCK_LOGIN_NETBSD4_DUMMY)
 
         plan = plan_patch_primary(inspection, syap="113", firmware_template=None, cache_dir=self.cache_dir)
         payload = contracts.flash_plan_payload({"flash_plan": plan.to_jsonable()})
@@ -347,12 +362,120 @@ class RestoreAfterPatchTests(unittest.TestCase):
         self.assertEqual(payload["summary_key"], "flash.patch_satisfied_power_cycle_pending")
 
     def test_a_patch_already_running_says_only_that_nothing_is_needed(self) -> None:
-        inspection = inspect(patched_bank(STOCK), FACTORY, PATCHED_LOGIN_SCRIPT)
+        inspection = inspect_banks(patched_bank(STOCK), FACTORY, live_login=PATCHED_LOGIN_SCRIPT)
 
         plan = plan_patch_primary(inspection, syap="113", firmware_template=None, cache_dir=self.cache_dir)
         payload = contracts.flash_plan_payload({"flash_plan": plan.to_jsonable()})
 
         self.assertEqual(payload["summary_key"], "flash_plan_already_satisfied")
+
+
+class PatchWritesTheNewestFirmwareTests(unittest.TestCase):
+    """Patch writes the catalog's newest build with the boot hook, whatever the primary held."""
+
+    OLDER = make_bank(release=b"NetBSD 4.0_STABLE #0: older")
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cache_dir = Path(tmp.name)
+        self.serve(("7.8.1", STOCK))
+
+    def serve(self, *builds: tuple[str, bytes | None]) -> None:
+        """Apple's catalog lists these builds for syAP 113, newest first; a None build fails its download."""
+        templates = {version: None if bank is None else firmware_template(bank, product_id=113)
+                     for version, bank in builds}
+        catalog = plistlib.dumps({"firmwareUpdates": [
+            {"productID": "113", "version": version, "location": f"http://example.invalid/{version}.basebinary",
+             "sizeInBytes": len(templates[version] or b"x"), "newest": index == 0}
+            for index, (version, _bank) in enumerate(builds)
+        ]})
+
+        def get(url: str, **_: object) -> bytes:
+            if url == APPLE_FIRMWARE_CATALOG_URL:
+                return catalog
+            template = templates[url.rsplit("/", 1)[1].removesuffix(".basebinary")]
+            if template is None:
+                raise OSError("connection refused")
+            return template
+
+        http = mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=get)
+        http.start()
+        self.addCleanup(http.stop)
+
+    def plan(self, primary: bytes, live_login: bytes = STOCK_LOGIN_NETBSD4_DUMMY):
+        with zopfli_available():
+            return plan_patch_primary(inspect(primary, STOCK, live_login), syap="113", firmware_template=None,
+                                      cache_dir=self.cache_dir)
+
+    @staticmethod
+    def hooked(bank: bytes) -> bytes:
+        with zopfli_available():
+            return hook_image(bank[: bank_end_offset(bank)])
+
+    def test_a_primary_with_a_build_apple_does_not_list_gets_the_newest_build(self) -> None:
+        edited = STOCK_LOGIN_NETBSD4_DUMMY.replace(b"operational", b"customized!")
+        custom = make_bank(login=edited, release=b"NetBSD 4.0_STABLE #0: factory")
+        cases = [
+            ("stock build Apple does not list", FACTORY, STOCK_LOGIN_NETBSD4_DUMMY, ()),
+            # The device already runs a boot hook, but on a build that is not the newest.
+            ("boot hook on a build Apple does not list", patched_bank(FACTORY), PATCHED_LOGIN_SCRIPT, ()),
+            # It may be someone else's: the plan says patching replaces it.
+            ("unrecognized boot script", custom, edited, ("flash.plan_warning.replaces_unrecognized_script",)),
+        ]
+        for name, primary, live_login, warnings in cases:
+            with self.subTest(primary=name):
+                plan = self.plan(primary, live_login)
+                payload = contracts.flash_plan_payload({"flash_plan": plan.to_jsonable()})
+
+                self.assertEqual(tuple(warning.key for warning in plan.warnings), warnings)
+                self.assertTrue(plan.write_requested)
+                self.assertIs(plan.patch_change, PatchChange.REPLACES_FIRMWARE)
+                # Unplugging starts the new build, whatever the device runs now.
+                self.assertIs(plan.follow_up, FollowUp.POWER_CYCLE)
+                self.assertEqual(plan.payload.expected_prefix, self.hooked(STOCK))
+                self.assertEqual(plan.payload.template_version, "7.8.1")
+                self.assertEqual(payload["summary_key"], "flash.patch_update_plan")
+                self.assertEqual(payload["summary_args"], ["7.8.1"])
+
+    def test_a_primary_with_the_newest_build_only_gets_the_boot_hook(self) -> None:
+        plan = self.plan(STOCK)
+
+        self.assertIs(plan.patch_change, PatchChange.ADDS_HOOK)
+        self.assertEqual(plan.payload.expected_prefix, self.hooked(STOCK))
+        self.assertEqual(contracts.flash_plan_payload({"flash_plan": plan.to_jsonable()})["summary_key"],
+                         "flash.patch_write_plan_generated")
+
+    def test_a_named_older_version_is_written_instead_of_the_newest(self) -> None:
+        # The primary already holds the newest build: naming 7.6.9 writes that one back.
+        self.serve(("7.8.1", STOCK), ("7.6.9", self.OLDER))
+        with zopfli_available():
+            plan = plan_patch_primary(inspect(STOCK, FACTORY, STOCK_LOGIN_NETBSD4_DUMMY), syap="113",
+                                      firmware_template=None, firmware_version="7.6.9", cache_dir=self.cache_dir)
+        payload = contracts.flash_plan_payload({"flash_plan": plan.to_jsonable()})
+
+        self.assertIs(plan.patch_change, PatchChange.REPLACES_FIRMWARE)
+        self.assertEqual(plan.payload.template_version, "7.6.9")
+        self.assertEqual(plan.payload.expected_prefix, self.hooked(self.OLDER))
+        self.assertEqual((payload["summary_key"], payload["summary_args"]), ("flash.patch_update_plan", ["7.6.9"]))
+
+    def test_a_build_that_does_not_run_this_kernel_is_refused(self) -> None:
+        self.serve(("7.8.1", make_bank(release=b"NetBSD 6.0 #0: other")))
+
+        with self.assertRaises(TemplateBuildError) as raised:
+            self.plan(FACTORY)
+
+        self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_INCOMPATIBLE)
+        self.assertIn("Apple firmware 7.8.1 does not run this device's kernel", str(raised.exception))
+
+    def test_a_build_that_cannot_be_downloaded_asks_to_try_again(self) -> None:
+        self.serve(("7.8.1", None))
+
+        with self.assertRaises(FirmwareUncheckedError) as raised:
+            self.plan(STOCK)
+
+        self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_UNCHECKED)
+        self.assertIn("Apple firmware 7.8.1 for syAP 113 could not be downloaded", str(raised.exception))
 
 
 

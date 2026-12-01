@@ -655,8 +655,6 @@ struct FlashBankPayload: Decodable, Equatable, Identifiable {
     let writeDecision: String
     let login: JSONValue?
     let footer: JSONValue?
-    let patch: JSONValue?
-    let patchError: String?
     let analysisError: String?
 
     var id: String { name }
@@ -671,8 +669,6 @@ struct FlashBankPayload: Decodable, Equatable, Identifiable {
         case writeDecision = "write_decision"
         case login
         case footer
-        case patch
-        case patchError = "patch_error"
         case analysisError = "analysis_error"
     }
 
@@ -687,8 +683,6 @@ struct FlashBankPayload: Decodable, Equatable, Identifiable {
         self.writeDecision = try container.decodeIfPresent(String.self, forKey: .writeDecision) ?? ""
         self.login = try container.decodeIfPresent(JSONValue.self, forKey: .login)
         self.footer = try container.decodeIfPresent(JSONValue.self, forKey: .footer)
-        self.patch = try container.decodeIfPresent(JSONValue.self, forKey: .patch)
-        self.patchError = try container.decodeIfPresent(String.self, forKey: .patchError)
         self.analysisError = try container.decodeIfPresent(String.self, forKey: .analysisError)
     }
 }
@@ -949,7 +943,8 @@ struct FlashPlanPayload: Decodable, Equatable {
     let appleCheckOutcome: String?
     let firmwarePayload: FlashFirmwarePayload?
     let firmwarePayloadPath: String?
-    let warnings: [String]
+    /// What to know before writing, each a helper summary the app translates.
+    let warnings: [BackendSummary]
     let summary: String
     var summaryKey: String? = nil
     var summaryArgs: [JSONValue]? = nil
@@ -987,7 +982,8 @@ struct FlashPlanPayload: Decodable, Equatable {
         self.appleCheckOutcome = try container.decodeIfPresent(String.self, forKey: .appleCheckOutcome)
         self.firmwarePayload = try container.decodeIfPresent(FlashFirmwarePayload.self, forKey: .firmwarePayload)
         self.firmwarePayloadPath = try container.decodeIfPresent(String.self, forKey: .firmwarePayloadPath)
-        self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        self.warnings = (try container.decodeIfPresent([JSONValue].self, forKey: .warnings) ?? [])
+            .compactMap(BackendSummary.init(payload:))
         self.summary = try container.decode(String.self, forKey: .summary)
         self.summaryKey = try container.decodeIfPresent(String.self, forKey: .summaryKey)
         self.summaryArgs = try container.decodeIfPresent([JSONValue].self, forKey: .summaryArgs)

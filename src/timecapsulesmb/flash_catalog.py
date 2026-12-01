@@ -30,7 +30,7 @@ work on a retry; a missing key or an unusable file will not.
 A cached build is downloaded again, once, only when the cached file itself
 fails (unusable or key_missing), since a damaged download fails the same way.
 A comparison never refreshes the cache: a build that parses and passes its
-own checksum is that build. A failure after the bank matched a build
+own checksum is that build. A failure once the build is the one to use
 (TemplateBuildError) is not about the file, so it stops the search.
 """
 from __future__ import annotations
@@ -43,6 +43,7 @@ from typing import Generic, TypeVar
 from timecapsulesmb.apple_firmware import (
     FirmwareTemplateCandidate,
     TemplateDownloadError,
+    firmware_source_field,
     refresh_cached_firmware_template_candidate,
 )
 from timecapsulesmb.flash import FlashAnalysisError
@@ -93,9 +94,10 @@ class TemplateKeyMissingError(FlashAnalysisError):
 
 
 class TemplateBuildError(FlashAnalysisError):
-    """The bank is this build, but building what to write from it failed.
+    """The build is the one to use, but making what to write from it failed or
+    is refused (its kernel is not the device's).
 
-    That is a fault in this program, not in the file, so the search stops
+    That is about the build or this program, not the file, so the search stops
     instead of trying another build or downloading this one again.
     """
 
@@ -153,8 +155,11 @@ class CatalogVerdict(Generic[T]):
         return tuple(check.version for check in self.compared if check.version)
 
     def failure_detail(self, limit: int = 3) -> str:
-        """Each build that did not match and why, for an error's detail line."""
-        failures = [f"{check.source}: {check.detail}" for check in self.checks if check.outcome not in MATCH_OUTCOMES]
+        """Each build that did not match and why, for an error's detail line (a file by its name only)."""
+        failures = [
+            f"{firmware_source_field(check.source)}: {check.detail}"
+            for check in self.checks if check.outcome not in MATCH_OUTCOMES
+        ]
         detail = "; ".join(failures[:limit])
         if len(failures) > limit:
             detail += f"; ... {len(failures) - limit} more template errors"

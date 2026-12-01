@@ -132,8 +132,9 @@ def apple_check_result(plan: Mapping[str, object]) -> AppleCheckResult:
 
     if contents and all(content is BankContent.APPLE for content in contents):
         if len(contents) > 1:
-            return _complete(f"flash.apple_all_match{variant}", f"All candidate firmware banks match Apple stock firmware{suffix}.", with_version)
-        return _complete(f"flash.apple_stock_match{variant}", f"Active firmware bank matches Apple stock firmware{suffix}.", with_version)
+            return _complete(f"flash.apple_all_match{variant}", f"Both firmware banks match Apple stock firmware{suffix}.", with_version)
+        # The other bank's firmware could not be read.
+        return _complete(f"flash.apple_stock_match{variant}", f"The firmware bank checked matches Apple stock firmware{suffix}.", with_version)
     if BankContent.UNRECOGNIZED in contents:
         return AppleCheckResult(Summary(
             "flash.apple_check_unrecognized",
@@ -152,14 +153,15 @@ def apple_check_result(plan: Mapping[str, object]) -> AppleCheckResult:
         return _complete(
             "flash.apple_check_boot_hook_unpublished",
             "The primary bank has the boot hook, but the firmware it was patched from is not in Apple's catalog, so "
-            "restore cannot put it back. Update the firmware in AirPort Utility to return to Apple's firmware.",
+            "restore needs that firmware file. Without it, install Apple's firmware again with AirPort Utility: "
+            "select the device, hold Option and click its version number, then choose the newest version.",
         )
     if no_match:
         if any(result.get("bank") == "primary" for result in no_match):
             return _complete(
                 "flash.apple_check_primary_unpublished",
                 "The primary bank matches none of the firmware Apple publishes for this model. It passes its checksum, "
-                "so it is not damaged, but it can't be patched until you update the firmware in AirPort Utility.",
+                "so it is not damaged. Patching replaces it with Apple's newest firmware.",
             )
         return _complete(
             "flash.apple_check_secondary_unpublished",

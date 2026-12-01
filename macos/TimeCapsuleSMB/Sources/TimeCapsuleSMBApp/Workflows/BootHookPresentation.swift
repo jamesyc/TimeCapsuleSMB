@@ -8,9 +8,12 @@ enum BootHookPresentation {
         let bootHook = store.bootHookStore
         // An error shows in its own box below, not in this line.
         return bootHook.writeResult?.localizedSummary
-            // Only while Write Patch can be pressed: during the confirmation
-            // and the write, the plan's own summary is still true.
-            ?? (store.canWritePatch ? L10n.string("flash.message.patch_plan_ready") : nil)
+            // Only while Write Patch can be pressed, and only for a plan whose
+            // summary says nothing more: an update or a running device says
+            // itself. During the confirmation and the write, the plan's own
+            // summary is still true.
+            ?? (store.canWritePatch && bootHook.plan?.summaryKey == "flash.patch_write_plan_generated"
+                ? L10n.string("flash.message.patch_plan_ready") : nil)
             ?? bootHook.plan?.localizedSummary
             ?? bootHook.backup?.localizedSummary
             // A backup clears the earlier one when it starts, so while it runs
@@ -44,7 +47,11 @@ enum BootHookPresentation {
             // Check Apple Firmware reports every bank; a restore reports what its
             // target bank holds: the build it puts back, with or without the boot hook.
             if plan.mode == .checkApple || plan.mode == .restore, !plan.appleFirmwareMatches.isEmpty {
-                appendAppleCheckRows(&rows, results: plan.appleFirmwareMatches)
+                // The backup lists both banks; Check Apple Firmware compares each one it could read.
+                appendAppleCheckRows(
+                    &rows, results: plan.appleFirmwareMatches,
+                    banks: plan.mode == .checkApple ? (store.backup?.banks.map(\.name) ?? []) : []
+                )
             } else if let match = plan.appleFirmwareMatch {
                 rows.append(PresentationRow(label: L10n.string("flash.row.apple_match"), value: match.matched ? L10n.string("value.yes") : L10n.string("value.no")))
                 appendIfPresent(&rows, label: L10n.string("flash.row.apple_version"), value: match.templateVersion)
@@ -72,13 +79,18 @@ enum BootHookPresentation {
 
     /// Check Apple Firmware: what each bank holds, the builds compared when one
     /// matched none, and where the matching build came from.
-    private static func appendAppleCheckRows(_ rows: inout [PresentationRow], results: [FlashBankAppleFirmwareMatchPayload]) {
-        let several = results.count > 1
+    /// `banks` are the banks the backup holds; under Check Apple Firmware one with no result could not be read.
+    private static func appendAppleCheckRows(
+        _ rows: inout [PresentationRow], results: [FlashBankAppleFirmwareMatchPayload], banks: [String]
+    ) {
+        // Each row names its bank: a lone result may be either bank, when the other could not be read.
         for result in results {
             let bank = result.bank.isEmpty ? L10n.string("value.unknown") : bankName(result.bank)
+            rows.append(PresentationRow(label: L10n.format("flash.row.apple_match_bank", bank), value: appleMatchValue(result)))
+        }
+        for bank in banks where !results.contains(where: { $0.bank == bank }) {
             rows.append(PresentationRow(
-                label: several ? L10n.format("flash.row.apple_match_bank", bank) : L10n.string("flash.row.apple_match"),
-                value: appleMatchValue(result)
+                label: L10n.format("flash.row.apple_match_bank", bankName(bank)), value: L10n.string("flash.apple_match.unread")
             ))
         }
         // The full list of builds compared is only on a bank that matched none:
@@ -231,7 +243,7 @@ enum BootHookPresentation {
             warnings.append(L10n.string("flash.warning.manual_power_cycle"))
         }
         if let plan = store.plan {
-            warnings.append(contentsOf: plan.warnings)
+            warnings.append(contentsOf: plan.warnings.map(\.localized))
         }
         return warnings
     }

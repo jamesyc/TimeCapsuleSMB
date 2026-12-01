@@ -25,7 +25,7 @@ from tests.flash_fixtures import (
     full_broken_secondary,
     full_old_secondary,
     full_primary,
-    inspect_full_banks,
+    inspect_banks,
     make_full_bank,
     newest_firmware_payload,
     newest_firmware_prefix,
@@ -38,20 +38,20 @@ from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.flash_boot import FollowUp
 from timecapsulesmb.device.compat import DeviceCompatibility
 from timecapsulesmb.flash import (
+    FIRMWARE_BANK_FOOTER_OFFSET,
+    FIRMWARE_BANK_SIZE,
     PATCHED_LOGIN_SCRIPT,
     STOCK_LOGIN_NETBSD4_DUMMY,
     FlashAnalysisError,
+    bank_image,
     find_footer,
     inspect_flash_banks,
 )
 from timecapsulesmb.flash_workflow import (
-    FIRMWARE_BANK_FOOTER_OFFSET,
-    FIRMWARE_BANK_SIZE,
     SECONDARY_BANK_WRITE_COMMAND,
-    PrimaryBankDamagedError,
     SecondaryBankInvalidError,
     SecondaryBankReadMismatchError,
-    build_secondary_bank_image,
+    plan_patch_primary,
     require_primary_patch_ready,
     write_and_validate_secondary_refresh,
 )
@@ -94,13 +94,13 @@ def write_refresh(flash: FakeFlashDevice, plan) -> dict[str, object]:
 
 
 def refresh_plan():
-    plan, _download, _restore = plan_full_restore(inspect_full_banks())
+    plan, _download, _restore = plan_full_restore(inspect_banks())
     return plan
 
 
 class SecondaryBankImageTests(unittest.TestCase):
     def test_image_is_a_whole_bank_with_apples_footer_written_last(self) -> None:
-        image, checksum = build_secondary_bank_image(newest_firmware_prefix())
+        image, checksum = bank_image(newest_firmware_prefix())
 
         self.assertEqual(len(image), FIRMWARE_BANK_SIZE)
         self.assertEqual(image[: len(newest_firmware_prefix())], newest_firmware_prefix())
@@ -113,17 +113,21 @@ class SecondaryBankImageTests(unittest.TestCase):
         self.assertEqual(acpd_checksum(image), checksum)
 
     def test_image_refuses_payloads_that_do_not_fit_a_bank(self) -> None:
-        for size in (3 * 1024 * 1024 - 1, FIRMWARE_BANK_FOOTER_OFFSET + 1):
+        # ACPd refuses images under 3 MiB; find_footer needs a byte between the image and the footer.
+        for size in (3 * 1024 * 1024 - 1, FIRMWARE_BANK_FOOTER_OFFSET):
             with self.subTest(size=size):
-                with self.assertRaisesRegex(FlashAnalysisError, "does not fit a firmware bank"):
-                    build_secondary_bank_image(b"\x00" * size)
-        image, _checksum = build_secondary_bank_image(b"\x00" * FIRMWARE_BANK_FOOTER_OFFSET)
-        self.assertEqual(len(image), FIRMWARE_BANK_SIZE)
+                with self.assertRaisesRegex(FlashAnalysisError, "does not fit a firmware bank") as raised:
+                    bank_image(b"\x00" * size)
+                self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_INCOMPATIBLE)
+        for size in (3 * 1024 * 1024, FIRMWARE_BANK_FOOTER_OFFSET - 1):
+            with self.subTest(size=size):
+                image, _checksum = bank_image(b"\x00" * size)
+                self.assertEqual(len(image), FIRMWARE_BANK_SIZE)
 
 
 class SecondaryRestoreTargetTests(unittest.TestCase):
     def test_restore_rewrites_an_invalid_secondary_with_the_newest_firmware(self) -> None:
-        inspection = inspect_full_banks()
+        inspection = inspect_banks()
         plan, download, restore = plan_full_restore(inspection)
 
         assert plan.secondary_refresh is not None
@@ -133,7 +137,7 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
         self.assertTrue(plan.write_requested)
         download.assert_called_once_with(syap="116", firmware_template=None, firmware_version=None, cache_dir=None)
         restore.assert_not_called()
-        image, checksum = build_secondary_bank_image(newest_firmware_prefix())
+        image, checksum = bank_image(newest_firmware_prefix())
         self.assertEqual(plan.secondary_refresh.image, image)
         self.assertEqual(plan.secondary_refresh.footer_checksum, checksum)
         self.assertEqual(plan.secondary_refresh.primary_sha256, inspection.primary.sha256)
@@ -141,30 +145,47 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
         jsonable = plan.to_jsonable()
         self.assertEqual(jsonable["target_bank"], "secondary")
         self.assertEqual(jsonable["secondary_refresh"]["device"], "/dev/rflash1.raw")
+        # The build to write is compared with no bank, so there is no match to report.
+        self.assertIsNone(plan.apple_match)
+        self.assertIsNone(jsonable["apple_match"])
 
     def test_firmware_version_choice_reaches_the_download(self) -> None:
-        _plan, download, _restore = plan_full_restore(inspect_full_banks(), firmware_version="7.6.9")
+        _plan, download, _restore = plan_full_restore(inspect_banks(), firmware_version="7.6.9")
 
         self.assertEqual(download.call_args.kwargs["firmware_version"], "7.6.9")
 
     def test_every_checked_model_rewrites_and_others_keep_the_refusal(self) -> None:
         for syap in ("106", "109", "113", "116"):
             with self.subTest(syap=syap):
-                plan, _download, _restore = plan_full_restore(inspect_full_banks(), syap=syap)
+                plan, _download, _restore = plan_full_restore(inspect_banks(), syap=syap)
                 self.assertIsNotNone(plan.secondary_refresh)
-        for syap in ("105", "114", "117", "119"):
+        for syap in ("104", "105", "108", "114", "117", "119"):
             with self.subTest(syap=syap):
-                with self.assertRaisesRegex(FlashAnalysisError, f"not supported on syAP {syap} yet"):
-                    plan_full_restore(inspect_full_banks(), syap=syap)
+                with self.assertRaisesRegex(FlashAnalysisError, "not supported on this model yet") as raised:
+                    plan_full_restore(inspect_banks(), syap=syap)
+                self.assertIs(raised.exception.code, ErrorCode.FLASH_SECONDARY_REFRESH_UNSUPPORTED)
+                self.assertIn("syAP 106, 109, 113, 116", raised.exception.detail)
+
+    def test_patch_points_at_restore_only_where_restore_can_rewrite_the_secondary(self) -> None:
+        # Elsewhere its card says to leave the firmware, never to restore or force.
+        build = SimpleNamespace(image=b"x" * 64, name="Apple firmware 7.8.1")
+        for syap, code in (("116", ErrorCode.SECONDARY_BANK_INVALID), ("104", ErrorCode.FLASH_SECONDARY_REFRESH_UNSUPPORTED)):
+            with self.subTest(syap=syap), mock.patch("timecapsulesmb.flash_workflow.choose_patch_build", return_value=build):
+                with self.assertRaises(FlashAnalysisError) as raised:
+                    plan_patch_primary(inspect_banks(), syap=syap, firmware_template=None)
+            self.assertIs(raised.exception.code, code)
+        steps = " ".join(cli_steps("flash", ErrorCode.FLASH_SECONDARY_REFRESH_UNSUPPORTED))
+        self.assertNotIn("--restore", steps)
+        self.assertNotIn("--force", steps)
 
     def test_a_secondary_both_reads_find_damaged_is_rewritten(self) -> None:
         # ACPd's cks2 is what it computes over its own read: over the damaged
         # data when there is a footer, 0 when it finds none.
         cases = {
-            "data does not match its footer": inspect_full_banks(secondary=damaged_secondary()),
-            "footer slot zeroed, ACPd finds no footer": inspect_full_banks(secondary=full_broken_secondary()),
-            "data does not match, ACPd finds no footer": inspect_full_banks(secondary=damaged_secondary(), cks2=0),
-            "erased bank": inspect_full_banks(secondary=b"\xff" * FIRMWARE_BANK_SIZE),
+            "data does not match its footer": inspect_banks(secondary=damaged_secondary()),
+            "footer slot zeroed, ACPd finds no footer": inspect_banks(secondary=full_broken_secondary()),
+            "data does not match, ACPd finds no footer": inspect_banks(secondary=damaged_secondary(), cks2=0),
+            "erased bank": inspect_banks(secondary=b"\xff" * FIRMWARE_BANK_SIZE),
         }
         for name, inspection in cases.items():
             with self.subTest(name):
@@ -179,17 +200,17 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
         # proceeds, and both say which read disagreed.
         cases = {
             "only ACPd's read matches the footer": (
-                inspect_full_banks(secondary=damaged_secondary(), cks2=damaged_secondary_footer()),
+                inspect_banks(secondary=damaged_secondary(), cks2=damaged_secondary_footer()),
                 "this backup's read does not match the footer checksum "
                 f"0x{damaged_secondary_footer():08x}, but ACPd's own read does",
             ),
             "only this backup's read matches the footer": (
-                inspect_full_banks(secondary=full_old_secondary(), cks2=0x12345678),
+                inspect_banks(secondary=full_old_secondary(), cks2=0x12345678),
                 "this backup's read matches the footer checksum "
                 f"0x{find_footer(full_old_secondary()).checksum:08x}, but ACPd's own read does not (cks2 0x12345678)",
             ),
             "only ACPd's read finds a footer": (
-                inspect_full_banks(secondary=full_broken_secondary(), cks2=0x12345678),
+                inspect_banks(secondary=full_broken_secondary(), cks2=0x12345678),
                 "this backup's read found no footer, but ACPd's own read found one (cks2 0x12345678)",
             ),
             "no cks2 in the backup": (
@@ -219,26 +240,46 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
                 self.assertEqual(steps[0], "Run `tcapsule flash --read-only` to back up and inspect the banks again.")
                 self.assertIn("`tcapsule flash --patch --force`", steps[-1])
 
+    def test_a_valid_secondary_whose_footer_reads_disagree_stops_every_unforced_write(self) -> None:
+        # The dump and ACPd's cks2 pass it, but a second read of its footer slot
+        # came back different: it may not be a bank to start from if the write stops.
+        secondary = full_old_secondary()
+        misread = bytes([secondary[-32] ^ 0xFF]) + secondary[-31:]
+        inspection = inspect_banks(secondary=secondary, secondary_footer_reread=misread)
+        self.assertTrue(inspection.secondary.backup_valid)
+        self.assertEqual(inspection.active_bank, "primary")
+
+        with self.assertRaises(SecondaryBankReadMismatchError) as patch_refusal:
+            require_primary_patch_ready(inspection)
+        self.assertIn("two reads of the secondary bank's footer slot returned different bytes", str(patch_refusal.exception))
+        with self.assertRaises(SecondaryBankReadMismatchError) as restore_refusal:
+            plan_full_restore(inspection)
+        self.assertIn("Refusing to restore because", str(restore_refusal.exception))
+        self.assertEqual(require_primary_patch_ready(inspection, force=True).name, "primary")
+        # The same bank read the same way twice restores as before.
+        plan, _download, restore = plan_full_restore(inspect_banks(secondary=secondary, secondary_footer_reread=secondary[-32:]))
+        self.assertEqual(plan.target_name, "primary")
+        restore.assert_called_once()
+
     def test_a_secondary_both_reads_find_intact_keeps_the_existing_refusals(self) -> None:
         # Its footer checks out in both reads, but it holds nothing we
         # recognize as firmware: nothing says rewriting it is safe.
-        unrecognized, checksum = build_secondary_bank_image(b"\x00" * (3 * 1024 * 1024))
-        inspection = inspect_full_banks(secondary=unrecognized)
+        unrecognized, checksum = bank_image(b"\x00" * (3 * 1024 * 1024))
+        inspection = inspect_banks(secondary=unrecognized)
         self.assertEqual(inspection.secondary.acp_checksum, checksum)
         self.assertFalse(inspection.secondary.backup_valid)
 
         with self.assertRaisesRegex(FlashAnalysisError, "the secondary firmware bank could not be analyzed") as restore_refusal:
             plan_full_restore(inspection)
-        self.assertNotIsInstance(restore_refusal.exception, SecondaryBankReadMismatchError)
+        self.assertEqual(restore_refusal.exception.code, ErrorCode.FLASH_BANK_UNREADABLE)
         with self.assertRaisesRegex(FlashAnalysisError, "both firmware banks must be valid backups") as patch_refusal:
             require_primary_patch_ready(inspection)
         self.assertNotIsInstance(patch_refusal.exception, (SecondaryBankInvalidError, SecondaryBankReadMismatchError))
 
     def test_force_patches_past_a_secondary_the_reads_disagree_about(self) -> None:
-        # An already patched primary needs no patch candidate, so the refusal
-        # under test is the only one in the way.
-        inspection = inspect_full_banks(
-            primary=make_full_bank(login=PATCHED_LOGIN_SCRIPT),
+        # What the primary holds does not matter to the checks before a
+        # patch, so the refusal under test is the only one in the way.
+        inspection = inspect_banks(
             secondary=damaged_secondary(),
             cks2=damaged_secondary_footer(),
         )
@@ -256,13 +297,13 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
         }
         for name, (bank, checksum, matches) in cases.items():
             with self.subTest(name):
-                secondary = inspect_full_banks(secondary=bank).secondary
+                secondary = inspect_banks(secondary=bank).secondary
                 self.assertEqual(secondary.stored_footer_checksum, checksum)
                 self.assertEqual(secondary.stored_footer_matches_data, matches)
         self.assertNotEqual(damaged_secondary_footer(), acpd_checksum(damaged_secondary()))
 
     def test_a_valid_secondary_keeps_the_existing_primary_restore(self) -> None:
-        plan, download, restore = plan_full_restore(inspect_full_banks(secondary=full_old_secondary()))
+        plan, download, restore = plan_full_restore(inspect_banks(secondary=full_old_secondary()))
 
         self.assertIsNone(plan.secondary_refresh)
         self.assertEqual(plan.target_name, "primary")
@@ -271,10 +312,10 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
 
     def test_no_rewrite_unless_the_primary_is_a_valid_running_bank(self) -> None:
         cases = {
-            "primary invalid, secondary valid": inspect_full_banks(primary=full_broken_secondary(), secondary=full_old_secondary()),
-            "both invalid": inspect_full_banks(primary=full_broken_secondary()),
-            "primary cks1 disagrees": inspect_full_banks(cks1=0x12345678),
-            "primary not the running kernel": inspect_full_banks(primary=make_full_bank(b"NetBSD 3.0 #0: other")),
+            "primary invalid, secondary valid": inspect_banks(primary=full_broken_secondary(), secondary=full_old_secondary()),
+            "both invalid": inspect_banks(primary=full_broken_secondary()),
+            "primary cks1 disagrees": inspect_banks(cks1=0x12345678),
+            "primary not the running kernel": inspect_banks(primary=make_full_bank(b"NetBSD 3.0 #0: other")),
         }
         for name, inspection in cases.items():
             with self.subTest(name):
@@ -286,18 +327,20 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
         # A read that came back short, or a model whose banks are another size.
         small = FIRMWARE_BANK_SIZE - 0x10000
         cases = {
-            "primary": inspect_full_banks(primary=make_full_bank(size=small)),
-            "secondary": inspect_full_banks(secondary=full_broken_secondary()[:small]),
+            "primary": inspect_banks(primary=make_full_bank(size=small)),
+            "secondary": inspect_banks(secondary=full_broken_secondary()[:small]),
         }
         for bank, inspection in cases.items():
             with self.subTest(bank=bank):
                 self.assertTrue(inspection.primary.backup_valid)
-                with self.assertRaisesRegex(FlashAnalysisError, f"the {bank} bank read {small} bytes, expected 7340032"):
+                with self.assertRaises(FlashAnalysisError) as raised:
                     plan_full_restore(inspection)
+                self.assertIs(raised.exception.code, ErrorCode.FLASH_SECONDARY_REFRESH_UNSUPPORTED)
+                self.assertIn(f"{bank} {small} bytes", raised.exception.detail)
 
     def test_patch_refusal_points_at_restore_when_only_the_secondary_is_bad(self) -> None:
         with self.assertRaises(SecondaryBankInvalidError) as raised:
-            require_primary_patch_ready(inspect_full_banks())
+            require_primary_patch_ready(inspect_banks())
 
         self.assertIn("secondary (backup) firmware bank is not a valid backup", str(raised.exception))
         # The code's next steps: restore the secondary, then patch; never force.
@@ -308,8 +351,8 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
     def test_a_bad_primary_with_a_good_secondary_asks_for_a_restart(self) -> None:
         # The bootloader starts the secondary, and ACPd copies it over the
         # primary: Apple's own recovery, not a secondary rewrite.
-        with self.assertRaises(PrimaryBankDamagedError) as raised:
-            require_primary_patch_ready(inspect_full_banks(primary=full_broken_secondary(), secondary=full_old_secondary()))
+        with self.assertRaises(FlashAnalysisError) as raised:
+            require_primary_patch_ready(inspect_banks(primary=full_broken_secondary(), secondary=full_old_secondary()))
 
         self.assertNotIsInstance(raised.exception, SecondaryBankInvalidError)
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_PRIMARY_DAMAGED)
@@ -444,7 +487,7 @@ class SecondaryRefreshServiceTests(unittest.TestCase):
         self.assertEqual(saved["flash_plan"]["target_bank"], "secondary")
         self.assertEqual(saved["flash_plan"]["secondary_refresh"]["image_size"], FIRMWARE_BANK_SIZE)
         decisions = {bank["name"]: bank["write_decision"] for bank in saved["banks"]}
-        self.assertEqual(decisions["secondary"], "invalid secondary bank rewrite with the newest Apple firmware planned")
+        self.assertEqual(decisions["secondary"], "invalid secondary bank rewrite with Apple firmware 7.8.1 planned")
         self.assertEqual(decisions["primary"], "primary bank left unmodified")
         self.assertTrue((self.backup_dir / "secondary.restore.basebinary").exists())
 
@@ -602,7 +645,7 @@ class SecondaryRestoreCliTests(CliTestCase):
 
         self.assertEqual(rc, 0)
         self.assertEqual(flash.erased, ["/dev/rflash1.raw"])
-        self.assertEqual(flash.secondary, build_secondary_bank_image(newest_firmware_prefix())[0])
+        self.assertEqual(flash.secondary, bank_image(newest_firmware_prefix())[0])
         self.assertIn("Backup firmware bank restored and verified.", text)
         self.assertIn("Run `tcapsule flash --patch` to install the boot hook.", text)
         self.assertNotIn("POWER-CYCLE REQUIRED", text)
@@ -624,8 +667,8 @@ class SecondaryRestoreCliTests(CliTestCase):
         self.assertNotIn("flash --patch", text)
 
     def test_restore_on_an_unrecognized_primary_suggests_no_next_step(self) -> None:
-        # Patch refuses a LOGIN it does not recognize, and restore would
-        # replace whatever it is: neither is ours to suggest.
+        # A LOGIN we do not recognize may be someone else's, and patch and
+        # restore would both replace it: neither is ours to suggest.
         flash = device(primary=make_full_bank(login=b"#!/bin/sh\n# someone else's LOGIN\n"))
 
         rc, text, _command_context, _prompt = self.run_cli(["--restore", "--yes"], flash)

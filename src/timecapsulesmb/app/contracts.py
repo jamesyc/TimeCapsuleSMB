@@ -5,7 +5,7 @@ from typing import Mapping
 from timecapsulesmb.checks.models import CheckResult
 from timecapsulesmb.core.summaries import Summary, english_count
 from timecapsulesmb.flash_state import apple_check_result
-from timecapsulesmb.flash_workflow import write_plan_summary
+from timecapsulesmb.flash_workflow import PatchChange, write_plan_summary
 from timecapsulesmb.services.app import jsonable
 from timecapsulesmb.services.doctor import doctor_report, doctor_result_details, doctor_status_counts
 from timecapsulesmb.services.maintenance import fsck_crash_signal
@@ -419,11 +419,12 @@ def _apple_matches(plan: Mapping[str, object]) -> list[Mapping[str, object]]:
     return [match for match in matches if isinstance(match, dict)]
 
 
-def _flash_plan_warnings(plan: Mapping[str, object]) -> list[str]:
+def _flash_plan_warnings(plan: Mapping[str, object]) -> list[dict[str, object]]:
+    """The plan's warnings as summaries (summary, summary_key, summary_args), which the app translates."""
     warnings = plan.get("warnings")
     if not isinstance(warnings, list):
         return []
-    return [str(warning) for warning in warnings if isinstance(warning, str) and warning.strip()]
+    return [dict(warning) for warning in warnings if isinstance(warning, dict) and _nonempty(warning.get("summary"))]
 
 
 def _nonempty(value: object) -> str | None:
@@ -473,8 +474,6 @@ def flash_plan_payload(raw: Mapping[str, object]) -> dict[str, object]:
         summary_fields = _download_summary(firmware_payload).fields()
     elif mode in ("patch", "restore"):
         summary_fields = write_plan_summary(plan).fields()
-    elif already_satisfied:
-        summary_fields = Summary("flash_plan_already_satisfied", "Flash plan is already satisfied; no write is needed.").fields()
     else:
         # Only patch and restore plans write, and they have keyed summaries above.
         summary_fields = _flash_summary_fields(None, f"Flash {mode} plan generated.")
@@ -503,8 +502,12 @@ def flash_write_payload(raw: Mapping[str, object]) -> dict[str, object]:
     rebooted = False
     waited_after_reboot = False
     bank = None
+    patch_change = None
+    firmware = None
     if isinstance(outcome, dict):
         bank = outcome.get("bank")
+        patch_change = outcome.get("patch_change")
+        firmware = _nonempty(outcome.get("firmware"))
         status = str(outcome.get("status") or status)
         mode = str(outcome.get("mode") or mode)
         write_validated = bool(outcome.get("write_validated"))
@@ -518,6 +521,13 @@ def flash_write_payload(raw: Mapping[str, object]) -> dict[str, object]:
         # A patch over a restore the device has not restarted from: it already runs the boot hook.
         summary_fields = Summary("flash_patch_write_validated_running",
                                  "Flash patch write validated; the device already runs the boot hook.").fields()
+    elif write_validated and mode == "patch" and patch_change == PatchChange.REPLACES_FIRMWARE.value and firmware:
+        summary_fields = Summary(
+            "flash_patch_update_validated",
+            f"Flash patch write validated: the primary bank now holds Apple firmware {firmware} with the boot hook; "
+            "manual power cycle required.",
+            (firmware,),
+        ).fields()
     elif write_validated and mode == "patch":
         summary_fields = Summary("flash_patch_write_validated_power_cycle",
                                  "Flash patch write validated; manual power cycle required.").fields()

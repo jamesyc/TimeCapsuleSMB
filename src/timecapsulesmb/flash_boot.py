@@ -41,6 +41,8 @@ safe one either way.
 
     event                               from               to
     patch write validated               in_sync (Apple's)  hook_waits_for_power_cycle
+    patch write of another build        in_sync, *_waits_* hook_waits_for_power_cycle
+                                        or unknown
     restore write validated             in_sync (hook)     unhook_waits_for_restart
     restore write validated             hook_waits_...     in_sync (the bank's build, unhooked)
     patch write validated               unhook_waits_...   in_sync (hook)
@@ -57,8 +59,11 @@ Utility goes back to an older one.
 
 A validated write leaves the primary intact and holding a known boot script,
 and the running script unchanged, so the state it leads to is boot_info's for
-those (after_primary_write). That state decides what follows the write
-(follow_up), and so what every message, confirmation and reboot says:
+those (after_primary_write), except after a patch that writes another build:
+the device runs the build it started with until it starts again, so the new
+build and its boot hook wait for the power cycle whatever script runs now.
+That state decides what follows the write (follow_up), and so what every
+message, confirmation and reboot says:
 
     state after the write        follow-up
     in_sync                      none: the device already runs what the bank holds
@@ -67,6 +72,12 @@ those (after_primary_write). That state decides what follows the write
     unknown                      what the operation needs when the device ran the
                                  other script (patch: power cycle; restore:
                                  restart); none when nothing was written
+
+The states otherwise follow boot scripts, not builds: no run reads which
+build the device runs, so a later run reads an old build running the boot
+hook as in sync, and the new build starts at the next restart. Nothing breaks
+meanwhile, and an AirPort Utility update never leaves this state, since it
+restarts the device itself.
 """
 from __future__ import annotations
 
@@ -103,16 +114,20 @@ BOOT_STATE_NOTES = {
     ),
     BootState.UNHOOK_WAITS_FOR_RESTART: (
         "The primary bank holds Apple's firmware again, but the device still runs the boot hook. "
-        "Restart the device to finish removing the boot hook."
+        "To finish removing the boot hook, restart the device in AirPort Utility, or unplug it for 10 seconds and plug "
+        "it back in."
     ),
     BootState.PRIMARY_DAMAGED: (
         "The primary bank fails its checksum, so the device starts from the secondary (backup) bank. "
-        "Restart the device: Apple's firmware then copies the backup bank over the primary. "
-        "If the primary bank still fails its checksum after the restart, update the firmware in AirPort Utility."
+        "Restart the device in AirPort Utility, or unplug it for 10 seconds and plug it back in: Apple's firmware "
+        "then copies the backup bank over the primary. "
+        "If the primary bank still fails its checksum after the restart, install the firmware again with AirPort "
+        "Utility: select the device, hold Option and click its version number, then choose the newest version."
     ),
     BootState.NOTHING_BOOTABLE: (
         "Neither firmware bank passes its checksum, so the device may not start again. Do not restart or unplug "
-        "the device. Install the firmware again with AirPort Utility now."
+        "the device. Install the firmware again with AirPort Utility now: select the device, hold Option and click "
+        "its version number, then choose the newest version."
     ),
     BootState.READS_DISAGREE: (
         "Two reads of a firmware bank disagree, so it is not clear which bank the device starts from. "
@@ -164,8 +179,14 @@ def boot_info(
     return _primary_starts(primary_login, running_login)
 
 
-def after_primary_write(*, written_login: str, running_login: str | None) -> BootInfo:
-    """The state once a validated write left the primary intact, holding `written_login`."""
+def after_primary_write(*, written_login: str, running_login: str | None, replaces_build: bool = False) -> BootInfo:
+    """The state once a validated write left the primary intact, holding `written_login`.
+
+    `replaces_build`: the write put another build in the bank, which only a
+    patch does (restore writes the bank's own build back).
+    """
+    if replaces_build and written_login == "already_patched":
+        return BootInfo(BootState.HOOK_WAITS_FOR_POWER_CYCLE, "primary")
     return _primary_starts(written_login, running_login)
 
 

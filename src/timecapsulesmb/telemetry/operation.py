@@ -42,7 +42,6 @@ OPTION_KEYS = frozenset({
     "no_wait",
     "persist_password",
     "rsync_enabled",
-    "reboot_after_write",
     "require_smb_encryption",
     "require_smb_signing",
     "smb_browse_compatibility",
@@ -274,7 +273,6 @@ def _details_flash(params: Mapping[str, object], payload: object | None) -> dict
     _copy_param(params, details, "action", to_key="flash_action")
     _copy_param(params, details, "mode", to_key="flash_mode")
     _copy_param(params, details, "force")
-    _copy_param(params, details, "reboot_after_write")
     _copy_param(params, details, "wait_after_reboot")
     if params.get("backup_dir") not in (None, ""):
         details["backup_dir_provided"] = True

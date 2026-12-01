@@ -182,7 +182,7 @@ final class PendingConfirmationTests: XCTestCase {
         XCTAssertNil(params["mount_wait"])
     }
 
-    func testChineseFirmwareRestoreKeepsBankAndHostInTheirRoles() throws {
+    func testChineseFirmwareRestoreKeepsBuildAndHostInTheirRoles() throws {
         let originalLanguage = L10n.currentLanguage
         defer { L10n.apply(language: originalLanguage) }
         L10n.apply(language: .simplifiedChinese)
@@ -192,23 +192,65 @@ final class PendingConfirmationTests: XCTestCase {
                 "confirmation_id": .string("restore-confirmation"),
                 "presentation_id": .string("flash.restore_write"),
                 "presentation_values": .object([
-                    "target_bank": .string("bank-B"),
+                    "target_bank": .string("primary"),
+                    "firmware": .string("7.8.1"),
                     "host": .string("capsule.example")
                 ])
             ])
         )
         let confirmation = try XCTUnwrap(PendingConfirmation(confirmationEvent: event, originalParams: [:]))
         XCTAssertEqual(confirmation.title, "恢复苹果固件？")
-        XCTAssertEqual(confirmation.message, "将固件区 bank-B（位于 capsule.example）恢复为苹果原厂固件，并在验证后重启？")
+        XCTAssertEqual(confirmation.message, "将苹果原厂固件 7.8.1 恢复到主固件区（位于 capsule.example），并在验证后重启？")
         XCTAssertEqual(confirmation.actionTitle, "写入固件")
+    }
+
+    func testAPatchThatReplacesTheFirmwareNamesTheBuildThenTheDevice() throws {
+        let originalLanguage = L10n.currentLanguage
+        defer { L10n.apply(language: originalLanguage) }
+        let values: [String: JSONValue] = ["firmware": .string("7.8.1"), "host": .string("capsule.example")]
+        let cases: [(language: AppLanguage, title: String, message: String)] = [
+            (.english, "Update Firmware and Add Boot Hook?",
+             "This replaces the firmware in the primary bank with Apple firmware 7.8.1 and adds the boot hook. A manual power cycle is required after a successful write. Write it to the primary firmware bank on capsule.example?"),
+            (.simplifiedChinese, "更新固件并添加启动钩子？",
+             "这会将主固件区的固件替换为苹果固件 7.8.1，并添加启动钩子。成功写入后需要手动断电重启。要写入 capsule.example 的主固件区吗？"),
+        ]
+        for testCase in cases {
+            L10n.apply(language: testCase.language)
+            let event = BackendEvent(
+                type: "error", operation: "flash", code: "confirmation_required",
+                details: .object([
+                    "confirmation_id": .string("update-confirmation"),
+                    "presentation_id": .string("flash.patch_update_write"),
+                    "presentation_values": .object(values)
+                ])
+            )
+            let confirmation = try XCTUnwrap(PendingConfirmation(confirmationEvent: event, originalParams: [:]))
+            XCTAssertEqual(confirmation.title, testCase.title)
+            XCTAssertEqual(confirmation.message, testCase.message)
+        }
+    }
+
+    func testAPatchUpdateWithoutTheBuildItWritesFallsBackToTheHelpersText() throws {
+        let event = BackendEvent(
+            type: "error", operation: "flash", code: "confirmation_required",
+            details: .object([
+                "message": .string("Helper text?"),
+                "confirmation_id": .string("update-confirmation"),
+                "presentation_id": .string("flash.patch_update_write"),
+                "presentation_values": .object(["host": .string("capsule.example")])
+            ])
+        )
+        let confirmation = try XCTUnwrap(PendingConfirmation(confirmationEvent: event, originalParams: [:]))
+        XCTAssertEqual(confirmation.message, "Helper text?")
     }
 
     func testAWriteTheDeviceAlreadyRunsTheResultOfSaysNoRestartFollows() throws {
         let cases: [(id: String, values: [String: JSONValue], message: String)] = [
             ("flash.patch_write_running", ["host": .string("capsule.example")],
              "The device still runs the boot hook, so no power cycle is needed after the write. Patch the primary firmware bank boot hook on capsule.example?"),
-            ("flash.restore_write_running", ["target_bank": .string("primary"), "host": .string("capsule.example")],
-             "The device still runs Apple's boot script, so no restart is needed after the write. Restore Apple stock firmware to the primary firmware bank on capsule.example?"),
+            ("flash.restore_write_running",
+             ["target_bank": .string("primary"), "firmware": .string("7.8.1"), "host": .string("capsule.example")],
+             "The device still runs Apple's boot script, so no restart is needed after the write. Restore Apple stock firmware 7.8.1 to the primary firmware bank on capsule.example?"),
         ]
         for testCase in cases {
             let event = BackendEvent(
@@ -370,7 +412,8 @@ final class PendingConfirmationTests: XCTestCase {
                 "presentation_id": .string("flash.restore_write"),
                 "presentation_values": .object([
                     "host": .string("10.0.0.2"),
-                    "target_bank": .string("primary")
+                    "target_bank": .string("primary"),
+                    "firmware": .string("7.8.1")
                 ])
             ])
         )
@@ -380,7 +423,7 @@ final class PendingConfirmationTests: XCTestCase {
         XCTAssertEqual(confirmation.title, "Restore Apple Firmware?")
         XCTAssertEqual(
             confirmation.message,
-            "Restore Apple stock firmware to the primary firmware bank on 10.0.0.2 and reboot after validation?"
+            "Restore Apple stock firmware 7.8.1 to the primary firmware bank on 10.0.0.2 and reboot after validation?"
         )
         XCTAssertEqual(confirmation.actionTitle, "Write Firmware")
     }

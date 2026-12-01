@@ -5,9 +5,10 @@ import functools
 import re
 import struct
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from timecapsulesmb.basebinary import (
@@ -15,6 +16,7 @@ from timecapsulesmb.basebinary import (
     BasebinaryHeader,
     BasebinaryKey,
     compose_basebinary,
+    parse_nested_basebinary,
 )
 from timecapsulesmb.flash import (
     STOCK_LOGIN_NETBSD4_DUMMY,
@@ -25,12 +27,13 @@ from timecapsulesmb.flash import (
     GzipMemberInfo,
     LoginInfo,
     find_footer,
+    hook_image,
     inspect_flash_banks,
     sha256_hex,
 )
 from timecapsulesmb.flash_boot import BootInfo, BootState
 from timecapsulesmb.flash_payloads import AcpFlashPayload
-from timecapsulesmb.flash_workflow import plan_restore_apple, require_primary_patch_ready
+from timecapsulesmb.flash_workflow import plan_restore_apple
 from timecapsulesmb.services.flash import FlashInputs
 
 
@@ -65,15 +68,17 @@ def make_bank(
     login: bytes = STOCK_LOGIN_NETBSD4_DUMMY,
     release: bytes = b"NetBSD 4.0 #0: test",
     extra_gzip_magic: bytes = b"",
+    room: int = 16,
 ) -> bytes:
-    """A kernel bank: a gzip member holding the release and LOGIN, then Apple's footer."""
+    """A kernel bank: a gzip member holding the release and LOGIN, `room`
+    erased bytes, then Apple's footer slot at bank end - 32."""
     decompressed = b"kernel " + release + b"\n" + (b"A" * 128) + login + (b"\x00" * 64)
     gz = make_gzip_member(decompressed)
     prefix = b"BOOT" + extra_gzip_magic + (b"\x00" * 16)
     body = prefix + gz + b"\x00\x00"
     end_offset = len(body)
     checksum = zlib.adler32(body) & 0xFFFFFFFF
-    return body + (b"\xff" * 16) + struct.pack(">II", checksum, end_offset) + (b"\xff" * 24)
+    return body + (b"\xff" * room) + struct.pack(">II", checksum, end_offset) + (b"\xff" * 24)
 
 
 def bank_checksum(bank: bytes) -> int:
@@ -142,21 +147,82 @@ def firmware_template(
     return compose_basebinary(outer_header, inner)
 
 
-def patched_bank(bank: bytes, secondary: bytes | None = None) -> bytes:
-    """The primary bank the patch builder produces from this stock bank."""
-    fallback_secondary = secondary or make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+def patched_bank(bank: bytes) -> bytes:
+    """This stock bank after a patch of its own build: the boot hook in place of
+    its LOGIN script, and the footer checksum that ACPd writes for it."""
+    end = bank_end_offset(bank)
     with zopfli_available():
-        inspection = inspect_flash_banks(
-            primary_data=bank,
-            secondary_data=fallback_secondary,
-            cks1=bank_checksum(bank),
-            cks2=bank_checksum(fallback_secondary),
-            os_release="4.0_STABLE",
-            build_primary_patch_candidate=True,
-        )
-    active = require_primary_patch_ready(inspection)
-    assert active.patch is not None
-    return active.patch.target_bank
+        hooked = hook_image(bank[:end])
+    rebuilt = bytearray(bank)
+    rebuilt[:end] = hooked
+    rebuilt[-32:-28] = struct.pack(">I", zlib.adler32(hooked) & 0xFFFFFFFF)
+    return bytes(rebuilt)
+
+
+def acpd_wrote(previous: bytes, image: bytes, *, erase_tail: bool = True) -> bytes:
+    """Bank `previous` after ACPd writes firmware `image` into it: the image,
+    then 0xFF (`erase_tail`) or the bytes already there, and the footer slot's
+    checksum and length at bank end - 32."""
+    footer = len(previous) - 32
+    bank = bytearray(b"\xff" * len(previous)) if erase_tail else bytearray(previous)
+    bank[: len(image)] = image
+    bank[footer : footer + 8] = struct.pack(">II", zlib.adler32(image) & 0xFFFFFFFF, len(image))
+    return bytes(bank)
+
+
+class FakeAcpdWriter:
+    """ACPd writing the primary bank, for write tests.
+
+    It records the basebinary ACP sends and reads the bank back as ACPd
+    leaves it (acpd_wrote), with cks1 its footer checksum. Before a write it
+    reads back `previous`. `damage` changes what is read back after a write;
+    `cks1_error` fails the cks1 read.
+    """
+
+    def __init__(
+        self,
+        previous: bytes,
+        *,
+        erase_tail: bool = True,
+        damage: Callable[[bytes], bytes] | None = None,
+        cks1_error: Exception | None = None,
+    ) -> None:
+        self.previous = previous
+        self.erase_tail = erase_tail
+        self.damage = damage
+        self.cks1_error = cks1_error
+        self.payload: bytes | None = None
+        self.writes = 0
+
+    @property
+    def image(self) -> bytes:
+        """The firmware image ACP sent, as ACPd writes it into the bank."""
+        assert self.payload is not None, "nothing was written"
+        return parse_nested_basebinary(self.payload).inner.payload
+
+    def flash(self, _host: str, _password: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
+        self.writes += 1
+        self.payload = payload
+        return SimpleNamespace(command=0x03, reply_body=b"")
+
+    def readback(self, _connection: object, _device: str, **_kwargs: object) -> bytes:
+        if self.payload is None:
+            return self.previous
+        bank = acpd_wrote(self.previous, self.image, erase_tail=self.erase_tail)
+        return bank if self.damage is None else self.damage(bank)
+
+    def cks1(self, _host: str, _password: str, name: str, **_kwargs: object) -> int:
+        assert name == "cks1", name
+        if self.cks1_error is not None:
+            raise self.cks1_error
+        return zlib.adler32(self.image) & 0xFFFFFFFF
+
+    @contextmanager
+    def patched(self) -> Iterator["FakeAcpdWriter"]:
+        with mock.patch("timecapsulesmb.services.flash.flash_firmware_bank", side_effect=self.flash), \
+                mock.patch("timecapsulesmb.services.flash.dump_remote_bank", side_effect=self.readback), \
+                mock.patch("timecapsulesmb.services.flash.get_property_int", side_effect=self.cks1):
+            yield self
 
 
 # Full-size banks for the secondary bank rewrite (tests/test_flash_secondary.py).
@@ -316,15 +382,18 @@ def newest_firmware_payload() -> AcpFlashPayload:
     )
 
 
-def inspect_full_banks(
+def inspect_banks(
     primary: bytes | None = None,
     secondary: bytes | None = None,
     *,
     cks1: int | None = None,
     cks2: int | None = None,
-):
-    """Inspect two banks (by default a valid primary and a secondary with no footer)
-    with the cks1/cks2 ACPd would report for them, unless given."""
+    **inspect: object,
+) -> FlashInspection:
+    """Inspect two banks (by default a valid full primary and a full secondary
+    with no footer) with the cks1/cks2 ACPd would report for them, unless
+    given. `inspect` goes to inspect_flash_banks (live_login, the footer
+    rereads, or an os_release other than 4.0_STABLE)."""
     primary = full_primary() if primary is None else primary
     secondary = full_broken_secondary() if secondary is None else secondary
     return inspect_flash_banks(
@@ -332,7 +401,7 @@ def inspect_full_banks(
         secondary_data=secondary,
         cks1=acpd_checksum(primary) if cks1 is None else cks1,
         cks2=acpd_checksum(secondary) if cks2 is None else cks2,
-        os_release=FULL_BANK_OS_RELEASE,
+        **{"os_release": FULL_BANK_OS_RELEASE, **inspect},
     )
 
 

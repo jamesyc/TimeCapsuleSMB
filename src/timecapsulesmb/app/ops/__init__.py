@@ -121,7 +121,6 @@ OPERATION_SPECS: tuple[OperationSpec, ...] = (
             "firmware_version",
             "force",
             "mode",
-            "reboot_after_write",
             "wait_after_reboot",
         }),
         telemetry=True,

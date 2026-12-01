@@ -194,9 +194,9 @@ let flashStagePolicies: [String: (risk: String, cancellable: Bool)] = {
 
 /// How Check Apple Firmware against 7.8.1 ended, named by the helper's payload for it.
 enum AppleCheckOutcome: String {
-    /// One candidate bank, byte-identical to Apple's firmware.
-    case activeMatches = "flash_apple_stock_match_version"
-    /// Two candidate banks, both byte-identical.
+    /// One bank compared, the other unreadable, byte-identical to Apple's firmware.
+    case oneBankMatches = "flash_apple_stock_match_version"
+    /// Both banks compared, both byte-identical.
     case allMatch = "flash_apple_all_match_version"
     /// A primary with the boot hook and a secondary byte-identical to Apple's.
     case bootHook = "flash_apple_check_boot_hook"
@@ -212,8 +212,8 @@ enum AppleCheckOutcome: String {
     case incompleteKey = "flash_apple_check_incomplete_key"
     /// As `incomplete`, because a build could not be used.
     case incompleteUnusable = "flash_apple_check_incomplete_unusable"
-    /// One candidate bank, byte-identical to Apple's firmware in a file with no version.
-    case activeMatchesNoVersion = "flash_apple_stock_match"
+    /// One bank compared, byte-identical to Apple's firmware in a file with no version.
+    case oneBankMatchesNoVersion = "flash_apple_stock_match"
     /// As `secondaryUnpublished`, the secondary compared with three builds.
     case secondaryUnpublishedRange = "flash_apple_check_secondary_unpublished_range"
     /// One bank that is not the version the user named.

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 import importlib
 import struct
 import zlib
 
-from timecapsulesmb.core.error_codes import CodedError
+from timecapsulesmb.core.error_codes import CodedError, ErrorCode
 from timecapsulesmb.core.errors import missing_dependency_message, require_python_module
 from timecapsulesmb.core.install import tcapsule_command
 from timecapsulesmb.flash_boot import BootInfo, boot_info
@@ -53,6 +53,10 @@ MIN_FOOTER_END_OFFSET = 16
 # The footer slot at the end of a bank, where ACPd and the bootloader read the
 # image checksum and end offset.
 FOOTER_SLOT_SIZE = 32
+FIRMWARE_BANK_SIZE = 0x700000
+FIRMWARE_BANK_FOOTER_OFFSET = FIRMWARE_BANK_SIZE - FOOTER_SLOT_SIZE
+# ACPd refuses bank images under 3 MiB.
+MIN_FIRMWARE_BANK_IMAGE_SIZE = 3 * 1024 * 1024
 
 
 class FlashAnalysisError(CodedError):
@@ -101,18 +105,6 @@ class CompressionResult:
 
 
 @dataclass(frozen=True)
-class PatchBuildInfo:
-    target_bank_sha256: str
-    patched_image_sha256: str
-    patched_gzip_length: int
-    compression_method: str
-    changed_range_start: int
-    changed_range_end: int
-    footer_checksum: int
-    target_bank: bytes
-
-
-@dataclass(frozen=True)
 class BankAnalysis:
     name: str
     device: str
@@ -129,23 +121,12 @@ class BankAnalysis:
     kernel_identity_match: bool
     kernel_identity_detail: str
     # Why the device could not be running this bank: its checksum, ACPd's,
-    # or a kernel other than the running one. Only a bank with none is
-    # compared with Apple's firmware.
+    # or a kernel other than the running one.
     bank_check_failures: tuple[str, ...]
-    patch: PatchBuildInfo | None
-    patch_error: str | None
 
     @property
     def passes_bank_checks(self) -> bool:
         return not self.bank_check_failures
-
-
-@dataclass(frozen=True)
-class FlashAnalysis:
-    primary: BankAnalysis
-    secondary: BankAnalysis
-    # The bank the bootloader starts (flash_boot), or None.
-    active_bank: str | None
 
 
 @dataclass(frozen=True)
@@ -180,6 +161,8 @@ class FlashInspection:
     secondary: BankInspection
     # flash_boot: which bank starts and whether the device runs what it holds.
     boot: BootInfo
+    # The running kernel's release (uname -r): the firmware patch writes must run it.
+    os_release: str
     # classify_login of the device's live /etc/rc.d/LOGIN, None when unread.
     running_login: str | None = None
 
@@ -188,29 +171,6 @@ class FlashInspection:
         """The bank the bootloader starts; None when no bank passes its checksum or the reads disagree."""
         return self.boot.starts_from
 
-    @property
-    def strict_analysis(self) -> FlashAnalysis | None:
-        if self.primary.analysis is None or self.secondary.analysis is None:
-            return None
-        return FlashAnalysis(
-            primary=self.primary.analysis,
-            secondary=self.secondary.analysis,
-            active_bank=self.active_bank,
-        )
-
-
-def write_decision_for_bank(analysis: FlashAnalysis, bank: BankAnalysis) -> str:
-    if analysis.active_bank is None:
-        return "no bank known to start; no patched output written"
-    if bank.name != analysis.active_bank:
-        return "inactive bank left unmodified"
-    if bank.login.classification == "already_patched":
-        return "active bank already patched; no patched output written"
-    if bank.patch is not None:
-        return "active bank patch candidate"
-    if bank.patch_error:
-        return f"active bank patch refused: {bank.patch_error}"
-    return f"active bank patch refused: LOGIN classification {bank.login.classification}"
 
 
 def sha256_hex(data: bytes) -> str:
@@ -294,7 +254,7 @@ def _hooked_decompressed(decompressed: bytes, login: LoginInfo) -> bytes:
 
 
 def bank_is_build_with_boot_hook(bank: BankAnalysis, build: bytes) -> bool:
-    """Whether this bank is exactly what build_patch makes from this Apple build.
+    """Whether this bank is exactly what hook_image makes from this Apple build.
 
     The patch changes only the LOGIN script inside the gzip member: it writes
     the boot hook over Apple's script, pads it with NULs to the script's
@@ -417,17 +377,25 @@ def _compress_patched_image_with_zopfli(data: bytes, *, max_length: int) -> Comp
     return compression
 
 
-def build_patch(data: bytes, footer: FooterInfo, gzip_member: GzipMemberInfo, login: LoginInfo) -> PatchBuildInfo | None:
-    if not login.patchable:
-        return None
+def hook_image(prefix: bytes) -> bytes:
+    """Apple's firmware image `prefix` with the boot hook in place of its LOGIN script.
+
+    Only the script changes: the boot hook is written over Apple's script and
+    padded with NULs to its length, the gzip member is recompressed, and the
+    shorter member is padded with zeros to its old length, so every byte
+    outside the member stays the build's (bank_is_build_with_boot_hook checks
+    a bank against exactly this).
+    """
+    gzip_member = _image_member(prefix)
+    login = classify_login(gzip_member.decompressed)
+    if login.classification != "stock" or not login.patchable:
+        raise FlashAnalysisError(f"firmware LOGIN classification is {login.classification}; expected stock")
     assert login.offset is not None
     assert login.length is not None
     if len(PATCHED_LOGIN_SCRIPT) > login.length:
         raise FlashAnalysisError("patched LOGIN script does not fit in the original script region")
 
-    patched_decompressed = bytearray(gzip_member.decompressed)
-    replacement = PATCHED_LOGIN_SCRIPT + (b"\x00" * (login.length - len(PATCHED_LOGIN_SCRIPT)))
-    patched_decompressed[login.offset : login.offset + login.length] = replacement
+    patched_decompressed = _hooked_decompressed(gzip_member.decompressed, login)
 
     changed_indexes = [
         idx
@@ -436,42 +404,39 @@ def build_patch(data: bytes, footer: FooterInfo, gzip_member: GzipMemberInfo, lo
     ]
     if not changed_indexes:
         raise FlashAnalysisError("patch did not change the decompressed image")
-    changed_start = changed_indexes[0]
-    changed_end = changed_indexes[-1] + 1
-    if changed_start < login.offset or changed_end > login.offset + login.length:
+    if changed_indexes[0] < login.offset or changed_indexes[-1] + 1 > login.offset + login.length:
         raise FlashAnalysisError("decompressed patch changed bytes outside the LOGIN script region")
 
-    compression = _compress_patched_image_with_zopfli(bytes(patched_decompressed), max_length=gzip_member.consumed_length)
+    compression = _compress_patched_image_with_zopfli(patched_decompressed, max_length=gzip_member.consumed_length)
+    padded_gzip = compression.data + (b"\x00" * (gzip_member.consumed_length - compression.length))
+    hooked = prefix[: gzip_member.offset] + padded_gzip + prefix[gzip_member.end_offset :]
 
-    rebuilt = bytearray(data)
-    patched_gzip = compression.data
-    padded_gzip = patched_gzip + (b"\x00" * (gzip_member.consumed_length - len(patched_gzip)))
-    rebuilt[gzip_member.offset : gzip_member.end_offset] = padded_gzip
-    checksum = zlib.adler32(memoryview(rebuilt)[: footer.end_offset]) & 0xFFFFFFFF
-    rebuilt[footer.offset : footer.offset + 4] = struct.pack(">I", checksum)
-
-    round_trip = _decompress_gzip_member(bytes(rebuilt), gzip_member.offset)
-    if round_trip is None or round_trip.decompressed != bytes(patched_decompressed):
+    round_trip = _decompress_gzip_member(hooked, gzip_member.offset)
+    if round_trip is None or round_trip.decompressed != patched_decompressed:
         raise FlashAnalysisError("patched gzip member did not round-trip to the expected decompressed image")
-
-    return PatchBuildInfo(
-        target_bank_sha256=sha256_hex(bytes(rebuilt)),
-        patched_image_sha256=sha256_hex(bytes(patched_decompressed)),
-        patched_gzip_length=len(patched_gzip),
-        compression_method=compression.method,
-        changed_range_start=changed_start,
-        changed_range_end=changed_end,
-        footer_checksum=checksum,
-        target_bank=bytes(rebuilt),
-    )
+    return hooked
 
 
-def _with_patch_candidate(bank: BankAnalysis) -> BankAnalysis:
-    try:
-        patch = build_patch(bank.data, bank.footer, bank.gzip_member, bank.login)
-    except FlashAnalysisError as exc:
-        return replace(bank, patch=None, patch_error=str(exc))
-    return replace(bank, patch=patch, patch_error=None)
+def runs_kernel_release(prefix: bytes, os_release: str) -> tuple[bool, str]:
+    """Whether firmware image `prefix` holds the running kernel's release, and what was found."""
+    return _identity_matches(_image_member(prefix).decompressed, os_release=os_release)
+
+
+def bank_image(prefix: bytes) -> tuple[bytes, int]:
+    """A whole bank as Apple lays it out: the firmware image, 0xFF, then the
+    footer at bank end - 32 with the image's checksum and length. Returns the
+    bank and the checksum."""
+    if not MIN_FIRMWARE_BANK_IMAGE_SIZE <= len(prefix) < FIRMWARE_BANK_FOOTER_OFFSET:
+        raise FlashAnalysisError(
+            "Apple firmware payload size does not fit a firmware bank.",
+            code=ErrorCode.FLASH_FIRMWARE_INCOMPATIBLE,
+            detail=f"{len(prefix)} bytes; a bank holds {MIN_FIRMWARE_BANK_IMAGE_SIZE}..{FIRMWARE_BANK_FOOTER_OFFSET - 1}.",
+        )
+    checksum = zlib.adler32(prefix) & 0xFFFFFFFF
+    image = bytearray(b"\xff" * FIRMWARE_BANK_SIZE)
+    image[: len(prefix)] = prefix
+    image[FIRMWARE_BANK_FOOTER_OFFSET : FIRMWARE_BANK_FOOTER_OFFSET + 8] = struct.pack(">II", checksum, len(prefix))
+    return bytes(image), checksum
 
 
 def analyze_bank(
@@ -481,7 +446,6 @@ def analyze_bank(
     data: bytes,
     acp_checksum: int | None,
     os_release: str,
-    build_patch_candidate: bool = True,
 ) -> BankAnalysis:
     footer = find_footer(data)
     acp_matches = None if acp_checksum is None else acp_checksum == footer.checksum
@@ -491,7 +455,7 @@ def analyze_bank(
     check_failures = _acp_checksum_failures(name, footer.checksum, acp_checksum)
     if not identity_match:
         check_failures += (identity_detail,)
-    analysis = BankAnalysis(
+    return BankAnalysis(
         name=name,
         device=device,
         data=data,
@@ -506,12 +470,7 @@ def analyze_bank(
         kernel_identity_match=identity_match,
         kernel_identity_detail=identity_detail,
         bank_check_failures=check_failures,
-        patch=None,
-        patch_error=None,
     )
-    if build_patch_candidate:
-        return _with_patch_candidate(analysis)
-    return analysis
 
 
 def stored_footer(data: bytes) -> tuple[int, bool] | None:
@@ -572,7 +531,6 @@ def inspect_bank(
     data: bytes,
     acp_checksum: int | None,
     os_release: str,
-    build_patch_candidate: bool = False,
     footer_slot_reread: bytes | None = None,
 ) -> BankInspection:
     footer_slot = stored_footer(data)
@@ -589,7 +547,6 @@ def inspect_bank(
             data=data,
             acp_checksum=acp_checksum,
             os_release=os_release,
-            build_patch_candidate=build_patch_candidate,
         )
     except FlashAnalysisError as exc:
         error = str(exc)
@@ -639,7 +596,6 @@ def inspect_flash_banks(
     cks1: int | None,
     cks2: int | None,
     os_release: str,
-    build_primary_patch_candidate: bool = False,
     live_login: bytes | None = None,
     running_login: str | None = None,
     primary_footer_reread: bytes | None = None,
@@ -655,7 +611,6 @@ def inspect_flash_banks(
         data=primary_data,
         acp_checksum=cks1,
         os_release=os_release,
-        build_patch_candidate=build_primary_patch_candidate,
         footer_slot_reread=primary_footer_reread,
     )
     secondary = inspect_bank(
@@ -664,7 +619,6 @@ def inspect_flash_banks(
         data=secondary_data,
         acp_checksum=cks2,
         os_release=os_release,
-        build_patch_candidate=False,
         footer_slot_reread=secondary_footer_reread,
     )
     if live_login is not None:
@@ -676,7 +630,9 @@ def inspect_flash_banks(
         primary_login=None if primary.analysis is None else primary.analysis.login.classification,
         running_login=running_login,
     )
-    return FlashInspection(primary=primary, secondary=secondary, boot=boot, running_login=running_login)
+    return FlashInspection(
+        primary=primary, secondary=secondary, boot=boot, os_release=os_release, running_login=running_login,
+    )
 
 
 def bank_to_jsonable(
@@ -716,16 +672,6 @@ def bank_to_jsonable(
         "kernel_identity_match": bank.kernel_identity_match,
         "kernel_identity_detail": bank.kernel_identity_detail,
         "bank_check_failures": list(bank.bank_check_failures),
-        "patch": None if bank.patch is None else {
-            "target_bank_sha256": bank.patch.target_bank_sha256,
-            "patched_image_sha256": bank.patch.patched_image_sha256,
-            "patched_gzip_length": bank.patch.patched_gzip_length,
-            "compression_method": bank.patch.compression_method,
-            "changed_range_start": bank.patch.changed_range_start,
-            "changed_range_end": bank.patch.changed_range_end,
-            "footer_checksum": f"0x{bank.patch.footer_checksum:08x}",
-        },
-        "patch_error": bank.patch_error,
     }
     if include_data:
         payload["data"] = bank.data
@@ -758,8 +704,6 @@ def bank_inspection_to_jsonable(
             "passes_bank_checks": bank.passes_bank_checks,
             "bank_check_failures": list(bank.bank_check_failures),
             "analysis_error": bank.error,
-            "patch": None,
-            "patch_error": None,
         }
 
     payload = bank_to_jsonable(
@@ -782,11 +726,8 @@ def inspection_to_jsonable(
     *,
     write_policy: str = "read_only",
 ) -> dict[str, object]:
-    strict_analysis = inspection.strict_analysis
-
     def decision(bank: BankInspection) -> str:
-        if strict_analysis is not None and bank.analysis is not None:
-            return write_decision_for_bank(strict_analysis, bank.analysis)
+        """A bank's line before any plan: planning a write replaces it (services.flash)."""
         if bank.error is not None:
             return f"bank inspection failed: {bank.error}"
         return "no firmware write planned"
@@ -801,21 +742,6 @@ def inspection_to_jsonable(
             bank_inspection_to_jsonable(inspection.secondary, write_decision=decision(inspection.secondary)),
         ],
     }
-
-
-def bank_checks_error_message(analysis: FlashAnalysis) -> str:
-    """Why no bank could be checked, then each bank's result."""
-    return "\n".join((
-        "No firmware bank passed its checksum and kernel checks",
-        _bank_selection_line(analysis.primary),
-        _bank_selection_line(analysis.secondary),
-    ))
-
-
-def _bank_selection_line(bank: BankAnalysis) -> str:
-    if bank.passes_bank_checks:
-        return f"{bank.name} accepted"
-    return f"{bank.name} rejected: {', '.join(bank.bank_check_failures)}"
 
 
 def bank_inspection_status_line(bank: BankInspection) -> str:

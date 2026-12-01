@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Callable
 
-from timecapsulesmb.apple_firmware import normalize_syap
+from timecapsulesmb.apple_firmware import firmware_source_field, normalize_syap
 from timecapsulesmb.core.config import AIRPORT_IDENTITIES_BY_SYAP
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.net import endpoint_host
@@ -28,6 +28,7 @@ from timecapsulesmb.flash_workflow import (
     SECONDARY_BANK_DEVICE,
     SECONDARY_BANK_WRITE_COMMAND,
     FlashPlan,
+    PatchChange,
     plan_check_apple,
     plan_download_only,
     plan_patch_primary,
@@ -164,7 +165,7 @@ def read_acp_property_int(acp_host: str, password: str, name: str) -> int:
     try:
         return get_property_int(acp_host, password, name)
     except ACPError as exc:
-        raise FlashAnalysisError(f"ACP property {name} read failed: {exc}") from exc
+        raise FlashAnalysisError(f"ACP property {name} read failed: {exc}", code=ErrorCode.REMOTE_ERROR) from exc
 
 
 def read_flash_inputs(
@@ -245,10 +246,12 @@ def apply_flash_plan_to_manifest(manifest: dict[str, object], plan: FlashPlan) -
         if plan.mode == "patch":
             if plan.already_satisfied:
                 bank["write_decision"] = "primary bank already patched; no write needed"
+            elif plan.patch_change is PatchChange.REPLACES_FIRMWARE:
+                bank["write_decision"] = f"primary bank update to Apple firmware {plan.written_build} with the boot hook planned"
             elif plan.write_requested:
                 bank["write_decision"] = "primary bank patch planned"
         elif plan.secondary_refresh is not None:
-            bank["write_decision"] = "invalid secondary bank rewrite with the newest Apple firmware planned"
+            bank["write_decision"] = f"invalid secondary bank rewrite with Apple firmware {plan.written_build} planned"
         elif plan.mode == "restore":
             if plan.write_requested:
                 bank["write_decision"] = f"{target_name} bank restore from Apple firmware planned"
@@ -285,7 +288,7 @@ def manifest_from_inspection(
         write_policy=_write_policy_for_operation(operation),
     )
     if operation != "patch":
-        _mark_manifest_no_write(payload, "backup only; no patch candidate built")
+        _mark_manifest_no_write(payload, "backup only; no firmware write planned")
     identity = AIRPORT_IDENTITIES_BY_SYAP.get(inputs.syap)
     files: dict[str, str] = {
         "primary": str(backup_dir / "primary.raw"),
@@ -335,6 +338,28 @@ def inspection_fields(inspection: FlashInspection) -> dict[str, object]:
         "primary_login": None if primary_analysis is None else primary_analysis.login.classification,
         "secondary_login": None if secondary_analysis is None else secondary_analysis.login.classification,
     }
+
+
+def plan_fields(plan: FlashPlan) -> dict[str, object]:
+    """The telemetry fields of a flash plan, the same from the CLI and the app."""
+    fields: dict[str, object] = {
+        "flash_plan_mode": plan.mode,
+        "flash_plan_already_satisfied": plan.already_satisfied,
+        "flash_plan_follow_up": plan.follow_up.value,
+        "flash_patch_change": None if plan.patch_change is None else plan.patch_change.value,
+    }
+    if plan.target_name is not None:
+        fields["flash_plan_target_bank"] = plan.target_name
+    if plan.payload is not None:
+        fields.update({
+            "firmware_template_source": firmware_source_field(plan.payload.template_source),
+            "firmware_template_version": plan.payload.template_version,
+            "firmware_template_sha256": plan.payload.template_sha256,
+            "firmware_payload_sha256": plan.payload.payload_sha256,
+            "firmware_payload_size": len(plan.payload.data),
+            "firmware_template_key_id": plan.payload.key_id,
+        })
+    return fields
 
 
 def save_flash_banks(*, backup_dir: Path, primary: bytes, secondary: bytes) -> None:
@@ -419,7 +444,7 @@ def _refresh_manifest_inspection(manifest: dict[str, object], inspection: FlashI
         write_policy=_write_policy_for_operation(operation),
     )
     if operation != "patch":
-        _mark_manifest_no_write(payload, "backup only; no patch candidate built")
+        _mark_manifest_no_write(payload, "backup only; no firmware write planned")
     for key in ("active_bank", "write_policy", "boot", "running_login", "banks"):
         manifest[key] = payload[key]
 
@@ -456,7 +481,8 @@ def _backup_was_used_for_write(manifest: dict[str, object]) -> bool:
 
 def require_backup_fresh_for_plan(manifest: dict[str, object]) -> None:
     if _backup_was_used_for_write(manifest):
-        raise FlashAnalysisError(STALE_BACKUP_AFTER_WRITE_MESSAGE)
+        # The write may have changed the firmware this backup describes.
+        raise FlashAnalysisError(STALE_BACKUP_AFTER_WRITE_MESSAGE, code=ErrorCode.FLASH_BACKUP_OUTDATED)
 
 
 def inspect_backup(
@@ -477,7 +503,6 @@ def inspect_backup(
         cks1=_manifest_acp_checksum(manifest, "primary"),
         cks2=_manifest_acp_checksum(manifest, "secondary"),
         os_release=_backup_os_release(manifest),
-        build_primary_patch_candidate=operation == "patch",
         running_login=_manifest_running_login(manifest),
         primary_footer_reread=_manifest_footer_reread(manifest, "primary"),
         secondary_footer_reread=_manifest_footer_reread(manifest, "secondary"),
@@ -600,15 +625,6 @@ def plan_from_operation(
     raise FlashAnalysisError(f"Unsupported flash plan operation: {operation}")
 
 
-def save_primary_patched_bank_if_ready(*, backup_dir: Path, inspection: FlashInspection) -> Path | None:
-    primary = inspection.primary.analysis
-    if primary is None or primary.patch is None:
-        return None
-    path = backup_dir / "primary.patched.raw"
-    path.write_bytes(primary.patch.target_bank)
-    return path
-
-
 def save_acp_flash_payload(*, backup_dir: Path, plan: FlashPlan) -> Path | None:
     if plan.payload is None:
         return None
@@ -669,15 +685,6 @@ def plan_flash_from_backup(
         save_flash_manifest(backup_dir=bundle.backup_dir, manifest=bundle.manifest)
         raise
     if plan is not None:
-        if operation == "patch":
-            patched_primary_path = save_primary_patched_bank_if_ready(
-                backup_dir=bundle.backup_dir,
-                inspection=bundle.inspection,
-            )
-            if patched_primary_path is not None:
-                files = bundle.manifest.get("files")
-                if isinstance(files, dict):
-                    files["primary_patched"] = str(patched_primary_path)
         payload_path = save_acp_flash_payload(backup_dir=bundle.backup_dir, plan=plan)
         files = bundle.manifest.get("files")
         if isinstance(files, dict) and payload_path is not None:
@@ -713,8 +720,11 @@ def write_outcome_payload(
             "bank": plan.target_bank.name,
             "device": plan.target_bank.device,
         })
+    if plan.patch_change is not None:
+        outcome["patch_change"] = plan.patch_change.value
     if plan.payload is not None:
         outcome.update({
+            "firmware": plan.written_build,
             "firmware_payload_sha256": plan.payload.payload_sha256,
             "firmware_payload_size": len(plan.payload.data),
             "expected_prefix_sha256": plan.payload.expected_prefix_sha256,

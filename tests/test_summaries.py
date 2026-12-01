@@ -90,6 +90,13 @@ def event_key(event: dict[str, object]) -> tuple[str | None, list[object]]:
     return payload.get("summary_key"), payload.get("summary_args", [])
 
 
+def plan_warnings(event: dict[str, object]) -> list[dict[str, object]]:
+    """A flash plan's warnings, each a summary the app translates like the result's own."""
+    payload = event.get("payload")
+    warnings = payload.get("warnings") if isinstance(payload, dict) else None
+    return [warning for warning in warnings if isinstance(warning, dict)] if isinstance(warnings, list) else []
+
+
 class SummaryTests(unittest.TestCase):
     def test_fields_carry_text_key_and_args(self) -> None:
         summary = Summary("hfs_volumes_found", "Found 2 mounted HFS volumes.", (2,))
@@ -177,8 +184,8 @@ class SummaryProducerTests(unittest.TestCase):
         "wipe_disk_completed": ("wipe_disk_completed", [], "The disk was wiped and formatted."),
         "doctor_fatal": ("doctor_found_fatal", [], "Doctor found one or more fatal problems."),
         "flash_backup": ("flash_backup_saved", ["/tmp/flash-backup"], "Flash backup saved to /tmp/flash-backup."),
-        "flash_apple_stock_match": ("flash.apple_stock_match", [], "Active firmware bank matches Apple stock firmware."),
-        "flash_apple_all_match": ("flash.apple_all_match", [], "All candidate firmware banks match Apple stock firmware."),
+        "flash_apple_stock_match": ("flash.apple_stock_match", [], "The firmware bank checked matches Apple stock firmware."),
+        "flash_apple_all_match": ("flash.apple_all_match", [], "Both firmware banks match Apple stock firmware."),
         "flash_apple_check_incomplete": (
             "flash.apple_check_incomplete", [],
             "Some of Apple's firmware for this model could not be downloaded, so this check is incomplete. Try again later."),
@@ -207,7 +214,14 @@ class SummaryProducerTests(unittest.TestCase):
             "flash.apple_restore_validated_version_product", ["7.8.1", "119"],
             "Apple restore firmware validated (version 7.8.1, product 119)."),
         "flash_plan_satisfied": ("flash_plan_already_satisfied", [], "Flash plan is already satisfied; no write is needed."),
-        "flash_patch_plan": ("flash.patch_plan_generated", [], "Flash patch plan generated."),
+        "flash_patch_update_validated": (
+            "flash_patch_update_validated", ["7.8.1"],
+            "Flash patch write validated: the primary bank now holds Apple firmware 7.8.1 with the boot hook; manual "
+            "power cycle required."),
+        "flash_patch_update_plan": (
+            "flash.patch_update_plan", ["7.8.1"],
+            "Patch will replace the firmware in the primary bank with Apple firmware 7.8.1 and add the boot hook. "
+            "After the write, unplug the device, wait 10 seconds and plug it back in to start the new firmware."),
         "flash_restore_write_plan": ("flash.restore_write_plan_generated", [], "Flash restore write plan generated."),
         "flash_write_not_needed": ("flash_write_not_needed", [], "Flash write was not needed."),
         "flash_restore_write_rebooted": (
@@ -432,7 +446,22 @@ class SummaryFixtureTests(unittest.TestCase):
 
     def test_fixture_covers_every_registered_key(self) -> None:
         keys = {event_key(row["event"])[0] for row in fixture_events()}
+        keys |= {warning["summary_key"] for row in fixture_events() for warning in plan_warnings(row["event"])}
         self.assertEqual(set(SUMMARY_KEYS) - keys, set())
+
+    def test_plan_warnings_carry_their_keys_and_unchanged_english(self) -> None:
+        events = {row["name"]: row["event"] for row in summary_payloads.build()}
+        self.assertEqual([warning["summary_key"] for warning in plan_warnings(events["flash_patch_plan_read_mismatch_warning"])],
+                         ["flash.plan_warning.forced_past_read_mismatch"])
+        warnings = plan_warnings(events["flash_patch_plan_warnings"])
+
+        self.assertEqual([(warning["summary_key"], warning["summary_args"]) for warning in warnings], [
+            ("flash.plan_warning.forced_without_backups", []),
+            ("flash.plan_warning.replaces_unrecognized_script", []),
+        ])
+        for warning in warnings:
+            with self.subTest(key=warning["summary_key"]):
+                self.assertEqual(render_english(f"backend.summary.{warning['summary_key']}", []), warning["summary"])
 
     # Summaries whose English catalog wording deliberately differs from the
     # helper's CLI English: the app says what was installed, and reuses its

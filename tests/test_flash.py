@@ -19,8 +19,13 @@ if str(SRC_ROOT) not in sys.path:
 import timecapsulesmb.flash as flash_module
 from timecapsulesmb import apple_firmware
 from timecapsulesmb.apple_firmware import APPLE_FIRMWARE_CATALOG_URL
-from timecapsulesmb.basebinary import BasebinaryKey, compose_basebinary, parse_nested_basebinary
-from timecapsulesmb.flash_payloads import build_patch_payload_for_bank, find_apple_firmware_match
+from timecapsulesmb.basebinary import BasebinaryKey, parse_nested_basebinary
+from timecapsulesmb.flash_catalog import TemplateBuildError
+from timecapsulesmb.flash_payloads import (
+    choose_patch_build,
+    find_apple_firmware_match,
+    hooked_payload,
+)
 from timecapsulesmb.services import flash as flash_service
 from timecapsulesmb.services.flash import default_flash_backup_root
 from timecapsulesmb.flash import (
@@ -28,18 +33,18 @@ from timecapsulesmb.flash import (
     STOCK_LOGIN_NETBSD4_DUMMY,
     FlashAnalysisError,
     analyze_bank,
-    build_patch,
+    bank_is_build_with_boot_hook,
     classify_login,
     find_gzip_member,
     find_footer,
     footer_reads,
+    hook_image,
     sha256_hex,
-    inspect_flash_banks,
     inspection_to_jsonable,
-    write_decision_for_bank,
 )
 from timecapsulesmb.integrations.acp import ACPAuthError
 from timecapsulesmb.flash_payloads import AcpFlashPayload
+from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.flash_boot import BootState
 from timecapsulesmb.flash_workflow import require_primary_patch_ready
 from timecapsulesmb.transport.ssh import SshConnection, SshError
@@ -47,9 +52,12 @@ from timecapsulesmb.transport.ssh import SshConnection, SshError
 from tests.flash_fixtures import (
     acpd_checksum,
     bank_checksum,
+    bank_end_offset,
     firmware_template,
-    acpd_checksum,
+    flash_inputs,
+    inspect_banks,
     make_bank,
+    patched_bank,
     with_flipped_byte,
     without_footer,
     zopfli_available,
@@ -197,84 +205,42 @@ class FlashAnalysisTests(unittest.TestCase):
         self.assertEqual(login.classification, "unknown")
         self.assertFalse(login.patchable)
 
-    def test_analyze_bank_builds_deterministic_patch_hash(self) -> None:
-        bank = make_bank()
-        checksum = find_footer(bank).checksum
-        first = analyze_bank(name="primary", device="/dev/rflash0.raw", data=bank, acp_checksum=checksum, os_release="4.0")
-        second = analyze_bank(name="primary", device="/dev/rflash0.raw", data=bank, acp_checksum=checksum, os_release="4.0")
+    def test_hook_image_changes_only_the_boot_script(self) -> None:
+        bank = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        prefix = bank[: bank_end_offset(bank)]
+        with zopfli_available():
+            first, second = hook_image(prefix), hook_image(prefix)
 
-        self.assertEqual(first.login.classification, "stock")
-        self.assertIsNotNone(first.patch)
-        self.assertIsNotNone(second.patch)
-        assert first.patch is not None
-        assert second.patch is not None
-        self.assertEqual(first.patch.target_bank_sha256, second.patch.target_bank_sha256)
-        self.assertEqual(first.patch.compression_method, "zopfli-gzip")
-        self.assertGreaterEqual(first.patch.changed_range_start, first.login.offset or 0)
-        self.assertLessEqual(first.patch.changed_range_end, (first.login.offset or 0) + (first.login.length or 0))
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), len(prefix))
+        member = find_gzip_member(first, find_footer(patched_bank(bank)))
+        self.assertEqual(classify_login(member.decompressed).classification, "already_patched")
+        analysis = analyze_bank(name="primary", device="/dev/rflash0.raw", data=patched_bank(bank),
+                                acp_checksum=bank_checksum(patched_bank(bank)), os_release="4.0_STABLE")
+        self.assertTrue(bank_is_build_with_boot_hook(analysis, prefix))
 
-    def test_zopfli_gzip_patches_requested_primary_bank_only_when_both_fit(self) -> None:
+    def test_inspection_never_compresses(self) -> None:
+        # Patch builds its image from the build it writes, at planning time.
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+        with mock.patch("timecapsulesmb.flash._load_zopfli_gzip", side_effect=AssertionError("inspection compressed")):
+            inspection = inspect_banks(primary, secondary)
 
-        inspection = inspect_flash_banks(
-            primary_data=primary,
-            secondary_data=secondary,
-            cks1=bank_checksum(primary),
-            cks2=bank_checksum(secondary),
-            os_release="4.0_STABLE",
-            build_primary_patch_candidate=True,
-        )
-        analysis = inspection.strict_analysis
-        assert analysis is not None
-
-        self.assertEqual(analysis.active_bank, "primary")
-        self.assertIsNotNone(analysis.primary.patch)
-        self.assertIsNone(analysis.secondary.patch)
-        assert analysis.primary.patch is not None
-        self.assertEqual(analysis.primary.patch.compression_method, "zopfli-gzip")
-        self.assertEqual(len(analysis.primary.patch.target_bank), len(primary))
-
-    def test_inspect_flash_banks_reuses_primary_bank_metadata_for_patch(self) -> None:
-        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
-        cks1 = bank_checksum(primary)
-        cks2 = bank_checksum(secondary)
-
-        with mock.patch("timecapsulesmb.flash.find_footer", wraps=find_footer) as footer_mock:
-            with mock.patch("timecapsulesmb.flash.find_gzip_member", wraps=find_gzip_member) as gzip_mock:
-                inspection = inspect_flash_banks(
-                    primary_data=primary,
-                    secondary_data=secondary,
-                    cks1=cks1,
-                    cks2=cks2,
-                    os_release="4.0_STABLE",
-                    build_primary_patch_candidate=True,
-                )
-                analysis = inspection.strict_analysis
-                assert analysis is not None
-
-        self.assertEqual(analysis.active_bank, "primary")
-        self.assertIsNotNone(analysis.primary.patch)
-        self.assertEqual(footer_mock.call_count, 2)
-        self.assertEqual(gzip_mock.call_count, 2)
+        self.assertEqual(inspection.active_bank, "primary")
+        self.assertEqual(inspection.os_release, "4.0_STABLE")
 
     def test_missing_zopfli_reports_bootstrap_message(self) -> None:
         bank = make_bank()
-        footer = find_footer(bank)
-        member = find_gzip_member(bank, footer)
-        login = classify_login(member.decompressed)
 
         with mock.patch("timecapsulesmb.flash._load_zopfli_gzip", side_effect=ModuleNotFoundError("zopfli")):
             with self.assertRaises(FlashAnalysisError) as raised:
-                build_patch(bank, footer, member, login)
+                hook_image(bank[: bank_end_offset(bank)])
 
         self.assertIn("Failed to load zopfli", str(raised.exception))
         self.assertIn("bootstrap", str(raised.exception))
 
-    def test_patch_errors_are_reported_for_primary_bank_only_when_zopfli_gzip_is_too_large(self) -> None:
-        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+    def test_a_hooked_member_that_no_longer_fits_is_refused(self) -> None:
+        bank = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
 
         class TooLargeZopfliGzip:
             @staticmethod
@@ -282,71 +248,30 @@ class FlashAnalysisTests(unittest.TestCase):
                 return b"z" * 100000
 
         with mock.patch("timecapsulesmb.flash._load_zopfli_gzip", return_value=TooLargeZopfliGzip):
-            inspection = inspect_flash_banks(
-                primary_data=primary,
-                secondary_data=secondary,
-                cks1=bank_checksum(primary),
-                cks2=bank_checksum(secondary),
-                os_release="4.0_STABLE",
-                build_primary_patch_candidate=True,
-            )
-            analysis = inspection.strict_analysis
-            assert analysis is not None
+            with self.assertRaisesRegex(FlashAnalysisError, "zopfli-gzip=100000"):
+                hook_image(bank[: bank_end_offset(bank)])
 
-        self.assertIsNone(analysis.primary.patch)
-        self.assertIsNone(analysis.secondary.patch)
-        self.assertIn("zopfli-gzip=100000", analysis.primary.patch_error or "")
-        self.assertIsNone(analysis.secondary.patch_error)
+    def test_only_apples_boot_script_is_hooked(self) -> None:
+        for login, classification in (
+            (PATCHED_LOGIN_SCRIPT, "already_patched"),
+            (b"#!/bin/sh\n# PROVIDE: LOGIN\nexit 0\n", "unknown"),
+        ):
+            bank = make_bank(login=login)
+            with self.subTest(classification=classification), zopfli_available():
+                with self.assertRaisesRegex(FlashAnalysisError, f"LOGIN classification is {classification}; expected stock"):
+                    hook_image(bank[: bank_end_offset(bank)])
 
-    def test_analyze_already_patched_bank_does_not_build_patch(self) -> None:
-        bank = make_bank(login=PATCHED_LOGIN_SCRIPT)
-        checksum = find_footer(bank).checksum
-        analysis = analyze_bank(name="primary", device="/dev/rflash0.raw", data=bank, acp_checksum=checksum, os_release="4.0")
-
-        self.assertEqual(analysis.login.classification, "already_patched")
-        self.assertIsNone(analysis.patch)
-        self.assertIsNone(analysis.patch_error)
-
-    def test_inspect_flash_banks_reports_active_already_patched_as_noop(self) -> None:
-        primary = make_bank(login=PATCHED_LOGIN_SCRIPT, release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
-
-        inspection = inspect_flash_banks(
-            primary_data=primary,
-            secondary_data=secondary,
-            cks1=bank_checksum(primary),
-            cks2=bank_checksum(secondary),
-            os_release="4.0_STABLE",
-            build_primary_patch_candidate=True,
-        )
-        analysis = inspection.strict_analysis
-        assert analysis is not None
-
-        self.assertEqual(analysis.active_bank, "primary")
-        self.assertEqual(analysis.primary.login.classification, "already_patched")
-        self.assertIsNone(analysis.primary.patch)
-        self.assertEqual(write_decision_for_bank(analysis, analysis.primary), "active bank already patched; no patched output written")
-        self.assertEqual(write_decision_for_bank(analysis, analysis.secondary), "inactive bank left unmodified")
-
-    def test_inspect_flash_banks_refuses_active_unknown_login(self) -> None:
-        primary = make_bank(login=b"#!/bin/sh\n# PROVIDE: LOGIN\nexit 0\n", release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
-
-        inspection = inspect_flash_banks(
-            primary_data=primary,
-            secondary_data=secondary,
-            cks1=bank_checksum(primary),
-            cks2=bank_checksum(secondary),
-            os_release="4.0_STABLE",
-            build_primary_patch_candidate=True,
-        )
-        analysis = inspection.strict_analysis
-        assert analysis is not None
-
-        self.assertEqual(analysis.active_bank, "primary")
-        self.assertEqual(analysis.primary.login.classification, "unknown")
-        self.assertIsNone(analysis.primary.patch)
-        self.assertEqual(write_decision_for_bank(analysis, analysis.primary), "active bank patch refused: LOGIN classification unknown")
+    def test_write_decisions_before_a_plan(self) -> None:
+        # Planning a write replaces these lines (services.flash); a bank that
+        # could not be read says why.
+        unreadable = bytearray(make_bank(release=b"NetBSD 4.0_BETA2 #0: old"))
+        unreadable[-32] ^= 0x01
+        for login in (PATCHED_LOGIN_SCRIPT, STOCK_LOGIN_NETBSD4_DUMMY, b"#!/bin/sh\n# PROVIDE: LOGIN\nexit 0\n"):
+            primary = make_bank(login=login, release=b"NetBSD 4.0_STABLE #0: current")
+            banks = inspection_to_jsonable(inspect_banks(primary, bytes(unreadable)))["banks"]
+            with self.subTest(login=login[:20]):
+                self.assertEqual(banks[0]["write_decision"], "no firmware write planned")
+                self.assertTrue(banks[1]["write_decision"].startswith("bank inspection failed: "), banks[1])
 
     def test_analyze_bank_marks_acp_checksum_mismatch(self) -> None:
         bank = make_bank()
@@ -359,42 +284,19 @@ class FlashAnalysisTests(unittest.TestCase):
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
 
-        inspection = inspect_flash_banks(
-            primary_data=primary,
-            secondary_data=secondary,
-            cks1=0,
-            cks2=bank_checksum(secondary),
-            os_release="4.0_STABLE",
-        )
-        analysis = inspection.strict_analysis
-        assert analysis is not None
+        inspection = inspect_banks(primary, secondary, cks1=0)
+        assert inspection.primary.analysis is not None
 
         # ACPd's read finds no footer while this read passes: the two reads
         # disagree, so no bank is named, and the bank fails a write's checks.
-        self.assertIsNone(analysis.active_bank)
+        self.assertIsNone(inspection.active_bank)
         self.assertIs(inspection.boot.state, BootState.READS_DISAGREE)
-        self.assertIsNone(analysis.primary.patch)
-        self.assertIsNone(analysis.secondary.patch)
-        self.assertFalse(analysis.primary.passes_bank_checks)
+        self.assertFalse(inspection.primary.analysis.passes_bank_checks)
         self.assertFalse(inspection.primary.passes_bank_checks)
-        self.assertIn("cks1 mismatch", analysis.primary.bank_check_failures[0])
+        self.assertIn("cks1 mismatch", inspection.primary.analysis.bank_check_failures[0])
         # The patch preflight refuses a bank whose ACP checksum does not validate.
         with self.assertRaises(FlashAnalysisError):
             require_primary_patch_ready(inspection)
-
-    def test_patch_build_failure_is_reported_per_bank(self) -> None:
-        bank = make_bank()
-        checksum = find_footer(bank).checksum
-        class TooLargeZopfliGzip:
-            @staticmethod
-            def compress(_data: bytes, **_kwargs) -> bytes:
-                return b"z" * len(bank)
-
-        with mock.patch("timecapsulesmb.flash._load_zopfli_gzip", return_value=TooLargeZopfliGzip):
-            analysis = analyze_bank(name="primary", device="/dev/rflash0.raw", data=bank, acp_checksum=checksum, os_release="4.0")
-
-        self.assertIsNone(analysis.patch)
-        self.assertIn("zopfli-gzip", analysis.patch_error or "")
 
     def test_bad_footer_raises(self) -> None:
         bank = bytearray(make_bank())
@@ -404,77 +306,58 @@ class FlashAnalysisTests(unittest.TestCase):
         with self.assertRaises(FlashAnalysisError):
             find_footer(bytes(bank))
 
-    def test_the_active_bank_is_the_one_the_bootloader_starts(self) -> None:
-        # Both banks pass every check, which is the normal state: the
-        # bootloader starts the primary, whatever the running LOGIN says.
-        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        for live_login in (None, STOCK_LOGIN_NETBSD4_DUMMY, PATCHED_LOGIN_SCRIPT):
-            with self.subTest(live_login=live_login and live_login[-20:]):
-                inspection = inspect_flash_banks(
-                    primary_data=primary,
-                    secondary_data=secondary,
-                    cks1=find_footer(primary).checksum,
-                    cks2=find_footer(secondary).checksum,
-                    os_release="4.0_STABLE",
-                    build_primary_patch_candidate=True,
-                    live_login=live_login,
-                )
-
-                self.assertEqual(inspection.active_bank, "primary")
-                self.assertTrue(inspection.primary.passes_bank_checks)
-                self.assertTrue(inspection.secondary.passes_bank_checks)
-                assert inspection.primary.analysis is not None
-                self.assertIsNotNone(inspection.primary.analysis.patch)
-
-    def test_boot_state_for_each_bank_and_running_login(self) -> None:
+    def test_boot_state_for_each_pair_of_banks(self) -> None:
+        # boot_info's rule for every mix of footer reads and LOGIN scripts is in
+        # tests/test_flash_boot.py (BootInfoTests); these rows check what
+        # inspection hands it from each bank and the running LOGIN.
         stock = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         hooked = make_bank(login=PATCHED_LOGIN_SCRIPT, release=b"NetBSD 4.0_STABLE #0: current")
         erased = b"\xff" * len(stock)
         flaky = with_flipped_byte(stock)
         cases = [
-            # (primary, secondary, ACPd's reads of them, running LOGIN, state, starts from)
-            (stock, stock, None, STOCK_LOGIN_NETBSD4_DUMMY, BootState.IN_SYNC, "primary"),
-            (hooked, stock, None, PATCHED_LOGIN_SCRIPT, BootState.IN_SYNC, "primary"),
-            # Patched, not yet power-cycled: the case restore once sent to the secondary.
-            (hooked, stock, None, STOCK_LOGIN_NETBSD4_DUMMY, BootState.HOOK_WAITS_FOR_POWER_CYCLE, "primary"),
-            (stock, stock, None, PATCHED_LOGIN_SCRIPT, BootState.UNHOOK_WAITS_FOR_RESTART, "primary"),
-            (stock, stock, None, None, BootState.UNKNOWN, "primary"),
-            (stock, stock, None, b"#!/bin/sh\nexit 0\n", BootState.UNKNOWN, "primary"),
+            # (primary, secondary, ACPd's reads of them, state, starts from); the device runs Apple's LOGIN.
+            # The primary's LOGIN, not the secondary's, beside the running one: patched, not yet power-cycled.
+            (hooked, stock, None, BootState.HOOK_WAITS_FOR_POWER_CYCLE, "primary"),
             # An erased footer (an interrupted write) skips the primary; both reads agree.
-            (without_footer(stock), stock, None, STOCK_LOGIN_NETBSD4_DUMMY, BootState.PRIMARY_DAMAGED, "secondary"),
-            (without_footer(stock), erased, None, STOCK_LOGIN_NETBSD4_DUMMY, BootState.NOTHING_BOOTABLE, None),
+            (without_footer(stock), stock, None, BootState.PRIMARY_DAMAGED, "secondary"),
+            (without_footer(stock), erased, None, BootState.NOTHING_BOOTABLE, None),
             # Started unchecked, but ACPd would not copy it and it may not
             # start: no bank is claimed to start.
-            (without_footer(stock), without_footer(stock), None, STOCK_LOGIN_NETBSD4_DUMMY,
-             BootState.NOTHING_BOOTABLE, None),
+            (without_footer(stock), without_footer(stock), None, BootState.NOTHING_BOOTABLE, None),
             # Both reads fail a changed byte: damage.
-            (flaky, stock, None, STOCK_LOGIN_NETBSD4_DUMMY, BootState.PRIMARY_DAMAGED, "secondary"),
+            (flaky, stock, None, BootState.PRIMARY_DAMAGED, "secondary"),
             # This read flips a bit that ACPd's read does not: no damage is claimed.
-            (flaky, erased, (acpd_checksum(stock), acpd_checksum(erased)), STOCK_LOGIN_NETBSD4_DUMMY,
-             BootState.READS_DISAGREE, None),
+            (flaky, erased, (acpd_checksum(stock), acpd_checksum(erased)), BootState.READS_DISAGREE, None),
             # A damaged primary beside a secondary whose two reads disagree.
-            (without_footer(stock), flaky, (None, acpd_checksum(stock)), STOCK_LOGIN_NETBSD4_DUMMY,
-             BootState.READS_DISAGREE, None),
+            (without_footer(stock), flaky, (None, acpd_checksum(stock)), BootState.READS_DISAGREE, None),
         ]
-        for primary, secondary, acpd, live_login, state, starts_from in cases:
+        for primary, secondary, acpd, state, starts_from in cases:
             with self.subTest(state=state.value, starts_from=starts_from):
                 cks1, cks2 = acpd or (None, None)
-                inspection = inspect_flash_banks(
-                    primary_data=primary,
-                    secondary_data=secondary,
-                    cks1=acpd_checksum(primary) if cks1 is None else cks1,
-                    cks2=acpd_checksum(secondary) if cks2 is None else cks2,
-                    os_release="4.0_STABLE",
-                    live_login=live_login,
-                )
+                inspection = inspect_banks(primary, secondary, cks1=cks1, cks2=cks2, live_login=STOCK_LOGIN_NETBSD4_DUMMY)
                 self.assertEqual(inspection.boot.state, state)
                 self.assertEqual(inspection.boot.starts_from, starts_from)
                 self.assertEqual(inspection.active_bank, starts_from)
                 payload = inspection_to_jsonable(inspection)
                 self.assertEqual(payload["boot"]["state"], state.value)
+                self.assertEqual(payload["active_bank"], starts_from)
                 self.assertEqual(payload["boot"]["needs_attention"],
                                  state not in (BootState.IN_SYNC, BootState.UNKNOWN))
+
+    def test_a_secondary_with_its_first_word_erased_is_no_fallback(self) -> None:
+        # Its footer passes, but the bootloader starts a secondary only when its
+        # first word is set: with the primary damaged, nothing would start.
+        stock = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        damaged = with_flipped_byte(stock, len(stock) - 32)
+        erased = b"\xff" * 4 + stock[4:]
+        erased = erased[:-32] + struct.pack(">I", acpd_checksum(erased)) + erased[-28:]
+        for secondary, state in ((stock, BootState.PRIMARY_DAMAGED), (erased, BootState.NOTHING_BOOTABLE)):
+            with self.subTest(state=state.value):
+                inspection = inspect_banks(damaged, secondary, live_login=STOCK_LOGIN_NETBSD4_DUMMY,
+                                           primary_footer_reread=damaged[-32:], secondary_footer_reread=secondary[-32:])
+                self.assertEqual(inspection.secondary.first_word_erased, secondary is erased)
+                self.assertEqual(footer_reads(inspection.secondary)[0], "intact")
+                self.assertIs(inspection.boot.state, state)
 
     def test_a_second_read_of_the_footer_slot_decides_whether_the_footer_is_damaged(self) -> None:
         stock = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -494,16 +377,8 @@ class FlashAnalysisTests(unittest.TestCase):
         ]
         for primary, reread, reads, state in cases:
             with self.subTest(reads=reads, state=state.value, reread=None if reread is None else len(reread)):
-                inspection = inspect_flash_banks(
-                    primary_data=primary,
-                    secondary_data=stock,
-                    cks1=acpd_checksum(stock),
-                    cks2=acpd_checksum(stock),
-                    os_release="4.0_STABLE",
-                    live_login=STOCK_LOGIN_NETBSD4_DUMMY,
-                    primary_footer_reread=reread,
-                    secondary_footer_reread=stock[-32:],
-                )
+                inspection = inspect_banks(primary, stock, live_login=STOCK_LOGIN_NETBSD4_DUMMY,
+                                           primary_footer_reread=reread, secondary_footer_reread=stock[-32:])
                 self.assertEqual(footer_reads(inspection.primary)[0], reads)
                 self.assertIs(inspection.boot.state, state)
                 if reads == "mismatch" and reread is not None and reread != primary[-32:]:
@@ -548,16 +423,9 @@ class FlashAnalysisTests(unittest.TestCase):
 
     def test_inspect_flash_banks_keeps_invalid_secondary_status_without_raising(self) -> None:
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        corrupt_secondary = b"not a valid firmware bank"
 
-        inspection = inspect_flash_banks(
-            primary_data=primary,
-            secondary_data=corrupt_secondary,
-            cks1=find_footer(primary).checksum,
-            cks2=find_footer(secondary).checksum,
-            os_release="4.0_STABLE",
-        )
+        # ACPd still reports the checksum of the bank the read was meant to be.
+        inspection = inspect_banks(primary, b"not a valid firmware bank", cks2=acpd_checksum(primary))
         payload = inspection_to_jsonable(inspection)
 
         self.assertEqual(inspection.active_bank, "primary")
@@ -574,20 +442,37 @@ LIVE_LOGIN_SECONDARY = make_bank(login=STOCK_LOGIN_NETBSD4_DUMMY, release=b"NetB
 
 def save_live_login_backup(backup_dir: Path, *, log=None, stage=None):
     """Save a backup of a patched primary the device runs, beside a stock secondary."""
-    inputs = flash_service.FlashInputs(
-        primary=LIVE_LOGIN_PRIMARY,
-        secondary=LIVE_LOGIN_SECONDARY,
-        cks1=bank_checksum(LIVE_LOGIN_PRIMARY),
-        cks2=bank_checksum(LIVE_LOGIN_SECONDARY),
-        syap="116",
-        live_login=PATCHED_LOGIN_SCRIPT,
-    )
+    inputs = flash_inputs(LIVE_LOGIN_PRIMARY, LIVE_LOGIN_SECONDARY, syap="116", live_login=PATCHED_LOGIN_SCRIPT)
     target = SimpleNamespace(acp_host="10.0.0.2", compatibility=SimpleNamespace(os_release="4.0_STABLE"))
     return flash_service.save_flash_backup(target=target, inputs=inputs, backup_dir=backup_dir, log=log, stage=stage)
 
 
 class FlashBackupServiceTests(unittest.TestCase):
     """The backup a run saves is what planning reads back, for the CLI and the app."""
+
+    def test_a_saved_backup_whose_footer_reads_disagree_refuses_every_write(self) -> None:
+        # The second read of the footer slot is saved with the backup, so a
+        # plan made from it later still knows which bank starts is not clear.
+        misread = bytes([LIVE_LOGIN_PRIMARY[-32] ^ 0x01]) + LIVE_LOGIN_PRIMARY[-31:]
+        inputs = flash_inputs(LIVE_LOGIN_PRIMARY, LIVE_LOGIN_SECONDARY, syap="116", live_login=PATCHED_LOGIN_SCRIPT,
+                              primary_footer_reread=misread, secondary_footer_reread=LIVE_LOGIN_SECONDARY[-32:])
+        target = SimpleNamespace(acp_host="10.0.0.2", compatibility=SimpleNamespace(os_release="4.0_STABLE"))
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("timecapsulesmb.apple_firmware.http_get") as http_get:
+            backup_dir = Path(tmp)
+            flash_service.save_flash_backup(target=target, inputs=inputs, backup_dir=backup_dir)
+            for operation, force in (("patch", False), ("patch", True), ("restore", False)):
+                seen: list = []
+                with self.subTest(operation=operation, force=force), zopfli_available():
+                    with self.assertRaises(FlashAnalysisError) as raised:
+                        flash_service.plan_flash_from_backup(
+                            backup_dir=backup_dir, operation=operation, force=force,
+                            firmware_template=None, firmware_version=None, on_inspected=seen.append,
+                        )
+                    self.assertEqual(raised.exception.code, ErrorCode.FLASH_READS_DISAGREE)
+                    # The caller still records the device's state.
+                    self.assertEqual([inspection.boot.state for inspection in seen], [BootState.READS_DISAGREE])
+        http_get.assert_not_called()
 
     PRIMARY = LIVE_LOGIN_PRIMARY
 
@@ -598,10 +483,10 @@ class FlashBackupServiceTests(unittest.TestCase):
         return bundle, stages, logs
 
     def restore_payload(self) -> AcpFlashPayload:
-        footer = find_footer(self.PRIMARY)
+        end = bank_end_offset(self.PRIMARY)
         return AcpFlashPayload(
             data=b"payload",
-            expected_prefix=self.PRIMARY[: footer.end_offset],
+            expected_prefix=self.PRIMARY[:end],
             expected_login_classification="stock",
             template_source="test",
             template_path=Path("/tmp/template.basebinary"),
@@ -612,7 +497,7 @@ class FlashBackupServiceTests(unittest.TestCase):
             key_id="test-key",
             inner_model=116,
             inner_version=0x00070801,
-            inner_payload_size=footer.end_offset,
+            inner_payload_size=end,
         )
 
     def plan_restore(self, backup_dir: Path):
@@ -646,8 +531,10 @@ class FlashBackupServiceTests(unittest.TestCase):
         self.assertEqual(saved["running_login"], "already_patched")
         self.assertEqual(saved["boot"], {"state": "in_sync", "needs_attention": False})
         self.assertNotIn("active_selection", saved)
-        self.assertEqual([bank["patch"] for bank in saved["banks"]], [None, None])
-        self.assertEqual({bank["write_decision"] for bank in saved["banks"]}, {"backup only; no patch candidate built"})
+        # A backup builds no patch: patch builds its image from the build it writes.
+        self.assertTrue(all("patch" not in bank for bank in saved["banks"]))
+        self.assertEqual({bank["write_decision"] for bank in saved["banks"]}, {"backup only; no firmware write planned"})
+        self.assertEqual(sorted(saved["files"]), ["manifest", "primary", "secondary"])
 
     def test_planning_from_the_saved_backup_keeps_the_running_login(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -764,201 +651,111 @@ class FlashBackupServiceTests(unittest.TestCase):
 
 
 class FlashPayloadTests(unittest.TestCase):
-    """ACP flash payloads built from Apple firmware templates that match the live bank."""
+    """What patch writes: Apple's newest build for the model, or the one named, with the boot hook.
 
-    def test_build_acp_flash_payload_for_primary_bank_uses_matching_template(self) -> None:
-        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+    Choosing the build never compresses: only writing it adds the boot hook.
+    """
+
+    NEWEST = make_bank(release=b"NetBSD 4.0_STABLE #0: newest")
+    OLDER = make_bank(release=b"NetBSD 4.0_STABLE #0: older")
+
+    def catalog(self, *builds: tuple[str, bytes]) -> bytes:
+        return plistlib.dumps({"firmwareUpdates": [
+            {"productID": "113", "version": version, "location": f"http://example.invalid/113/{version}.basebinary",
+             "sizeInBytes": len(template), "newest": index == 0}
+            for index, (version, template) in enumerate(builds)
+        ]})
+
+    def test_the_payload_is_the_build_with_the_boot_hook_in_its_script(self) -> None:
+        template = firmware_template(self.NEWEST, product_id=113)
         with tempfile.TemporaryDirectory() as tmp:
             template_path = Path(tmp) / "7.8.1.basebinary"
-            template_path.write_bytes(firmware_template(primary, product_id=113))
+            template_path.write_bytes(template)
+            build = choose_patch_build(syap="113", os_release="4.0_STABLE", firmware_template=template_path,
+                                       cache_dir=Path(tmp) / "cache")
             with zopfli_available():
-                inspection = inspect_flash_banks(
-                    primary_data=primary,
-                    secondary_data=secondary,
-                    cks1=bank_checksum(primary),
-                    cks2=bank_checksum(secondary),
-                    os_release="4.0_STABLE",
-                    build_primary_patch_candidate=True,
-                )
-            active = require_primary_patch_ready(inspection)
+                payload = hooked_payload(build)
 
-            payload = build_patch_payload_for_bank(
-                active,
-                syap="113",
-                firmware_template=template_path,
-                cache_dir=Path(tmp) / "cache",
-            )
-
-        assert active.patch is not None
+        image = self.NEWEST[: bank_end_offset(self.NEWEST)]
         reparsed = parse_nested_basebinary(payload.data)
+        self.assertEqual(build.image, image)
+        self.assertEqual(build.name, "The firmware file given")
+        with zopfli_available():
+            self.assertEqual(payload.expected_prefix, hook_image(image))
+        self.assertEqual(reparsed.inner.payload, payload.expected_prefix)
+        self.assertEqual(payload.expected_login_classification, "already_patched")
         self.assertEqual(payload.key_id, "observed-k30a-78100")
-        self.assertEqual(payload.inner_model, 113)
-        self.assertEqual(reparsed.inner.payload, active.patch.target_bank[: active.footer.end_offset])
-        self.assertEqual(payload.template_sha256, sha256_hex(firmware_template(primary, product_id=113)))
+        self.assertEqual(payload.template_sha256, sha256_hex(template))
 
-    def test_build_acp_flash_payload_auto_downloads_matching_template_by_syap(self) -> None:
-        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
-        template = firmware_template(primary, product_id=113)
-        catalog = plistlib.dumps({
-            "firmwareUpdates": [
-                {
-                    "productID": "113",
-                    "version": "7.8.1",
-                    "location": "http://example.invalid/113/7.8.1.basebinary",
-                    "sizeInBytes": len(template),
-                    "newest": True,
-                }
-            ]
-        })
+    def test_the_build_is_the_newest_or_the_one_named(self) -> None:
+        newest, older = firmware_template(self.NEWEST, product_id=113), firmware_template(self.OLDER, product_id=113)
+        downloads: list[str] = []
 
         def fake_download(url: str, **_kwargs: object) -> bytes:
+            downloads.append(url)
             if url == APPLE_FIRMWARE_CATALOG_URL:
-                return catalog
-            self.assertEqual(url, "http://example.invalid/113/7.8.1.basebinary")
-            return template
+                return self.catalog(("7.8.1", newest), ("7.6.9", older))
+            return newest if url.endswith("7.8.1.basebinary") else older
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with zopfli_available():
-                inspection = inspect_flash_banks(
-                    primary_data=primary,
-                    secondary_data=secondary,
-                    cks1=bank_checksum(primary),
-                    cks2=bank_checksum(secondary),
-                    os_release="4.0_STABLE",
-                    build_primary_patch_candidate=True,
-                )
-            active = require_primary_patch_ready(inspection)
+        cases = [(None, "7.8.1", newest), ("7.6.9", "7.6.9", older)]
+        for version, expected, template in cases:
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_download):
+                downloads.clear()
+                build = choose_patch_build(syap="113", os_release="4.0_STABLE", firmware_template=None,
+                                           firmware_version=version, cache_dir=Path(tmp) / "cache")
+                self.assertEqual(build.candidate.version, expected)
+                self.assertEqual(build.name, f"Apple firmware {expected}")
+                self.assertEqual(build.candidate.data, template)
+                # Only that build: never another in its place.
+                self.assertEqual(len(downloads), 2)
 
-            with mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_download) as download_mock:
-                payload = build_patch_payload_for_bank(
-                    active,
-                    syap="113",
-                    firmware_template=None,
-                    cache_dir=Path(tmp) / "cache",
-                )
-
-            cached_templates = list((Path(tmp) / "cache" / "113").glob("*.basebinary"))
-
-        self.assertEqual(download_mock.call_count, 2)
-        self.assertEqual(len(cached_templates), 1)
-        self.assertEqual(payload.template_source, "http://example.invalid/113/7.8.1.basebinary")
-        self.assertEqual(payload.template_product_id, "113")
-        self.assertEqual(payload.template_version, "7.8.1")
-
-    def test_build_acp_flash_payload_redownloads_corrupt_cached_template(self) -> None:
-        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
-        template = firmware_template(primary, product_id=113)
+    def test_a_damaged_cached_build_is_downloaded_again_once(self) -> None:
+        template = firmware_template(self.NEWEST, product_id=113)
         template_url = "http://example.invalid/113/7.8.1.basebinary"
-        catalog = plistlib.dumps({
-            "firmwareUpdates": [
-                {
-                    "productID": "113",
-                    "version": "7.8.1",
-                    "location": template_url,
-                    "sizeInBytes": len(template),
-                    "newest": True,
-                }
-            ]
-        })
         calls: list[str] = []
 
         def fake_download(url: str, **_kwargs: object) -> bytes:
             calls.append(url)
-            if url == APPLE_FIRMWARE_CATALOG_URL:
-                return catalog
-            self.assertEqual(url, template_url)
-            return template
+            return self.catalog(("7.8.1", template)) if url == APPLE_FIRMWARE_CATALOG_URL else template
 
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp) / "cache"
             cached_path = apple_firmware.firmware_template_cache_path(
-                cache_dir=cache_dir,
-                product_id="113",
-                version="7.8.1",
-                url=template_url,
+                cache_dir=cache_dir, product_id="113", version="7.8.1", url=template_url,
             )
             cached_path.parent.mkdir(parents=True)
             cached_path.write_bytes(b"\x00" * len(template))
-            with zopfli_available():
-                inspection = inspect_flash_banks(
-                    primary_data=primary,
-                    secondary_data=secondary,
-                    cks1=bank_checksum(primary),
-                    cks2=bank_checksum(secondary),
-                    os_release="4.0_STABLE",
-                    build_primary_patch_candidate=True,
-                )
-            active = require_primary_patch_ready(inspection)
-
             with mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_download):
-                payload = build_patch_payload_for_bank(
-                    active,
-                    syap="113",
-                    firmware_template=None,
-                    cache_dir=cache_dir,
-                )
+                build = choose_patch_build(syap="113", os_release="4.0_STABLE", firmware_template=None,
+                                           cache_dir=cache_dir)
             refreshed_cache = cached_path.read_bytes()
 
         self.assertEqual(calls, [APPLE_FIRMWARE_CATALOG_URL, template_url])
         self.assertEqual(refreshed_cache, template)
-        self.assertEqual(payload.template_sha256, sha256_hex(template))
+        self.assertEqual(build.candidate.data, template)
 
     def test_check_apple_redownloads_corrupt_cached_template(self) -> None:
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
         template = firmware_template(primary, product_id=113)
         template_url = "http://example.invalid/113/7.8.1.basebinary"
-        catalog = plistlib.dumps({
-            "firmwareUpdates": [
-                {
-                    "productID": "113",
-                    "version": "7.8.1",
-                    "location": template_url,
-                    "sizeInBytes": len(template),
-                    "newest": True,
-                }
-            ]
-        })
         calls: list[str] = []
 
         def fake_download(url: str, **_kwargs: object) -> bytes:
             calls.append(url)
-            if url == APPLE_FIRMWARE_CATALOG_URL:
-                return catalog
-            self.assertEqual(url, template_url)
-            return template
+            return self.catalog(("7.8.1", template)) if url == APPLE_FIRMWARE_CATALOG_URL else template
 
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp) / "cache"
             cached_path = apple_firmware.firmware_template_cache_path(
-                cache_dir=cache_dir,
-                product_id="113",
-                version="7.8.1",
-                url=template_url,
+                cache_dir=cache_dir, product_id="113", version="7.8.1", url=template_url,
             )
             cached_path.parent.mkdir(parents=True)
             cached_path.write_bytes(b"\x00" * len(template))
-            with zopfli_available():
-                inspection = inspect_flash_banks(
-                    primary_data=primary,
-                    secondary_data=secondary,
-                    cks1=bank_checksum(primary),
-                    cks2=bank_checksum(secondary),
-                    os_release="4.0_STABLE",
-                    build_primary_patch_candidate=True,
-                )
-            active = require_primary_patch_ready(inspection)
-
+            analysis = analyze_bank(name="primary", device="/dev/rflash0.raw", data=primary,
+                                    acp_checksum=bank_checksum(primary), os_release="4.0_STABLE")
             with mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_download):
-                match = find_apple_firmware_match(
-                    active,
-                    syap="113",
-                    firmware_template=None,
-                    cache_dir=cache_dir,
-                )
+                match = find_apple_firmware_match(analysis, syap="113", firmware_template=None, cache_dir=cache_dir)
             refreshed_cache = cached_path.read_bytes()
 
         self.assertEqual(calls, [APPLE_FIRMWARE_CATALOG_URL, template_url])
@@ -966,62 +763,50 @@ class FlashPayloadTests(unittest.TestCase):
         self.assertTrue(match.matched)
         self.assertEqual(match.template_sha256, sha256_hex(template))
 
-    def test_build_acp_flash_payload_refuses_template_that_does_not_match_live_bank(self) -> None:
-        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+    def test_a_build_that_does_not_run_the_devices_kernel_is_refused_without_downloading_again(self) -> None:
+        # The installed TimeCapsuleSMB runs on the running kernel; this build carries another.
+        other = make_bank(release=b"NetBSD 6.0 #0: other")
+        template = firmware_template(other, product_id=113)
+        calls: list[str] = []
+
+        def fake_download(url: str, **_kwargs: object) -> bytes:
+            calls.append(url)
+            return self.catalog(("7.8.1", template)) if url == APPLE_FIRMWARE_CATALOG_URL else template
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_download):
+            with self.assertRaises(TemplateBuildError) as raised:
+                choose_patch_build(syap="113", os_release="4.0_STABLE", firmware_template=None, cache_dir=Path(tmp))
+
+        self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_INCOMPATIBLE)
+        self.assertIn("Apple firmware 7.8.1 does not run this device's kernel", str(raised.exception))
+        self.assertIn("'4.0_STABLE' not found", raised.exception.detail)
+        self.assertEqual(calls, [APPLE_FIRMWARE_CATALOG_URL, "http://example.invalid/113/7.8.1.basebinary"])
+
+    def test_a_build_without_apples_boot_script_cannot_be_hooked(self) -> None:
+        custom = make_bank(login=b"#!/bin/sh\n# PROVIDE: LOGIN\nexit 0\n", release=b"NetBSD 4.0_STABLE #0: custom")
         with tempfile.TemporaryDirectory() as tmp:
-            template_path = Path(tmp) / "7.8.1.basebinary"
-            template = parse_nested_basebinary(firmware_template(primary, product_id=113))
-            modified_payload = bytes([template.inner.payload[0] ^ 0x01]) + template.inner.payload[1:]
-            modified_inner = compose_basebinary(template.inner.header, modified_payload, key=template.inner.key)
-            template_path.write_bytes(compose_basebinary(template.outer.header, modified_inner, key=template.outer.key))
-            with zopfli_available():
-                inspection = inspect_flash_banks(
-                    primary_data=primary,
-                    secondary_data=secondary,
-                    cks1=bank_checksum(primary),
-                    cks2=bank_checksum(secondary),
-                    os_release="4.0_STABLE",
-                    build_primary_patch_candidate=True,
-                )
-            active = require_primary_patch_ready(inspection)
+            template_path = Path(tmp) / "custom.basebinary"
+            template_path.write_bytes(firmware_template(custom, product_id=113))
+            build = choose_patch_build(syap="113", os_release="4.0_STABLE", firmware_template=template_path)
+            with zopfli_available(), self.assertRaises(FlashAnalysisError) as raised:
+                hooked_payload(build)
 
-            with self.assertRaises(FlashAnalysisError) as raised:
-                build_patch_payload_for_bank(
-                    active,
-                    syap="113",
-                    firmware_template=template_path,
-                    cache_dir=Path(tmp) / "cache",
-                )
+        self.assertEqual(str(raised.exception).splitlines()[0], "The boot hook could not be added to the firmware file given")
+        self.assertIn("LOGIN classification is unknown", raised.exception.detail)
+        # The file is this model's firmware; the card points to Apple's newest instead.
+        self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_INCOMPATIBLE)
 
-        self.assertIn("does not match the live target bank", str(raised.exception))
-
-    def test_build_acp_flash_payload_refuses_unknown_key_with_issue_url(self) -> None:
-        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+    def test_a_build_no_known_key_decrypts_names_the_key_issue(self) -> None:
         unknown_key = BasebinaryKey.from_hex("unknown-test", "00112233445566778899aabbccddeeff")
         with tempfile.TemporaryDirectory() as tmp:
             template_path = Path(tmp) / "7.8.1.basebinary"
-            template_path.write_bytes(firmware_template(primary, product_id=113, key=unknown_key))
-            with zopfli_available():
-                inspection = inspect_flash_banks(
-                    primary_data=primary,
-                    secondary_data=secondary,
-                    cks1=bank_checksum(primary),
-                    cks2=bank_checksum(secondary),
-                    os_release="4.0_STABLE",
-                    build_primary_patch_candidate=True,
-                )
-            active = require_primary_patch_ready(inspection)
-
+            template_path.write_bytes(firmware_template(self.NEWEST, product_id=113, key=unknown_key))
             with self.assertRaises(FlashAnalysisError) as raised:
-                build_patch_payload_for_bank(
-                    active,
-                    syap="113",
-                    firmware_template=template_path,
-                    cache_dir=Path(tmp) / "cache",
-                )
+                choose_patch_build(syap="113", os_release="4.0_STABLE", firmware_template=template_path,
+                                   cache_dir=Path(tmp) / "cache")
 
+        self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_KEY_MISSING)
         self.assertIn("do not have firmware encryption keys", str(raised.exception))
         self.assertIn("https://github.com/jamesyc/TimeCapsuleSMB/issues", str(raised.exception))
 

@@ -125,9 +125,17 @@ _NETBSD4_ACTIVATE_STEP = "On NetBSD 4 devices, run “Activate” if the checkup
 # not answer, so nothing was requested. SSH answered moments before, so a
 # slow link and a busy or deaf ACPd are both possible.
 _RESTART_OR_UNPLUG_STEP = "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in."
-# The same sentence closes flash_boot's note on a damaged primary.
+# flash_boot's note on a damaged primary ends with this sentence, followed by
+# _REINSTALL_STEP's instructions.
 _PRIMARY_STILL_DAMAGED_STEP = (
-    "If the primary bank still fails its checksum after the restart, update the firmware in AirPort Utility."
+    "If the primary bank still fails its checksum after the restart, install the firmware again with AirPort Utility."
+)
+# AirPort Utility offers to update only to a newer build, and patch writes
+# Apple's newest, so installing the firmware again goes through its Option-click
+# menu of versions.
+_REINSTALL_STEP = (
+    "To install the firmware again, select the device in AirPort Utility, hold Option and click its version number, "
+    "then choose the newest version."
 )
 _REBOOT_NOT_REQUESTED = RecoveryInfo(
     "The restart was not requested",
@@ -1524,6 +1532,21 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         retryable=True,
         cli_extra=("Run `tcapsule deploy` again to complete the install.",),
     ),
+    # flash_workflow: restore cannot rewrite the secondary on this model
+    # (SECONDARY_REFRESH_SYAPS, FIRMWARE_BANK_SIZE), so unlike
+    # SECONDARY_BANK_INVALID it suggests neither restore nor force.
+    ("flash", ErrorCode.FLASH_SECONDARY_REFRESH_UNSUPPORTED): RecoveryInfo(
+        "Backup firmware bank cannot be rewritten on this model",
+        "The secondary (backup) firmware bank is not a valid copy, and rewriting it is not supported on this model "
+        "yet. While it is invalid, patching the primary bank is refused: an interrupted write would leave nothing to "
+        "start from. The firmware was not changed.",
+        (
+            "Leave the firmware as it is: the device keeps starting from the primary bank.",
+            "Click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues so support "
+            "for this model can be added.",
+        ),
+        retryable=False,
+    ),
     ("flash", ErrorCode.SECONDARY_BANK_INVALID): RecoveryInfo(
         "Backup firmware bank is damaged",
         "The secondary (backup) firmware bank is not a valid copy, so patching the primary bank is refused: "
@@ -1586,6 +1609,7 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
             _RESTART_OR_UNPLUG_STEP,
             "Choose “Back Up and Inspect Again”, then plan again.",
             _PRIMARY_STILL_DAMAGED_STEP,
+            _REINSTALL_STEP,
         ),
         retryable=False,
     ),
@@ -1598,7 +1622,7 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         "The primary firmware bank fails its checksum, and the secondary (backup) bank is erased or fails its own "
         "checksum. The device keeps running until it restarts, but it may not start again. The firmware was not "
         "changed.",
-        ("Do not restart or unplug the device.", "Install the firmware again with AirPort Utility now."),
+        ("Do not restart or unplug the device.", "Install the firmware again with AirPort Utility now.", _REINSTALL_STEP),
         retryable=False,
     ),
     # flash_boot: reads of a bank's footer disagree, so nothing is claimed
@@ -1613,26 +1637,21 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         ),
         retryable=False,
     ),
-    # flash_catalog: every build in Apple's catalog was compared and the primary
-    # is none of them. A patch needs the exact build to rebuild it; Apple's own
-    # update writes one into the primary.
-    ("flash", ErrorCode.FLASH_FIRMWARE_NOT_PUBLISHED): RecoveryInfo(
-        "Firmware is not in Apple's catalog",
-        "The primary firmware bank matches none of the firmware Apple publishes for this model, so the boot hook "
-        "can't be patched into it. The firmware was not changed.",
-        ("Update the firmware in AirPort Utility.", "Choose “Back Up and Inspect Again”, then plan again."),
-        retryable=False,
-    ),
     # Restore puts back the build the primary was patched from; one patched
-    # from a file outside the catalog has none to find there. An AirPort
-    # Utility update writes Apple's firmware over it, boot hook included.
+    # from a file outside the catalog is not there, so restore needs that file
+    # (the firmware template, in the app and the CLI). Without it, an AirPort
+    # Utility install writes Apple's firmware over it, boot hook included.
     ("flash", ErrorCode.FLASH_PATCHED_FIRMWARE_NOT_PUBLISHED): RecoveryInfo(
         "Original firmware is not in Apple's catalog",
         "The primary firmware bank has the boot hook, but the firmware it was patched from is not in Apple's "
-        "catalog, so restore cannot put it back. The firmware was not changed.",
-        ("Update the firmware in AirPort Utility.",),
+        "catalog, so restore cannot find it there. The firmware was not changed.",
+        (
+            "If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose "
+            "“Plan Restore” again.",
+            "Otherwise, install Apple's firmware again with AirPort Utility.",
+            _REINSTALL_STEP,
+        ),
         retryable=False,
-        cli_extra=("Or run `tcapsule flash --restore --firmware-template FILE` with the firmware file it was patched from.",),
     ),
     # flash_catalog: a build could not be downloaded, so whether it would have
     # matched is unknown. Of the reasons a build goes unused, only this one may
@@ -1673,6 +1692,33 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         ),
         retryable=False,
     ),
+    # The firmware to write is for this model, but this device cannot take it:
+    # its kernel is not the one running (the installed TimeCapsuleSMB needs
+    # it), its boot script is not Apple's, or it does not fit a bank. Apple's
+    # newest build normally can be.
+    ("flash", ErrorCode.FLASH_FIRMWARE_INCOMPATIBLE): RecoveryInfo(
+        "Firmware cannot be used on this device",
+        "The firmware to write cannot be used on this device: it does not run the device's kernel, its boot script is "
+        "not Apple's, or it does not fit a firmware bank. The firmware was not changed.",
+        (
+            "Leave the firmware version and template path empty to use Apple's newest firmware for this model, then "
+            "plan again.",
+            "If that also fails, click “Copy Diagnostics” and report it at "
+            "https://github.com/jamesyc/TimeCapsuleSMB/issues.",
+        ),
+        retryable=False,
+    ),
+    # The error's detail lists the versions Apple's catalog has for the model.
+    ("flash", ErrorCode.FLASH_FIRMWARE_VERSION_UNLISTED): RecoveryInfo(
+        "Firmware version not found",
+        "Apple's catalog has no firmware of the version given for this model. The firmware was not changed.",
+        (
+            "Leave the firmware version empty to use Apple's newest firmware for this model, or give a version Apple "
+            "lists for it, then plan again.",
+        ),
+        retryable=False,
+        cli_extra=("The error above lists the versions Apple publishes for this model.",),
+    ),
     # flash_workflow: a bank passes its checksum, but its layout is not one
     # this program reads. In the primary, neither what a write changes nor its
     # read-back can be checked, and an AirPort Utility update writes Apple's
@@ -1684,8 +1730,10 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         "A firmware bank passes its checksum, but the firmware in it could not be read, so it cannot be checked "
         "whether this write is safe. The firmware was not changed.",
         (
-            "If the primary bank could not be read, update the firmware in AirPort Utility.",
+            # A misread is the cheap case to rule out first.
             "Choose “Back Up and Inspect Again”, then plan again.",
+            "If the primary bank could not be read, install the firmware again with AirPort Utility.",
+            _REINSTALL_STEP,
             "If the secondary (backup) bank could not be read, click “Copy Diagnostics” and report it at "
             "https://github.com/jamesyc/TimeCapsuleSMB/issues.",
         ),
@@ -1698,17 +1746,16 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         "The firmware bank is not the Apple firmware version or file that was chosen. The firmware was not changed.",
         ("Leave the firmware version and template path empty to compare with Apple's whole catalog, then plan again.",),
         retryable=False,
-        cli_extra=("Or run the command again without `--firmware-version` and `--firmware-template`.",),
     ),
     # Restore puts back the build the primary is; a primary whose boot script
     # is neither Apple's nor the boot hook, and that no catalog build is, has
-    # none. An AirPort Utility update writes Apple's firmware over it.
+    # none. An AirPort Utility install writes Apple's firmware over it.
     ("flash", ErrorCode.FLASH_RESTORE_UNRECOGNIZED): RecoveryInfo(
         "Firmware not recognized",
         "The primary firmware bank's boot script is neither Apple's nor the boot hook, and its firmware matches none "
         "of the firmware Apple publishes for this model, so restore has no Apple firmware to put back. The firmware "
         "was not changed.",
-        ("Update the firmware in AirPort Utility.",),
+        ("Install Apple's firmware again with AirPort Utility.", _REINSTALL_STEP),
         retryable=False,
     ),
     ("activate", ErrorCode.RUNTIME_NOT_INSTALLED): RecoveryInfo(
@@ -2159,6 +2206,8 @@ _CLI_WORDS = (
     ("Then choose “Back Up and Inspect Again”, and patch.", "Then run `tcapsule flash --patch` again."),
     ("Choose “Back Up and Inspect Again” and review each bank's status.", "Review each bank's status above."),
     ("Choose “Back Up and Inspect”.", "Run `tcapsule flash --read-only` to back up and inspect the banks again."),
+    ("choose it under “Apple Firmware Options”, then choose “Plan Restore” again.",
+     "run `tcapsule flash --restore --firmware-template FILE` with it."),
     # Each CLI flash run saves a new backup before it plans.
     ("Choose “Back Up and Inspect Again”, then plan again.", "Run the same `tcapsule flash` command again: it backs up the banks first."),
     ("Refresh discovery and reconnect the saved device.", "Run `tcapsule configure` to find the device again."),
@@ -2187,6 +2236,14 @@ _CLI_WORDS = (
     ("click “Copy Diagnostics” and report it at", "report it, with this command's output, at"),
     ("Click “Copy Diagnostics” and report it at", "Report it, with this command's output, at"),
     ("this Mac", "this computer"),
+    # The firmware choice is two options on the CLI, and each run plans again.
+    ("Leave the firmware version and template path empty",
+     "Run the command again without `--firmware-version` and `--firmware-template`"),
+    ("Leave the firmware version empty", "Run the command again without `--firmware-version`"),
+    ("If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's "
+     "catalog.", "If you gave `--firmware-template`, give the file for this model, or leave it out to use Apple's catalog."),
+    # After the "Back Up and Inspect Again, then plan again." step above has its own words.
+    (", then plan again.", "."),
 )
 
 

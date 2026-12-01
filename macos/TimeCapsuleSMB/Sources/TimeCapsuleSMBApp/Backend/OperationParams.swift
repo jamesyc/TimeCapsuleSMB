@@ -310,18 +310,16 @@ enum OperationParams {
             force: Bool = false,
             firmwareVersion: String = "",
             firmwareTemplate: String = "",
-            rebootAfterWrite: Bool? = nil,
             waitAfterReboot: Bool = true
         ) -> [String: JSONValue] {
-            let shouldReboot = rebootAfterWrite ?? (mode == .restore)
             var params: [String: JSONValue] = [
                 "action": .string("write"),
                 "backup_dir": .string(backupDir),
                 "mode": .string(mode.rawValue),
-                "force": .bool(force),
-                "reboot_after_write": .bool(shouldReboot)
+                "force": .bool(force)
             ]
-            if shouldReboot {
+            // The helper restarts the device after a restore that leaves a restart to finish.
+            if mode == .restore {
                 params["wait_after_reboot"] = .bool(waitAfterReboot)
             }
             OperationParams.appendFirmwareSelection(

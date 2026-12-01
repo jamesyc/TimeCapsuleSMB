@@ -9,7 +9,6 @@ Swift tests decode exactly what the helper emits.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import functools
 import json
 import sys
@@ -29,7 +28,7 @@ from timecapsulesmb.core.config import AppConfig
 from timecapsulesmb.core.messages import netbsd4_activation_summary
 from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.deploy.migration import OversizedSummary, OversizedValue, SkippedEntry, SkippedSummary
-from timecapsulesmb.flash import PATCHED_LOGIN_SCRIPT, STOCK_LOGIN_NETBSD4_DUMMY, FlashInspection, inspect_flash_banks
+from timecapsulesmb.flash import PATCHED_LOGIN_SCRIPT, STOCK_LOGIN_NETBSD4_DUMMY, FlashInspection
 from timecapsulesmb.flash_catalog import BuildCheck, BuildOutcome, catalog_verdict
 from timecapsulesmb.flash_payloads import AcpFlashPayload, AppleFirmwareMatch, FirmwareNotPublishedError
 from timecapsulesmb.flash_state import BankContent
@@ -132,13 +131,12 @@ def _old_flash_bank() -> bytes:
 _flash_inputs = functools.partial(flash_fixtures.flash_inputs, syap=FLASH_SYAP)
 
 
-def _flash_inspection(inputs: FlashInputs, *, patch_candidate: bool = False) -> FlashInspection:
-    # As save_flash_backup inspects what it read; planning a patch also builds
-    # the patched primary, which needs zopfli, here stubbed.
-    with flash_fixtures.zopfli_available() if patch_candidate else contextlib.nullcontext():
-        return inspect_flash_banks(primary_data=inputs.primary, secondary_data=inputs.secondary, cks1=inputs.cks1,
-                                   cks2=inputs.cks2, os_release=FLASH_OS_RELEASE, live_login=inputs.live_login,
-                                   build_primary_patch_candidate=patch_candidate)
+def _flash_inspection(inputs: FlashInputs) -> FlashInspection:
+    # As save_flash_backup inspects what it read.
+    return flash_fixtures.inspect_banks(inputs.primary, inputs.secondary, cks1=inputs.cks1, cks2=inputs.cks2,
+                                        os_release=FLASH_OS_RELEASE, live_login=inputs.live_login,
+                                        primary_footer_reread=inputs.primary_footer_reread,
+                                        secondary_footer_reread=inputs.secondary_footer_reread)
 
 
 def _flash_backup(primary: bytes, secondary: bytes, *, live_login: bytes = STOCK_LOGIN_NETBSD4_DUMMY) -> dict[str, object]:
@@ -200,29 +198,61 @@ def _plan_result(plan: FlashPlan) -> dict[str, object]:
     return contracts.flash_plan_payload({"backup_dir": BACKUP_DIR, "files": files, "flash_plan": plan.to_jsonable()})
 
 
+def _plan_patch(inputs: FlashInputs, *, force: bool = False) -> FlashPlan:
+    """Plan Patch for these banks. Apple's newest build, which these fixtures
+    never download, is _flash_bank()'s; the boot hook added to it is stubbed."""
+    newest = _flash_bank()
+    build = SimpleNamespace(image=newest[: flash_fixtures.bank_end_offset(newest)], name="Apple firmware 7.8.1")
+    with mock.patch("timecapsulesmb.flash_workflow.choose_patch_build", return_value=build), \
+            mock.patch("timecapsulesmb.flash_workflow.hooked_payload",
+                       return_value=_acp_payload(b"PATCHED!" * 8, login="already_patched")):
+        return plan_patch_primary(_flash_inspection(inputs), force=force, syap=FLASH_SYAP, firmware_template=None)
+
+
+def _hooked_newest_bank() -> bytes:
+    """Apple's newest build with the boot hook, as a patch writes it."""
+    return flash_fixtures.patched_bank(_flash_bank())
+
+
 @functools.cache
 def _patch_plan() -> FlashPlan:
-    """Plan Patch for a stock primary bank."""
-    inspection = _flash_inspection(_flash_inputs(_flash_bank(), _old_flash_bank()), patch_candidate=True)
-    patched = _acp_payload(b"PATCHED!" * 8, login="already_patched")
-    with mock.patch("timecapsulesmb.flash_workflow.build_patch_payload_for_bank", return_value=patched):
-        return plan_patch_primary(inspection, syap=FLASH_SYAP, firmware_template=None)
+    """Plan Patch for a stock primary bank of the newest build: only the boot hook changes."""
+    return _plan_patch(_flash_inputs(_flash_bank(), _old_flash_bank()))
+
+
+@functools.cache
+def _patch_update_plan() -> FlashPlan:
+    """Plan Patch for a stock primary bank of another build: patch writes the newest one."""
+    return _plan_patch(_flash_inputs(_flash_bank(b"factory"), _old_flash_bank()))
+
+
+@functools.cache
+def _patch_warnings_plan() -> FlashPlan:
+    """Plan Patch, forced past an invalid secondary bank, over a boot script
+    this program does not know: both warnings."""
+    custom = _flash_bank(b"factory", login=STOCK_LOGIN_NETBSD4_DUMMY.replace(b"operational", b"customized!"))
+    broken_secondary = flash_fixtures.without_footer(_old_flash_bank())
+    return _plan_patch(_flash_inputs(custom, broken_secondary), force=True)
+
+
+def _patch_read_mismatch_warning_plan() -> FlashPlan:
+    """Plan Patch, forced past a secondary whose footer slot read differently
+    the second time: both banks are valid backups, so this is its only warning."""
+    secondary = _old_flash_bank()
+    misread = bytes(byte ^ 0xFF for byte in secondary[-32:])
+    return _plan_patch(_flash_inputs(_flash_bank(), secondary, secondary_footer_reread=misread), force=True)
 
 
 @functools.cache
 def _satisfied_patch_plan() -> FlashPlan:
     """Plan Patch for a primary bank that is already patched: nothing to write."""
-    patched = _flash_bank(login=PATCHED_LOGIN_SCRIPT)
-    inputs = _flash_inputs(patched, _old_flash_bank(), live_login=PATCHED_LOGIN_SCRIPT)
-    return plan_patch_primary(_flash_inspection(inputs), syap=FLASH_SYAP, firmware_template=None)
+    return _plan_patch(_flash_inputs(_hooked_newest_bank(), _old_flash_bank(), live_login=PATCHED_LOGIN_SCRIPT))
 
 
 @functools.cache
 def _patch_waits_for_power_cycle_plan() -> FlashPlan:
     """Plan Patch right after a patch write, before the power cycle: the device still runs Apple's LOGIN."""
-    patched = _flash_bank(login=PATCHED_LOGIN_SCRIPT)
-    inputs = _flash_inputs(patched, _old_flash_bank(), live_login=STOCK_LOGIN_NETBSD4_DUMMY)
-    return plan_patch_primary(_flash_inspection(inputs), syap=FLASH_SYAP, firmware_template=None)
+    return _plan_patch(_flash_inputs(_hooked_newest_bank(), _old_flash_bank(), live_login=STOCK_LOGIN_NETBSD4_DUMMY))
 
 
 @functools.cache
@@ -238,10 +268,7 @@ def _restore_waits_for_restart_plan() -> FlashPlan:
 @functools.cache
 def _patch_over_unrestarted_restore_plan() -> FlashPlan:
     """Plan Patch right after a restore write, before the restart: the device still runs the boot hook."""
-    inputs = _flash_inputs(_flash_bank(), _old_flash_bank(), live_login=PATCHED_LOGIN_SCRIPT)
-    patched = _acp_payload(b"PATCHED!" * 8, login="already_patched")
-    with mock.patch("timecapsulesmb.flash_workflow.build_patch_payload_for_bank", return_value=patched):
-        return plan_patch_primary(_flash_inspection(inputs, patch_candidate=True), syap=FLASH_SYAP, firmware_template=None)
+    return _plan_patch(_flash_inputs(_flash_bank(), _old_flash_bank(), live_login=PATCHED_LOGIN_SCRIPT))
 
 
 @functools.cache
@@ -284,15 +311,22 @@ def _secondary_refresh_plan() -> FlashPlan:
         mock.patch("timecapsulesmb.flash_workflow.build_download_payload_for_syap", return_value=payload),
         mock.patch("timecapsulesmb.flash_workflow.build_restore_payload_for_bank", return_value=payload),
     ):
-        return plan_restore_apple(flash_fixtures.inspect_full_banks(), syap="116", firmware_template=None)
+        return plan_restore_apple(flash_fixtures.inspect_banks(), syap="116", firmware_template=None)
 
 
 def _check_apple(contents: list[str], version: str | None, *, scope: str = "catalog",
                  compared: tuple[str, ...] = ()) -> dict[str, object]:
-    """Check Apple Firmware from the real planner: one candidate bank, or two
-    when several results are given, each ending with the bank content listed.
-    A bank that matched nothing was compared with the `compared` builds."""
-    second = _flash_bank(b"other") if len(contents) > 1 else _old_flash_bank()
+    """Check Apple Firmware from the real planner: one bank compared, the
+    other unreadable, or both when several results are given, each ending with
+    the bank content listed. A bank that matched nothing was compared with
+    the `compared` builds."""
+    if len(contents) > 1:
+        second = _flash_bank(b"other")
+    else:
+        # A footer that fails its checksum: the bank's firmware is not read.
+        unreadable = bytearray(_old_flash_bank())
+        unreadable[-32] ^= 0x01
+        second = bytes(unreadable)
     inspection = _flash_inspection(_flash_inputs(_flash_bank(), second))
 
     def matches(candidates, **_kwargs):
@@ -315,7 +349,8 @@ def _validate_apple_restore(version: str | None, product: str | None) -> dict[st
     """Validate Apple Restore Firmware from the real planner, with the download
     stubbed."""
     primary = _flash_bank()
-    payload = _acp_payload(primary[:64], version=version, product=product)
+    # The build downloaded is the one the primary holds.
+    payload = _acp_payload(primary[: flash_fixtures.bank_end_offset(primary)], version=version, product=product)
     with mock.patch("timecapsulesmb.flash_workflow.build_download_payload_for_syap", return_value=payload):
         return _plan_result(plan_download_only(_flash_inspection(_flash_inputs(primary, _old_flash_bank())),
                                                syap=FLASH_SYAP, firmware_template=None, firmware_version=version))
@@ -490,11 +525,12 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
         ("flash_restore_validated_product", result, "flash", True, _validate_apple_restore(None, FLASH_SYAP)),
         ("flash_restore_validated_version_product", result, "flash", True, _validate_apple_restore("7.8.1", FLASH_SYAP)),
         ("flash_plan_satisfied", result, "flash", True, _plan_result(_satisfied_patch_plan())),
-        # The planners request a write for every patch or restore plan that is
-        # not satisfied; these two cover the contract's remaining branch.
-        ("flash_patch_plan", result, "flash", True, _flash_plan("patch")),
-        ("flash_restore_plan", result, "flash", True, _flash_plan("restore")),
         ("flash_patch_write_plan", result, "flash", True, _plan_result(_patch_plan())),
+        ("flash_patch_update_plan", result, "flash", True, _plan_result(_patch_update_plan())),
+        ("flash_patch_plan_warnings", result, "flash", True, _plan_result(_patch_warnings_plan())),
+        ("flash_patch_plan_read_mismatch_warning", result, "flash", True, _plan_result(_patch_read_mismatch_warning_plan())),
+        ("flash_patch_update_validated", result, "flash", True, _flash_write(
+            _patch_update_plan(), **_no_reboot("manual_power_cycle"))),
         ("flash_restore_write_plan", result, "flash", True, _plan_result(_restore_plan())),
         ("flash_restore_secondary_write_plan", result, "flash", True, _plan_result(_secondary_refresh_plan())),
         ("flash_write_not_needed", result, "flash", True, _flash_write(_satisfied_patch_plan(), "not_needed")),

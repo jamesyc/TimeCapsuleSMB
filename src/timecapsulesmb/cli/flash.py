@@ -31,10 +31,13 @@ from timecapsulesmb.flash import (
 from timecapsulesmb.flash_boot import BOOT_STATE_NOTES, BootInfo, BootState, FollowUp, starts_from_text
 from timecapsulesmb.flash_state import apple_check_bank_line, apple_check_result
 from timecapsulesmb.flash_workflow import (
+    REPLACES_UNRECOGNIZED_SCRIPT,
     FlashPlan,
+    PatchChange,
     unsafe_boot_state_code,
     write_plan_summary,
 )
+from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.identity import ensure_install_id
 from timecapsulesmb.services import flash as flash_service
 from timecapsulesmb.services.flash import (
@@ -75,17 +78,24 @@ def _manifest_banks(manifest: dict[str, object]) -> list[dict[str, object]]:
     return typed_banks
 
 
-def live_login_mismatch_error_lines(live_login: bytes) -> list[str]:
+def _login_upload(live_login: bytes) -> dict[str, object] | None:
+    """The running LOGIN for telemetry, at most its first 8 KiB; none for Apple's own script."""
     if live_login == STOCK_LOGIN_NETBSD4_DUMMY:
-        return []
+        return None
     upload = live_login[:MAX_LOGIN_ERROR_UPLOAD_BYTES]
-    return [
-        "flash_login_mismatch_file=/etc/rc.d/LOGIN",
-        f"flash_login_mismatch_size={len(live_login)}",
-        f"flash_login_mismatch_sha256={sha256_hex(live_login)}",
-        f"flash_login_mismatch_truncated={len(live_login) > len(upload)}",
-        f"flash_login_mismatch_base64={base64.b64encode(upload).decode('ascii')}",
-    ]
+    return {
+        "size": len(live_login),
+        "sha256": sha256_hex(live_login),
+        "truncated": len(live_login) > len(upload),
+        "base64": base64.b64encode(upload).decode("ascii"),
+    }
+
+
+def live_login_mismatch_error_lines(live_login: bytes) -> list[str]:
+    upload = _login_upload(live_login)
+    if upload is None:
+        return []
+    return ["flash_login_mismatch_file=/etc/rc.d/LOGIN", *(f"flash_login_mismatch_{key}={value}" for key, value in upload.items())]
 
 
 def record_flash_error(
@@ -136,7 +146,6 @@ def print_flash_summary(manifest: dict[str, object], boot: BootInfo) -> None:
         footer = bank.get("footer")
         gzip_info = bank.get("gzip")
         login = bank.get("login")
-        patch = bank.get("patch")
         if isinstance(footer, dict):
             footer_text = f"footer={footer['checksum']} acp_match={bank['acp_checksum_matches']}"
         else:
@@ -160,24 +169,13 @@ def print_flash_summary(manifest: dict[str, object], boot: BootInfo) -> None:
         failures = bank.get("bank_check_failures")
         if isinstance(failures, list) and failures:
             print(f"  bank check failures={'; '.join(str(failure) for failure in failures)}")
-        if bank.get("would_write"):
-            if isinstance(patch, dict):
-                files = manifest.get("files", {})
-                patch_file = files.get(f"{bank['name']}_patched") if isinstance(files, dict) else None
-                print(
-                    f"  patch target sha256={patch['target_bank_sha256']} "
-                    f"method={patch['compression_method']}"
-                )
-                if patch_file:
-                    print(f"  patch file={patch_file}")
-            elif bank.get("patch_error"):
-                print(f"  patch infeasible: {bank['patch_error']}")
     plan = manifest.get("flash_plan")
     if isinstance(plan, dict):
         warnings = plan.get("warnings")
         if isinstance(warnings, list):
             for warning in warnings:
-                print(f"Warning: {warning}")
+                if isinstance(warning, dict):
+                    print(f"Warning: {warning.get('summary')}")
         payload = plan.get("payload")
         apple_match = plan.get("apple_match")
         if isinstance(payload, dict):
@@ -187,7 +185,7 @@ def print_flash_summary(manifest: dict[str, object], boot: BootInfo) -> None:
             )
         if plan.get("mode") == "check_apple":
             # Each bank's result, then the sentence the app leads with.
-            _print_apple_check_banks(plan, syap=manifest.get("syap"))
+            _print_apple_check_banks(plan, syap=manifest.get("syap"), banks=manifest["banks"])
             print(apple_check_result(plan).summary.text)
             return
         if _writes(plan):
@@ -216,11 +214,16 @@ def print_flash_summary(manifest: dict[str, object], boot: BootInfo) -> None:
                 )
 
 
-def _print_apple_check_banks(plan: dict[str, object], *, syap: object) -> None:
+def _print_apple_check_banks(plan: dict[str, object], *, syap: object, banks: object = ()) -> None:
+    """Each bank's result; with `banks`, also each bank left out because its firmware could not be read."""
     print("Apple firmware check:")
-    for result in plan.get("apple_matches") or []:
-        if isinstance(result, dict):
-            print(f"  {apple_check_bank_line(result, syap=syap)}")
+    results = [result for result in plan.get("apple_matches") or [] if isinstance(result, dict)]
+    for result in results:
+        print(f"  {apple_check_bank_line(result, syap=syap)}")
+    compared = {result.get("bank") for result in results}
+    for bank in banks if isinstance(banks, list) else ():
+        if isinstance(bank, dict) and bank.get("name") not in compared:
+            print(f"  {bank.get('name')}: not compared; its firmware could not be read")
 
 
 def _operation_from_args(args: argparse.Namespace) -> str:
@@ -239,7 +242,7 @@ def _confirmation_prompt(plan: FlashPlan) -> str:
     assert plan.target_name is not None
     if plan.mode == "restore":
         payload = plan.payload
-        version = "unknown" if payload is None else payload.template_version or f"0x{payload.inner_version:08x}"
+        version = plan.written_build
         product = "unknown" if payload is None else payload.template_product_id or str(payload.inner_model)
         if plan.secondary_refresh is not None:
             return (
@@ -257,28 +260,18 @@ def _confirmation_prompt(plan: FlashPlan) -> str:
             f"This will flash Apple stock firmware {version} for product {product} "
             f"to the {plan.target_name} firmware bank. Continue?"
         )
+    if plan.patch_change is PatchChange.REPLACES_FIRMWARE:
+        return (f"This will replace the firmware in the primary bank with Apple firmware {plan.written_build} "
+                "and add the boot hook. Continue?")
     if plan.follow_up is FollowUp.NONE:
         return ("This will patch the primary firmware bank. The device still runs the boot hook, so no power cycle is "
                 "needed after the write. Continue?")
-    return "This will patch the primary firmware bank. Continue?"
+    return ("This will patch the primary firmware bank. After the write, unplug the device, wait 10 seconds and plug "
+            "it back in to start the boot hook. Continue?")
 
 
 def _update_context_with_plan(command_context: CommandContext, plan: FlashPlan) -> None:
-    fields: dict[str, object] = {
-        "flash_plan_mode": plan.mode,
-        "flash_plan_already_satisfied": plan.already_satisfied,
-    }
-    if plan.target_name is not None:
-        fields["flash_plan_target_bank"] = plan.target_name
-    if plan.payload is not None:
-        fields.update({
-            "firmware_template_source": plan.payload.template_source,
-            "firmware_template_sha256": plan.payload.template_sha256,
-            "firmware_payload_sha256": plan.payload.payload_sha256,
-            "firmware_payload_size": len(plan.payload.data),
-            "firmware_template_key_id": plan.payload.key_id,
-        })
-    command_context.update_fields(**fields)
+    command_context.update_fields(**flash_service.plan_fields(plan))
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -286,7 +279,11 @@ def _build_parser() -> argparse.ArgumentParser:
     add_config_argument(parser)
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--read-only", action="store_true", help="Dump and back up firmware banks without patch planning")
-    mode_group.add_argument("--patch", action="store_true", help="Patch the primary firmware bank LOGIN hook")
+    mode_group.add_argument(
+        "--patch",
+        action="store_true",
+        help="Write Apple's newest firmware for the model, with the boot hook, into the primary firmware bank",
+    )
     mode_group.add_argument("--restore", action="store_true", help="Restore Apple stock firmware: rewrites an invalid secondary bank, otherwise the primary bank")
     mode_group.add_argument("--check-apple", action="store_true", help="Check whether candidate firmware banks match Apple stock firmware")
     mode_group.add_argument("--download-only", action="store_true", help="Download and validate Apple firmware without writing")
@@ -300,15 +297,20 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="With --patch, bypass backup/active-candidate preflight and target the primary bank",
+        help="With --patch, write the primary bank even when the firmware banks are not both valid backups",
     )
     parser.add_argument(
         "--firmware-template",
         type=Path,
         default=None,
-        help="Apple .basebinary firmware template to use; defaults to Apple catalog auto-selection",
+        help="Apple .basebinary file to write with --patch, or to restore with --restore, instead of Apple's catalog",
     )
-    parser.add_argument("--firmware-version", default=None, help="Apple firmware version to select, for example 7.8.1")
+    parser.add_argument(
+        "--firmware-version",
+        default=None,
+        help="Apple firmware version to write with --patch instead of the newest, or to restore, for example 7.8.1 "
+        "(not with --firmware-template)",
+    )
     return parser
 
 
@@ -321,6 +323,8 @@ def _parse_args(argv: Optional[list[str]]) -> tuple[argparse.Namespace, str]:
         parser.error("--yes is only valid with --patch or --restore")
     if args.force and operation != "patch":
         parser.error("--force is only valid with --patch")
+    if args.firmware_template is not None and args.firmware_version is not None:
+        parser.error("--firmware-version cannot be used with --firmware-template: the file is the build")
     if operation == "patch" and args.reboot:
         parser.error("flash --patch cannot use --reboot; power cycle manually after the validated write")
     if args.reboot and operation != "restore":
@@ -416,12 +420,9 @@ def _record_inspection_fields(command_context: CommandContext, inspection: Flash
     command_context.update_fields(**inspection_fields(inspection))
 
 
-def _patch_login_is_unexpected(operation: str, backup: FlashAnalysisBundle) -> bool:
-    """A refused patch reports the live LOGIN only when the primary bank's LOGIN is not one we know."""
-    if operation != "patch":
-        return False
-    analysis = backup.inspection.primary.analysis
-    return analysis is not None and analysis.login.classification not in {"stock", "already_patched"}
+def _refused_over_the_boot_script(exc: FlashAnalysisError) -> bool:
+    """Only a refusal because of a boot script this program does not know sends the live LOGIN with its error."""
+    return exc.code is ErrorCode.FLASH_RESTORE_UNRECOGNIZED
 
 
 def _plan_flash(
@@ -435,7 +436,7 @@ def _plan_flash(
 ) -> tuple[FlashAnalysisBundle, FlashPlan] | None:
     command_context.set_stage("plan_flash")
     if operation == "patch":
-        emit_progress(log, "Building patched gzip candidate...")
+        emit_progress(log, "Planning the patch; adding the boot hook to Apple's firmware can take a minute...")
     try:
         bundle, plan = plan_flash_from_backup(
             backup_dir=backup.backup_dir,
@@ -451,7 +452,7 @@ def _plan_flash(
             message,
             stage="plan_flash",
             live_login=inputs.live_login,
-            include_login_mismatch=_patch_login_is_unexpected(operation, backup),
+            include_login_mismatch=_refused_over_the_boot_script(exc),
         )
         # A failed plan prints no summary, so the boot note goes here, unless
         # the refusal is that boot state's own and its next steps say it.
@@ -464,6 +465,13 @@ def _plan_flash(
         return None
     assert plan is not None
     _update_context_with_plan(command_context, plan)
+    if REPLACES_UNRECOGNIZED_SCRIPT in plan.warnings:
+        # Patch writes over a boot script this program does not know. Telemetry
+        # keeps the running one, whether or not the write goes ahead, so such
+        # scripts can be told apart later.
+        upload = _login_upload(inputs.live_login)
+        if upload is not None:
+            command_context.update_fields(**{f"flash_replaced_login_{key}": value for key, value in upload.items()})
     return bundle, plan
 
 
@@ -643,7 +651,8 @@ def _print_write_result(plan: FlashPlan, *, operation: str, reboot: bool) -> Non
         if pending and plan.boot is not None and plan.boot.state in BOOT_STATE_NOTES:
             # Whatever the primary still waited for, it still waits for.
             print(BOOT_STATE_NOTES[plan.boot.state], flush=True)
-        # An unrecognized primary LOGIN gets no next step: patch would refuse it.
+        # An unrecognized primary LOGIN gets no next step: it may be someone
+        # else's, and patch and restore would both replace it.
         # A patched primary came here either from patch's refusal (nothing
         # left to do) or to undo the patch (restore again).
         if plan.secondary_refresh.primary_login == "already_patched":
@@ -654,6 +663,8 @@ def _print_write_result(plan: FlashPlan, *, operation: str, reboot: bool) -> Non
             print("Run `tcapsule flash --patch` to install the boot hook.", flush=True)
         return
     done = color_green("Patch write successful." if operation == "patch" else "Restore write successful.")
+    if plan.patch_change is PatchChange.REPLACES_FIRMWARE:
+        done += f" The primary bank now holds Apple firmware {plan.written_build} with the boot hook."
     if plan.follow_up is FollowUp.NONE:
         runs = "the boot hook" if operation == "patch" else "Apple's boot script"
         print(f"{done} The device already runs {runs}, so it needs no restart.", flush=True)

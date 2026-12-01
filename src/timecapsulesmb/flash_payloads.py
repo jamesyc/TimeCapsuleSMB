@@ -14,6 +14,7 @@ from timecapsulesmb.apple_firmware import (
     resolve_firmware_template_candidates,
 )
 from timecapsulesmb.basebinary import (
+    BasebinaryDependencyError,
     BasebinaryError,
     BasebinaryKeyError,
     NestedBasebinary,
@@ -26,6 +27,8 @@ from timecapsulesmb.flash import (
     FlashAnalysisError,
     bank_is_build_with_boot_hook,
     classify_firmware_prefix_login,
+    hook_image,
+    runs_kernel_release,
     sha256_hex,
 )
 from timecapsulesmb.flash_catalog import (
@@ -124,6 +127,9 @@ def parse_firmware_template_for_syap(*, candidate: FirmwareTemplateCandidate, sy
     syap_model = int(normalize_syap(syap), 10)
     try:
         template = parse_nested_basebinary(candidate.data)
+    except BasebinaryDependencyError as exc:
+        # No build can be decrypted, so downloading this one again or trying another cannot help.
+        raise TemplateBuildError(str(exc)) from exc
     except BasebinaryKeyError as exc:
         raise TemplateKeyMissingError(str(exc)) from exc
     except BasebinaryError as exc:
@@ -160,46 +166,85 @@ def _payload_from_template(
     )
 
 
-def build_patch_payload_from_template(
-    *,
-    bank: BankAnalysis,
-    syap: str | int | None,
-    candidate: FirmwareTemplateCandidate,
-    target_label: str = "target bank",
-) -> AcpFlashPayload:
-    assert bank.patch is not None
-    template = parse_firmware_template_for_syap(candidate=candidate, syap=syap)
-    live_prefix = bank.data[: bank.footer.end_offset]
-    if len(template.inner.payload) != len(live_prefix):
-        raise TemplateMismatchError(
-            f"firmware template payload length does not match {target_label} prefix: "
-            f"template={len(template.inner.payload)}, target_prefix={len(live_prefix)}",
-            outcome=BuildOutcome.LENGTH_MISMATCH,
-        )
-    if template.inner.payload != live_prefix:
-        raise TemplateMismatchError(
-            f"firmware template decrypted payload does not match the live {target_label}",
-            outcome=BuildOutcome.CONTENT_MISMATCH,
-        )
+@dataclass(frozen=True)
+class PatchBuild:
+    """The Apple build patch writes, checked to run this device's kernel; the
+    boot hook is added only when it is written (hooked_payload)."""
 
-    patched_prefix = bank.patch.target_bank[: bank.footer.end_offset]
-    payload = compose_nested_basebinary(template, patched_prefix)
+    candidate: FirmwareTemplateCandidate
+    template: NestedBasebinary
+
+    @property
+    def image(self) -> bytes:
+        """The firmware image as Apple ships it, as a bank holds it up to its footer."""
+        return self.template.inner.payload
+
+    @property
+    def name(self) -> str:
+        return f"Apple firmware {self.candidate.version}" if self.candidate.version else "The firmware file given"
+
+
+def patch_build_from_template(
+    *,
+    syap: str | int | None,
+    os_release: str,
+    candidate: FirmwareTemplateCandidate,
+) -> PatchBuild:
+    """The build in `candidate`, refused (TemplateBuildError, which stops the
+    search) when its kernel is not the one the device runs."""
+    build = PatchBuild(candidate=candidate, template=parse_firmware_template_for_syap(candidate=candidate, syap=syap))
+    runs, kernel = runs_kernel_release(build.image, os_release)
+    if not runs:
+        # The installed TimeCapsuleSMB runs on this kernel; another release could not start it.
+        raise TemplateBuildError(
+            f"{build.name} does not run this device's kernel, so the boot hook is not installed on it",
+            code=ErrorCode.FLASH_FIRMWARE_INCOMPATIBLE,
+            detail=kernel,
+        )
+    return build
+
+
+def hooked_payload(build: PatchBuild) -> AcpFlashPayload:
+    """`build` with the boot hook in place of Apple's boot script, composed the way ACPd will write it."""
+    try:
+        hooked = hook_image(build.image)
+    except FlashAnalysisError as exc:
+        # Its boot script is not Apple's, or the hooked image no longer fits:
+        # trying again cannot help.
+        raise FlashAnalysisError(
+            f"The boot hook could not be added to {_lowered(build.name)}",
+            code=ErrorCode.FLASH_FIRMWARE_INCOMPATIBLE,
+            detail=str(exc),
+        ) from exc
+    payload = compose_nested_basebinary(build.template, hooked)
     try:
         reparsed = parse_nested_basebinary(payload)
     except BasebinaryError as exc:
-        raise TemplateBuildError(f"composed basebinary payload did not reparse: {exc}") from exc
-    if reparsed.inner.payload != patched_prefix:
-        raise TemplateBuildError("composed basebinary payload did not decrypt back to the patched bank prefix")
-    if reparsed.inner.header != template.inner.header or reparsed.outer.header != template.outer.header:
-        raise TemplateBuildError("composed basebinary payload changed template headers unexpectedly")
-
+        raise FlashAnalysisError(f"composed basebinary payload did not reparse: {exc}") from exc
+    if reparsed.inner.payload != hooked:
+        raise FlashAnalysisError("composed basebinary payload did not decrypt back to the patched image")
+    if reparsed.inner.header != build.template.inner.header or reparsed.outer.header != build.template.outer.header:
+        raise FlashAnalysisError("composed basebinary payload changed template headers unexpectedly")
     return _payload_from_template(
-        candidate=candidate,
-        template=template,
+        candidate=build.candidate,
+        template=build.template,
         data=payload,
-        expected_prefix=patched_prefix,
+        expected_prefix=hooked,
         expected_login_classification="already_patched",
     )
+
+
+def compare_bank_with_build(bank: BankAnalysis, image: bytes) -> BuildOutcome:
+    """Whether the bank is Apple's firmware image `image` as Apple ships it
+    (MATCHED), that build with the boot hook (MATCHED_WITH_HOOK), or another
+    build: of another length (LENGTH_MISMATCH) or the same (CONTENT_MISMATCH)."""
+    if len(image) != bank.footer.end_offset:
+        return BuildOutcome.LENGTH_MISMATCH
+    if bank.data[: len(image)] == image:
+        return BuildOutcome.MATCHED
+    if bank_is_build_with_boot_hook(bank, image):
+        return BuildOutcome.MATCHED_WITH_HOOK
+    return BuildOutcome.CONTENT_MISMATCH
 
 
 def build_restore_payload_from_template(
@@ -209,32 +254,31 @@ def build_restore_payload_from_template(
     candidate: FirmwareTemplateCandidate,
 ) -> AcpFlashPayload:
     template = parse_firmware_template_for_syap(candidate=candidate, syap=syap)
-    if len(template.inner.payload) != bank.footer.end_offset:
+    # Restore puts back the build the bank is: the bank is that build, or that
+    # build with the boot hook. Any other build would change the firmware.
+    outcome = compare_bank_with_build(bank, template.inner.payload)
+    if outcome is BuildOutcome.LENGTH_MISMATCH:
         raise TemplateMismatchError(
             "Apple firmware payload length does not match target bank footer end_offset: "
             f"template={len(template.inner.payload)}, target_end_offset={bank.footer.end_offset}",
-            outcome=BuildOutcome.LENGTH_MISMATCH,
+            outcome=outcome,
         )
-    # Restore puts back the build the bank is: the bank is that build, or that
-    # build with the boot hook. Any other build would change the firmware.
-    prefix = bank.data[: bank.footer.end_offset]
-    if prefix == template.inner.payload:
-        if bank.login.classification != "already_patched":
-            # The bank already is the build, so restore writes nothing, even
-            # when Apple's boot script in it is not the one this program knows.
-            return _payload_from_template(
-                candidate=candidate,
-                template=template,
-                data=candidate.data,
-                expected_prefix=template.inner.payload,
-                expected_login_classification=None,
-            )
-        # A build file that holds the boot hook is not Apple's: _stock_payload refuses it.
-    elif not bank_is_build_with_boot_hook(bank, template.inner.payload):
+    if outcome is BuildOutcome.CONTENT_MISMATCH:
         raise TemplateMismatchError(
             "Apple firmware payload is not the build in the target bank, with or without the boot hook",
-            outcome=BuildOutcome.CONTENT_MISMATCH,
+            outcome=outcome,
         )
+    if outcome is BuildOutcome.MATCHED and bank.login.classification != "already_patched":
+        # The bank already is the build, so restore writes nothing, even
+        # when Apple's boot script in it is not the one this program knows.
+        return _payload_from_template(
+            candidate=candidate,
+            template=template,
+            data=candidate.data,
+            expected_prefix=template.inner.payload,
+            expected_login_classification=None,
+        )
+    # A build file that holds the boot hook is not Apple's: _stock_payload refuses it.
     return _stock_payload(candidate, template)
 
 
@@ -255,8 +299,9 @@ def _stock_payload(candidate: FirmwareTemplateCandidate, template: NestedBasebin
     """
     login = classify_firmware_prefix_login(template.inner.payload)
     if login.classification != "stock":
-        raise FlashAnalysisError(
-            f"Apple firmware template LOGIN classification is {login.classification}; expected stock"
+        raise TemplateBuildError(
+            f"Apple firmware template LOGIN classification is {login.classification}; expected stock",
+            code=ErrorCode.FLASH_FIRMWARE_INCOMPATIBLE,
         )
     return _payload_from_template(
         candidate=candidate,
@@ -267,8 +312,7 @@ def _stock_payload(candidate: FirmwareTemplateCandidate, template: NestedBasebin
     )
 
 
-def _apple_match(bank: BankAnalysis, candidate: FirmwareTemplateCandidate, template: NestedBasebinary) -> AppleFirmwareMatch:
-    matched = len(template.inner.payload) == bank.footer.end_offset and bank.data[: bank.footer.end_offset] == template.inner.payload
+def _apple_match(candidate: FirmwareTemplateCandidate, template: NestedBasebinary, *, matched: bool) -> AppleFirmwareMatch:
     return AppleFirmwareMatch(
         matched=matched,
         template_source=candidate.source,
@@ -291,8 +335,12 @@ def search_firmware_templates(
     firmware_template: Path | None,
     firmware_version: str | None = None,
     cache_dir: Path | None = None,
+    newest_only: bool = False,
 ) -> CatalogVerdict[T]:
-    """Run `compare` over the Apple builds for this model (flash_catalog has the machine)."""
+    """Run `compare` over the Apple builds for this model (flash_catalog has the machine).
+
+    `newest_only` tries only the newest build, or the one named.
+    """
     candidates = resolve_firmware_template_candidates(
         syap=syap,
         firmware_template=firmware_template,
@@ -300,13 +348,15 @@ def search_firmware_templates(
         cache_dir=cache_dir,
     )
     scope = firmware_template_scope(firmware_template=firmware_template, firmware_version=firmware_version)
-    return check_builds(candidates, compare, scope=scope)
+    return check_builds(islice(candidates, 1) if newest_only else candidates, compare, scope=scope)
 
 
 class FirmwareNotPublishedError(FlashAnalysisError):
-    """Every build in Apple's catalog was compared and the bank is none of them."""
+    """Every build in Apple's catalog was compared and the bank is none of them.
 
-    code = ErrorCode.FLASH_FIRMWARE_NOT_PUBLISHED
+    Only restore searches the catalog for the bank's build, and it turns this
+    into what it means for that bank (flash_workflow), so it has no code.
+    """
 
 
 class FirmwareUncheckedError(FlashAnalysisError):
@@ -354,7 +404,7 @@ def verdict_error(
     cause = verdict.unchecked_cause
     if cause is not None:
         check = next(item for item in verdict.unchecked if item.outcome is cause)
-        what = _build_name(check, verdict.scope)
+        what = _error_subject(check, verdict.scope)
         if target_label is None:
             what = f"{what} for syAP {normalized_syap}"
         after = "" if target_label is None else f", so the {target_label} could not be compared with it"
@@ -372,7 +422,8 @@ def verdict_error(
     return FirmwareNotSelectedError(f"The {label} does not match {named}", detail=detail)
 
 
-def _build_name(check: BuildCheck[object], scope: str) -> str:
+def _error_subject(check: BuildCheck[object], scope: str) -> str:
+    """The build an error is about, as its sentence's subject."""
     if scope == "file":
         return "The firmware file given"
     return f"Apple firmware {check.version}" if check.version else f"The Apple firmware at {check.source}"
@@ -382,7 +433,7 @@ def _lowered(what: str) -> str:
     return what[0].lower() + what[1:] if what.startswith("The ") else what
 
 
-def _require_match(verdict: CatalogVerdict[T], *, syap: str | int | None, target_label: str) -> T:
+def _require_match(verdict: CatalogVerdict[T], *, syap: str | int | None, target_label: str | None) -> T:
     match = verdict.match
     if match is None:
         raise verdict_error(verdict, syap=syap, target_label=target_label)
@@ -403,12 +454,12 @@ def find_apple_firmware_match(
 
     def compare(candidate: FirmwareTemplateCandidate) -> AppleFirmwareMatch | WithBootHook[AppleFirmwareMatch]:
         template = parse_firmware_template_for_syap(candidate=candidate, syap=syap)
-        match = _apple_match(bank, candidate, template)
-        if match.matched:
+        outcome = compare_bank_with_build(bank, template.inner.payload)
+        match = _apple_match(candidate, template, matched=outcome is BuildOutcome.MATCHED)
+        if outcome is BuildOutcome.MATCHED:
             return match
-        if bank_is_build_with_boot_hook(bank, template.inner.payload):
+        if outcome is BuildOutcome.MATCHED_WITH_HOOK:
             return WithBootHook(replace(match, matched_with_boot_hook=True))
-        outcome = BuildOutcome.LENGTH_MISMATCH if match.inner_size != bank.footer.end_offset else BuildOutcome.CONTENT_MISMATCH
         raise TemplateMismatchError("bank does not match this Apple firmware", outcome=outcome, result=match)
 
     verdict = search_firmware_templates(
@@ -423,29 +474,6 @@ def find_apple_firmware_match(
         # Not one build was compared, so there is no build to report the bank against.
         raise verdict_error(verdict, syap=syap, target_label="bank")
     return replace(reported.result, verdict=verdict)
-
-
-def build_patch_payload_for_bank(
-    bank: BankAnalysis,
-    *,
-    syap: str | int | None,
-    firmware_template: Path | None,
-    firmware_version: str | None = None,
-    cache_dir: Path | None = None,
-) -> AcpFlashPayload:
-    verdict = search_firmware_templates(
-        lambda candidate: build_patch_payload_from_template(
-            bank=bank,
-            syap=syap,
-            candidate=candidate,
-            target_label="target bank",
-        ),
-        syap=syap,
-        firmware_template=firmware_template,
-        firmware_version=firmware_version,
-        cache_dir=cache_dir,
-    )
-    return _require_match(verdict, syap=syap, target_label="primary firmware bank")
 
 
 def build_restore_payload_for_bank(
@@ -473,24 +501,54 @@ def build_download_payload_for_syap(
     firmware_version: str | None = None,
     cache_dir: Path | None = None,
 ) -> AcpFlashPayload:
-    """The build to write when no bank is compared: the newest for the model, or the one named.
-
-    Only that build: falling back to an older one when it cannot be had would
-    write firmware the user did not ask for.
-    """
-    candidates = resolve_firmware_template_candidates(
+    """Apple's newest build for the model, or the one named, as Apple ships it."""
+    return _one_build(
+        lambda candidate: build_download_payload_from_template(syap=syap, candidate=candidate),
         syap=syap,
         firmware_template=firmware_template,
         firmware_version=firmware_version,
         cache_dir=cache_dir,
     )
-    scope = firmware_template_scope(firmware_template=firmware_template, firmware_version=firmware_version)
-    verdict = check_builds(
-        islice(candidates, 1),
-        lambda candidate: build_download_payload_from_template(syap=syap, candidate=candidate),
-        scope=scope,
+
+
+def choose_patch_build(
+    *,
+    syap: str | int | None,
+    os_release: str,
+    firmware_template: Path | None,
+    firmware_version: str | None = None,
+    cache_dir: Path | None = None,
+) -> PatchBuild:
+    """Apple's newest build for the model, or the one named: what patch writes, with the boot hook."""
+    return _one_build(
+        lambda candidate: patch_build_from_template(syap=syap, os_release=os_release, candidate=candidate),
+        syap=syap,
+        firmware_template=firmware_template,
+        firmware_version=firmware_version,
+        cache_dir=cache_dir,
     )
-    match = verdict.match
-    if match is not None and match.result is not None:
-        return match.result
-    raise verdict_error(verdict, syap=syap, target_label=None)
+
+
+def _one_build(
+    compose: Callable[[FirmwareTemplateCandidate], T],
+    *,
+    syap: str | int | None,
+    firmware_template: Path | None,
+    firmware_version: str | None,
+    cache_dir: Path | None,
+) -> T:
+    """`compose` of the one build to write when no bank is compared with the
+    catalog: the newest for the model, or the version or file named.
+
+    Only that build: falling back to an older one when it cannot be had would
+    write firmware the user did not ask for.
+    """
+    verdict = search_firmware_templates(
+        compose,
+        syap=syap,
+        firmware_template=firmware_template,
+        firmware_version=firmware_version,
+        cache_dir=cache_dir,
+        newest_only=True,
+    )
+    return _require_match(verdict, syap=syap, target_label=None)

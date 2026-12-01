@@ -274,14 +274,17 @@ def device_disks_healthy(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture(autouse=True)
-def block_real_network_connections(monkeypatch: pytest.MonkeyPatch):
+def block_real_network_connections(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     # Tests use made-up device addresses such as 10.0.0.2 and capsule.local.
     # A real TCP connect to one, a UDP datagram to it (an NBNS query), or a
     # lookup of the name, waits seconds for a timeout and reaches whatever
     # answers on the user's network. Loopback servers, address literals,
     # multicast and UDP route lookups (a UDP connect sends nothing) stay
     # allowed. Code under test may swallow the error, so the attempt also
-    # fails the test.
+    # fails the test. Only opt-in tests marked real_network reach out.
+    if request.node.get_closest_marker("real_network") is not None:
+        yield
+        return
     import ipaddress
     import socket
 

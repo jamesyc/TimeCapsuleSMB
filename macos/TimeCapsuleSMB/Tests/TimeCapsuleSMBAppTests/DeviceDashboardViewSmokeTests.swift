@@ -321,14 +321,18 @@ final class DeviceDashboardViewSmokeTests: XCTestCase {
 
         XCTAssertTrue(pressAccessibleControl(in: host.contentView, labeled: "Apple Firmware Options"))
         try await waitUntilStoreState { enabledStates().count == 3 }
-        XCTAssertEqual(enabledStates(), [true, true, true], "\(accessibleElements(in: host.contentView).map(\.text))")
+        // The template file is the build, so the version field is greyed out beside it.
+        XCTAssertEqual(enabledStates(), [false, true, true], "\(accessibleElements(in: host.contentView).map(\.text))")
 
         XCTAssertTrue(pressAccessibleControl(in: host.contentView, labeled: "Back Up and Inspect"))
         try await waitUntilStoreState { runner.calls.count == 1 && enabledStates() == [false, false, false] }
 
         runner.finishAll()
         try await waitUntilStoreState { maintenance.bootHookStore.backup != nil && !maintenance.isBusy }
-        try await waitUntilStoreState { enabledStates() == [true, true, true] }
+        try await waitUntilStoreState { enabledStates() == [false, true, true] }
+
+        maintenance.bootHookStore.firmwareTemplatePath = ""
+        try await waitUntilStoreState { enabledStates() == [true, true] }
     }
 
     private func dashboardView(

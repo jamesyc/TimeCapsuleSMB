@@ -26,6 +26,10 @@ class BasebinaryKeyError(BasebinaryError):
     """An encrypted basebinary that none of the known keys decrypts."""
 
 
+class BasebinaryDependencyError(BasebinaryError):
+    """The AES module that decrypts every basebinary is not installed."""
+
+
 @dataclass(frozen=True)
 class BasebinaryKey:
     key_id: str
@@ -182,7 +186,7 @@ def _load_aes_module() -> object:
     try:
         return importlib.import_module("Crypto.Cipher.AES")
     except Exception as exc:
-        raise BasebinaryError(
+        raise BasebinaryDependencyError(
             missing_dependency_message("pycryptodome", exc, rerun_command=tcapsule_command("flash"))
         ) from exc
 

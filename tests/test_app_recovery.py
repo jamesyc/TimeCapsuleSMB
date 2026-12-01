@@ -696,7 +696,8 @@ class CliStepsTests(unittest.TestCase):
     def test_no_cli_step_speaks_of_the_app_s_screens(self) -> None:
         # Words for what only the app has: a CLI user cannot follow them.
         app_words = ("Forget", "highlighted", "in the app", "the saved device", "from the CLI", "configuration step",
-                     "volume list", "Select ")
+                     "volume list", "Select ", "plan again", "template path", "Leave the firmware version",
+                     "firmware version empty")
         for operation, code, stage, _info in self.entries():
             for step in cli_steps(operation, code, stage=stage):
                 with self.subTest(operation=operation, code=code, stage=stage, step=step):

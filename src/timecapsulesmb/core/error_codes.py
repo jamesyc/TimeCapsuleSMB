@@ -192,6 +192,10 @@ class ErrorCode(str, Enum):
     # Flash firmware.
     SECONDARY_BANK_INVALID = "secondary_bank_invalid"
     SECONDARY_BANK_READ_MISMATCH = "secondary_bank_read_mismatch"
+    # The secondary is not a valid backup, and restore cannot rewrite it on this
+    # model: its flash driver was not checked for the write, or its banks are
+    # not the size checked.
+    FLASH_SECONDARY_REFRESH_UNSUPPORTED = "flash_secondary_refresh_unsupported"
     FLASH_PATCH_REFUSED = "flash_patch_refused"
     # The live bank no longer matches the saved backup a write was planned from.
     FLASH_BACKUP_OUTDATED = "flash_backup_outdated"
@@ -201,8 +205,6 @@ class ErrorCode(str, Enum):
     FLASH_NO_BOOTABLE_BANK = "flash_no_bootable_bank"
     # Reads of a firmware bank disagree, so which bank the device starts is not known.
     FLASH_READS_DISAGREE = "flash_reads_disagree"
-    # The primary matches none of the firmware in Apple's catalog for the model.
-    FLASH_FIRMWARE_NOT_PUBLISHED = "flash_firmware_not_published"
     # The bank is not the one build or file the user named.
     FLASH_FIRMWARE_NOT_SELECTED = "flash_firmware_not_selected"
     # Some of Apple's firmware for the model could not be downloaded.
@@ -211,6 +213,11 @@ class ErrorCode(str, Enum):
     FLASH_FIRMWARE_KEY_MISSING = "flash_firmware_key_missing"
     # A build, or the firmware file given, is not usable firmware for the model.
     FLASH_FIRMWARE_UNUSABLE = "flash_firmware_unusable"
+    # Firmware for the model that this device cannot take: it runs another
+    # kernel, its boot script is not Apple's, or it does not fit a bank.
+    FLASH_FIRMWARE_INCOMPATIBLE = "flash_firmware_incompatible"
+    # Apple's catalog lists no build of the version named for the model.
+    FLASH_FIRMWARE_VERSION_UNLISTED = "flash_firmware_version_unlisted"
     # A bank passes its checksum but holds firmware this program cannot read.
     FLASH_BANK_UNREADABLE = "flash_bank_unreadable"
     # The primary has the boot hook, and the build it was patched from is not in Apple's catalog.

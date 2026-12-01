@@ -14,7 +14,7 @@ from timecapsulesmb.apple_firmware import APPLE_FIRMWARE_CATALOG_URL
 from timecapsulesmb.basebinary import parse_nested_basebinary
 from timecapsulesmb.flash import analyze_bank, bank_is_build_with_boot_hook
 from timecapsulesmb.flash_catalog import BuildCheck, BuildOutcome, catalog_verdict
-from timecapsulesmb.flash_payloads import AppleFirmwareMatch, find_apple_firmware_match
+from timecapsulesmb.flash_payloads import AppleFirmwareMatch, compare_bank_with_build, find_apple_firmware_match
 from timecapsulesmb.flash_state import BankContent, CheckOutcome, apple_check_bank_line, apple_check_result, bank_content
 from tests.flash_fixtures import bank_checksum, firmware_template, make_bank, patched_bank, with_flipped_byte
 
@@ -25,7 +25,7 @@ OLD = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
 
 def analysis(data: bytes, name: str = "primary"):
     return analyze_bank(name=name, device=f"/dev/{name}", data=data, acp_checksum=bank_checksum(data),
-                        os_release="4.0_STABLE", build_patch_candidate=False)
+                        os_release="4.0_STABLE")
 
 
 def build_of(bank: bytes) -> bytes:
@@ -67,6 +67,19 @@ class BootHookComparisonTests(unittest.TestCase):
         changed = changed[:-32] + struct.pack(">I", zlib.adler32(changed[:end]) & 0xFFFFFFFF) + changed[-28:]
 
         self.assertFalse(bank_is_build_with_boot_hook(analysis(changed), build_of(STOCK)))
+
+    def test_a_bank_is_the_build_the_build_with_the_hook_or_another_build(self) -> None:
+        build = build_of(STOCK)
+        cases = [
+            (STOCK, build, BuildOutcome.MATCHED),
+            (patched_bank(STOCK), build, BuildOutcome.MATCHED_WITH_HOOK),
+            (STOCK, bytes([build[0] ^ 1]) + build[1:], BuildOutcome.CONTENT_MISMATCH),
+            (patched_bank(STOCK), build + b"\x00", BuildOutcome.LENGTH_MISMATCH),
+            (STOCK, build[:-1], BuildOutcome.LENGTH_MISMATCH),
+        ]
+        for bank, image, outcome in cases:
+            with self.subTest(outcome=outcome.value, length=len(image)):
+                self.assertIs(compare_bank_with_build(analysis(bank), image), outcome)
 
     def test_a_build_of_another_length_is_not_compared(self) -> None:
         self.assertFalse(bank_is_build_with_boot_hook(analysis(patched_bank(STOCK)), build_of(STOCK) + b"\x00"))

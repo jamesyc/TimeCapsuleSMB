@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from timecapsulesmb import apple_firmware, flash_payloads
-from timecapsulesmb.basebinary import BasebinaryKeyError
+from timecapsulesmb.basebinary import BasebinaryDependencyError, BasebinaryKeyError
 from timecapsulesmb.apple_firmware import (
     APPLE_FIRMWARE_CATALOG_URL,
     CatalogEntryError,
@@ -34,8 +34,9 @@ from timecapsulesmb.flash_payloads import (
     FirmwareUncheckedError,
     FirmwareUnusableError,
     build_download_payload_for_syap,
-    build_patch_payload_for_bank,
+    build_restore_payload_for_bank,
     find_apple_firmware_match,
+    parse_firmware_template_for_syap,
 )
 from tests.flash_fixtures import bank_checksum, firmware_template, make_bank, zopfli_available
 
@@ -80,6 +81,19 @@ class CatalogVerdictTests(unittest.TestCase):
             with self.subTest(outcomes=[outcome.value for outcome in outcomes]):
                 checks = [check(outcome, f"7.{index}") for index, outcome in enumerate(outcomes)]
                 self.assertIs(catalog_verdict(checks, scope="catalog").kind, expected)
+
+    def test_a_missing_aes_module_stops_the_search_without_downloading_again(self) -> None:
+        # No build can be decrypted, so neither a fresh copy nor another build helps.
+        build = firmware_template(make_bank(), product_id=113)
+        builds = [candidate("7.8.1", data=build, from_cache=True), candidate("7.6.9", data=build, from_cache=True)]
+        compare = mock.Mock(side_effect=lambda found: parse_firmware_template_for_syap(candidate=found, syap="113"))
+        with mock.patch("timecapsulesmb.basebinary._load_aes_module",
+                        side_effect=BasebinaryDependencyError("pycryptodome is not installed")), \
+                mock.patch("timecapsulesmb.flash_catalog.refresh_cached_firmware_template_candidate") as refresh:
+            with self.assertRaisesRegex(TemplateBuildError, "pycryptodome is not installed"):
+                check_builds(builds, compare, scope="catalog")
+        refresh.assert_not_called()
+        self.assertEqual(compare.call_count, 1)
 
     def test_a_verdict_needs_a_build_tried(self) -> None:
         # With no build tried, nothing was compared, so no verdict about the catalog is true.
@@ -130,6 +144,20 @@ class CatalogVerdictTests(unittest.TestCase):
         self.assertIn("src-7.0: length_mismatch", detail)
         self.assertNotIn("src-7.3", detail)
         self.assertTrue(detail.endswith("; ... 2 more template errors"))
+
+
+class FailureDetailTests(unittest.TestCase):
+    def test_a_file_on_this_mac_is_named_by_its_name_only(self) -> None:
+        # The detail reaches telemetry; Apple's URLs are not the user's.
+        checks = [
+            BuildCheck(source="/Users/someone/Downloads/TC.basebinary", version=None,
+                       outcome=BuildOutcome.UNUSABLE, detail="bad magic"),
+            BuildCheck(source="http://apsu.apple.com/data/7.8.1.basebinary", version="7.8.1",
+                       outcome=BuildOutcome.DOWNLOAD_FAILED, detail="timed out"),
+        ]
+        detail = catalog_verdict(checks, scope="catalog").failure_detail()
+
+        self.assertEqual(detail, "TC.basebinary: bad magic; http://apsu.apple.com/data/7.8.1.basebinary: timed out")
 
 
 class CheckBuildsTests(unittest.TestCase):
@@ -263,15 +291,13 @@ class CatalogSearchTests(unittest.TestCase):
         self.downloads: list[str] = []
 
     def primary_analysis(self):
-        with zopfli_available():
-            inspection = inspect_flash_banks(
-                primary_data=self.primary,
-                secondary_data=self.secondary,
-                cks1=bank_checksum(self.primary),
-                cks2=bank_checksum(self.secondary),
-                os_release="4.0_STABLE",
-                build_primary_patch_candidate=True,
-            )
+        inspection = inspect_flash_banks(
+            primary_data=self.primary,
+            secondary_data=self.secondary,
+            cks1=bank_checksum(self.primary),
+            cks2=bank_checksum(self.secondary),
+            os_release="4.0_STABLE",
+        )
         return inspection.primary.analysis
 
     def cache(self, version: str, template: bytes) -> None:
@@ -295,45 +321,47 @@ class CatalogSearchTests(unittest.TestCase):
 
         return mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_get)
 
-    def test_patch_skips_a_cached_mismatch_without_downloading_it_again(self) -> None:
+    def test_the_search_skips_a_cached_mismatch_without_downloading_it_again(self) -> None:
         newer = firmware_template(self.other, product_id=113)
         matching = firmware_template(self.primary, product_id=113)
         self.cache("7.8.1", newer)
         self.cache("7.6.9", matching)
 
         with zopfli_available(), self.http(catalog_bytes([("7.8.1", newer), ("7.6.9", matching)]), {}):
-            payload = build_patch_payload_for_bank(
+            payload = build_restore_payload_for_bank(
                 self.primary_analysis(), syap="113", firmware_template=None, cache_dir=self.cache_dir,
             )
 
         self.assertEqual(self.downloads, [APPLE_FIRMWARE_CATALOG_URL])
         self.assertEqual(payload.template_version, "7.6.9")
 
-    def test_patch_goes_past_a_build_that_fails_to_download(self) -> None:
+    def test_the_search_goes_past_a_build_that_fails_to_download(self) -> None:
         matching = firmware_template(self.primary, product_id=113)
         catalog = catalog_bytes([("7.8.1", b"x" * 64), ("7.6.9", matching)])
         served = {"http://example.invalid/113/7.6.9.basebinary": matching}
 
         with zopfli_available(), self.http(catalog, served):
-            payload = build_patch_payload_for_bank(
+            payload = build_restore_payload_for_bank(
                 self.primary_analysis(), syap="113", firmware_template=None, cache_dir=self.cache_dir,
             )
 
         self.assertEqual(payload.template_version, "7.6.9")
 
-    def test_patch_refuses_when_no_build_matches(self) -> None:
+    def test_the_search_says_when_no_build_in_the_catalog_matches(self) -> None:
+        # Only restore searches the catalog for the bank's own build, and it
+        # turns this into what it means for that bank, so it has no code.
         newer = firmware_template(self.other, product_id=113)
         self.cache("7.8.1", newer)
 
         with zopfli_available(), self.http(catalog_bytes([("7.8.1", newer)]), {}):
             with self.assertRaises(FlashAnalysisError) as raised:
-                build_patch_payload_for_bank(self.primary_analysis(), syap="113", firmware_template=None, cache_dir=self.cache_dir)
+                build_restore_payload_for_bank(self.primary_analysis(), syap="113", firmware_template=None, cache_dir=self.cache_dir)
 
         self.assertIsInstance(raised.exception, FirmwareNotPublishedError)
-        self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_NOT_PUBLISHED)
+        self.assertIsNone(raised.exception.code)
         self.assertEqual(raised.exception.message,
                          "The primary firmware bank matches none of the firmware Apple publishes for this model")
-        self.assertIn("7.8.1.basebinary: firmware template", raised.exception.detail)
+        self.assertIn("7.8.1.basebinary: Apple firmware payload length does not match", raised.exception.detail)
         self.assertEqual(self.downloads, [APPLE_FIRMWARE_CATALOG_URL])
 
     def test_a_download_search_takes_only_the_newest_build_or_the_one_named(self) -> None:
@@ -370,7 +398,7 @@ class CatalogSearchTests(unittest.TestCase):
                 self.assertNotIn("http://example.invalid/113/7.6.9.basebinary" if version is None else
                                  "http://example.invalid/113/7.8.1.basebinary", self.downloads)
 
-    def test_patch_refusals_for_each_verdict(self) -> None:
+    def test_the_refusal_for_each_verdict(self) -> None:
         newer = firmware_template(self.other, product_id=113)
         self.cache("7.8.1", newer)
         unusable = {"http://example.invalid/113/7.6.9.basebinary": b"\x00" * 64}
@@ -403,7 +431,7 @@ class CatalogSearchTests(unittest.TestCase):
             ):
                 with zopfli_available(), self.http(catalog, served):
                     with self.assertRaises(error) as raised:
-                        build_patch_payload_for_bank(self.primary_analysis(), syap="113", firmware_template=None,
+                        build_restore_payload_for_bank(self.primary_analysis(), syap="113", firmware_template=None,
                                                      firmware_version=version, cache_dir=self.cache_dir)
                 self.assertNotIsInstance(raised.exception, FirmwareNotPublishedError)
                 self.assertEqual(raised.exception.code, code)
@@ -416,7 +444,7 @@ class CatalogSearchTests(unittest.TestCase):
             path.write_bytes(firmware_template(self.primary, product_id=116))
             with zopfli_available():
                 with self.assertRaises(FlashAnalysisError) as raised:
-                    build_patch_payload_for_bank(self.primary_analysis(), syap="113", firmware_template=path)
+                    build_restore_payload_for_bank(self.primary_analysis(), syap="113", firmware_template=path)
 
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_UNUSABLE)
         self.assertEqual(raised.exception.message,

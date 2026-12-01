@@ -109,12 +109,12 @@ private struct ConfirmationPresentation {
                 return nil
             }
             return format(template, host)
-        case "flash.restore_write", "flash.restore_write_running":
-            guard let host = stringValue(values, "host") else {
+        case "flash.patch_update_write", "flash.restore_write", "flash.restore_write_running":
+            // The build the write puts in the primary bank, then the device, as the helper names them.
+            guard let host = stringValue(values, "host"), let firmware = stringValue(values, "firmware") else {
                 return nil
             }
-            let targetBank = stringValue(values, "target_bank") ?? "target"
-            return format(template, targetBank, host)
+            return format(template, firmware, host)
         case "wipe-disk.confirm":
             return wipeDiskMessage(template: template, values: values)
         case "wipe-disk.disk_failing", "wipe-disk.disk_unreadable":
