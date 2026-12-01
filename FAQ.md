@@ -448,6 +448,12 @@ In the macOS app, each saved device has advanced settings for the managed SMB ru
 
 Share names and Bonjour names still come from the Time Capsule itself. For most users, the defaults are recommended.
 
+#### Can I run my own script at boot?
+
+Yes. Put a script at `/mnt/Flash/rc.user` on the device and make it executable. `boot.sh` starts it in the background at boot or when you run Activate, and it runs alongside Samba. TimeCapsuleSMB never installs, changes or removes the file, so it survives Install / Update Samba and Uninstall. Apple's firmware can still wipe the flash, so keep a copy on your Mac.
+
+The flash is small, with roughly 500 KiB free, so keep the script and anything it stores small, and never write logs there. Many of Apple's programs are hard links to one binary, so replace one only with a rename. [DETAIL.md](DETAIL.md#the-optional-user-hook) has the details.
+
 ## Maintenance
 
 #### How do I update TimeCapsuleSMB?
