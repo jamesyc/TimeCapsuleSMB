@@ -39,11 +39,15 @@ from tests.reboot_support import FakeAcpDevice
 from timecapsulesmb.services.reboot import reboot_device
 from timecapsulesmb.device.acpd import RestartVerdict
 from tests.flash_fixtures import (
+    acpd_checksum,
     bank_checksum,
     bank_end_offset,
     firmware_template,
     flash_inputs,
+    full_broken_secondary,
+    full_primary,
     make_bank,
+    newest_firmware_payload,
     patched_bank,
     zopfli_available,
 )
@@ -113,6 +117,7 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(manifest["banks"][1]["write_decision"], "backup only; no patch candidate built")
         self.assertEqual(manifest["live_login"]["sha256"], sha256_hex(STOCK_LOGIN_NETBSD4_DUMMY))
         self.assertIn("Backed up firmware banks to:", output.getvalue())
+        self.assertNotIn("Each checked bank is compared", output.getvalue())
         self.assertNotIn("patch file=", output.getvalue())
         command_context.finish.assert_called_once()
         self.assertEqual(command_context.finish.call_args.kwargs["result"], "success")
@@ -855,6 +860,11 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(manifest["active_selection"]["selected_by"], "live_login")
         self.assertEqual(manifest["flash_plan"]["mode"], "check_apple")
         # Every candidate is still compared; the live LOGIN picks which one is the target.
+        self.assertEqual(output.getvalue().count("Each checked bank is compared from offset zero"), 1)
+        self.assertIn("expected prefix from the Apple firmware distribution", output.getvalue())
+        self.assertIn("bank footer's end offset must equal the Apple payload length", output.getvalue())
+        self.assertIn("still report matched=False because its footer declares a different length", output.getvalue())
+        self.assertIn("Apple firmware match (primary): matched=False", output.getvalue())
         self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
         self.assertEqual([result["bank"] for result in manifest["flash_plan"]["apple_matches"]], ["primary", "secondary"])
         self.assertEqual(command_context.finish.call_args.kwargs["active_selection_selected_by"], "live_login")
@@ -1490,6 +1500,45 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(manifest["write_outcome"]["status"], "not_needed")
         self.assertFalse(manifest["write_outcome"]["write_may_have_modified_device"])
         self.assertIn("already matches the requested Apple stock firmware", output.getvalue())
+        self.assertIn("Each checked bank is compared from offset zero", output.getvalue())
+        self.assertNotIn("footer declares a different length", output.getvalue())
+
+    def test_flash_secondary_restore_omits_the_apple_comparison_explanation(self) -> None:
+        # plan_refresh_secondary sets matched=False without comparing the damaged bank.
+        output = io.StringIO()
+        primary = full_primary()
+        secondary = full_broken_secondary()
+        command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_dir = Path(tmp) / "backup"
+            with self.flash_cli(command_context):
+                with mock.patch(
+                    "timecapsulesmb.services.flash.read_flash_inputs",
+                    return_value=flash_inputs(primary, secondary, cks2=acpd_checksum(secondary)),
+                ):
+                    with mock.patch(
+                        "timecapsulesmb.flash_workflow.build_download_payload_for_syap",
+                        return_value=newest_firmware_payload(),
+                    ):
+                        with mock.patch("timecapsulesmb.cli.flash.confirm", return_value=False):
+                            with redirect_stdout(output):
+                                rc = cli_flash.main([
+                                    "--restore",
+                                    "--backup-dir",
+                                    str(backup_dir),
+                                ])
+            manifest = json.loads((backup_dir / "manifest.json").read_text())
+
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(manifest["flash_plan"]["secondary_refresh"])
+        self.assertFalse(manifest["flash_plan"]["apple_match"]["matched"])
+        text = output.getvalue()
+        self.assertIn("Apple firmware match: matched=False", text)
+        self.assertNotIn("Each checked bank is compared", text)
+        self.assertNotIn("expected prefix from the Apple firmware distribution", text)
+        self.assertNotIn("footer declares a different length", text)
+        self.assertIn("Flash write cancelled.", text)
 
     def test_flash_check_apple_reports_match_without_zopfli_or_write(self) -> None:
         output = io.StringIO()
@@ -1523,6 +1572,8 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(manifest["operation"], "check_apple")
         self.assertTrue(manifest["flash_plan"]["apple_match"]["matched"])
         self.assertIn("Apple firmware match: matched=True", output.getvalue())
+        self.assertIn("Each checked bank is compared from offset zero", output.getvalue())
+        self.assertIn("bank footer's end offset must equal the Apple payload length", output.getvalue())
 
     def test_flash_check_apple_checks_all_ambiguous_active_candidates(self) -> None:
         output = io.StringIO()
