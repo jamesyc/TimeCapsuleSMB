@@ -175,6 +175,20 @@ def print_flash_summary(manifest: dict[str, object]) -> None:
                 f"version={payload['template_version']} sha256={payload['payload_sha256']}"
             )
         if isinstance(apple_match, dict):
+            # Restoring an invalid secondary records matched=False without comparing
+            # its prefix, so this would describe a comparison that did not happen.
+            if plan.get("secondary_refresh") is None:
+                comparison = (
+                    "Each checked bank is compared from offset zero against the expected prefix "
+                    "from the Apple firmware distribution, for the length of that prefix."
+                )
+                if plan.get("mode") == "check_apple":
+                    comparison += (
+                        " The bank footer's end offset must equal the Apple payload length before "
+                        "those bytes are compared; a bank can contain the exact expected prefix and "
+                        "still report matched=False because its footer declares a different length."
+                    )
+                print(comparison)
             print(
                 f"Apple firmware match: matched={apple_match['matched']} "
                 f"source={apple_match['template_source']} version={apple_match['template_version']}"
