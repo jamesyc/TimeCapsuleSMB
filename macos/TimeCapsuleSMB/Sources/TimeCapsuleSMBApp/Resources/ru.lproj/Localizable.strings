@@ -1143,7 +1143,7 @@
 "backend.recovery.flash.flash_reads_disagree.action.2" = "Если результаты чтения по-прежнему расходятся, оставьте прошивку как есть: флеш-память этого устройства может выходить из строя.";
 "backend.recovery.flash.flash_firmware_unchecked.title" = "Не удалось загрузить прошивку Apple";
 "backend.recovery.flash.flash_firmware_unchecked.message" = "Часть прошивок Apple для этой модели не удалось загрузить. Прошивка не изменена.";
-"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Повторите попытку через несколько минут.";
+"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Проверьте подключение к интернету, затем повторите попытку через несколько минут.";
 "backend.recovery.flash.flash_firmware_unchecked.action.2" = "Если ошибка повторяется, нажмите «Скопировать диагностику» и сообщите о проблеме на https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_key_missing.title" = "Не удалось расшифровать прошивку Apple";
 "backend.recovery.flash.flash_firmware_key_missing.message" = "Ни один известный ключ не расшифровывает часть прошивок Apple для этой модели, даже после новой загрузки. Прошивка не изменена.";

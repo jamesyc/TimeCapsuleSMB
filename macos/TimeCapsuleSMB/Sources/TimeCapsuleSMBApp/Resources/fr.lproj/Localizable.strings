@@ -1143,7 +1143,7 @@
 "backend.recovery.flash.flash_reads_disagree.action.2" = "Si les lectures restent discordantes, laissez le firmware tel quel : la mémoire flash de cet appareil est peut-être défaillante.";
 "backend.recovery.flash.flash_firmware_unchecked.title" = "Le firmware Apple n’a pas pu être téléchargé";
 "backend.recovery.flash.flash_firmware_unchecked.message" = "Une partie du firmware Apple pour ce modèle n’a pas pu être téléchargée. Le firmware n’a pas été modifié.";
-"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Réessayez dans quelques minutes.";
+"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Vérifiez la connexion à Internet, puis réessayez dans quelques minutes.";
 "backend.recovery.flash.flash_firmware_unchecked.action.2" = "Si l’échec persiste, cliquez sur « Copier le diagnostic » et signalez le problème sur https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_key_missing.title" = "Le firmware Apple n’a pas pu être déchiffré";
 "backend.recovery.flash.flash_firmware_key_missing.message" = "Aucune clé connue ne déchiffre une partie du firmware Apple pour ce modèle, même fraîchement téléchargée. Le firmware n’a pas été modifié.";

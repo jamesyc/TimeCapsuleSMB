@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+import contextlib
+from dataclasses import dataclass, field
 import os
 import plistlib
 import re
 import tempfile
+import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -28,11 +30,67 @@ UNSUPPORTED_FIRMWARE_KEY_MESSAGE = (
 
 
 class TemplateDownloadError(FlashAnalysisError):
-    """A build could not be downloaded or saved to the cache; trying again may work."""
+    """A build could not be downloaded; trying again may work.
+
+    `unreachable` says the connection to Apple's server failed (no connection,
+    a timeout, a reset, a TLS failure), unlike an error status or a file that
+    arrived short: the run then downloads nothing more, since each download
+    would fail or wait out the same timeout.
+    """
+
+    def __init__(self, message: str, *, unreachable: bool = False) -> None:
+        super().__init__(message)
+        self.unreachable = unreachable
+
+
+def _connection_failed(exc: BaseException) -> bool:
+    """Whether a failed http_get failed on the connection itself: it keeps the
+    socket's error as the cause, and an error status is an HTTPError."""
+    cause = exc.__cause__
+    return isinstance(cause, OSError) and not isinstance(cause, urllib.error.HTTPError)
 
 
 class CatalogEntryError(FlashAnalysisError):
     """Apple's catalog entry for a build names no file to download; trying again does not help."""
+
+
+@dataclass
+class FirmwareDownloads:
+    """One run's downloads from Apple's server, shared by every bank it checks.
+
+    The catalog is downloaded once (`catalog`). Once the connection to the
+    server has failed, for the catalog or a build, nothing more is downloaded:
+    each download would fail the same way or wait out the same timeout. The
+    catalog and builds already cached are still used.
+    """
+
+    unreachable: TemplateDownloadError | None = None
+    catalog: list[dict[str, object]] | None = field(default=None, repr=False)
+
+    def get(self, url: str) -> bytes:
+        """A build's file, over HTTPS (secure_url)."""
+        if self.unreachable is not None:
+            raise TemplateDownloadError(
+                f"not downloaded: the connection to Apple's server failed for an earlier download ({self.unreachable})",
+                unreachable=True,
+            )
+        try:
+            return http_get(secure_url(url), timeout=120, max_bytes=APPLE_FIRMWARE_TEMPLATE_MAX_BYTES)
+        except Exception as exc:
+            error = TemplateDownloadError(
+                f"failed to download Apple firmware template: {exc}", unreachable=_connection_failed(exc),
+            )
+            if error.unreachable:
+                self.unreachable = error
+            raise error from exc
+
+
+def secure_url(url: str) -> str:
+    """Apple's catalog names each build by an http URL, and Apple serves the same
+    path over HTTPS. Nothing else checks a build before patch writes it to the
+    bank, and the bootloader checks no signature, so only TLS keeps a build from
+    being swapped on the way."""
+    return "https://" + url[len("http://"):] if url[: len("http://")].lower() == "http://" else url
 
 
 @dataclass(frozen=True)
@@ -48,6 +106,8 @@ class FirmwareTemplateCandidate:
     # CatalogEntryError); `data` is then empty. The search goes on to the
     # next build instead of stopping.
     error: FlashAnalysisError | None = None
+    # The search's downloads, for downloading a cached build again.
+    downloads: FirmwareDownloads | None = field(default=None, compare=False, repr=False)
 
 
 def firmware_source_field(source: str) -> str:
@@ -107,25 +167,64 @@ def _parse_firmware_catalog(data: bytes) -> list[dict[str, object]]:
     return [entry for entry in updates if isinstance(entry, dict)]
 
 
-def load_apple_firmware_catalog(*, cache_dir: Path) -> list[dict[str, object]]:
-    cache_dir.mkdir(parents=True, exist_ok=True)
+def load_apple_firmware_catalog(*, cache_dir: Path, downloads: FirmwareDownloads | None = None) -> list[dict[str, object]]:
+    """Apple's catalog, downloaded once per `downloads`, or else the copy cached by an earlier run.
+
+    When the connection to the server failed, `downloads` downloads no build either.
+    """
+    if downloads is not None and downloads.catalog is not None:
+        return downloads.catalog
+    entries = _download_or_cached_catalog(cache_dir=cache_dir, downloads=downloads)
+    if downloads is not None:
+        downloads.catalog = entries
+    return entries
+
+
+def _download_or_cached_catalog(*, cache_dir: Path, downloads: FirmwareDownloads | None) -> list[dict[str, object]]:
     catalog_path = cache_dir / "version.xml"
     try:
         catalog_data = http_get(APPLE_FIRMWARE_CATALOG_URL, timeout=60, max_bytes=APPLE_FIRMWARE_CATALOG_MAX_BYTES)
         # Never replace a usable cache with an incomplete or invalid catalog.
         entries = _parse_firmware_catalog(catalog_data)
-        _atomic_write_bytes(catalog_path, catalog_data)
-        return entries
     except Exception as exc:
-        if not catalog_path.exists():
-            if isinstance(exc, FlashAnalysisError):
-                raise
-            raise FlashAnalysisError(f"Failed to download Apple firmware catalog: {exc}") from exc
-        return _parse_firmware_catalog(catalog_path.read_bytes())
+        cached = _read_cached_catalog(catalog_path)
+        if cached is None:
+            # No usable copy to fall back on: trying again may work, as for a build.
+            raise FlashAnalysisError(
+                f"Failed to download Apple firmware catalog: {exc}", code=ErrorCode.FLASH_FIRMWARE_UNCHECKED,
+            ) from exc
+        if downloads is not None and _connection_failed(exc):
+            downloads.unreachable = TemplateDownloadError(
+                f"failed to download Apple firmware catalog: {exc}", unreachable=True,
+            )
+        return cached
+    try:
+        _atomic_write_bytes(catalog_path, catalog_data)
+    except OSError:
+        # The cache only spares a later run the download: the catalog just
+        # downloaded is still the newest one.
+        pass
+    return entries
+
+
+def _read_cached_catalog(path: Path) -> list[dict[str, object]] | None:
+    try:
+        return _parse_firmware_catalog(path.read_bytes())
+    except (OSError, FlashAnalysisError):
+        return None
 
 
 def firmware_template_cache_path(*, cache_dir: Path, product_id: str, version: str, url: str) -> Path:
-    suffix = sha256_hex(url.encode("utf-8"))[:12]
+    """Where the build at the catalog's `url` is cached, named after the HTTPS
+    URL it is downloaded from (secure_url). A copy cached under the catalog's
+    http URL is never read, and is deleted once the build is downloaded over
+    HTTPS."""
+    return _template_cache_path(cache_dir=cache_dir, product_id=product_id, version=version, url=url,
+                                key=secure_url(url))
+
+
+def _template_cache_path(*, cache_dir: Path, product_id: str, version: str, url: str, key: str) -> Path:
+    suffix = sha256_hex(key.encode("utf-8"))[:12]
     parsed_name = Path(urlparse(url).path).name or "firmware.basebinary"
     if not parsed_name.endswith(".basebinary"):
         parsed_name = f"{parsed_name}.basebinary"
@@ -133,7 +232,10 @@ def firmware_template_cache_path(*, cache_dir: Path, product_id: str, version: s
     return cache_dir / safe_path_part(product_id) / filename
 
 
-def read_cached_or_download_template(entry: dict[str, object], *, cache_dir: Path) -> FirmwareTemplateCandidate:
+def read_cached_or_download_template(
+    entry: dict[str, object], *, cache_dir: Path, downloads: FirmwareDownloads | None = None,
+) -> FirmwareTemplateCandidate:
+    """The build `entry` names, from the cache or else downloaded through `downloads`."""
     product_id = str(entry.get("productID") or "")
     version = str(entry.get("version") or "")
     url = str(entry.get("location") or "")
@@ -142,26 +244,37 @@ def read_cached_or_download_template(entry: dict[str, object], *, cache_dir: Pat
     expected_size_raw = entry.get("sizeInBytes")
     expected_size = expected_size_raw if isinstance(expected_size_raw, int) else None
     path = firmware_template_cache_path(cache_dir=cache_dir, product_id=product_id, version=version, url=url)
-    if path.exists():
-        data = path.read_bytes()
-        if expected_size is None or len(data) == expected_size:
-            return FirmwareTemplateCandidate(
-                data=data,
-                source=url,
-                path=path,
-                product_id=product_id,
-                version=version,
-                expected_size=expected_size,
-                from_cache=True,
-            )
-
-    return download_firmware_template_to_cache(
+    try:
+        data: bytes | None = path.read_bytes()
+    except OSError:
+        # Not cached, or a copy this user cannot read: download it.
+        data = None
+    if data is not None and (expected_size is None or len(data) == expected_size):
+        return FirmwareTemplateCandidate(
+            data=data,
+            source=url,
+            path=path,
+            product_id=product_id,
+            version=version,
+            expected_size=expected_size,
+            from_cache=True,
+            downloads=downloads,
+        )
+    candidate = download_firmware_template_to_cache(
         url=url,
         path=path,
         product_id=product_id,
         version=version,
         expected_size=expected_size,
+        downloads=downloads,
     )
+    if candidate.path is not None:
+        # The copy an older release cached under the http URL is never read again.
+        old_path = _template_cache_path(cache_dir=cache_dir, product_id=product_id, version=version, url=url, key=url)
+        if old_path != path:
+            with contextlib.suppress(OSError):
+                old_path.unlink()
+    return candidate
 
 
 def download_firmware_template_to_cache(
@@ -171,29 +284,32 @@ def download_firmware_template_to_cache(
     product_id: str,
     version: str,
     expected_size: int | None,
+    downloads: FirmwareDownloads | None = None,
 ) -> FirmwareTemplateCandidate:
-    try:
-        data = http_get(url, timeout=120, max_bytes=APPLE_FIRMWARE_TEMPLATE_MAX_BYTES)
-    except Exception as exc:
-        raise TemplateDownloadError(f"failed to download Apple firmware template: {exc}") from exc
+    """Download the build at `url` and cache it at `path`; `source` stays the catalog's URL."""
+    data = (downloads or FirmwareDownloads()).get(url)
     # A short or long file is a download cut off or garbled on the way.
     if expected_size is not None and len(data) != expected_size:
         raise TemplateDownloadError(
             f"downloaded Apple firmware template size mismatch for {url}: "
             f"got {len(data)}, expected {expected_size}"
         )
+    cached_path: Path | None = path
     try:
         _atomic_write_bytes(path, data)
-    except OSError as exc:
-        raise TemplateDownloadError(f"failed to write Apple firmware template cache {path}: {exc}") from exc
+    except OSError:
+        # The cache only spares a later run the download: the build
+        # downloaded whole is still the one to use.
+        cached_path = None
     return FirmwareTemplateCandidate(
         data=data,
         source=url,
-        path=path,
+        path=cached_path,
         product_id=product_id,
         version=version,
         expected_size=expected_size,
         from_cache=False,
+        downloads=downloads,
     )
 
 
@@ -206,6 +322,7 @@ def refresh_cached_firmware_template_candidate(candidate: FirmwareTemplateCandid
         product_id=candidate.product_id,
         version=candidate.version,
         expected_size=candidate.expected_size,
+        downloads=candidate.downloads,
     )
 
 
@@ -232,7 +349,9 @@ def resolve_firmware_template_candidates(
     firmware_template: Path | None,
     firmware_version: str | None = None,
     cache_dir: Path | None = None,
+    downloads: FirmwareDownloads | None = None,
 ) -> Iterable[FirmwareTemplateCandidate]:
+    """The builds to try, newest first. `downloads` is the run's, when one run checks several banks."""
     normalized_syap = normalize_syap(syap)
     if firmware_template is not None:
         path = firmware_template.expanduser().resolve()
@@ -240,7 +359,10 @@ def resolve_firmware_template_candidates(
             data = path.read_bytes()
         except OSError as exc:
             # The file's name only: errors reach telemetry.
-            raise FlashAnalysisError(f"failed to read firmware template {path.name}: {exc.strerror or exc}") from exc
+            raise FlashAnalysisError(
+                f"failed to read firmware template {path.name}: {exc.strerror or exc}",
+                code=ErrorCode.FLASH_FIRMWARE_UNUSABLE,
+            ) from exc
         yield FirmwareTemplateCandidate(
             data=data,
             source=str(path),
@@ -253,7 +375,8 @@ def resolve_firmware_template_candidates(
         return
 
     resolved_cache_dir = (cache_dir or default_firmware_template_cache_root()).expanduser().resolve()
-    catalog = load_apple_firmware_catalog(cache_dir=resolved_cache_dir)
+    downloads = FirmwareDownloads() if downloads is None else downloads
+    catalog = load_apple_firmware_catalog(cache_dir=resolved_cache_dir, downloads=downloads)
     entries = [entry for entry in catalog if str(entry.get("productID") or "") == normalized_syap]
     if firmware_version is not None:
         listed = sorted({str(entry.get("version") or "") for entry in entries} - {""}, key=_version_key)
@@ -268,9 +391,9 @@ def resolve_firmware_template_candidates(
         raise FlashAnalysisError(f"Apple firmware catalog has no basebinary templates for syAP {normalized_syap}")
     for entry in _sorted_firmware_entries(entries):
         try:
-            yield read_cached_or_download_template(entry, cache_dir=resolved_cache_dir)
+            candidate = read_cached_or_download_template(entry, cache_dir=resolved_cache_dir, downloads=downloads)
         except (TemplateDownloadError, CatalogEntryError) as exc:
-            yield FirmwareTemplateCandidate(
+            candidate = FirmwareTemplateCandidate(
                 data=b"",
                 source=str(entry.get("location") or ""),
                 path=None,
@@ -278,6 +401,7 @@ def resolve_firmware_template_candidates(
                 version=str(entry.get("version") or "") or None,
                 error=exc,
             )
+        yield candidate
 
 
 def firmware_template_scope(*, firmware_template: Path | None, firmware_version: str | None) -> str:

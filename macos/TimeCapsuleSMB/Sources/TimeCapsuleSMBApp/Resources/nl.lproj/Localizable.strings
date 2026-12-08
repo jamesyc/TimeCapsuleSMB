@@ -1143,7 +1143,7 @@
 "backend.recovery.flash.flash_reads_disagree.action.2" = "Als de leesresultaten blijven verschillen, laat de firmware dan zoals hij is: het flashgeheugen van dit apparaat kan defect zijn.";
 "backend.recovery.flash.flash_firmware_unchecked.title" = "De firmware van Apple kon niet worden gedownload";
 "backend.recovery.flash.flash_firmware_unchecked.message" = "Een deel van de Apple-firmware voor dit model kon niet worden gedownload. De firmware is niet gewijzigd.";
-"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Probeer het over een paar minuten opnieuw.";
+"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Controleer de internetverbinding en probeer het over een paar minuten opnieuw.";
 "backend.recovery.flash.flash_firmware_unchecked.action.2" = "Mislukt het nog steeds, klik dan op ‘Diagnostische gegevens kopiëren’ en meld het probleem op https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_key_missing.title" = "De firmware van Apple kon niet worden ontsleuteld";
 "backend.recovery.flash.flash_firmware_key_missing.message" = "Geen enkele bekende sleutel ontsleutelt een deel van de Apple-firmware voor dit model, ook niet na opnieuw downloaden. De firmware is niet gewijzigd.";

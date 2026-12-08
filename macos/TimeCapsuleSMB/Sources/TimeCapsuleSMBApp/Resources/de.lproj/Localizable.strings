@@ -1143,7 +1143,7 @@
 "backend.recovery.flash.flash_reads_disagree.action.2" = "Wenn die Lesevorgänge weiterhin abweichen, lassen Sie die Firmware unverändert: Der Flash-Speicher dieses Geräts könnte defekt sein.";
 "backend.recovery.flash.flash_firmware_unchecked.title" = "Apples Firmware konnte nicht heruntergeladen werden";
 "backend.recovery.flash.flash_firmware_unchecked.message" = "Ein Teil der Apple-Firmware für dieses Modell konnte nicht heruntergeladen werden. Die Firmware wurde nicht geändert.";
-"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Versuchen Sie es in einigen Minuten erneut.";
+"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Prüfen Sie die Internetverbindung und versuchen Sie es dann in einigen Minuten erneut.";
 "backend.recovery.flash.flash_firmware_unchecked.action.2" = "Wenn es weiterhin fehlschlägt, klicken Sie auf „Diagnosedaten kopieren“ und melden Sie das Problem unter https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_key_missing.title" = "Apples Firmware konnte nicht entschlüsselt werden";
 "backend.recovery.flash.flash_firmware_key_missing.message" = "Kein bekannter Schlüssel entschlüsselt einen Teil der Apple-Firmware für dieses Modell, auch nicht nach erneutem Herunterladen. Die Firmware wurde nicht geändert.";

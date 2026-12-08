@@ -1,22 +1,27 @@
 """What a bank holds: the boot-hook comparison, the bank content, and how Check Apple Firmware reports it."""
 from __future__ import annotations
 
-import plistlib
 import struct
 import tempfile
 import unittest
-import zlib
 from dataclasses import replace
 from pathlib import Path
-from unittest import mock
 
-from timecapsulesmb.apple_firmware import APPLE_FIRMWARE_CATALOG_URL
 from timecapsulesmb.basebinary import parse_nested_basebinary
 from timecapsulesmb.flash import analyze_bank, bank_is_build_with_boot_hook
 from timecapsulesmb.flash_catalog import BuildCheck, BuildOutcome, catalog_verdict
 from timecapsulesmb.flash_payloads import AppleFirmwareMatch, compare_bank_with_build, find_apple_firmware_match
 from timecapsulesmb.flash_state import BankContent, CheckOutcome, apple_check_bank_line, apple_check_result, bank_content
-from tests.flash_fixtures import bank_checksum, firmware_template, make_bank, patched_bank, with_flipped_byte
+from timecapsulesmb.flash_workflow import PatchChange, _patch_change
+from tests.flash_fixtures import (
+    acpd_checksum,
+    bank_checksum,
+    firmware_template,
+    make_bank,
+    patched_bank,
+    serve_apple_catalog,
+    with_flipped_byte,
+)
 
 
 STOCK = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -59,14 +64,26 @@ class BootHookComparisonTests(unittest.TestCase):
         self.assertFalse(bank_is_build_with_boot_hook(analysis(STOCK), build_of(STOCK)))
 
     def test_a_change_outside_the_boot_script_is_not_the_build(self) -> None:
+        # One byte changed, with the footer recomputed so the bank still passes
+        # its own checksum: patch then writes the build instead of calling it done.
+        build = build_of(STOCK)
         patched = patched_bank(STOCK)
-        end = int.from_bytes(patched[-28:-24], "big")
-        # A byte of the loader stub before the gzip member, with the footer
-        # recomputed so the bank still passes its own checksum.
-        changed = with_flipped_byte(patched, 1)
-        changed = changed[:-32] + struct.pack(">I", zlib.adler32(changed[:end]) & 0xFFFFFFFF) + changed[-28:]
+        member = analysis(patched).gzip_member
+        cases = {
+            "loader stub before the member": 1,
+            "zero padding after the shorter hooked member": (member.end_offset + len(build) - 2) // 2,
+            "bytes after the build's member": len(build) - 1,
+        }
+        self.assertLess(member.end_offset, cases["zero padding after the shorter hooked member"])
+        for name, index in cases.items():
+            with self.subTest(name):
+                changed = with_flipped_byte(patched, index)
+                changed = changed[:-32] + struct.pack(">I", acpd_checksum(changed)) + changed[-28:]
+                bank = analysis(changed)
 
-        self.assertFalse(bank_is_build_with_boot_hook(analysis(changed), build_of(STOCK)))
+                self.assertEqual(bank.login.classification, "already_patched")
+                self.assertFalse(bank_is_build_with_boot_hook(bank, build))
+                self.assertIs(_patch_change(bank, build), PatchChange.REPLACES_FIRMWARE)
 
     def test_a_bank_is_the_build_the_build_with_the_hook_or_another_build(self) -> None:
         build = build_of(STOCK)
@@ -241,16 +258,7 @@ class BankLineTests(unittest.TestCase):
 
 class CatalogBootHookTests(unittest.TestCase):
     def test_a_patched_bank_matches_its_build_with_the_boot_hook(self) -> None:
-        template = firmware_template(STOCK, product_id=113)
-        catalog = plistlib.dumps({"firmwareUpdates": [{
-            "productID": "113", "version": "7.8.1", "location": "http://example.invalid/7.8.1.basebinary",
-            "sizeInBytes": len(template), "newest": True,
-        }]})
-
-        def fake_get(url: str, **_kwargs: object) -> bytes:
-            return catalog if url == APPLE_FIRMWARE_CATALOG_URL else template
-
-        with tempfile.TemporaryDirectory() as tmp, mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_get):
+        with tempfile.TemporaryDirectory() as tmp, serve_apple_catalog(("7.8.1", firmware_template(STOCK, product_id=113))):
             match = find_apple_firmware_match(analysis(patched_bank(STOCK)), syap="113", firmware_template=None,
                                               cache_dir=Path(tmp))
 

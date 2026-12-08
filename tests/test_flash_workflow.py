@@ -27,7 +27,6 @@ from timecapsulesmb.flash_workflow import (
     plan_download_only,
     plan_patch_primary,
     plan_restore_apple,
-    SecondaryBankInvalidError,
     require_primary_patch_ready,
     write_and_validate_plan,
     write_plan_summary,
@@ -105,13 +104,12 @@ class FlashWorkflowTests(unittest.TestCase):
     def test_require_primary_patch_ready_rejects_bad_backup_bank(self) -> None:
         # Only the secondary is bad, in both its reads: restore can rewrite
         # it, so say so. (The inspections built here carry no footer slot.)
-        with self.assertRaises(SecondaryBankInvalidError) as invalid:
+        with self.assertRaises(FlashAnalysisError) as invalid:
             require_primary_patch_ready(inspect_banks())
-        self.assertEqual(invalid.exception.code, ErrorCode.SECONDARY_BANK_INVALID)
+        self.assertIs(invalid.exception.code, ErrorCode.SECONDARY_BANK_INVALID)
         # A bad primary is not something restore's secondary rewrite fixes.
         with self.assertRaises(FlashAnalysisError) as raised:
             require_primary_patch_ready(make_inspection(primary_backup_valid=False))
-        self.assertNotIsInstance(raised.exception, SecondaryBankInvalidError)
         self.assertIn("both firmware banks must be valid backups", str(raised.exception))
         # The CLI alone can patch anyway; its next steps say how.
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_PATCH_REFUSED)

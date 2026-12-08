@@ -1226,7 +1226,7 @@
 "backend.recovery.flash.flash_reads_disagree.action.2" = "If the reads keep disagreeing, leave the firmware as it is: this device's flash may be failing.";
 "backend.recovery.flash.flash_firmware_unchecked.title" = "Apple's firmware could not be downloaded";
 "backend.recovery.flash.flash_firmware_unchecked.message" = "Some of Apple's firmware for this model could not be downloaded. The firmware was not changed.";
-"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Try again in a few minutes.";
+"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Check the internet connection, then try again in a few minutes.";
 "backend.recovery.flash.flash_firmware_unchecked.action.2" = "If it keeps failing, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_key_missing.title" = "Apple's firmware could not be decrypted";
 "backend.recovery.flash.flash_firmware_key_missing.message" = "No known key decrypts some of Apple's firmware for this model, even freshly downloaded. The firmware was not changed.";

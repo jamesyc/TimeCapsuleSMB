@@ -5,7 +5,6 @@ import argparse
 from collections.abc import Iterator
 import io
 import json
-import plistlib
 import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
@@ -14,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 import timecapsulesmb.cli.main as cli_main_module
-from timecapsulesmb.apple_firmware import APPLE_FIRMWARE_CATALOG_URL, FirmwareTemplateCandidate
+from timecapsulesmb.apple_firmware import FirmwareTemplateCandidate
 from timecapsulesmb.basebinary import (
     BasebinaryKey,
     parse_nested_basebinary,
@@ -51,6 +50,7 @@ from tests.flash_fixtures import (
     make_payload,
     acpd_checksum,
     patched_bank,
+    serve_apple_catalog,
     with_flipped_byte,
     without_footer,
     zopfli_available,
@@ -1690,15 +1690,6 @@ class CliFlashTests(CliTestCase):
         # Another build of the running release, so both banks are checked.
         secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: factory")
         primary = patched_bank(stock)
-        template = firmware_template(stock, product_id=113)
-        catalog = plistlib.dumps({"firmwareUpdates": [{
-            "productID": "113", "version": "7.8.1", "location": "http://example.invalid/7.8.1.basebinary",
-            "sizeInBytes": len(template), "newest": True,
-        }]})
-
-        def fake_get(url: str, **_kwargs: object) -> bytes:
-            return catalog if url == APPLE_FIRMWARE_CATALOG_URL else template
-
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         output = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1706,9 +1697,8 @@ class CliFlashTests(CliTestCase):
             with self.flash_cli(command_context), \
                     mock.patch("timecapsulesmb.services.flash.read_flash_inputs",
                                return_value=flash_inputs(primary, secondary, live_login=PATCHED_LOGIN_SCRIPT)), \
-                    mock.patch("timecapsulesmb.apple_firmware.default_firmware_template_cache_root",
-                               return_value=Path(tmp) / "cache"), \
-                    mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_get), \
+                    serve_apple_catalog(("7.8.1", firmware_template(stock, product_id=113)),
+                                        cache_root=Path(tmp) / "cache"), \
                     redirect_stdout(output):
                 rc = cli_flash.main(["--check-apple", "--backup-dir", str(backup_dir)])
             manifest = json.loads((backup_dir / "manifest.json").read_text())
@@ -1726,15 +1716,6 @@ class CliFlashTests(CliTestCase):
         # writes the catalog's newest build with the boot hook instead.
         listed = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         unlisted = make_bank(release=b"NetBSD 4.0_STABLE #0: factory")
-        template = firmware_template(listed, product_id=113)
-        catalog = plistlib.dumps({"firmwareUpdates": [{
-            "productID": "113", "version": "7.8.1", "location": "http://example.invalid/7.8.1.basebinary",
-            "sizeInBytes": len(template), "newest": True,
-        }]})
-
-        def fake_get(url: str, **_kwargs: object) -> bytes:
-            return catalog if url == APPLE_FIRMWARE_CATALOG_URL else template
-
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         output = io.StringIO()
         prompts: list[str] = []
@@ -1743,9 +1724,8 @@ class CliFlashTests(CliTestCase):
             with zopfli_available(), self.flash_cli(command_context), \
                     mock.patch("timecapsulesmb.services.flash.read_flash_inputs",
                                return_value=flash_inputs(unlisted, listed)), \
-                    mock.patch("timecapsulesmb.apple_firmware.default_firmware_template_cache_root",
-                               return_value=Path(tmp) / "cache"), \
-                    mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_get), \
+                    serve_apple_catalog(("7.8.1", firmware_template(listed, product_id=113)),
+                                        cache_root=Path(tmp) / "cache"), \
                     mock.patch("timecapsulesmb.services.flash.flash_firmware_bank") as flash_mock, \
                     mock.patch("builtins.input", side_effect=lambda prompt="": prompts.append(prompt) or "n"), \
                     redirect_stdout(output):
@@ -1756,10 +1736,10 @@ class CliFlashTests(CliTestCase):
         flash_mock.assert_not_called()
         self.assertEqual(manifest["flash_plan"]["patch_change"], "replaces_firmware")
         self.assertEqual(manifest["flash_plan"]["payload"]["template_version"], "7.8.1")
-        self.assertIn("Patch will replace the firmware in the primary bank with Apple firmware 7.8.1 and add the boot "
-                      "hook. After the write, unplug the device, wait 10 seconds and plug it back in to start the new firmware.", output.getvalue())
-        self.assertEqual(prompts, ["This will replace the firmware in the primary bank with Apple firmware 7.8.1 "
-                                   "and add the boot hook. Continue? [y/N]: "])
+        summary = flash_workflow.write_plan_summary(manifest["flash_plan"])
+        self.assertEqual((summary.key, summary.args), ("flash.patch_update_plan", ("7.8.1",)))
+        self.assertIn(summary.text, output.getvalue())
+        self.assertEqual(len(prompts), 1)
 
     def test_flash_check_apple_checks_both_banks_that_pass_their_checks(self) -> None:
         output = io.StringIO()
@@ -2179,19 +2159,12 @@ class CliFlashTests(CliTestCase):
         unknown_login = b"#!/bin/sh\n# PROVIDE: LOGIN\nexit 0\n"
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: factory", login=unknown_login)
         listed = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        template = firmware_template(listed, product_id=113)
-        catalog = plistlib.dumps({"firmwareUpdates": [{
-            "productID": "113", "version": "7.8.1", "location": "http://example.invalid/7.8.1.basebinary",
-            "sizeInBytes": len(template), "newest": True,
-        }]})
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         with tempfile.TemporaryDirectory() as tmp, self.flash_cli(command_context), \
                 mock.patch("timecapsulesmb.services.flash.read_flash_inputs",
                            return_value=flash_inputs(primary, listed, live_login=unknown_login)), \
-                mock.patch("timecapsulesmb.apple_firmware.default_firmware_template_cache_root",
-                           return_value=Path(tmp) / "cache"), \
-                mock.patch("timecapsulesmb.apple_firmware.http_get",
-                           side_effect=lambda url, **_: catalog if url == APPLE_FIRMWARE_CATALOG_URL else template), \
+                serve_apple_catalog(("7.8.1", firmware_template(listed, product_id=113)),
+                                    cache_root=Path(tmp) / "cache"), \
                 redirect_stdout(io.StringIO()):
             rc = cli_flash.main(["--restore", "--yes", "--backup-dir", str(Path(tmp) / "backup")])
 

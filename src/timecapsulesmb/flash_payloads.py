@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from timecapsulesmb.apple_firmware import (
+    FirmwareDownloads,
     FirmwareTemplateCandidate,
     UNSUPPORTED_FIRMWARE_KEY_MESSAGE,
     firmware_template_scope,
@@ -336,16 +337,19 @@ def search_firmware_templates(
     firmware_version: str | None = None,
     cache_dir: Path | None = None,
     newest_only: bool = False,
+    downloads: FirmwareDownloads | None = None,
 ) -> CatalogVerdict[T]:
     """Run `compare` over the Apple builds for this model (flash_catalog has the machine).
 
-    `newest_only` tries only the newest build, or the one named.
+    `newest_only` tries only the newest build, or the one named. `downloads`
+    is the run's, when one run searches for several banks.
     """
     candidates = resolve_firmware_template_candidates(
         syap=syap,
         firmware_template=firmware_template,
         firmware_version=firmware_version,
         cache_dir=cache_dir,
+        downloads=downloads,
     )
     scope = firmware_template_scope(firmware_template=firmware_template, firmware_version=firmware_version)
     return check_builds(islice(candidates, 1) if newest_only else candidates, compare, scope=scope)
@@ -359,45 +363,21 @@ class FirmwareNotPublishedError(FlashAnalysisError):
     """
 
 
-class FirmwareUncheckedError(FlashAnalysisError):
-    """Nothing matched, and a build could not be downloaded: trying again may help."""
-
-    code = ErrorCode.FLASH_FIRMWARE_UNCHECKED
-
-
-class FirmwareKeyMissingError(FlashAnalysisError):
-    """Nothing matched, and no known key decrypts a build, even freshly downloaded."""
-
-    code = ErrorCode.FLASH_FIRMWARE_KEY_MISSING
-
-
-class FirmwareUnusableError(FlashAnalysisError):
-    """Nothing matched, and a build or the file given is not usable firmware for this model."""
-
-    code = ErrorCode.FLASH_FIRMWARE_UNUSABLE
-
-
-class FirmwareNotSelectedError(FlashAnalysisError):
-    """The one build or file the user named was compared, and the bank is not it."""
-
-    code = ErrorCode.FLASH_FIRMWARE_NOT_SELECTED
-
-
 def verdict_error(
     verdict: CatalogVerdict[object], *, syap: str | int | None, target_label: str | None,
 ) -> FlashAnalysisError:
     """The refusal for a search that found no build to use (flash_catalog has the verdicts).
 
-    One error, with its own code, per reason, so the guidance says whether
-    trying again can help. `target_label` names the bank compared, or is None
-    when the search only picked a build to download.
+    One code per reason, so the guidance says whether trying again can help.
+    `target_label` names the bank compared, or is None when the search only
+    picked a build to write.
 
         verdict, unchecked_cause            error
-        uncompared: download_failed         FirmwareUncheckedError: try again
-        uncompared: key_missing             FirmwareKeyMissingError: report the key
-        uncompared: unusable                FirmwareUnusableError: names the file
-        no_match over the whole catalog     FirmwareNotPublishedError
-        no_match for a named build or file  FirmwareNotSelectedError
+        uncompared: download_failed         FLASH_FIRMWARE_UNCHECKED: try again
+        uncompared: key_missing             FLASH_FIRMWARE_KEY_MISSING: report the key
+        uncompared: unusable                FLASH_FIRMWARE_UNUSABLE: names the file
+        no_match over the whole catalog     FirmwareNotPublishedError (restore decides)
+        no_match for a named build or file  FLASH_FIRMWARE_NOT_SELECTED
     """
     normalized_syap = normalize_syap(syap)
     detail = f"syAP {normalized_syap}: {verdict.failure_detail()}"
@@ -409,17 +389,21 @@ def verdict_error(
             what = f"{what} for syAP {normalized_syap}"
         after = "" if target_label is None else f", so the {target_label} could not be compared with it"
         if cause is BuildOutcome.DOWNLOAD_FAILED:
-            return FirmwareUncheckedError(f"{what} could not be downloaded{after}", detail=detail)
+            return FlashAnalysisError(
+                f"{what} could not be downloaded{after}", code=ErrorCode.FLASH_FIRMWARE_UNCHECKED, detail=detail,
+            )
         if cause is BuildOutcome.KEY_MISSING:
-            if verdict.kind is VerdictKind.KEY_UNSUPPORTED:
-                return FirmwareKeyMissingError(UNSUPPORTED_FIRMWARE_KEY_MESSAGE, detail=detail)
-            return FirmwareKeyMissingError(f"No known key decrypts {_lowered(what)}{after}", detail=detail)
-        return FirmwareUnusableError(f"{what} could not be used{after}", detail=detail)
+            message = (
+                UNSUPPORTED_FIRMWARE_KEY_MESSAGE if verdict.kind is VerdictKind.KEY_UNSUPPORTED
+                else f"No known key decrypts {_lowered(what)}{after}"
+            )
+            return FlashAnalysisError(message, code=ErrorCode.FLASH_FIRMWARE_KEY_MISSING, detail=detail)
+        return FlashAnalysisError(f"{what} could not be used{after}", code=ErrorCode.FLASH_FIRMWARE_UNUSABLE, detail=detail)
     label = target_label or "bank"
     if verdict.scope == "catalog":
         return FirmwareNotPublishedError(f"The {label} matches none of the firmware Apple publishes for this model", detail=detail)
     named = "the firmware file given" if verdict.scope == "file" else f"Apple firmware {verdict.checks[0].version}"
-    return FirmwareNotSelectedError(f"The {label} does not match {named}", detail=detail)
+    return FlashAnalysisError(f"The {label} does not match {named}", code=ErrorCode.FLASH_FIRMWARE_NOT_SELECTED, detail=detail)
 
 
 def _error_subject(check: BuildCheck[object], scope: str) -> str:
@@ -448,9 +432,10 @@ def find_apple_firmware_match(
     firmware_template: Path | None,
     firmware_version: str | None = None,
     cache_dir: Path | None = None,
+    downloads: FirmwareDownloads | None = None,
 ) -> AppleFirmwareMatch:
     """The build this bank is (or is with the boot hook), or else the first build compared,
-    with how the search ended."""
+    with how the search ended. `downloads` is the run's, shared with its other banks."""
 
     def compare(candidate: FirmwareTemplateCandidate) -> AppleFirmwareMatch | WithBootHook[AppleFirmwareMatch]:
         template = parse_firmware_template_for_syap(candidate=candidate, syap=syap)
@@ -468,6 +453,7 @@ def find_apple_firmware_match(
         firmware_template=firmware_template,
         firmware_version=firmware_version,
         cache_dir=cache_dir,
+        downloads=downloads,
     )
     reported = verdict.match or next(iter(verdict.compared), None)
     if reported is None or reported.result is None:

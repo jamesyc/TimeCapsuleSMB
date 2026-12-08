@@ -45,8 +45,6 @@ from timecapsulesmb.flash import FlashAnalysisError, FlashInspection
 from timecapsulesmb.flash_workflow import (
     FlashPlan,
     PatchChange,
-    SecondaryBankInvalidError,
-    SecondaryBankReadMismatchError,
 )
 from timecapsulesmb.flash_boot import BootState, FollowUp
 from tests.flash_fixtures import inspect_banks, make_inspection, make_payload, plan_full_restore
@@ -1300,7 +1298,8 @@ class AppApiTests(unittest.TestCase):
 
     def test_flash_patch_refused_for_a_bad_secondary_points_the_app_at_restore(self) -> None:
         collector = CollectingSink()
-        refusal = SecondaryBankInvalidError("Refusing to patch primary because the secondary (backup) firmware bank ...")
+        refusal = FlashAnalysisError("Refusing to patch primary because the secondary (backup) firmware bank ...",
+                                     code=ErrorCode.SECONDARY_BANK_INVALID)
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch("timecapsulesmb.app.ops.flash.plan_flash_from_backup", side_effect=refusal):
                 service.run_api_request(
@@ -1315,8 +1314,9 @@ class AppApiTests(unittest.TestCase):
 
     def test_flash_secondary_read_disagreement_asks_the_app_for_a_fresh_backup(self) -> None:
         # Our read finds the secondary damaged, ACPd's own read finds it intact.
-        refusal = SecondaryBankReadMismatchError(
-            "Refusing to rewrite the secondary bank because the secondary (backup) firmware bank read differently ..."
+        refusal = FlashAnalysisError(
+            "Refusing to rewrite the secondary bank because the secondary (backup) firmware bank read differently ...",
+            code=ErrorCode.SECONDARY_BANK_READ_MISMATCH,
         )
         for action, mode in (("plan", "restore"), ("plan", "patch"), ("write", "restore")):
             with self.subTest(action=action, mode=mode):

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import plistlib
 import struct
 import sys
 import tempfile
@@ -53,11 +52,14 @@ from tests.flash_fixtures import (
     acpd_checksum,
     bank_checksum,
     bank_end_offset,
+    build_url,
+    download_url,
     firmware_template,
     flash_inputs,
     inspect_banks,
     make_bank,
     patched_bank,
+    serve_apple_catalog,
     with_flipped_byte,
     without_footer,
     zopfli_available,
@@ -657,14 +659,6 @@ class FlashPayloadTests(unittest.TestCase):
     """
 
     NEWEST = make_bank(release=b"NetBSD 4.0_STABLE #0: newest")
-    OLDER = make_bank(release=b"NetBSD 4.0_STABLE #0: older")
-
-    def catalog(self, *builds: tuple[str, bytes]) -> bytes:
-        return plistlib.dumps({"firmwareUpdates": [
-            {"productID": "113", "version": version, "location": f"http://example.invalid/113/{version}.basebinary",
-             "sizeInBytes": len(template), "newest": index == 0}
-            for index, (version, template) in enumerate(builds)
-        ]})
 
     def test_the_payload_is_the_build_with_the_boot_hook_in_its_script(self) -> None:
         template = firmware_template(self.NEWEST, product_id=113)
@@ -687,101 +681,46 @@ class FlashPayloadTests(unittest.TestCase):
         self.assertEqual(payload.key_id, "observed-k30a-78100")
         self.assertEqual(payload.template_sha256, sha256_hex(template))
 
-    def test_the_build_is_the_newest_or_the_one_named(self) -> None:
-        newest, older = firmware_template(self.NEWEST, product_id=113), firmware_template(self.OLDER, product_id=113)
-        downloads: list[str] = []
-
-        def fake_download(url: str, **_kwargs: object) -> bytes:
-            downloads.append(url)
-            if url == APPLE_FIRMWARE_CATALOG_URL:
-                return self.catalog(("7.8.1", newest), ("7.6.9", older))
-            return newest if url.endswith("7.8.1.basebinary") else older
-
-        cases = [(None, "7.8.1", newest), ("7.6.9", "7.6.9", older)]
-        for version, expected, template in cases:
-            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp, \
-                    mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_download):
-                downloads.clear()
-                build = choose_patch_build(syap="113", os_release="4.0_STABLE", firmware_template=None,
-                                           firmware_version=version, cache_dir=Path(tmp) / "cache")
-                self.assertEqual(build.candidate.version, expected)
-                self.assertEqual(build.name, f"Apple firmware {expected}")
-                self.assertEqual(build.candidate.data, template)
-                # Only that build: never another in its place.
-                self.assertEqual(len(downloads), 2)
-
     def test_a_damaged_cached_build_is_downloaded_again_once(self) -> None:
         template = firmware_template(self.NEWEST, product_id=113)
-        template_url = "http://example.invalid/113/7.8.1.basebinary"
-        calls: list[str] = []
+        bank = analyze_bank(name="primary", device="/dev/rflash0.raw", data=self.NEWEST,
+                            acp_checksum=bank_checksum(self.NEWEST), os_release="4.0_STABLE")
 
-        def fake_download(url: str, **_kwargs: object) -> bytes:
-            calls.append(url)
-            return self.catalog(("7.8.1", template)) if url == APPLE_FIRMWARE_CATALOG_URL else template
+        def patch_build(cache_dir: Path) -> None:
+            build = choose_patch_build(syap="113", os_release="4.0_STABLE", firmware_template=None, cache_dir=cache_dir)
+            self.assertEqual(build.candidate.data, template)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            cache_dir = Path(tmp) / "cache"
-            cached_path = apple_firmware.firmware_template_cache_path(
-                cache_dir=cache_dir, product_id="113", version="7.8.1", url=template_url,
-            )
-            cached_path.parent.mkdir(parents=True)
-            cached_path.write_bytes(b"\x00" * len(template))
-            with mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_download):
-                build = choose_patch_build(syap="113", os_release="4.0_STABLE", firmware_template=None,
-                                           cache_dir=cache_dir)
-            refreshed_cache = cached_path.read_bytes()
+        def check_apple(cache_dir: Path) -> None:
+            match = find_apple_firmware_match(bank, syap="113", firmware_template=None, cache_dir=cache_dir)
+            self.assertTrue(match.matched)
+            self.assertEqual(match.template_sha256, sha256_hex(template))
 
-        self.assertEqual(calls, [APPLE_FIRMWARE_CATALOG_URL, template_url])
-        self.assertEqual(refreshed_cache, template)
-        self.assertEqual(build.candidate.data, template)
+        for search in (patch_build, check_apple):
+            with self.subTest(search=search.__name__), tempfile.TemporaryDirectory() as tmp:
+                cache_dir = Path(tmp) / "cache"
+                cached_path = apple_firmware.firmware_template_cache_path(
+                    cache_dir=cache_dir, product_id="113", version="7.8.1", url=build_url("7.8.1"),
+                )
+                cached_path.parent.mkdir(parents=True)
+                cached_path.write_bytes(b"\x00" * len(template))
+                with serve_apple_catalog(("7.8.1", template)) as fetched:
+                    search(cache_dir)
 
-    def test_check_apple_redownloads_corrupt_cached_template(self) -> None:
-        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        template = firmware_template(primary, product_id=113)
-        template_url = "http://example.invalid/113/7.8.1.basebinary"
-        calls: list[str] = []
-
-        def fake_download(url: str, **_kwargs: object) -> bytes:
-            calls.append(url)
-            return self.catalog(("7.8.1", template)) if url == APPLE_FIRMWARE_CATALOG_URL else template
-
-        with tempfile.TemporaryDirectory() as tmp:
-            cache_dir = Path(tmp) / "cache"
-            cached_path = apple_firmware.firmware_template_cache_path(
-                cache_dir=cache_dir, product_id="113", version="7.8.1", url=template_url,
-            )
-            cached_path.parent.mkdir(parents=True)
-            cached_path.write_bytes(b"\x00" * len(template))
-            analysis = analyze_bank(name="primary", device="/dev/rflash0.raw", data=primary,
-                                    acp_checksum=bank_checksum(primary), os_release="4.0_STABLE")
-            with mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_download):
-                match = find_apple_firmware_match(analysis, syap="113", firmware_template=None, cache_dir=cache_dir)
-            refreshed_cache = cached_path.read_bytes()
-
-        self.assertEqual(calls, [APPLE_FIRMWARE_CATALOG_URL, template_url])
-        self.assertEqual(refreshed_cache, template)
-        self.assertTrue(match.matched)
-        self.assertEqual(match.template_sha256, sha256_hex(template))
+                self.assertEqual(fetched, [APPLE_FIRMWARE_CATALOG_URL, download_url("7.8.1")])
+                self.assertEqual(cached_path.read_bytes(), template)
 
     def test_a_build_that_does_not_run_the_devices_kernel_is_refused_without_downloading_again(self) -> None:
         # The installed TimeCapsuleSMB runs on the running kernel; this build carries another.
         other = make_bank(release=b"NetBSD 6.0 #0: other")
-        template = firmware_template(other, product_id=113)
-        calls: list[str] = []
-
-        def fake_download(url: str, **_kwargs: object) -> bytes:
-            calls.append(url)
-            return self.catalog(("7.8.1", template)) if url == APPLE_FIRMWARE_CATALOG_URL else template
-
         with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=fake_download):
+                serve_apple_catalog(("7.8.1", firmware_template(other, product_id=113))) as fetched:
             with self.assertRaises(TemplateBuildError) as raised:
                 choose_patch_build(syap="113", os_release="4.0_STABLE", firmware_template=None, cache_dir=Path(tmp))
 
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_INCOMPATIBLE)
         self.assertIn("Apple firmware 7.8.1 does not run this device's kernel", str(raised.exception))
         self.assertIn("'4.0_STABLE' not found", raised.exception.detail)
-        self.assertEqual(calls, [APPLE_FIRMWARE_CATALOG_URL, "http://example.invalid/113/7.8.1.basebinary"])
+        self.assertEqual(fetched, [APPLE_FIRMWARE_CATALOG_URL, download_url("7.8.1")])
 
     def test_a_build_without_apples_boot_script_cannot_be_hooked(self) -> None:
         custom = make_bank(login=b"#!/bin/sh\n# PROVIDE: LOGIN\nexit 0\n", release=b"NetBSD 4.0_STABLE #0: custom")

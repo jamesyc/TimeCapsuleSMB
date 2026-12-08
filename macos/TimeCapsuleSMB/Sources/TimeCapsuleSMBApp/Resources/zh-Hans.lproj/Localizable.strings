@@ -1143,7 +1143,7 @@
 "backend.recovery.flash.flash_reads_disagree.action.2" = "如果读取结果仍不一致，请保持固件不变：此设备的闪存可能出现故障。";
 "backend.recovery.flash.flash_firmware_unchecked.title" = "无法下载苹果固件";
 "backend.recovery.flash.flash_firmware_unchecked.message" = "此型号的部分苹果固件无法下载。固件未被更改。";
-"backend.recovery.flash.flash_firmware_unchecked.action.1" = "请几分钟后重试。";
+"backend.recovery.flash.flash_firmware_unchecked.action.1" = "请检查互联网连接，然后几分钟后重试。";
 "backend.recovery.flash.flash_firmware_unchecked.action.2" = "如果仍然失败，请点击“复制诊断信息”，然后在 https://github.com/jamesyc/TimeCapsuleSMB/issues 报告此问题。";
 "backend.recovery.flash.flash_firmware_key_missing.title" = "无法解密苹果固件";
 "backend.recovery.flash.flash_firmware_key_missing.message" = "没有已知密钥能解密此型号的部分苹果固件，重新下载后也不行。固件未被更改。";

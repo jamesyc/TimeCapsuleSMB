@@ -49,8 +49,6 @@ from timecapsulesmb.flash import (
 )
 from timecapsulesmb.flash_workflow import (
     SECONDARY_BANK_WRITE_COMMAND,
-    SecondaryBankInvalidError,
-    SecondaryBankReadMismatchError,
     plan_patch_primary,
     require_primary_patch_ready,
     write_and_validate_secondary_refresh,
@@ -191,8 +189,9 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
             with self.subTest(name):
                 plan, _download, _restore = plan_full_restore(inspection)
                 self.assertIsNotNone(plan.secondary_refresh)
-                with self.assertRaises(SecondaryBankInvalidError):
+                with self.assertRaises(FlashAnalysisError) as raised:
                     require_primary_patch_ready(inspection)
+                self.assertIs(raised.exception.code, ErrorCode.SECONDARY_BANK_INVALID)
 
     def test_a_secondary_the_two_reads_disagree_about_is_left_alone(self) -> None:
         # When either read passes the footer, the chip may hold a good
@@ -224,14 +223,16 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
         for name, (inspection, detail) in cases.items():
             with self.subTest(name):
                 self.assertFalse(inspection.secondary.backup_valid)
-                with self.assertRaises(SecondaryBankReadMismatchError) as restore_refusal:
+                with self.assertRaises(FlashAnalysisError) as restore_refusal:
                     plan_full_restore(inspection)
+                self.assertIs(restore_refusal.exception.code, ErrorCode.SECONDARY_BANK_READ_MISMATCH)
                 restore_text = str(restore_refusal.exception)
                 self.assertIn("Refusing to restore because", restore_text)
                 self.assertIn(detail, restore_text)
                 self.assertNotIn("--force", restore_text)
-                with self.assertRaises(SecondaryBankReadMismatchError) as patch_refusal:
+                with self.assertRaises(FlashAnalysisError) as patch_refusal:
                     require_primary_patch_ready(inspection)
+                self.assertIs(patch_refusal.exception.code, ErrorCode.SECONDARY_BANK_READ_MISMATCH)
                 patch_text = str(patch_refusal.exception)
                 self.assertIn("Refusing to patch primary because", patch_text)
                 self.assertIn(detail, patch_text)
@@ -249,11 +250,13 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
         self.assertTrue(inspection.secondary.backup_valid)
         self.assertEqual(inspection.active_bank, "primary")
 
-        with self.assertRaises(SecondaryBankReadMismatchError) as patch_refusal:
+        with self.assertRaises(FlashAnalysisError) as patch_refusal:
             require_primary_patch_ready(inspection)
+        self.assertIs(patch_refusal.exception.code, ErrorCode.SECONDARY_BANK_READ_MISMATCH)
         self.assertIn("two reads of the secondary bank's footer slot returned different bytes", str(patch_refusal.exception))
-        with self.assertRaises(SecondaryBankReadMismatchError) as restore_refusal:
+        with self.assertRaises(FlashAnalysisError) as restore_refusal:
             plan_full_restore(inspection)
+        self.assertIs(restore_refusal.exception.code, ErrorCode.SECONDARY_BANK_READ_MISMATCH)
         self.assertIn("Refusing to restore because", str(restore_refusal.exception))
         self.assertEqual(require_primary_patch_ready(inspection, force=True).name, "primary")
         # The same bank read the same way twice restores as before.
@@ -274,7 +277,8 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
         self.assertEqual(restore_refusal.exception.code, ErrorCode.FLASH_BANK_UNREADABLE)
         with self.assertRaisesRegex(FlashAnalysisError, "both firmware banks must be valid backups") as patch_refusal:
             require_primary_patch_ready(inspection)
-        self.assertNotIsInstance(patch_refusal.exception, (SecondaryBankInvalidError, SecondaryBankReadMismatchError))
+        self.assertNotIn(patch_refusal.exception.code,
+                         (ErrorCode.SECONDARY_BANK_INVALID, ErrorCode.SECONDARY_BANK_READ_MISMATCH))
 
     def test_force_patches_past_a_secondary_the_reads_disagree_about(self) -> None:
         # What the primary holds does not matter to the checks before a
@@ -284,8 +288,9 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
             cks2=damaged_secondary_footer(),
         )
 
-        with self.assertRaises(SecondaryBankReadMismatchError):
+        with self.assertRaises(FlashAnalysisError) as raised:
             require_primary_patch_ready(inspection)
+        self.assertIs(raised.exception.code, ErrorCode.SECONDARY_BANK_READ_MISMATCH)
         self.assertEqual(require_primary_patch_ready(inspection, force=True).name, "primary")
 
     def test_the_footer_slot_is_read_where_acpd_reads_it_whether_or_not_it_matches(self) -> None:
@@ -321,7 +326,7 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
             with self.subTest(name):
                 with self.assertRaises(FlashAnalysisError) as raised:
                     plan_full_restore(inspection)
-                self.assertNotIsInstance(raised.exception, SecondaryBankInvalidError)
+                self.assertIsNot(raised.exception.code, ErrorCode.SECONDARY_BANK_INVALID)
 
     def test_banks_of_another_size_are_refused(self) -> None:
         # A read that came back short, or a model whose banks are another size.
@@ -339,8 +344,9 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
                 self.assertIn(f"{bank} {small} bytes", raised.exception.detail)
 
     def test_patch_refusal_points_at_restore_when_only_the_secondary_is_bad(self) -> None:
-        with self.assertRaises(SecondaryBankInvalidError) as raised:
+        with self.assertRaises(FlashAnalysisError) as raised:
             require_primary_patch_ready(inspect_banks())
+        self.assertIs(raised.exception.code, ErrorCode.SECONDARY_BANK_INVALID)
 
         self.assertIn("secondary (backup) firmware bank is not a valid backup", str(raised.exception))
         # The code's next steps: restore the secondary, then patch; never force.
@@ -354,7 +360,6 @@ class SecondaryRestoreTargetTests(unittest.TestCase):
         with self.assertRaises(FlashAnalysisError) as raised:
             require_primary_patch_ready(inspect_banks(primary=full_broken_secondary(), secondary=full_old_secondary()))
 
-        self.assertNotIsInstance(raised.exception, SecondaryBankInvalidError)
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_PRIMARY_DAMAGED)
         self.assertIn("the primary firmware bank fails its checksum", str(raised.exception))
 

@@ -1655,12 +1655,13 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
     ),
     # flash_catalog: a build could not be downloaded, so whether it would have
     # matched is unknown. Of the reasons a build goes unused, only this one may
-    # pass on its own.
+    # pass on its own. A run stops downloading once a connection to Apple's
+    # server fails, so no connection is the likeliest cause.
     ("flash", ErrorCode.FLASH_FIRMWARE_UNCHECKED): RecoveryInfo(
         "Apple's firmware could not be downloaded",
         "Some of Apple's firmware for this model could not be downloaded. The firmware was not changed.",
         (
-            "Try again in a few minutes.",
+            "Check the internet connection, then try again in a few minutes.",
             "If it keeps failing, click “Copy Diagnostics” and report it at "
             "https://github.com/jamesyc/TimeCapsuleSMB/issues.",
         ),

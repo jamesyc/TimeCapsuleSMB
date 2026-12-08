@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import functools
+import plistlib
 import re
 import struct
+import urllib.error
 import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -11,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from timecapsulesmb.apple_firmware import APPLE_FIRMWARE_CATALOG_URL
 from timecapsulesmb.basebinary import (
     DEFAULT_BASEBINARY_KEYS,
     BasebinaryHeader,
@@ -32,6 +35,7 @@ from timecapsulesmb.flash import (
     sha256_hex,
 )
 from timecapsulesmb.flash_boot import BootInfo, BootState
+from timecapsulesmb.transport.http import HttpError
 from timecapsulesmb.flash_payloads import AcpFlashPayload
 from timecapsulesmb.flash_workflow import plan_restore_apple
 from timecapsulesmb.services.flash import FlashInputs
@@ -118,11 +122,11 @@ def firmware_template(
     bank: bytes,
     *,
     product_id: int = 113,
-    version: int = 0x07818000,
     key: BasebinaryKey | None = None,
 ) -> bytes:
     """An Apple basebinary whose inner payload is this bank up to its footer."""
     selected_key = key or next(key for key in DEFAULT_BASEBINARY_KEYS if key.key_id == "observed-k30a-78100")
+    version = 0x07818000
     inner_header = BasebinaryHeader(
         iv_suffix=0x2E,
         model=product_id,
@@ -145,6 +149,52 @@ def firmware_template(
     )
     inner = compose_basebinary(inner_header, bank[: bank_end_offset(bank)], key=selected_key)
     return compose_basebinary(outer_header, inner)
+
+
+@contextmanager
+def serve_apple_catalog(
+    *builds: tuple[str, bytes | None],
+    syap: str = "113",
+    cache_root: Path | None = None,
+) -> Iterator[list[str]]:
+    """Apple's catalog listing `builds` (version, basebinary) for `syap`, newest
+    first, and their downloads; a None basebinary's download gets an error status
+    (the server answered, so the search goes on to the next build). Yields
+    every URL fetched, in order. `cache_root` stands in for the default
+    template cache (the CLI's); unit tests pass their own cache_dir."""
+    catalog = plistlib.dumps({"firmwareUpdates": [
+        {"productID": syap, "version": version, "location": build_url(version, syap=syap),
+         "sizeInBytes": len(template or b"x"), "newest": index == 0}
+        for index, (version, template) in enumerate(builds)
+    ]})
+    served = {download_url(version, syap=syap): template for version, template in builds}
+    fetched: list[str] = []
+
+    def get(url: str, **_kwargs: object) -> bytes:
+        fetched.append(url)
+        if url == APPLE_FIRMWARE_CATALOG_URL:
+            return catalog
+        template = served.get(url)
+        if template is None:
+            raise HttpError(f"{url}: HTTP Error 404: Not Found") from urllib.error.HTTPError(url, 404, "Not Found", None, None)
+        return template
+
+    with mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=get):
+        if cache_root is None:
+            yield fetched
+        else:
+            with mock.patch("timecapsulesmb.apple_firmware.default_firmware_template_cache_root", return_value=cache_root):
+                yield fetched
+
+
+def build_url(version: str, *, syap: str = "113") -> str:
+    """Where serve_apple_catalog's catalog says a build downloads from (http, like Apple's)."""
+    return f"http://example.invalid/{syap}/{version}.basebinary"
+
+
+def download_url(version: str, *, syap: str = "113") -> str:
+    """The URL a build is fetched from: the catalog's, over HTTPS (apple_firmware.secure_url)."""
+    return f"https://example.invalid/{syap}/{version}.basebinary"
 
 
 def patched_bank(bank: bytes) -> bytes:

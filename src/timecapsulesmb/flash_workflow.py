@@ -7,7 +7,7 @@ from pathlib import Path
 import struct
 import zlib
 
-from timecapsulesmb.apple_firmware import normalize_syap
+from timecapsulesmb.apple_firmware import FirmwareDownloads, normalize_syap
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.flash import (
@@ -76,18 +76,6 @@ SECONDARY_BANK_UNVERIFIED_MESSAGE = (
 )
 
 
-class SecondaryBankInvalidError(FlashAnalysisError):
-    """Patching was refused only because the secondary bank is not a valid backup."""
-
-    code = ErrorCode.SECONDARY_BANK_INVALID
-
-
-class SecondaryBankReadMismatchError(FlashAnalysisError):
-    """This backup's read of the secondary bank and ACPd's own read disagree about its footer."""
-
-    code = ErrorCode.SECONDARY_BANK_READ_MISMATCH
-
-
 # The boot states no write may start from, even a forced one (flash_boot).
 _UNSAFE_BOOT_STATES = {
     BootState.READS_DISAGREE: (
@@ -103,60 +91,20 @@ _UNSAFE_BOOT_STATES = {
         "the primary firmware bank fails its checksum, so the device starts from the secondary (backup) bank",
     ),
 }
-class PrimaryBankDamagedError(FlashAnalysisError):
-    """The primary fails the bootloader's check; a restart starts the secondary, which ACPd copies over it."""
 
-    code = ErrorCode.FLASH_PRIMARY_DAMAGED
 
 def unsafe_boot_state_code(state: BootState) -> ErrorCode | None:
     """The code a refusal over `state` carries; None when the state refuses nothing."""
     unsafe = _UNSAFE_BOOT_STATES.get(state)
     return None if unsafe is None else unsafe[0]
 
-class NoBootableBankError(FlashAnalysisError):
-    """Neither bank passes its checksum: the device may not start again."""
-
-    code = ErrorCode.FLASH_NO_BOOTABLE_BANK
-
-
-class ReadsDisagreeError(FlashAnalysisError):
-    """Reads of a firmware bank disagree, so which bank the device starts is not known."""
-
-    code = ErrorCode.FLASH_READS_DISAGREE
-
-
-class RestoreUnrecognizedError(FlashAnalysisError):
-    """The primary's boot script is neither Apple's nor the boot hook, and no build in Apple's catalog is the bank."""
-
-    code = ErrorCode.FLASH_RESTORE_UNRECOGNIZED
-
-
-class PatchedFirmwareNotPublishedError(FlashAnalysisError):
-    """Restore cannot find the build the primary was patched from in Apple's catalog."""
-
-    code = ErrorCode.FLASH_PATCHED_FIRMWARE_NOT_PUBLISHED
-
 
 def _refuse_unsafe_boot_state(inspection: FlashInspection, action: str) -> None:
-    """Refuse a write, even a forced one, while the primary would not start or the reads disagree (flash_boot)."""
-    state = inspection.boot.state
-    if state is BootState.READS_DISAGREE:
-        raise ReadsDisagreeError(
-            f"Refusing to {action}: reads of a firmware bank disagree, so it is not clear which bank the device "
-            "starts from",
-            detail=_bank_status(inspection),
-        )
-    if state is BootState.NOTHING_BOOTABLE:
-        raise NoBootableBankError(
-            f"Refusing to {action}: neither firmware bank holds firmware the device can start from",
-            detail=_bank_status(inspection),
-        )
-    if state is BootState.PRIMARY_DAMAGED:
-        raise PrimaryBankDamagedError(
-            f"Refusing to {action}: the primary firmware bank fails its checksum, so the device starts "
-            "from the secondary (backup) bank",
-            detail=_bank_status(inspection),
-        )
+    """Refuse a write while the primary would not start or the reads disagree."""
+    unsafe = _UNSAFE_BOOT_STATES.get(inspection.boot.state)
+    if unsafe is not None:
+        code, reason = unsafe
+        raise FlashAnalysisError(f"Refusing to {action}: {reason}", code=code, detail=_bank_status(inspection))
 
 
 @dataclass(frozen=True)
@@ -455,13 +403,14 @@ def require_primary_patch_ready(
 
     mismatch = _secondary_read_mismatch_reason("patch primary", inspection)
     if not force and mismatch is not None:
-        raise SecondaryBankReadMismatchError(mismatch, detail=_bank_status(inspection))
+        raise FlashAnalysisError(mismatch, code=ErrorCode.SECONDARY_BANK_READ_MISMATCH, detail=_bank_status(inspection))
 
     if not force and _secondary_needs_refresh(inspection):
         if not secondary_refreshable:
             raise _secondary_refresh_unsupported("patch primary", inspection)
-        raise SecondaryBankInvalidError(
+        raise FlashAnalysisError(
             "Refusing to patch primary because the secondary (backup) firmware bank is not a valid backup",
+            code=ErrorCode.SECONDARY_BANK_INVALID,
             detail=_bank_status(inspection),
         )
 
@@ -570,6 +519,9 @@ def _match_apple_firmware_for_candidates(
     cache_dir: Path | None,
 ) -> tuple[BankAppleFirmwareMatch, ...]:
     results: list[BankAppleFirmwareMatch] = []
+    # One catalog download for every bank, and once Apple's server cannot be
+    # reached, no bank downloads again (apple_firmware.FirmwareDownloads).
+    downloads = FirmwareDownloads()
     for bank in candidates:
         match = find_apple_firmware_match(
             bank,
@@ -577,6 +529,7 @@ def _match_apple_firmware_for_candidates(
             firmware_template=firmware_template,
             firmware_version=firmware_version,
             cache_dir=cache_dir,
+            downloads=downloads,
         )
         results.append(BankAppleFirmwareMatch(bank=bank.name, match=match, content=bank_content(bank.login.classification, match)))
     return tuple(results)
@@ -668,7 +621,7 @@ def plan_restore_apple(
     _refuse_unsafe_boot_state(inspection, "restore")
     mismatch = _secondary_read_mismatch_reason("restore", inspection)
     if mismatch is not None:
-        raise SecondaryBankReadMismatchError(mismatch, detail=_bank_status(inspection))
+        raise FlashAnalysisError(mismatch, code=ErrorCode.SECONDARY_BANK_READ_MISMATCH, detail=_bank_status(inspection))
     if _secondary_needs_refresh(inspection):
         return plan_refresh_secondary(
             inspection,
@@ -690,16 +643,18 @@ def plan_restore_apple(
         if target.login.classification == "already_patched":
             # Patched from a file outside the catalog: only that file, or an
             # AirPort Utility update, can take the boot hook back off.
-            raise PatchedFirmwareNotPublishedError(
+            raise FlashAnalysisError(
                 "Refusing to restore: the primary firmware bank has the boot hook, but the firmware it was patched "
                 "from is not in Apple's catalog",
+                code=ErrorCode.FLASH_PATCHED_FIRMWARE_NOT_PUBLISHED,
                 detail=exc.detail,
             ) from exc
         if target.login.classification != "stock":
-            raise RestoreUnrecognizedError(
+            raise FlashAnalysisError(
                 "Refusing to restore: the primary firmware bank's boot script is neither Apple's nor the boot hook, "
                 "and its firmware matches none of the firmware Apple publishes for this model, so there is no Apple "
                 "build to put back",
+                code=ErrorCode.FLASH_RESTORE_UNRECOGNIZED,
                 detail=exc.detail,
             ) from exc
         # Apple's own boot script and a build Apple's catalog does not list:

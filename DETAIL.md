@@ -732,6 +732,8 @@ Every run prints which bank the device starts from, read from the bank footers t
 
 A write can leave the device already running what the bank then holds: a patch written after a restore and before the restart, or a restore written after a patch and before the power cycle. Nothing follows such a write, and `--reboot` is skipped. A patch that updates the firmware always needs a power cycle, since the device runs the old build until it starts again.
 
+Firmware comes from Apple's update catalog and is cached on this computer after the first download. Apple's catalog lists each build by an http URL, and the run downloads it over HTTPS from the same path. When the connection to Apple's server fails, for the catalog or a build, the run downloads nothing more and uses only the catalog and builds already cached, so without a network it fails after one timeout instead of one per build. A download that cannot be saved to the cache, on a full disk for example, is still used.
+
 Arguments:
 - `--config PATH`: use another config
 - `--read-only`: back up and analyze the banks without planning a patch; this is the default

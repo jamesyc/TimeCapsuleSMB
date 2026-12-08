@@ -8,7 +8,7 @@ the outcomes into one CatalogVerdict:
     length_mismatch, content_mismatch   compared: the bank is not this build
     key_missing                         not compared: no known key decrypts it
     download_failed                     not compared: the build could not be downloaded
-                                        (or downloaded again) or saved
+                                        (or downloaded again)
     unusable                            not compared: the file is not a build for this
                                         model (bad header, wrong model, damaged even
                                         after a fresh download), or Apple's catalog

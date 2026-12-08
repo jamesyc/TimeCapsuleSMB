@@ -1143,7 +1143,7 @@
 "backend.recovery.flash.flash_reads_disagree.action.2" = "Jei nuskaitymai ir toliau nesutampa, palikite programinę įrangą tokią, kokia yra: šio įrenginio flash atmintis gali gesti.";
 "backend.recovery.flash.flash_firmware_unchecked.title" = "Nepavyko atsisiųsti Apple programinės įrangos";
 "backend.recovery.flash.flash_firmware_unchecked.message" = "Dalies šio modelio Apple programinės įrangos nepavyko atsisiųsti. Programinė įranga nepakeista.";
-"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Bandykite dar kartą po kelių minučių.";
+"backend.recovery.flash.flash_firmware_unchecked.action.1" = "Patikrinkite interneto ryšį, tada bandykite dar kartą po kelių minučių.";
 "backend.recovery.flash.flash_firmware_unchecked.action.2" = "Jei vis tiek nepavyksta, spustelėkite „Kopijuoti diagnostiką“ ir praneškite apie problemą adresu https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_key_missing.title" = "Nepavyko iššifruoti Apple programinės įrangos";
 "backend.recovery.flash.flash_firmware_key_missing.message" = "Joks žinomas raktas neiššifruoja dalies šio modelio Apple programinės įrangos, net ką tik atsisiųstos. Programinė įranga nepakeista.";

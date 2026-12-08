@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import io
-import plistlib
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from timecapsulesmb.apple_firmware import APPLE_FIRMWARE_CATALOG_URL
 from timecapsulesmb.app import contracts
 from timecapsulesmb.app.stage_policy import DESTRUCTIVE, stage_policy
 from timecapsulesmb.cli.flash import print_flash_summary
-from timecapsulesmb.flash import PATCHED_LOGIN_SCRIPT, STOCK_LOGIN_NETBSD4_DUMMY, hook_image, inspect_flash_banks
+from timecapsulesmb.flash import (
+    PATCHED_LOGIN_SCRIPT,
+    STOCK_LOGIN_NETBSD4_DUMMY,
+    FlashAnalysisError,
+    hook_image,
+)
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.flash_boot import (
     BOOT_STATE_NOTES,
@@ -25,31 +28,21 @@ from timecapsulesmb.flash_boot import (
     follow_up,
     starts_from_text,
 )
-from timecapsulesmb.flash_payloads import (
-    FirmwareNotPublishedError,
-    FirmwareNotSelectedError,
-    FirmwareUncheckedError,
-    TemplateBuildError,
-)
+from timecapsulesmb.flash_payloads import FirmwareNotPublishedError
 from timecapsulesmb.flash_state import BankContent
 from timecapsulesmb.flash_workflow import (
     PatchChange,
-    PatchedFirmwareNotPublishedError,
-    ReadsDisagreeError,
-    RestoreUnrecognizedError,
     plan_patch_primary,
     plan_restore_apple,
 )
 from timecapsulesmb.services.flash import write_stage_for_plan
 from tests.flash_fixtures import (
-    acpd_checksum,
-    bank_checksum,
     bank_end_offset,
     firmware_template,
     inspect_banks,
     make_bank,
     patched_bank,
-    with_flipped_byte,
+    serve_apple_catalog,
     zopfli_available,
 )
 from tests.test_summaries import catalog
@@ -166,41 +159,6 @@ class FollowUpTests(unittest.TestCase):
         self.assertEqual(starts_from_text(BootInfo(BootState.READS_DISAGREE, None)), "unknown")
 
 
-class UnsafeBootStateTests(unittest.TestCase):
-    def test_disagreeing_reads_refuse_every_write_even_a_forced_patch(self) -> None:
-        # This read flips a bit that ACPd's read does not: which bank starts is not known.
-        inspection = inspect_flash_banks(
-            primary_data=with_flipped_byte(STOCK), secondary_data=FACTORY, cks1=acpd_checksum(STOCK),
-            cks2=acpd_checksum(FACTORY), os_release="4.0_STABLE", live_login=STOCK_LOGIN_NETBSD4_DUMMY,
-        )
-        self.assertIs(inspection.boot.state, BootState.READS_DISAGREE)
-
-        for plan in (
-            lambda: plan_patch_primary(inspection, force=True, syap="113", firmware_template=None),
-            lambda: plan_patch_primary(inspection, syap="113", firmware_template=None),
-            lambda: plan_restore_apple(inspection, syap="113", firmware_template=None),
-        ):
-            with self.subTest(plan=plan), self.assertRaises(ReadsDisagreeError) as raised:
-                plan()
-            self.assertEqual(raised.exception.code, ErrorCode.FLASH_READS_DISAGREE)
-
-
-STOCK = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-# Another build of the same release, which Apple's catalog does not list.
-FACTORY = make_bank(release=b"NetBSD 4.0_STABLE #0: factory")
-
-
-def inspect(primary: bytes, secondary: bytes, live_login: bytes):
-    return inspect_flash_banks(
-        primary_data=primary,
-        secondary_data=secondary,
-        cks1=bank_checksum(primary),
-        cks2=bank_checksum(secondary),
-        os_release="4.0_STABLE",
-        live_login=live_login,
-    )
-
-
 def printed_plan(plan) -> str:
     """What the CLI prints for this plan, after the banks."""
     output = io.StringIO()
@@ -211,22 +169,26 @@ def printed_plan(plan) -> str:
     return output.getvalue()
 
 
-class RestoreAfterPatchTests(unittest.TestCase):
-    """Restore and patch right after a write, before the device restarts: the running LOGIN still differs from the primary's."""
+class AppleCatalogTestCase(unittest.TestCase):
+    """Apple's catalog lists STOCK as firmware 7.8.1 for syAP 113, until a test serves other builds."""
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.cache_dir = Path(tmp.name)
-        template = firmware_template(STOCK, product_id=113)
-        catalog = plistlib.dumps({"firmwareUpdates": [{
-            "productID": "113", "version": "7.8.1", "location": "http://example.invalid/7.8.1.basebinary",
-            "sizeInBytes": len(template), "newest": True,
-        }]})
-        http = mock.patch("timecapsulesmb.apple_firmware.http_get",
-                          side_effect=lambda url, **_: catalog if url == APPLE_FIRMWARE_CATALOG_URL else template)
-        http.start()
-        self.addCleanup(http.stop)
+        self.serve(("7.8.1", STOCK))
+
+    def serve(self, *builds: tuple[str, bytes | None]) -> None:
+        """Apple's catalog lists these banks' builds for syAP 113, newest first; a None bank fails its download."""
+        served = serve_apple_catalog(*[
+            (version, None if bank is None else firmware_template(bank, product_id=113)) for version, bank in builds
+        ])
+        served.__enter__()
+        self.addCleanup(served.__exit__, None, None, None)
+
+
+class RestoreAfterPatchTests(AppleCatalogTestCase):
+    """Restore and patch right after a write, before the device restarts: the running LOGIN still differs from the primary's."""
 
     def test_restore_writes_the_build_the_patch_came_from_into_the_primary(self) -> None:
         inspection = inspect_banks(patched_bank(STOCK), FACTORY, live_login=STOCK_LOGIN_NETBSD4_DUMMY)
@@ -302,9 +264,9 @@ class RestoreAfterPatchTests(unittest.TestCase):
 
     def test_restore_of_a_bank_with_an_unrecognized_boot_script_has_nothing_to_put_back(self) -> None:
         custom = make_bank(login=b"#!/bin/sh\necho custom\nexit 0\n", release=b"NetBSD 4.0_STABLE #0: factory")
-        inspection = inspect(custom, STOCK, STOCK_LOGIN_NETBSD4_DUMMY)
+        inspection = inspect_banks(custom, STOCK, live_login=STOCK_LOGIN_NETBSD4_DUMMY)
 
-        with self.assertRaises(RestoreUnrecognizedError) as raised:
+        with self.assertRaises(FlashAnalysisError) as raised:
             plan_restore_apple(inspection, syap="113", firmware_template=None, cache_dir=self.cache_dir)
 
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_RESTORE_UNRECOGNIZED)
@@ -324,9 +286,9 @@ class RestoreAfterPatchTests(unittest.TestCase):
         self.assertEqual(payload["summary_key"], "flash.restore_not_needed_unpublished")
 
     def test_restore_refuses_a_patched_primary_whose_build_is_not_listed(self) -> None:
-        inspection = inspect(patched_bank(FACTORY), STOCK, PATCHED_LOGIN_SCRIPT)
+        inspection = inspect_banks(patched_bank(FACTORY), STOCK, live_login=PATCHED_LOGIN_SCRIPT)
 
-        with self.assertRaises(PatchedFirmwareNotPublishedError) as raised:
+        with self.assertRaises(FlashAnalysisError) as raised:
             plan_restore_apple(inspection, syap="113", firmware_template=None, cache_dir=self.cache_dir)
 
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_PATCHED_FIRMWARE_NOT_PUBLISHED)
@@ -343,14 +305,14 @@ class RestoreAfterPatchTests(unittest.TestCase):
         self.assertEqual(plan.payload.expected_prefix, FACTORY[: len(plan.payload.expected_prefix)])
 
     def test_restore_refuses_a_named_version_that_is_not_the_banks_build(self) -> None:
-        inspection = inspect(FACTORY, STOCK, STOCK_LOGIN_NETBSD4_DUMMY)
+        inspection = inspect_banks(FACTORY, STOCK, live_login=STOCK_LOGIN_NETBSD4_DUMMY)
 
-        with self.assertRaises(FirmwareNotSelectedError) as raised:
+        with self.assertRaises(FlashAnalysisError) as raised:
             plan_restore_apple(inspection, syap="113", firmware_template=None, firmware_version="7.8.1",
                                cache_dir=self.cache_dir)
 
-        self.assertIn("The primary firmware bank does not match Apple firmware 7.8.1", str(raised.exception))
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_NOT_SELECTED)
+        self.assertIn("The primary firmware bank does not match Apple firmware 7.8.1", str(raised.exception))
 
     def test_patch_of_an_unbooted_patch_is_already_done_and_asks_for_a_power_cycle(self) -> None:
         inspection = inspect_banks(patched_bank(STOCK), FACTORY, live_login=STOCK_LOGIN_NETBSD4_DUMMY)
@@ -370,42 +332,16 @@ class RestoreAfterPatchTests(unittest.TestCase):
         self.assertEqual(payload["summary_key"], "flash_plan_already_satisfied")
 
 
-class PatchWritesTheNewestFirmwareTests(unittest.TestCase):
+class PatchWritesTheNewestFirmwareTests(AppleCatalogTestCase):
     """Patch writes the catalog's newest build with the boot hook, whatever the primary held."""
 
     OLDER = make_bank(release=b"NetBSD 4.0_STABLE #0: older")
 
-    def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.cache_dir = Path(tmp.name)
-        self.serve(("7.8.1", STOCK))
-
-    def serve(self, *builds: tuple[str, bytes | None]) -> None:
-        """Apple's catalog lists these builds for syAP 113, newest first; a None build fails its download."""
-        templates = {version: None if bank is None else firmware_template(bank, product_id=113)
-                     for version, bank in builds}
-        catalog = plistlib.dumps({"firmwareUpdates": [
-            {"productID": "113", "version": version, "location": f"http://example.invalid/{version}.basebinary",
-             "sizeInBytes": len(templates[version] or b"x"), "newest": index == 0}
-            for index, (version, _bank) in enumerate(builds)
-        ]})
-
-        def get(url: str, **_: object) -> bytes:
-            if url == APPLE_FIRMWARE_CATALOG_URL:
-                return catalog
-            template = templates[url.rsplit("/", 1)[1].removesuffix(".basebinary")]
-            if template is None:
-                raise OSError("connection refused")
-            return template
-
-        http = mock.patch("timecapsulesmb.apple_firmware.http_get", side_effect=get)
-        http.start()
-        self.addCleanup(http.stop)
-
-    def plan(self, primary: bytes, live_login: bytes = STOCK_LOGIN_NETBSD4_DUMMY):
+    def plan(self, primary: bytes, live_login: bytes = STOCK_LOGIN_NETBSD4_DUMMY, *,
+             firmware_version: str | None = None):
         with zopfli_available():
-            return plan_patch_primary(inspect(primary, STOCK, live_login), syap="113", firmware_template=None,
+            return plan_patch_primary(inspect_banks(primary, STOCK, live_login=live_login), syap="113",
+                                      firmware_template=None, firmware_version=firmware_version,
                                       cache_dir=self.cache_dir)
 
     @staticmethod
@@ -449,9 +385,7 @@ class PatchWritesTheNewestFirmwareTests(unittest.TestCase):
     def test_a_named_older_version_is_written_instead_of_the_newest(self) -> None:
         # The primary already holds the newest build: naming 7.6.9 writes that one back.
         self.serve(("7.8.1", STOCK), ("7.6.9", self.OLDER))
-        with zopfli_available():
-            plan = plan_patch_primary(inspect(STOCK, FACTORY, STOCK_LOGIN_NETBSD4_DUMMY), syap="113",
-                                      firmware_template=None, firmware_version="7.6.9", cache_dir=self.cache_dir)
+        plan = self.plan(STOCK, firmware_version="7.6.9")
         payload = contracts.flash_plan_payload({"flash_plan": plan.to_jsonable()})
 
         self.assertIs(plan.patch_change, PatchChange.REPLACES_FIRMWARE)
@@ -459,24 +393,14 @@ class PatchWritesTheNewestFirmwareTests(unittest.TestCase):
         self.assertEqual(plan.payload.expected_prefix, self.hooked(self.OLDER))
         self.assertEqual((payload["summary_key"], payload["summary_args"]), ("flash.patch_update_plan", ["7.6.9"]))
 
-    def test_a_build_that_does_not_run_this_kernel_is_refused(self) -> None:
-        self.serve(("7.8.1", make_bank(release=b"NetBSD 6.0 #0: other")))
-
-        with self.assertRaises(TemplateBuildError) as raised:
-            self.plan(FACTORY)
-
-        self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_INCOMPATIBLE)
-        self.assertIn("Apple firmware 7.8.1 does not run this device's kernel", str(raised.exception))
-
     def test_a_build_that_cannot_be_downloaded_asks_to_try_again(self) -> None:
         self.serve(("7.8.1", None))
 
-        with self.assertRaises(FirmwareUncheckedError) as raised:
+        with self.assertRaises(FlashAnalysisError) as raised:
             self.plan(STOCK)
 
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_FIRMWARE_UNCHECKED)
         self.assertIn("Apple firmware 7.8.1 for syAP 113 could not be downloaded", str(raised.exception))
-
 
 
 class WriteStagePolicyTests(unittest.TestCase):
