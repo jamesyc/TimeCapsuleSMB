@@ -33,6 +33,7 @@ from timecapsulesmb.flash_workflow import (
     plan_download_only,
     plan_patch_primary,
     plan_restore_apple,
+    read_twice,
     write_and_validate_plan,
     write_and_validate_secondary_refresh,
 )
@@ -828,7 +829,11 @@ def _validate_live_bank(*, connection: SshConnection, plan: FlashPlan, log: obje
         # The secondary is about to be overwritten; what must not have moved
         # is the primary the plan judged valid.
         _emit(log, "Verifying live primary bank still matches the saved backup...")
-        live_sha256 = sha256_hex(dump_remote_bank(connection, "/dev/rflash0.raw", log=log))
+        expected = plan.secondary_refresh.primary_sha256
+        live_sha256 = sha256_hex(read_twice(
+            lambda: dump_remote_bank(connection, "/dev/rflash0.raw", log=log),
+            lambda data: sha256_hex(data) == expected,
+        ))
         if live_sha256 != plan.secondary_refresh.primary_sha256:
             raise FlashAnalysisError(
                 "Refusing to write because the live primary firmware bank changed since the saved backup",
@@ -839,8 +844,11 @@ def _validate_live_bank(*, connection: SshConnection, plan: FlashPlan, log: obje
     if plan.target_bank is None:
         raise FlashAnalysisError("Flash plan has no target bank")
     _emit(log, f"Verifying live {plan.target_bank.name} bank still matches the saved backup...")
-    live = dump_remote_bank(connection, plan.target_bank.device, log=log)
-    live_sha256 = sha256_hex(live)
+    target = plan.target_bank
+    live_sha256 = sha256_hex(read_twice(
+        lambda: dump_remote_bank(connection, target.device, log=log),
+        lambda data: sha256_hex(data) == target.sha256,
+    ))
     if live_sha256 != plan.target_bank.sha256:
         raise FlashAnalysisError(
             "Refusing to write because the live firmware bank changed since the saved backup",
@@ -855,39 +863,82 @@ def write_flash_plan(
     bundle: FlashAnalysisBundle,
     plan: FlashPlan,
     log: object | None = None,
+    stage: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
-    if plan.target_name is None or plan.payload is None:
-        raise FlashAnalysisError("Flash plan has no write payload")
-    record_write_outcome(
-        bundle=bundle,
-        plan=plan,
-        status="attempting",
-        write_validated=False,
-        write_may_have_modified_device=True,
-        stage=write_stage_for_plan(plan),
-    )
-    if plan.secondary_refresh is not None:
-        _emit(log, f"Writing the secondary firmware bank with {SECONDARY_BANK_WRITE_COMMAND}; this takes a few minutes...")
-        write_result = write_and_validate_secondary_refresh(
-            connection=target.connection,
-            acp_host=target.acp_host,
+    """Write the plan's bank and prove it, recording each step in the manifest.
+
+    `stage` hears the write stage just before the write starts (after the
+    reads that come first, such as ACPd's checksum of the primary before a
+    secondary rewrite) and post_write_validation once the write itself has
+    finished. A failure is recorded with the stage it reached and whether the
+    write had started, then raised as the FlashAnalysisError it was.
+    """
+    # A plan with nothing to write still names its bank and build: writing it
+    # would send the build the bank already holds.
+    if not plan.write_requested or plan.target_name is None or plan.payload is None:
+        raise FlashAnalysisError("Flash plan has nothing to write")
+    write_stage = write_stage_for_plan(plan)
+    reached = "pre_write_validation"
+    started = False
+
+    def enter(name: str) -> None:
+        nonlocal reached
+        reached = name
+        if stage is not None:
+            stage(name)
+
+    def writing() -> None:
+        nonlocal started
+        started = True
+        record_write_outcome(
+            bundle=bundle,
             plan=plan,
-            run_write_func=run_ssh_input,
-            dump_remote_bank_func=partial(dump_remote_bank_for_validation, log=log),
-            get_property_int_func=partial(get_property_int_for_validation, log=log),
-            timeout=FLASH_WRITE_TIMEOUT_SECONDS,
+            status="attempting",
+            write_validated=False,
+            write_may_have_modified_device=True,
+            stage=write_stage,
         )
-    else:
-        write_result = write_and_validate_plan(
-            connection=target.connection,
-            acp_host=target.acp_host,
+        enter(write_stage)
+
+    on_written = partial(enter, "post_write_validation")
+    try:
+        if plan.secondary_refresh is not None:
+            _emit(log, f"Writing the secondary firmware bank with {SECONDARY_BANK_WRITE_COMMAND}; this takes a few minutes...")
+            write_result = write_and_validate_secondary_refresh(
+                connection=target.connection,
+                acp_host=target.acp_host,
+                plan=plan,
+                run_write_func=run_ssh_input,
+                dump_remote_bank_func=partial(dump_remote_bank_for_validation, log=log),
+                get_property_int_func=partial(get_property_int_for_validation, log=log),
+                timeout=FLASH_WRITE_TIMEOUT_SECONDS,
+                on_writing=writing,
+                on_written=on_written,
+            )
+        else:
+            write_result = write_and_validate_plan(
+                connection=target.connection,
+                acp_host=target.acp_host,
+                plan=plan,
+                os_release=target.compatibility.os_release,
+                flash_firmware_bank_func=flash_firmware_bank,
+                dump_remote_bank_func=partial(dump_remote_bank_for_validation, log=log),
+                get_property_int_func=partial(get_property_int_for_validation, log=log),
+                timeout=FLASH_WRITE_TIMEOUT_SECONDS,
+                on_writing=writing,
+                on_written=on_written,
+            )
+    except FlashAnalysisError as exc:
+        record_write_outcome(
+            bundle=bundle,
             plan=plan,
-            os_release=target.compatibility.os_release,
-            flash_firmware_bank_func=flash_firmware_bank,
-            dump_remote_bank_func=partial(dump_remote_bank_for_validation, log=log),
-            get_property_int_func=partial(get_property_int_for_validation, log=log),
-            timeout=FLASH_WRITE_TIMEOUT_SECONDS,
+            status="failed",
+            write_validated=False,
+            write_may_have_modified_device=started,
+            stage=reached,
+            message=str(exc),
         )
+        raise
     record_write_outcome(
         bundle=bundle,
         plan=plan,

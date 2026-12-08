@@ -6,16 +6,17 @@ A valid bank's content is one of:
     apple                  byte-identical to an Apple build for the model
     apple_with_boot_hook   an Apple build with the boot hook in place of
                            Apple's LOGIN script, exactly as patching made it
+    unchecked              nothing matched, and some build in scope could not
+                           be compared (download, key or an unusable file)
+    no_match               the one build or file the user named was compared
+                           and did not match
+    unrecognized           the whole catalog was compared, nothing matched, and
+                           the boot script is neither Apple's nor the boot hook
     boot_hook_not_in_catalog  the boot hook, and no build in Apple's catalog is
                            the bank with the hook removed: it was patched from
                            a firmware file outside the catalog
-    unchecked              nothing matched, and some build in scope could not
-                           be compared (download, key or an unusable file)
-    no_match               every build in the search's scope was compared and
-                           none matched: the one build or file the user named,
-                           or the whole catalog for a bank with Apple's script
-    unrecognized           the whole catalog was compared, nothing matched, and
-                           the boot script is neither Apple's nor the boot hook
+    no_match               the whole catalog was compared and none matched a
+                           bank with Apple's script
 
 The content comes from the bank's LOGIN classification and the catalog
 verdict (flash_catalog); a match always wins, whatever the script. The
@@ -64,9 +65,6 @@ class AppleCheckResult:
 
     summary: Summary
     outcome: CheckOutcome
-
-
-APPLE_CONTENTS = frozenset({BankContent.APPLE, BankContent.APPLE_WITH_BOOT_HOOK})
 
 
 def bank_content(login_classification: str | None, match: AppleFirmwareMatch) -> BankContent:

@@ -39,7 +39,6 @@ from timecapsulesmb.services.flash import (
     require_netbsd4_flash_target,
     validate_live_device_matches_backup,
     write_flash_plan,
-    write_stage_for_plan,
 )
 from timecapsulesmb.services.runtime import (
     require_connection_compatibility,
@@ -346,21 +345,29 @@ def _write_operation(params: dict[str, object], context: AppOperationContext) ->
             plan=plan,
             log=context.log,
         )
-        context.stage(write_stage_for_plan(plan))
+    except FlashAnalysisError as exc:
+        raise AppOperationError(str(exc), code=exc.code or ErrorCode.OPERATION_FAILED) from exc
+    except TransportError as exc:
+        raise AppOperationError(
+            f"The device could not be read again before the write, so nothing was written: {exc}",
+            code=ErrorCode.REMOTE_ERROR,
+        ) from exc
+    try:
         if not secondary_refresh:
             # write_flash_plan logs the secondary bank write command itself.
             context.log("Sending ACP flash command...")
+        # Every failure from here on is a FlashAnalysisError that says whether
+        # the bank may have changed. write_flash_plan reports the write stage
+        # once the write starts and records a failure in the manifest.
         write_flash_plan(
             target=target,
             bundle=bundle,
             plan=plan,
             log=context.log,
+            stage=context.stage,
         )
-        context.stage("post_write_validation")
     except FlashAnalysisError as exc:
         raise AppOperationError(str(exc), code=exc.code or ErrorCode.OPERATION_FAILED) from exc
-    except TransportError as exc:
-        raise AppOperationError(f"SSH post-write validation failed: {exc}", code=ErrorCode.REMOTE_ERROR) from exc
     try:
         finish_validated_write(
             target=target,

@@ -1165,6 +1165,15 @@
 "backend.recovery.flash.flash_bank_unreadable.action.2" = "Jei nepavyko nuskaityti pirminio banko, iš naujo įdiekite programinę įrangą per AirPort Utility.";
 "backend.recovery.flash.flash_bank_unreadable.action.3" = "Norėdami iš naujo įdiegti programinę įrangą, per AirPort Utility pasirinkite įrenginį, laikydami nuspaudę Option klavišą spustelėkite jo versijos numerį, tada pasirinkite naujausią versiją.";
 "backend.recovery.flash.flash_bank_unreadable.action.4" = "Jei nepavyko nuskaityti antrinio (atsarginio) banko, spustelėkite „Kopijuoti diagnostiką“ ir praneškite apie problemą adresu https://github.com/jamesyc/TimeCapsuleSMB/issues.";
+"backend.recovery.flash.flash_write_not_verified.title" = "Nepavyko patvirtinti programinės įrangos įrašymo";
+"backend.recovery.flash.flash_write_not_verified.message" = "Programinės įrangos įrašymo nepavyko patvirtinti: įrenginys nebaigė į jį atsakyti arba pakartotinai nuskaičius programinę įrangą nematyti to, ko tikėtasi. Pirminis programinės įrangos bankas galėjo pasikeisti.";
+"backend.recovery.flash.flash_write_not_verified.action.1" = "Prieš paleisdami įrenginį iš naujo arba atjungdami jį nuo maitinimo, pasirinkite „Sukurti atsarginę kopiją ir patikrinti dar kartą“: bus matyti, ar kiekvienas programinės įrangos bankas vis dar atitinka savo kontrolinę sumą.";
+"backend.recovery.flash.flash_write_not_verified.action.2" = "Jei nė vienas programinės įrangos bankas neatitinka savo kontrolinės sumos, nepaleiskite įrenginio iš naujo ir neatjunkite jo nuo maitinimo: dabar iš naujo įdiekite programinę įrangą per AirPort Utility.";
+"backend.recovery.flash.flash_write_not_verified.action.3" = "Norėdami iš naujo įdiegti programinę įrangą, per AirPort Utility pasirinkite įrenginį, laikydami nuspaudę Option klavišą spustelėkite jo versijos numerį, tada pasirinkite naujausią versiją.";
+"backend.recovery.flash.flash_secondary_write_not_verified.title" = "Nepavyko perrašyti atsarginio programinės įrangos banko";
+"backend.recovery.flash.flash_secondary_write_not_verified.message" = "Nepavyko patvirtinti, kad antrinis (atsarginis) programinės įrangos bankas perrašytas. Pirminis bankas, iš kurio paleidžiamas įrenginys, nepakeistas.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Pasirinkite „Sukurti atsarginę kopiją ir patikrinti dar kartą“, tada planuokite iš naujo.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.2" = "Jei vis tiek nepavyksta, spustelėkite „Kopijuoti diagnostiką“ ir praneškite apie problemą adresu https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_not_selected.title" = "Programinė įranga nesutampa su pasirinkta";
 "backend.recovery.flash.flash_firmware_not_selected.message" = "Programinės įrangos bankas nėra pasirinkta Apple programinės įrangos versija ar failas. Programinė įranga nepakeista.";
 "backend.recovery.flash.flash_firmware_not_selected.action.1" = "Palikite programinės įrangos versiją ir šablono kelią tuščius, kad būtų lyginama su visu Apple katalogu, tada planuokite iš naujo.";

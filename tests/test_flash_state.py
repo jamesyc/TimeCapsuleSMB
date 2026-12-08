@@ -7,35 +7,22 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from timecapsulesmb.basebinary import parse_nested_basebinary
-from timecapsulesmb.flash import analyze_bank, bank_is_build_with_boot_hook
+from timecapsulesmb.flash import bank_is_build_with_boot_hook
 from timecapsulesmb.flash_catalog import BuildCheck, BuildOutcome, catalog_verdict
 from timecapsulesmb.flash_payloads import AppleFirmwareMatch, compare_bank_with_build, find_apple_firmware_match
 from timecapsulesmb.flash_state import BankContent, CheckOutcome, apple_check_bank_line, apple_check_result, bank_content
 from timecapsulesmb.flash_workflow import PatchChange, _patch_change
 from tests.flash_fixtures import (
+    OLD,
+    STOCK,
     acpd_checksum,
-    bank_checksum,
+    analysis,
+    build_of,
     firmware_template,
-    make_bank,
     patched_bank,
     serve_apple_catalog,
     with_flipped_byte,
 )
-
-
-STOCK = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-OLD = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
-
-
-def analysis(data: bytes, name: str = "primary"):
-    return analyze_bank(name=name, device=f"/dev/{name}", data=data, acp_checksum=bank_checksum(data),
-                        os_release="4.0_STABLE")
-
-
-def build_of(bank: bytes) -> bytes:
-    """The decrypted payload of the Apple build this bank was flashed from."""
-    return parse_nested_basebinary(firmware_template(bank, product_id=113)).inner.payload
 
 
 def apple_match(*, matched: bool = False, hook: bool = False, kind: BuildOutcome = BuildOutcome.CONTENT_MISMATCH,

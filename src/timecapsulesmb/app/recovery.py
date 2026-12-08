@@ -1740,6 +1740,39 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         ),
         retryable=False,
     ),
+    # flash_workflow: ACPd was sent the primary write (or the connection for
+    # it failed) and its answer or the read-back did not confirm it, or ACPd's
+    # checksum of the primary moved during a secondary rewrite. The primary may
+    # be anything from untouched to half written, so the next inspection says
+    # whether a restart is safe.
+    ("flash", ErrorCode.FLASH_WRITE_NOT_VERIFIED): RecoveryInfo(
+        "Firmware write could not be verified",
+        "The firmware write could not be confirmed: the device did not finish answering it, or reading the firmware "
+        "back did not show what was expected. The primary firmware bank may have changed.",
+        (
+            "Before you restart or unplug the device, choose “Back Up and Inspect Again”: it shows whether each "
+            "firmware bank still passes its checksum.",
+            "If no firmware bank passes its checksum, do not restart or unplug the device: install the firmware again "
+            "with AirPort Utility now.",
+            _REINSTALL_STEP,
+        ),
+        retryable=False,
+    ),
+    # flash_workflow: the secondary rewrite (flashctl and dd, never ACPd) was
+    # sent and its read-back, or ACPd's cks2, did not confirm it. Nothing wrote
+    # the primary, which the device starts from, so a new backup and plan can
+    # try again.
+    ("flash", ErrorCode.FLASH_SECONDARY_WRITE_NOT_VERIFIED): RecoveryInfo(
+        "Backup firmware bank could not be rewritten",
+        "Rewriting the secondary (backup) firmware bank could not be confirmed. The primary bank, the one the device "
+        "starts from, was not changed.",
+        (
+            "Choose “Back Up and Inspect Again”, then plan again.",
+            "If it keeps failing, click “Copy Diagnostics” and report it at "
+            "https://github.com/jamesyc/TimeCapsuleSMB/issues.",
+        ),
+        retryable=False,
+    ),
     # flash_catalog: one named build or file was compared, and the bank is not
     # it. That says nothing about the rest of Apple's catalog.
     ("flash", ErrorCode.FLASH_FIRMWARE_NOT_SELECTED): RecoveryInfo(
@@ -2207,6 +2240,7 @@ _CLI_WORDS = (
     ("Then choose “Back Up and Inspect Again”, and patch.", "Then run `tcapsule flash --patch` again."),
     ("Choose “Back Up and Inspect Again” and review each bank's status.", "Review each bank's status above."),
     ("Choose “Back Up and Inspect”.", "Run `tcapsule flash --read-only` to back up and inspect the banks again."),
+    ("choose “Back Up and Inspect Again”: it shows", "run `tcapsule flash --read-only`: it shows"),
     ("choose it under “Apple Firmware Options”, then choose “Plan Restore” again.",
      "run `tcapsule flash --restore --firmware-template FILE` with it."),
     # Each CLI flash run saves a new backup before it plans.

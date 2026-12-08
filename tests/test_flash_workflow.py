@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import zlib
+
 from dataclasses import replace
 from types import SimpleNamespace
 import struct
@@ -17,10 +19,12 @@ from timecapsulesmb.flash_boot import BootState
 from timecapsulesmb.flash_boot import FollowUp
 from timecapsulesmb.flash_catalog import BuildOutcome
 from timecapsulesmb.flash_payloads import AppleFirmwareMatch
+from timecapsulesmb.flash_state import BankContent
 from timecapsulesmb.flash_workflow import (
     FORCED_PAST_READ_MISMATCH,
     FORCED_WITHOUT_BACKUPS,
     REPLACES_UNRECOGNIZED_SCRIPT,
+    BankAppleFirmwareMatch,
     FlashPlan,
     PatchChange,
     plan_check_apple,
@@ -33,8 +37,9 @@ from timecapsulesmb.flash_workflow import (
     written_bank_problem,
     written_build_name,
 )
-from timecapsulesmb.integrations.acp import ACPError, ACPFlashResult
+from timecapsulesmb.integrations.acp import ACPConnectionError, ACPError, ACPFlashResult
 from tests.flash_fixtures import (
+    acp_flash_write,
     acpd_checksum,
     acpd_wrote,
     bank_analysis,
@@ -45,8 +50,9 @@ from tests.flash_fixtures import (
     make_bank,
     make_inspection,
     make_payload,
+    patched_bank,
 )
-from timecapsulesmb.transport.ssh import SshConnection
+from timecapsulesmb.transport.ssh import SshConnection, SshError
 
 
 class WrittenBankTests(unittest.TestCase):
@@ -132,6 +138,16 @@ class FlashWorkflowTests(unittest.TestCase):
             # Nothing to write: the 15-second recompression is skipped.
             hook.assert_not_called()
         return plan, choose
+
+    def test_only_a_primary_write_plan_speaks_for_the_boot_state(self) -> None:
+        # A secondary rewrite leaves the primary, and what it waits for, to the boot note.
+        refresh = SimpleNamespace(image_sha256="image")
+        for mode, secondary, speaks in (("patch", None, True), ("restore", None, True), ("restore", refresh, False),
+                                        ("check_apple", None, False), ("download_only", None, False)):
+            with self.subTest(mode=mode, secondary=secondary is not None):
+                plan = FlashPlan(mode=mode, target_bank=None, payload=None, apple_match=None, already_satisfied=False,
+                                 secondary_refresh=secondary)
+                self.assertIs(plan.speaks_for_boot_state, speaks)
 
     def test_a_forced_patch_warns_about_each_refusal_it_skips(self) -> None:
         secondary = full_old_secondary()
@@ -311,6 +327,26 @@ class FlashWorkflowTests(unittest.TestCase):
         self.assertTrue(check_plan.already_satisfied)
         self.assertFalse(check_plan.write_requested)
 
+    def test_a_check_leaves_nothing_to_do_exactly_when_it_is_complete(self) -> None:
+        # As the app's title says: an unlisted backup bank is fine, a bank not checked is not.
+        apple = AppleFirmwareMatch(True, "template", None, "116", "7.8.1", "sha", "inner", 8, "key", 116, 0x70801)
+        cases = [
+            ((BankContent.APPLE, BankContent.NO_MATCH), True),
+            ((BankContent.APPLE_WITH_BOOT_HOOK, BankContent.APPLE), True),
+            ((BankContent.APPLE, BankContent.UNCHECKED), False),
+            ((BankContent.UNRECOGNIZED, BankContent.APPLE), False),
+        ]
+        for contents, satisfied in cases:
+            matches = tuple(
+                BankAppleFirmwareMatch(bank=bank, match=apple, content=content)
+                for bank, content in zip(("primary", "secondary"), contents)
+            )
+            with self.subTest(contents=[content.value for content in contents]), \
+                    mock.patch("timecapsulesmb.flash_workflow._match_apple_firmware_for_candidates", return_value=matches):
+                plan = plan_check_apple(make_inspection(secondary_passes_bank_checks=True), syap="116",
+                                        firmware_template=None)
+            self.assertIs(plan.already_satisfied, satisfied)
+
     def test_a_satisfied_restore_beside_a_pending_restart_says_to_restart(self) -> None:
         payload = make_payload(expected_prefix=b"abcdefgh")
         inspection = make_inspection(boot=BootState.UNHOOK_WAITS_FOR_RESTART)
@@ -418,16 +454,18 @@ class FlashWorkflowTests(unittest.TestCase):
                     restore_build.assert_not_called()
                     patch_build.assert_not_called()
 
-    def test_plans_for_a_device_waiting_for_a_restart_carry_its_boot_state(self) -> None:
-        patched = bank_analysis("primary", classification="already_patched")
-        inspection = make_inspection(primary=patched, boot=BootState.HOOK_WAITS_FOR_POWER_CYCLE)
+    def test_a_satisfied_patch_beside_a_pending_power_cycle_says_to_unplug(self) -> None:
+        from tests.flash_fixtures import STOCK, analysis, build_of
 
-        with mock.patch("timecapsulesmb.flash_workflow.compare_bank_with_build", return_value=BuildOutcome.MATCHED_WITH_HOOK):
-            plan, _ = self.plan_patch(inspection, b"newbuild")
+        inspection = make_inspection(primary=analysis(patched_bank(STOCK)), boot=BootState.HOOK_WAITS_FOR_POWER_CYCLE)
+        plan, _ = self.plan_patch(inspection, build_of(STOCK))
 
         self.assertTrue(plan.already_satisfied)
+        self.assertIs(plan.follow_up, FollowUp.POWER_CYCLE)
+        self.assertFalse(plan.restart_follows)
         self.assertEqual(plan.to_jsonable()["boot"],
-                         {"state": "hook_waits_for_power_cycle", "needs_attention": True})
+                         {"state": "hook_waits_for_power_cycle", "needs_attention": True, "refusal_code": None})
+        self.assertEqual(write_plan_summary(plan.to_jsonable()).key, "flash.patch_satisfied_power_cycle_pending")
 
     def write_plan(self, *, prefix: bytes = b"PATCHED!" * 8) -> tuple[FlashPlan, bytes]:
         data = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
@@ -473,81 +511,175 @@ class FlashWorkflowTests(unittest.TestCase):
             )
         flash.assert_not_called()
 
-    def test_write_and_validate_plan_reports_write_and_readback_failures(self) -> None:
+    def test_every_failure_once_the_write_is_sent_says_it_is_not_verified(self) -> None:
+        # From the ACP command on, the primary may have changed: each failure
+        # sends the user to inspect the banks before any restart.
         plan, readback = self.write_plan()
-        connection = SshConnection("root@10.0.0.2", "pw", "-o test")
-
-        with self.assertRaisesRegex(FlashAnalysisError, "ACP flash command failed"):
-            write_and_validate_plan(
-                connection=connection,
-                acp_host="10.0.0.2",
-                plan=plan,
-                os_release="4.0",
-                flash_firmware_bank_func=mock.Mock(side_effect=ACPError("bad write")),
-                dump_remote_bank_func=mock.Mock(),
-                get_property_int_func=mock.Mock(),
-                timeout=30,
-            )
-
-        with self.assertRaisesRegex(FlashAnalysisError, "does not hold what was written(.|\n)*the firmware image does not match"):
-            write_and_validate_plan(
-                connection=connection,
-                acp_host="10.0.0.2",
-                plan=plan,
-                os_release="4.0",
-                flash_firmware_bank_func=mock.Mock(return_value=ACPFlashResult(0x26, b"ok")),
-                dump_remote_bank_func=mock.Mock(return_value=b"WRONG!!!" + readback[8:]),
-                get_property_int_func=mock.Mock(),
-                timeout=30,
-            )
-
-        with self.assertRaisesRegex(FlashAnalysisError, "does not hold what was written"):
-            write_and_validate_plan(
-                connection=connection,
-                acp_host="10.0.0.2",
-                plan=plan,
-                os_release="4.0",
-                flash_firmware_bank_func=mock.Mock(return_value=ACPFlashResult(0x26, b"ok")),
-                dump_remote_bank_func=mock.Mock(return_value=readback + b"extra"),
-                get_property_int_func=mock.Mock(),
-                timeout=30,
-            )
-
-    def test_write_and_validate_plan_checks_acp_checksum_footer_and_login(self) -> None:
-        plan, readback = self.write_plan()
-        connection = SshConnection("root@10.0.0.2", "pw", "-o test")
-
+        sent = acp_flash_write(ACPFlashResult(0x26, b"ok"))
+        cks1 = mock.Mock(return_value=0x11111111)
+        checked = SimpleNamespace(acp_checksum_matches=True,
+                                  login=SimpleNamespace(classification="stock"), footer=SimpleNamespace(checksum=0x11111111))
         cases = [
-            (mock.Mock(side_effect=ACPError("no cks")), mock.Mock(), "ACP checksum property cks1 read failed"),
-            (
-                mock.Mock(return_value=0x11111111),
-                mock.Mock(return_value=SimpleNamespace(acp_checksum_matches=False)),
-                "ACP cks1 does not match",
-            ),
-            (
-                mock.Mock(return_value=0x11111111),
-                mock.Mock(return_value=SimpleNamespace(
-                    acp_checksum_matches=True,
-                    login=SimpleNamespace(classification="stock"),
-                    footer=SimpleNamespace(checksum=0x11111111),
-                )),
-                "LOGIN classification is not the expected one.\nGot stock",
-            ),
+            ("command", dict(flash=acp_flash_write(fails=ACPError("bad write"))), None, "ACP flash command failed: bad write"),
+            ("read-back over SSH", dict(dump=mock.Mock(side_effect=SshError("rc=255"))), None,
+             "primary firmware bank could not be read back after the ACP write: rc=255"),
+            ("image", dict(dump=mock.Mock(return_value=b"WRONG!!!" + readback[8:])), None,
+             "does not hold what was written(.|\n)*the firmware image does not match"),
+            ("length", dict(dump=mock.Mock(return_value=readback + b"extra")), None, "does not hold what was written"),
+            ("cks1 read", dict(cks1=mock.Mock(side_effect=ACPError("no cks"))), None, "ACP checksum property cks1 read failed"),
+            ("analysis", {}, mock.Mock(side_effect=FlashAnalysisError("no gzip member")),
+             "read-back firmware bank could not be analyzed: no gzip member"),
+            ("cks1", {}, mock.Mock(return_value=replace_namespace(checked, acp_checksum_matches=False)), "ACP cks1 does not match"),
+            ("boot script", {}, mock.Mock(return_value=checked), "LOGIN classification is not the expected one.\nGot stock"),
         ]
-        for get_property, analyze, expected_error in cases:
-            with self.subTest(expected_error=expected_error):
-                with mock.patch("timecapsulesmb.flash_workflow.analyze_bank", analyze):
-                    with self.assertRaisesRegex(FlashAnalysisError, expected_error):
-                        write_and_validate_plan(
-                            connection=connection,
+        for name, funcs, analyze, expected_error in cases:
+            with self.subTest(name):
+                with mock.patch("timecapsulesmb.flash_workflow.analyze_bank", analyze or analyze_bank), \
+                        self.assertRaisesRegex(FlashAnalysisError, expected_error) as raised:
+                    write_and_validate_plan(
+                        connection=SshConnection("root@10.0.0.2", "pw", "-o test"),
+                        acp_host="10.0.0.2",
+                        plan=plan,
+                        os_release="4.0",
+                        flash_firmware_bank_func=funcs.get("flash", sent),
+                        dump_remote_bank_func=funcs.get("dump", mock.Mock(return_value=readback)),
+                        get_property_int_func=funcs.get("cks1", cks1),
+                        timeout=30,
+                    )
+                self.assertEqual(raised.exception.code, ErrorCode.FLASH_WRITE_NOT_VERIFIED)
+
+    def test_the_write_callbacks_come_just_before_the_acp_write_and_once_it_answers(self) -> None:
+        plan, readback = self.write_plan()
+        events: list[str] = []
+        analysis = SimpleNamespace(acp_checksum_matches=True, footer=SimpleNamespace(checksum=0x11111111),
+                                   login=SimpleNamespace(classification="already_patched"))
+
+        def write(target_plan: FlashPlan, flash: mock.Mock) -> None:
+            with mock.patch("timecapsulesmb.flash_workflow.analyze_bank", return_value=analysis):
+                write_and_validate_plan(
+                    connection=SshConnection("root@10.0.0.2", "pw", "-o test"),
+                    acp_host="10.0.0.2",
+                    plan=target_plan,
+                    os_release="4.0",
+                    flash_firmware_bank_func=flash,
+                    dump_remote_bank_func=mock.Mock(side_effect=lambda *_a, **_k: events.append("read back") or readback),
+                    get_property_int_func=mock.Mock(return_value=0x11111111),
+                    timeout=30,
+                    on_writing=lambda: events.append("writing"),
+                    on_written=lambda: events.append("written"),
+                )
+
+        write(plan, mock.Mock(side_effect=lambda *_a, on_sending, **_k: on_sending() or events.append("acp write")
+                              or ACPFlashResult(0x26, b"ok")))
+        self.assertEqual(events, ["writing", "acp write", "written", "read back"])
+
+        # A plan refused before anything is sent starts no write.
+        events.clear()
+        secondary = FlashPlan("patch", bank_analysis("secondary"), plan.payload, None, False)
+        with self.assertRaisesRegex(FlashAnalysisError, "ACPd writes only the primary"):
+            write(secondary, mock.Mock())
+        self.assertEqual(events, [])
+
+    def test_a_connection_acpd_refuses_writes_nothing(self) -> None:
+        # Nothing reached ACPd: the primary is as it was, so the write never
+        # started and the backup still describes the banks.
+        plan, _readback = self.write_plan()
+        events: list[str] = []
+        dump = mock.Mock()
+        with self.assertRaises(FlashAnalysisError) as raised:
+            write_and_validate_plan(
+                connection=SshConnection("root@10.0.0.2", "pw", "-o test"),
+                acp_host="10.0.0.2",
+                plan=plan,
+                os_release="4.0",
+                flash_firmware_bank_func=acp_flash_write(refused=ACPConnectionError(
+                    "Could not connect to ACP on 10.0.0.2:5009: [Errno 61] Connection refused")),
+                dump_remote_bank_func=dump,
+                get_property_int_func=mock.Mock(),
+                timeout=30,
+                on_writing=lambda: events.append("writing"),
+                on_written=lambda: events.append("written"),
+            )
+
+        self.assertEqual(raised.exception.code, ErrorCode.REMOTE_ERROR)
+        self.assertIn("so nothing was written: Could not connect to ACP", str(raised.exception))
+        self.assertEqual(events, [])
+        dump.assert_not_called()
+
+    def test_one_misread_of_acpds_cks1_after_the_write_is_read_again(self) -> None:
+        # ACPd's checksum is its own read of the bank, which can misread once.
+        plan, readback = self.write_plan()
+        right = zlib.adler32(plan.payload.expected_prefix) & 0xFFFFFFFF  # type: ignore[union-attr]
+
+        def analyzed(**kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(acp_checksum_matches=kwargs["acp_checksum"] == right, footer=SimpleNamespace(checksum=right),
+                                   login=SimpleNamespace(classification=plan.payload.expected_login_classification))  # type: ignore[union-attr]
+
+        for reads, verified in (([right], True), ([right ^ 1, right], True), ([right ^ 1, right ^ 1], False)):
+            with self.subTest(reads=[hex(value) for value in reads]):
+                cks1 = mock.Mock(side_effect=reads)
+
+                def write() -> dict[str, object]:
+                    with mock.patch("timecapsulesmb.flash_workflow.analyze_bank", side_effect=analyzed):
+                        return write_and_validate_plan(
+                            connection=SshConnection("root@10.0.0.2", "pw", "-o test"),
                             acp_host="10.0.0.2",
                             plan=plan,
                             os_release="4.0",
-                            flash_firmware_bank_func=mock.Mock(return_value=ACPFlashResult(0x26, b"ok")),
+                            flash_firmware_bank_func=acp_flash_write(ACPFlashResult(0x26, b"ok")),
                             dump_remote_bank_func=mock.Mock(return_value=readback),
-                            get_property_int_func=get_property,
+                            get_property_int_func=cks1,
                             timeout=30,
                         )
+
+                if verified:
+                    self.assertEqual(write()["bank"], "primary")
+                else:
+                    with self.assertRaisesRegex(FlashAnalysisError, "ACP cks1 does not match") as raised:
+                        write()
+                    self.assertEqual(raised.exception.code, ErrorCode.FLASH_WRITE_NOT_VERIFIED)
+                self.assertEqual(cks1.call_count, len(reads))
+
+    def test_a_read_back_that_misreads_once_is_read_again(self) -> None:
+        # Some units' flash reads differently from one read to the next.
+        plan, readback = self.write_plan()
+        misread = b"WRONG!!!" + readback[8:]
+        analysis = SimpleNamespace(acp_checksum_matches=True, footer=SimpleNamespace(checksum=0x11111111),
+                                   login=SimpleNamespace(classification="already_patched"))
+
+        def write(dump: mock.Mock) -> dict[str, object]:
+            with mock.patch("timecapsulesmb.flash_workflow.analyze_bank", return_value=analysis):
+                return write_and_validate_plan(
+                    connection=SshConnection("root@10.0.0.2", "pw", "-o test"),
+                    acp_host="10.0.0.2",
+                    plan=plan,
+                    os_release="4.0",
+                    flash_firmware_bank_func=mock.Mock(return_value=ACPFlashResult(0x26, b"ok")),
+                    dump_remote_bank_func=dump,
+                    get_property_int_func=mock.Mock(return_value=0x11111111),
+                    timeout=30,
+                )
+
+        once = mock.Mock(side_effect=[misread, readback])
+        self.assertEqual(write(once)["readback_sha256"], sha256_hex(readback))
+        self.assertEqual(once.call_count, 2)
+        good = mock.Mock(return_value=readback)
+        write(good)
+        self.assertEqual(good.call_count, 1)
+        twice = mock.Mock(return_value=misread)
+        with self.assertRaisesRegex(FlashAnalysisError, "does not hold what was written") as raised:
+            write(twice)
+        self.assertEqual(twice.call_count, 2)
+        self.assertEqual(raised.exception.code, ErrorCode.FLASH_WRITE_NOT_VERIFIED)
+        # A read that fails over SSH is read again the same way.
+        dropped = mock.Mock(side_effect=[SshError("connection reset"), readback])
+        self.assertEqual(write(dropped)["readback_sha256"], sha256_hex(readback))
+        self.assertEqual(dropped.call_count, 2)
+        lost = mock.Mock(side_effect=SshError("connection reset"))
+        with self.assertRaisesRegex(FlashAnalysisError, "could not be read back after the ACP write") as raised:
+            write(lost)
+        self.assertEqual(lost.call_count, 2)
+        self.assertEqual(raised.exception.code, ErrorCode.FLASH_WRITE_NOT_VERIFIED)
 
     def test_write_and_validate_plan_returns_summary_on_success(self) -> None:
         plan, readback = self.write_plan()

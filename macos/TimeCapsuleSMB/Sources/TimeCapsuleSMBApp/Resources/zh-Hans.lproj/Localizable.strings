@@ -1165,6 +1165,15 @@
 "backend.recovery.flash.flash_bank_unreadable.action.2" = "如果无法读取的是主固件区，请用 AirPort 实用工具重新安装固件。";
 "backend.recovery.flash.flash_bank_unreadable.action.3" = "要重新安装固件，请在 AirPort 实用工具中选择设备，按住 Option 键点按其版本号，然后选择最新版本。";
 "backend.recovery.flash.flash_bank_unreadable.action.4" = "如果无法读取的是第二（备用）固件区，请点击“复制诊断信息”，然后在 https://github.com/jamesyc/TimeCapsuleSMB/issues 报告此问题。";
+"backend.recovery.flash.flash_write_not_verified.title" = "无法验证固件写入";
+"backend.recovery.flash.flash_write_not_verified.message" = "无法确认固件写入：设备没有完成对写入的应答，或回读固件时没有看到预期的内容。主固件区可能已被更改。";
+"backend.recovery.flash.flash_write_not_verified.action.1" = "在重启设备或拔掉电源之前，请选择“再次备份并检查”：它会显示每个固件区是否仍通过校验和验证。";
+"backend.recovery.flash.flash_write_not_verified.action.2" = "如果没有固件区通过校验和验证，不要重启设备，也不要拔掉电源：立即用 AirPort 实用工具重新安装固件。";
+"backend.recovery.flash.flash_write_not_verified.action.3" = "要重新安装固件，请在 AirPort 实用工具中选择设备，按住 Option 键点按其版本号，然后选择最新版本。";
+"backend.recovery.flash.flash_secondary_write_not_verified.title" = "无法重写备用固件区";
+"backend.recovery.flash.flash_secondary_write_not_verified.message" = "无法确认第二（备用）固件区已重写。设备启动所用的主固件区未被更改。";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "选择“再次备份并检查”，然后重新规划。";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.2" = "如果仍然失败，请点击“复制诊断信息”，然后在 https://github.com/jamesyc/TimeCapsuleSMB/issues 报告此问题。";
 "backend.recovery.flash.flash_firmware_not_selected.title" = "固件与所选的不一致";
 "backend.recovery.flash.flash_firmware_not_selected.message" = "固件区不是所选的苹果固件版本或文件。固件未被更改。";
 "backend.recovery.flash.flash_firmware_not_selected.action.1" = "将固件版本和固件模板路径留空，以便与苹果的完整固件列表比对，然后重新规划。";

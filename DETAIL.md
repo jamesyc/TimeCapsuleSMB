@@ -732,18 +732,20 @@ Every run prints which bank the device starts from, read from the bank footers t
 
 A write can leave the device already running what the bank then holds: a patch written after a restore and before the restart, or a restore written after a patch and before the power cycle. Nothing follows such a write, and `--reboot` is skipped. A patch that updates the firmware always needs a power cycle, since the device runs the old build until it starts again.
 
+A write answered at its prompt checks ACPd and reads the bank and the running boot script again first, since the prompt can wait for hours, and refuses if ACPd cannot take the write or either changed. With `--yes` the run checks and reads them once. Ctrl-C is ignored while the firmware is written and read back. If the write itself fails, read the banks again with `--read-only` before you restart or unplug the device: the run cannot tell how far the write got.
+
 Firmware comes from Apple's update catalog and is cached on this computer after the first download. Apple's catalog lists each build by an http URL, and the run downloads it over HTTPS from the same path. When the connection to Apple's server fails, for the catalog or a build, the run downloads nothing more and uses only the catalog and builds already cached, so without a network it fails after one timeout instead of one per build. A download that cannot be saved to the cache, on a full disk for example, is still used.
 
 Arguments:
 - `--config PATH`: use another config
-- `--read-only`: back up and analyze the banks without planning a patch; this is the default
+- `--read-only`: back up and analyze the banks without planning a patch; this is the default, and it takes neither `--firmware-version` nor `--firmware-template`
 - `--patch`: write Apple's newest firmware for the model, with the TimeCapsuleSMB LOGIN hook, into the primary bank. It needs that build from Apple's catalog, or a copy cached by an earlier run
 - `--restore`: write the primary back to the Apple build it holds, without the boot hook, or rewrite the secondary when only it is invalid
 - `--check-apple`: compare each bank whose firmware can be read with every firmware version Apple's update catalog lists for the model; a bank that cannot be read is listed as not compared. A bank matches when its bytes equal one of them, or equal one with only the LOGIN script replaced by the boot hook. A bank that matches none but passes its checksum holds firmware the catalog does not list, such as the version the device shipped with; the secondary bank often does
 - `--download-only`: back up and analyze the banks, then download and check Apple's firmware without writing it
 - `--yes`: do not ask before a `--patch` or `--restore` write; valid only with those
 - `--no-input`: fail instead of asking; writes then need `--yes`
-- `--reboot`: after a verified `--restore` write to the primary bank, request a software reboot, unless the device already runs Apple's boot script. A restore with nothing to write still reboots a device that runs the boot hook its primary no longer holds
+- `--reboot`: after a verified `--restore` write to the primary bank, request a software reboot, unless the device already runs Apple's boot script. A restore with nothing to write still reboots a device that runs the boot hook its primary no longer holds. A restore that rewrites the secondary bank asks for no reboot and says so
 - `--no-wait`: with `--restore --reboot`, return after requesting the reboot
 - `--json`: print the analysis and plan as JSON; read-only modes only
 - `--backup-dir PATH`: back up into exactly `PATH` instead of a new timestamped directory
@@ -756,7 +758,7 @@ Hidden argument:
 
 Mode rules:
 - `--patch --reboot` is rejected; a patch cannot request a software reboot
-- `--reboot` works only with `--restore`, and not when restore rewrites the secondary bank
+- `--reboot` works only with `--restore`
 - `--no-wait` works only with `--restore --reboot`
 - `--firmware-template` and `--firmware-version` cannot be used together, since the file is the build
 - `--json` works only in read-only modes

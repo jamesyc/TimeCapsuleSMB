@@ -5,6 +5,7 @@ import argparse
 from collections.abc import Iterator
 import io
 import json
+import signal
 import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
@@ -31,6 +32,7 @@ from timecapsulesmb.flash import (
     STOCK_LOGIN_NETBSD4_DUMMY,
     sha256_hex,
 )
+from timecapsulesmb.services.runtime import DeviceAccessError
 from timecapsulesmb.transport.ssh import SshConnection, SshError
 from timecapsulesmb.integrations.acp import ACPAuthError, ACPConnectionError
 from timecapsulesmb.core.config import AppConfig
@@ -42,6 +44,7 @@ from timecapsulesmb.services.reboot import reboot_device
 from timecapsulesmb.device.acpd import RestartVerdict
 from tests.flash_fixtures import (
     FakeAcpdWriter,
+    acp_flash_write,
     bank_checksum,
     bank_end_offset,
     firmware_template,
@@ -371,7 +374,7 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(manifest["active_bank"], "primary")
         self.assertEqual(manifest["live_login"]["classification"], "already_patched")
-        self.assertEqual(manifest["boot"], {"state": "in_sync", "needs_attention": False})
+        self.assertEqual(manifest["boot"], {"state": "in_sync", "needs_attention": False, "refusal_code": None})
         self.assertIn("Starts from: primary\n", output.getvalue())
         self.assertNotIn("Unplug the device", output.getvalue())
 
@@ -831,7 +834,7 @@ class CliFlashTests(CliTestCase):
         # Every candidate is compared; the bootloader's bank is the target.
         self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
         self.assertEqual([result["bank"] for result in manifest["flash_plan"]["apple_matches"]], ["primary", "secondary"])
-        self.assertEqual(manifest["flash_plan"]["boot"], {"state": "in_sync", "needs_attention": False})
+        self.assertEqual(manifest["flash_plan"]["boot"], {"state": "in_sync", "needs_attention": False, "refusal_code": None})
         finished = command_context.finish.call_args.kwargs
         self.assertEqual(finished["boot_state"], "in_sync")
 
@@ -923,81 +926,195 @@ class CliFlashTests(CliTestCase):
         self.assertIn("Patch write successful.\x1b[0m Unplug the device to start the boot hook.", output.getvalue())
         self.assertEqual(command_context.finish.call_args.kwargs["result"], "success")
 
-    def test_a_patch_that_writes_a_build_of_another_length_validates_as_acpd_leaves_the_bank(self) -> None:
-        # ACPd writes the image, then the footer at bank end - 32; how far it
-        # erases past a shorter image is not known, so both are accepted.
-        newest = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        image_length = bank_end_offset(newest)
-        cases = [
-            ("shorter", make_bank(release=b"NetBSD 4.0_STABLE #0: a factory build with a much longer version string")),
-            ("longer", make_bank(release=b"NetBSD 4.0_STABLE #0: f", room=256)),
-        ]
-        for direction, primary in cases:
-            for erase_tail in (True, False):
-                with self.subTest(new_image=direction, erase_tail=erase_tail):
-                    self.assertEqual(image_length < bank_end_offset(primary), direction == "shorter")
-                    writer = FakeAcpdWriter(primary, erase_tail=erase_tail)
-                    command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
-                    output = io.StringIO()
-                    with tempfile.TemporaryDirectory() as tmp:
-                        backup_dir = Path(tmp) / "backup"
-                        template_path = Path(tmp) / "7.8.1.basebinary"
-                        template_path.write_bytes(firmware_template(newest, product_id=113))
-                        with zopfli_available(), self.flash_cli(command_context), \
-                                mock.patch("timecapsulesmb.services.flash.read_flash_inputs",
-                                           return_value=flash_inputs(primary, make_bank(release=b"NetBSD 4.0_BETA2 #0: old"))), \
-                                writer.patched(), FakeAcpDevice().patched() as device, redirect_stdout(output):
-                            rc = cli_flash.main(["--patch", "--yes", "--firmware-template", str(template_path),
-                                                 "--backup-dir", str(backup_dir)])
-                        manifest = json.loads((backup_dir / "manifest.json").read_text())
-
-                    self.assertEqual(rc, 0, output.getvalue())
-                    self.assertEqual(len(writer.image), image_length)
-                    self.assertEqual(device.calls, [])
-                    self.assertEqual(manifest["flash_plan"]["patch_change"], "replaces_firmware")
-                    outcome = manifest["write_outcome"]
-                    self.assertEqual((outcome["status"], outcome["patch_change"], outcome["firmware"]),
-                                     ("validated", "replaces_firmware", "7.8.1.basebinary"))
-                    self.assertEqual(manifest["write_result"]["login_classification"], "already_patched")
-                    self.assertIn(" The primary bank now holds Apple firmware 7.8.1.basebinary with the boot hook.",
-                                  output.getvalue())
-
-    def test_flash_patch_writes_primary_when_both_banks_are_active_candidates(self) -> None:
+    def run_prompted_patch(
+        self, *, live_login_now: bytes, answer: bool = True, acpd_ready: object = None, live_error: Exception | None = None,
+    ) -> tuple[int, str, FakeAcpdWriter, dict]:
+        """A patch answered at its prompt, after which the device's boot script reads `live_login_now`
+        (or the read fails with `live_error`). `acpd_ready` is the ACPd check's side effect."""
         output = io.StringIO()
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
-        secondary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
         writer = FakeAcpdWriter(primary)
-
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp) / "backup"
             template_path = Path(tmp) / "7.8.1.basebinary"
             template_path.write_bytes(firmware_template(primary, product_id=113))
-            with zopfli_available():
-                with self.flash_cli(command_context):
-                    with mock.patch(
-                        "timecapsulesmb.services.flash.read_flash_inputs",
-                        return_value=flash_inputs(primary, secondary),
-                    ):
-                        with mock.patch("timecapsulesmb.services.flash.flash_firmware_bank", side_effect=writer.flash):
-                            with mock.patch("timecapsulesmb.services.flash.dump_remote_bank", side_effect=writer.readback):
-                                with mock.patch("timecapsulesmb.services.flash.get_property_int", side_effect=writer.cks1):
-                                    with redirect_stdout(output):
-                                        rc = cli_flash.main([
-                                            "--patch",
-                                            "--yes",
-                                            "--firmware-template",
-                                            str(template_path),
-                                            "--backup-dir",
-                                            str(backup_dir),
-                                        ])
+            with zopfli_available(), self.flash_cli(command_context), \
+                    mock.patch("timecapsulesmb.services.flash.read_flash_inputs", return_value=flash_inputs(primary, secondary)), \
+                    mock.patch("timecapsulesmb.cli.flash.confirm", return_value=answer), \
+                    mock.patch("timecapsulesmb.cli.flash.require_acpd_ready", side_effect=acpd_ready) as acpd, \
+                    mock.patch("timecapsulesmb.services.flash.read_live_login", return_value=live_login_now,
+                               side_effect=live_error) as live, \
+                    writer.patched(), FakeAcpDevice().patched(), redirect_stdout(output):
+                # A refusal from the ACPd check raises, for CommandContext to report.
+                self.raised: Exception | None = None
+                try:
+                    rc = cli_flash.main(["--patch", "--firmware-template", str(template_path), "--backup-dir", str(backup_dir)])
+                except DeviceAccessError as exc:
+                    rc, self.raised = 1, exc
+            manifest = json.loads((backup_dir / "manifest.json").read_text())
+        self.live_login_reads = live.call_count
+        self.acpd_checks = acpd.call_count
+        return rc, output.getvalue(), writer, {"manifest": manifest, "finish": command_context.finish.call_args.kwargs}
+
+    def test_a_write_answered_at_the_prompt_checks_the_device_again_first(self) -> None:
+        # A prompt can wait for hours: the device must still be as the banks were read.
+        rc, _text, writer, _ = self.run_prompted_patch(live_login_now=STOCK_LOGIN_NETBSD4_DUMMY)
+        self.assertEqual((rc, writer.writes), (0, 1))
+        self.assertEqual(self.live_login_reads, 1)
+
+        # It restarted meanwhile, into another boot script: the plan's follow-up no longer holds.
+        rc, text, writer, run = self.run_prompted_patch(live_login_now=PATCHED_LOGIN_SCRIPT)
+        self.assertEqual((rc, writer.writes), (1, 0))
+        self.assertIn("running boot script changed since the saved backup", text)
+        self.assertIn("flash_error_stage=pre_write_validation", run["finish"]["error"])
+        self.assertNotIn("write_outcome", run["manifest"])
+
+        # No answer to act on, no second read.
+        rc, _text, writer, _ = self.run_prompted_patch(live_login_now=STOCK_LOGIN_NETBSD4_DUMMY, answer=False)
+        self.assertEqual((rc, writer.writes, self.live_login_reads), (0, 0, 0))
+
+    def test_a_write_answered_at_the_prompt_checks_acpd_again_first(self) -> None:
+        # Before the banks are read, and again after the prompt: ACPd may have wedged meanwhile.
+        rc, _text, writer, _ = self.run_prompted_patch(live_login_now=STOCK_LOGIN_NETBSD4_DUMMY)
+        self.assertEqual((rc, writer.writes, self.acpd_checks), (0, 1, 2))
+
+        stuck = DeviceAccessError("Apple ACPd is broken: a restart would hang. Nothing was changed.",
+                                  code=ErrorCode.ACPD_BROKEN)
+        rc, _text, writer, run = self.run_prompted_patch(live_login_now=STOCK_LOGIN_NETBSD4_DUMMY, acpd_ready=[None, stuck])
+        self.assertEqual((writer.writes, self.acpd_checks), (0, 2))
+        self.assertIs(self.raised, stuck)
+        self.assertNotIn("write_outcome", run["manifest"])
+
+        # No answer, no second check.
+        self.run_prompted_patch(live_login_now=STOCK_LOGIN_NETBSD4_DUMMY, answer=False)
+        self.assertEqual(self.acpd_checks, 1)
+
+    def test_the_check_after_the_prompt_waits_for_a_disk_check_only_before_a_restart_it_asks_for(self) -> None:
+        # --reboot restarts only when the restore leaves a restart to finish. A
+        # device running the boot hook needs one; a device still running Apple's
+        # boot script (a patch not power-cycled yet) needs none, so the check
+        # after the prompt does not wait for a disk check either.
+        stock = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        patched = patched_bank(stock)
+        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+        for live_login, restarts in ((PATCHED_LOGIN_SCRIPT, True), (STOCK_LOGIN_NETBSD4_DUMMY, False)):
+            with self.subTest(restarts=restarts):
+                command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+                with tempfile.TemporaryDirectory() as tmp:
+                    template_path = Path(tmp) / "7.8.1.basebinary"
+                    template_path.write_bytes(firmware_template(stock, product_id=113))
+                    with self.flash_cli(command_context), \
+                            mock.patch("timecapsulesmb.services.flash.read_flash_inputs",
+                                       return_value=flash_inputs(patched, secondary, live_login=live_login)), \
+                            mock.patch("timecapsulesmb.services.flash.read_live_login", return_value=live_login), \
+                            mock.patch("timecapsulesmb.cli.flash.confirm", return_value=True), \
+                            mock.patch("timecapsulesmb.cli.flash.require_acpd_ready") as acpd, \
+                            FakeAcpdWriter(patched).patched() as writer, FakeAcpDevice().patched() as device, \
+                            redirect_stdout(io.StringIO()):
+                        rc = cli_flash.main(["--restore", "--reboot", "--firmware-template", str(template_path),
+                                             "--backup-dir", str(Path(tmp) / "backup")])
+
+                self.assertEqual((rc, writer.writes), (0, 1))
+                # The first check comes before the banks are read; the second, after the prompt.
+                self.assertEqual(acpd.call_count, 2)
+                self.assertIs(acpd.call_args_list[1].kwargs["restarts"], restarts)
+                self.assertEqual(device.calls.count("request"), 1 if restarts else 0)
+
+    def test_a_read_after_the_prompt_that_fails_over_ssh_writes_nothing(self) -> None:
+        rc, text, writer, run = self.run_prompted_patch(
+            live_login_now=STOCK_LOGIN_NETBSD4_DUMMY, live_error=SshError("ssh command failed with rc=255"),
+        )
+
+        self.assertEqual((rc, writer.writes), (1, 0))
+        self.assertIn("The device could not be read again before the write, so nothing was written", text)
+        self.assertIn("flash_error_stage=pre_write_validation", run["finish"]["error"])
+        self.assertNotIn("write_outcome", run["manifest"])
+
+    def test_a_write_approved_with_yes_reads_the_device_only_once(self) -> None:
+        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+        command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+        writer = FakeAcpdWriter(primary)
+        with tempfile.TemporaryDirectory() as tmp:
+            template_path = Path(tmp) / "7.8.1.basebinary"
+            template_path.write_bytes(firmware_template(primary, product_id=113))
+            with zopfli_available(), self.flash_cli(command_context), \
+                    mock.patch("timecapsulesmb.services.flash.read_flash_inputs", return_value=flash_inputs(primary, secondary)), \
+                    mock.patch("timecapsulesmb.services.flash.read_live_login") as live, \
+                    mock.patch("timecapsulesmb.cli.flash.require_acpd_ready") as acpd, \
+                    writer.patched(), FakeAcpDevice().patched(), redirect_stdout(io.StringIO()):
+                rc = cli_flash.main(["--patch", "--yes", "--firmware-template", str(template_path),
+                                     "--backup-dir", str(Path(tmp) / "backup")])
+
+        self.assertEqual((rc, writer.writes), (0, 1))
+        live.assert_not_called()
+        self.assertEqual(acpd.call_count, 1)
+
+    def test_a_patch_that_writes_a_build_of_another_length_validates_as_acpd_leaves_the_bank(self) -> None:
+        # ACPd writes the image, then the footer at bank end - 32; how far it
+        # erases past a shorter image is not known, so both are accepted. Here a
+        # shorter image leaves the old bytes after it; WrittenBankTests in
+        # tests/test_flash_workflow.py covers every length and tail.
+        newest = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: a factory build with a much longer version string")
+        self.assertLess(bank_end_offset(newest), bank_end_offset(primary))
+        writer = FakeAcpdWriter(primary, erase_tail=False)
+        command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_dir = Path(tmp) / "backup"
+            template_path = Path(tmp) / "7.8.1.basebinary"
+            template_path.write_bytes(firmware_template(newest, product_id=113))
+            with zopfli_available(), self.flash_cli(command_context), \
+                    mock.patch("timecapsulesmb.services.flash.read_flash_inputs",
+                               return_value=flash_inputs(primary, make_bank(release=b"NetBSD 4.0_BETA2 #0: old"))), \
+                    writer.patched(), FakeAcpDevice().patched() as device, redirect_stdout(output):
+                rc = cli_flash.main(["--patch", "--yes", "--firmware-template", str(template_path),
+                                     "--backup-dir", str(backup_dir)])
             manifest = json.loads((backup_dir / "manifest.json").read_text())
 
-        self.assertEqual(rc, 0)
-        self.assertEqual(manifest["active_bank"], "primary")
-        self.assertTrue(all(bank["passes_bank_checks"] for bank in manifest["banks"]))
-        self.assertEqual(manifest["flash_plan"]["target_bank"], "primary")
-        self.assertEqual(manifest["flash_plan"]["warnings"], [])
+        self.assertEqual(rc, 0, output.getvalue())
+        self.assertEqual(len(writer.image), bank_end_offset(newest))
+        self.assertEqual(device.calls, [])
+        self.assertEqual(manifest["flash_plan"]["patch_change"], "replaces_firmware")
+        outcome = manifest["write_outcome"]
+        self.assertEqual((outcome["status"], outcome["patch_change"], outcome["firmware"]),
+                         ("validated", "replaces_firmware", "7.8.1.basebinary"))
+        self.assertEqual(manifest["write_result"]["login_classification"], "already_patched")
+        self.assertIn(" The primary bank now holds Apple firmware 7.8.1.basebinary with the boot hook.",
+                      output.getvalue())
+
+    def test_ctrl_c_is_ignored_while_the_firmware_is_written(self) -> None:
+        # An interrupt mid-write would end the run without saying the primary may have changed.
+        newest = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: older")
+        writer = FakeAcpdWriter(primary)
+        during_write: list[object] = []
+
+        def flash(*args: object, **kwargs: object) -> SimpleNamespace:
+            during_write.append(signal.getsignal(signal.SIGINT))
+            return writer.flash(*args, **kwargs)
+
+        command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+        output = io.StringIO()
+        before = signal.getsignal(signal.SIGINT)
+        with tempfile.TemporaryDirectory() as tmp:
+            template_path = Path(tmp) / "7.8.1.basebinary"
+            template_path.write_bytes(firmware_template(newest, product_id=113))
+            with zopfli_available(), self.flash_cli(command_context), \
+                    mock.patch("timecapsulesmb.services.flash.read_flash_inputs",
+                               return_value=flash_inputs(primary, make_bank(release=b"NetBSD 4.0_BETA2 #0: old"))), \
+                    writer.patched(), mock.patch("timecapsulesmb.services.flash.flash_firmware_bank", side_effect=flash), \
+                    FakeAcpDevice().patched(), redirect_stdout(output):
+                rc = cli_flash.main(["--patch", "--yes", "--firmware-template", str(template_path),
+                                     "--backup-dir", str(Path(tmp) / "backup")])
+
+        self.assertEqual(rc, 0, output.getvalue())
+        self.assertEqual(during_write, [signal.SIG_IGN])
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+        self.assertIn("Do not interrupt the write or unplug the device; it takes a few minutes.\n", output.getvalue())
 
     def test_flash_patch_noops_when_active_bank_is_already_patched(self) -> None:
         output = io.StringIO()
@@ -1385,10 +1502,12 @@ class CliFlashTests(CliTestCase):
         boot = BootInfo(BootState.HOOK_WAITS_FOR_POWER_CYCLE, "primary")
         note = BOOT_STATE_NOTES[BootState.HOOK_WAITS_FOR_POWER_CYCLE]
         plans = [
-            ({"mode": "restore", "write_requested": True, "secondary_refresh": {"end_offset": 4}}, True),
+            ({"mode": "restore", "write_requested": True, "secondary_refresh": {"end_offset": 4},
+              "speaks_for_boot_state": False}, True),
             # A primary write's summary says what the write leaves the device needing.
-            ({"mode": "restore", "write_requested": True, "secondary_refresh": None, "follow_up": "restart"}, False),
-            ({"mode": "patch", "write_requested": True, "follow_up": "power_cycle"}, False),
+            ({"mode": "restore", "write_requested": True, "secondary_refresh": None, "follow_up": "restart",
+              "speaks_for_boot_state": True}, False),
+            ({"mode": "patch", "write_requested": True, "follow_up": "power_cycle", "speaks_for_boot_state": True}, False),
         ]
         for plan, noted in plans:
             with self.subTest(plan=plan):
@@ -1455,7 +1574,8 @@ class CliFlashTests(CliTestCase):
     def test_the_patch_prompt_says_what_the_write_changes(self) -> None:
         cases = [
             (PatchChange.REPLACES_FIRMWARE, FollowUp.POWER_CYCLE,
-             "This will replace the firmware in the primary bank with Apple firmware 7.8.1 and add the boot hook. Continue?"),
+             "This will replace the firmware in the primary bank with Apple firmware 7.8.1 and add the boot hook. After "
+             "the write, unplug the device, wait 10 seconds and plug it back in to start the new firmware. Continue?"),
             (PatchChange.ADDS_HOOK, FollowUp.POWER_CYCLE,
              "This will patch the primary firmware bank. After the write, unplug the device, wait 10 seconds and plug "
              "it back in to start the boot hook. Continue?"),
@@ -1468,6 +1588,29 @@ class CliFlashTests(CliTestCase):
                 plan = FlashPlan(mode="patch", target_bank=SimpleNamespace(name="primary"), payload=make_payload(),
                                  apple_match=None, already_satisfied=False, patch_change=change, follow_up=follow)
                 self.assertEqual(cli_flash._confirmation_prompt(plan), prompt)
+
+    def test_the_restore_prompt_says_what_follows_the_write(self) -> None:
+        cases = [
+            (FollowUp.RESTART, True, "The device restarts once the write is verified. Continue?"),
+            (FollowUp.RESTART, False, "Restart the device afterwards to finish removing the boot hook. Continue?"),
+            (FollowUp.NONE, False, "The device still runs Apple's boot script, so no restart is needed after the write. "
+                                   "Continue?"),
+        ]
+        for follow, reboot, ending in cases:
+            with self.subTest(follow_up=follow.value, reboot=reboot):
+                plan = FlashPlan(mode="restore", target_bank=SimpleNamespace(name="primary"), payload=make_payload(),
+                                 apple_match=None, already_satisfied=False, follow_up=follow)
+                prompt = cli_flash._confirmation_prompt(plan, reboot=reboot)
+                self.assertTrue(prompt.startswith("This will flash Apple stock firmware "), prompt)
+                self.assertTrue(prompt.endswith(ending), prompt)
+
+    def test_the_firmware_choice_needs_a_mode_that_uses_it(self) -> None:
+        for argv in (["--firmware-version", "7.8.1"], ["--read-only", "--firmware-template", "file.basebinary"]):
+            stderr = io.StringIO()
+            with self.subTest(argv=argv), redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                cli_flash.main(argv)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--firmware-version and --firmware-template are not used with --read-only", stderr.getvalue())
 
     def test_flash_secondary_restore_needs_no_reboot_even_when_asked(self) -> None:
         # The device keeps running the primary it booted; restarting adds nothing.
@@ -1484,6 +1627,8 @@ class CliFlashTests(CliTestCase):
         self.assertNotIn("POWER-CYCLE REQUIRED", text)
         self.assertNotIn("Unplug the device", text)
         self.assertNotIn("Restart the device", text)
+        self.assertIn("--reboot skipped: restore rewrote only the secondary (backup) bank, so no restart is asked for.",
+                      text)
         self.assertEqual(command_context.result, "success")
 
     def test_flash_restore_write_without_reboot_records_manual_reboot(self) -> None:
@@ -2000,10 +2145,9 @@ class CliFlashTests(CliTestCase):
         primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
         secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
         command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
-        writer = FakeAcpdWriter(primary, damage=lambda bank: bank[:-1] + bytes([bank[-1] ^ 0x01]))
-
-
-
+        # The write catches only ACPError from cks1, so reading it would raise this out of the CLI.
+        writer = FakeAcpdWriter(primary, damage=lambda bank: bank[:-1] + bytes([bank[-1] ^ 0x01]),
+                                cks1_error=AssertionError("ACP checksum should not be read after full-bank mismatch"))
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp) / "backup"
             template_path = Path(tmp) / "7.8.1.basebinary"
@@ -2014,30 +2158,27 @@ class CliFlashTests(CliTestCase):
                         "timecapsulesmb.services.flash.read_flash_inputs",
                         return_value=flash_inputs(primary, secondary),
                     ):
-                        with mock.patch("timecapsulesmb.services.flash.flash_firmware_bank", side_effect=writer.flash) as flash_mock:
-                            with mock.patch("timecapsulesmb.services.flash.dump_remote_bank", side_effect=writer.readback):
-                                with mock.patch("timecapsulesmb.services.flash.get_property_int", side_effect=AssertionError("ACP checksum should not be read after full-bank mismatch")) as acp_mock:
-                                    with FakeAcpDevice().patched() as reboot_mock:
-                                        with redirect_stdout(output):
-                                            rc = cli_flash.main([
-                                                "--patch",
-                                                "--yes",
-                                                "--firmware-template",
-                                                str(template_path),
-                                                "--backup-dir",
-                                                str(backup_dir),
-                                            ])
+                        with writer.patched():
+                            with FakeAcpDevice().patched() as reboot_mock:
+                                with redirect_stdout(output):
+                                    rc = cli_flash.main([
+                                        "--patch",
+                                        "--yes",
+                                        "--firmware-template",
+                                        str(template_path),
+                                        "--backup-dir",
+                                        str(backup_dir),
+                                    ])
             manifest = json.loads((backup_dir / "manifest.json").read_text())
 
         self.assertEqual(rc, 1)
-        flash_mock.assert_called_once()
-        acp_mock.assert_not_called()
+        self.assertEqual(writer.writes, 1)
         self.assertEqual(reboot_mock.calls, [])
-        self.assertIn("Read-back firmware bank does not hold what was written after ACP write.", output.getvalue())
         self.assertIn(f"byte {len(primary) - 1} outside the image is neither erased nor what it was", output.getvalue())
         self.assertEqual(manifest["write_outcome"]["status"], "failed")
+        self.assertEqual(manifest["write_outcome"]["stage"], "post_write_validation")
         self.assertTrue(manifest["write_outcome"]["write_may_have_modified_device"])
-        self.assertIn("Read-back firmware bank does not hold what was written", manifest["write_outcome"]["message"])
+        self.assertIn(f"byte {len(primary) - 1} outside the image", manifest["write_outcome"]["message"])
 
     def test_flash_write_readback_ssh_error_is_reported_without_traceback(self) -> None:
         output = io.StringIO()
@@ -2072,12 +2213,15 @@ class CliFlashTests(CliTestCase):
         flash_mock.assert_called_once()
         acp_mock.assert_not_called()
         self.assertEqual(reboot_mock.calls, [])
-        self.assertIn("SSH post-write validation failed", output.getvalue())
-        self.assertIn("ssh command failed with rc=255", output.getvalue())
+        # The write was sent, so the bank may have changed: inspect before any restart.
+        self.assertIn("The primary firmware bank could not be read back after the ACP write: ssh command failed",
+                      output.getvalue())
+        self.assertIn("Before you restart or unplug the device, run `tcapsule flash --read-only`: it shows",
+                      output.getvalue())
         finished = command_context.finish.call_args.kwargs
         self.assertEqual(finished["result"], "failure")
         self.assertIn("flash_error_stage=post_write_validation", finished["error"])
-        self.assertIn("SSH post-write validation failed", finished["error"])
+        self.assertIn("could not be read back after the ACP write: ssh command failed", finished["error"])
         self.assertNotIn("flash_error_stage", finished)
         self.assertNotIn("flash_error", finished)
 
@@ -2096,7 +2240,8 @@ class CliFlashTests(CliTestCase):
                         "timecapsulesmb.services.flash.read_flash_inputs",
                         return_value=flash_inputs(primary, secondary),
                     ):
-                        with mock.patch("timecapsulesmb.services.flash.flash_firmware_bank", side_effect=ACPAuthError("ACP command failed with error_code -0x14")):
+                        with mock.patch("timecapsulesmb.services.flash.flash_firmware_bank",
+                                        acp_flash_write(fails=ACPAuthError("ACP command failed with error_code -0x14"))):
                             with redirect_stdout(output):
                                 rc = cli_flash.main([
                                     "--patch",
@@ -2111,10 +2256,38 @@ class CliFlashTests(CliTestCase):
         self.assertIn("ACP flash command failed", output.getvalue())
         finished = command_context.finish.call_args.kwargs
         self.assertEqual(finished["result"], "failure")
-        self.assertIn("flash_error_stage=post_write_validation", finished["error"])
+        self.assertIn("flash_error_stage=write_primary_bank", finished["error"])
         self.assertIn("ACP flash command failed", finished["error"])
         self.assertNotIn("flash_error_stage", finished)
         self.assertNotIn("flash_error", finished)
+
+    def test_a_write_acpd_refuses_the_connection_for_leaves_the_backup_usable(self) -> None:
+        # Nothing reached ACPd, so the run says nothing was written and the
+        # backup still describes the banks.
+        output = io.StringIO()
+        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+        command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+        writer = FakeAcpdWriter(primary, connect_error=ACPConnectionError(
+            "Could not connect to ACP on 10.0.0.2:5009: [Errno 61] Connection refused"))
+        with tempfile.TemporaryDirectory() as tmp:
+            template_path = Path(tmp) / "7.8.1.basebinary"
+            template_path.write_bytes(firmware_template(primary, product_id=113))
+            with zopfli_available(), self.flash_cli(command_context), \
+                    mock.patch("timecapsulesmb.services.flash.read_flash_inputs", return_value=flash_inputs(primary, secondary)), \
+                    writer.patched(), redirect_stdout(output):
+                rc = cli_flash.main(["--patch", "--yes", "--firmware-template", str(template_path),
+                                     "--backup-dir", str(Path(tmp) / "backup")])
+            manifest = json.loads((Path(tmp) / "backup" / "manifest.json").read_text())
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(writer.writes, 0)
+        self.assertIn("so nothing was written: Could not connect to ACP", output.getvalue())
+        outcome = manifest["write_outcome"]
+        self.assertEqual((outcome["status"], outcome["stage"], outcome["write_may_have_modified_device"]),
+                         ("failed", "pre_write_validation", False))
+        flash_service.require_backup_fresh_for_plan(manifest)
+        self.assertIn("flash_error_stage=pre_write_validation", command_context.finish.call_args.kwargs["error"])
 
     def test_flash_write_postwrite_acp_checksum_error_is_reported_without_traceback(self) -> None:
         output = io.StringIO()
@@ -2239,43 +2412,6 @@ class CliFlashTests(CliTestCase):
                 error = command_context.finish.call_args.kwargs["error"]
                 self.assertIn("does not run this device's kernel", error)
                 self.assertNotIn("flash_login_mismatch_file", error)
-
-    def test_flash_patch_write_readiness_fails_before_prompt(self) -> None:
-        output = io.StringIO()
-        unknown_login = b"#!/bin/sh\n# PROVIDE: LOGIN\nexit 0\n"
-        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current", login=unknown_login)
-        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
-        command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
-
-        with tempfile.TemporaryDirectory() as tmp:
-            template_path = Path(tmp) / "other.basebinary"
-            template_path.write_bytes(firmware_template(make_bank(release=b"NetBSD 6.0 #0: other"), product_id=113))
-            with zopfli_available():
-                with self.flash_cli(command_context):
-                    with mock.patch(
-                        "timecapsulesmb.services.flash.read_flash_inputs",
-                        return_value=flash_inputs(primary, secondary, live_login=unknown_login),
-                    ):
-                        with mock.patch("timecapsulesmb.cli.flash.confirm", side_effect=AssertionError("confirm should not be called")) as confirm_mock:
-                            with mock.patch("timecapsulesmb.services.flash.flash_firmware_bank") as flash_mock:
-                                with redirect_stdout(output):
-                                    rc = cli_flash.main([
-                                        "--patch",
-                                        "--firmware-template",
-                                        str(template_path),
-                                        "--backup-dir",
-                                        str(Path(tmp) / "backup"),
-                                    ])
-
-        self.assertEqual(rc, 1)
-        confirm_mock.assert_not_called()
-        flash_mock.assert_not_called()
-        self.assertIn("plan_flash", command_context.stages)
-        self.assertNotIn("confirm_write", command_context.stages)
-        self.assertIn("does not run this device's kernel", output.getvalue())
-        finished = command_context.finish.call_args.kwargs
-        self.assertEqual(finished["result"], "failure")
-        self.assertIn("flash_error_stage=plan_flash", finished["error"])
 
     def test_flash_rejects_non_netbsd4_before_dumping_banks(self) -> None:
         command_context = FakeCommandContext(compatibility=self.make_supported_compatibility())

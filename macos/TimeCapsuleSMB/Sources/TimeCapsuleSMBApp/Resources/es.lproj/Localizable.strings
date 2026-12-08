@@ -1165,6 +1165,15 @@
 "backend.recovery.flash.flash_bank_unreadable.action.2" = "Si no se pudo leer el banco principal, vuelva a instalar el firmware con Utilidad AirPort.";
 "backend.recovery.flash.flash_bank_unreadable.action.3" = "Para volver a instalar el firmware, seleccione el dispositivo en Utilidad AirPort, mantenga pulsada la tecla Opción, haga clic en su número de versión y elija la versión más reciente.";
 "backend.recovery.flash.flash_bank_unreadable.action.4" = "Si no se pudo leer el banco secundario (de respaldo), haga clic en «Copiar diagnóstico» e informe del problema en https://github.com/jamesyc/TimeCapsuleSMB/issues.";
+"backend.recovery.flash.flash_write_not_verified.title" = "No se pudo verificar la escritura del firmware";
+"backend.recovery.flash.flash_write_not_verified.message" = "No se pudo confirmar la escritura del firmware: el dispositivo no terminó de responder, o al volver a leer el firmware no se vio lo esperado. Es posible que el banco de firmware principal haya cambiado.";
+"backend.recovery.flash.flash_write_not_verified.action.1" = "Antes de reiniciar o desenchufar el dispositivo, elija «Crear copia de seguridad e inspeccionar de nuevo»: muestra si cada banco de firmware sigue superando su suma de comprobación.";
+"backend.recovery.flash.flash_write_not_verified.action.2" = "Si ningún banco de firmware supera su suma de comprobación, no reinicie ni desenchufe el dispositivo: vuelva a instalar el firmware ahora con Utilidad AirPort.";
+"backend.recovery.flash.flash_write_not_verified.action.3" = "Para volver a instalar el firmware, seleccione el dispositivo en Utilidad AirPort, mantenga pulsada la tecla Opción, haga clic en su número de versión y elija la versión más reciente.";
+"backend.recovery.flash.flash_secondary_write_not_verified.title" = "No se pudo volver a escribir el banco de firmware de respaldo";
+"backend.recovery.flash.flash_secondary_write_not_verified.message" = "No se pudo confirmar que se volviera a escribir el banco de firmware secundario (de respaldo). El banco principal, desde el que arranca el dispositivo, no se modificó.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Elija «Crear copia de seguridad e inspeccionar de nuevo» y luego planifique de nuevo.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.2" = "Si sigue fallando, haga clic en «Copiar diagnóstico» e informe del problema en https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_not_selected.title" = "El firmware no coincide con el elegido";
 "backend.recovery.flash.flash_firmware_not_selected.message" = "El banco de firmware no es la versión ni el archivo de firmware de Apple elegidos. El firmware no se modificó.";
 "backend.recovery.flash.flash_firmware_not_selected.action.1" = "Deje vacías la versión del firmware y la ruta de la plantilla de firmware para comparar con todo el catálogo de Apple y luego planifique de nuevo.";

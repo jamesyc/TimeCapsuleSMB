@@ -876,7 +876,7 @@ class AppApiTests(unittest.TestCase):
         self.assertNotIn("active_bank", finished)
 
     def test_flash_plan_failure_is_recorded_in_the_saved_backup(self) -> None:
-        from tests.test_flash import save_live_login_backup
+        from tests.flash_fixtures import save_live_login_backup
 
         collector = CollectingSink()
         with tempfile.TemporaryDirectory() as tmp:
@@ -907,7 +907,7 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(saved["operation"], "check_apple")
 
     def test_flash_plan_refuses_a_version_beside_a_template_file_before_any_download(self) -> None:
-        from tests.test_flash import save_live_login_backup
+        from tests.flash_fixtures import save_live_login_backup
 
         collector = CollectingSink()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1211,6 +1211,43 @@ class AppApiTests(unittest.TestCase):
         error = self.assert_single_terminal_event(second, "error")
         self.assertEqual(error["code"], "flash_backup_outdated")
         second.write_mock.assert_not_called()
+
+    def test_a_read_before_the_write_that_fails_over_ssh_says_nothing_was_written(self) -> None:
+        plan = write_plan("patch", follow_up=FollowUp.POWER_CYCLE)
+        dropped = SshError("ssh command failed with rc=255")
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = {"backup_dir": tmp}
+            first = run_flash_write(plan, manifest, {}, validate=dropped)
+            details = self.assert_confirmation(first, "flash.patch_write", {"host": "10.0.0.2", "mode": "patch"})
+            second = run_flash_write(plan, manifest, {"confirmation_id": details["confirmation_id"]}, validate=dropped)
+
+        error = self.assert_single_terminal_event(second, "error")
+        self.assertEqual(error["code"], "remote_error")
+        self.assertIn("could not be read again before the write, so nothing was written: ssh command failed",
+                      error["message"])
+        self.assertNotIn("post-write", error["message"])
+        second.write_mock.assert_not_called()
+
+    def test_the_read_back_after_the_write_is_its_own_stage(self) -> None:
+        # The timeline shows the write, then the read-back; a failure there is the read-back's.
+        plan = write_plan("patch", follow_up=FollowUp.POWER_CYCLE)
+
+        def write(**kwargs: object) -> None:
+            # write_flash_plan reports the write as it starts, then the read-back.
+            kwargs["stage"]("write_primary_bank")  # type: ignore[operator]
+            kwargs["stage"]("post_write_validation")  # type: ignore[operator]
+            raise FlashAnalysisError("Read-back firmware bank does not hold what was written after ACP write.",
+                                     code=ErrorCode.FLASH_WRITE_NOT_VERIFIED)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = {"backup_dir": tmp}
+            first = run_flash_write(plan, manifest, {}, write=write)
+            details = self.assert_confirmation(first, "flash.patch_write", {"host": "10.0.0.2", "mode": "patch"})
+            second = run_flash_write(plan, manifest, {"confirmation_id": details["confirmation_id"]}, write=write)
+
+        stages = [event["stage"] for event in second.events_of_type("stage")]
+        self.assertEqual(stages[-3:], ["pre_write_validation", "write_primary_bank", "post_write_validation"])
+        self.assertEqual(self.assert_single_terminal_event(second, "error")["code"], "flash_write_not_verified")
 
     def test_flash_write_reports_an_uncoded_flash_error_as_a_failed_operation(self) -> None:
         plan = write_plan("patch", follow_up=FollowUp.POWER_CYCLE)
@@ -2272,7 +2309,7 @@ class AppApiTests(unittest.TestCase):
         # Each case: the operation, its stages, the event the pipe breaks at,
         # the stages that still run, and where it stops. Stages the app cannot
         # cancel run to the next one it can: a Flash write reaches its flush,
-        # the second firmware bank is written.
+        # a firmware write is read back before a restore's reboot.
         cases = (
             ("deploy", ("migrate_xattrs_copy", "replace_software", "check_flash_capacity", "upload_payload"),
              "log", ("migrate_xattrs_copy", "replace_software"), "check_flash_capacity", "migrate_xattrs_copy"),
@@ -2282,8 +2319,10 @@ class AppApiTests(unittest.TestCase):
                         "wait_for_reboot_down", "post_reboot_activation"),
              "log", ("migrate_xattrs_cleanup", "install_runtime_config", "enable_boot", "flush_boot_hook", "reboot"),
              "wait_for_reboot_down", "migrate_xattrs_cleanup"),
-            ("flash", ("write_primary_bank", "write_secondary_bank", "post_write_validation"),
-             "log", ("write_primary_bank", "write_secondary_bank"), "post_write_validation", "write_primary_bank"),
+            ("flash", ("write_primary_bank", "post_write_validation", "reboot", "wait_for_reboot_down"),
+             "log", ("write_primary_bank", "post_write_validation", "reboot"), "wait_for_reboot_down", "write_primary_bank"),
+            ("flash", ("write_secondary_bank", "post_write_validation", "load_config"),
+             "log", ("write_secondary_bank", "post_write_validation"), "load_config", "write_secondary_bank"),
             # A stage without a policy can be cancelled in the app.
             ("deploy", ("migrate_xattrs_copy", "unlisted_stage"),
              "log", ("migrate_xattrs_copy",), "unlisted_stage", "migrate_xattrs_copy"),

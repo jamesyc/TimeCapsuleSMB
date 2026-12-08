@@ -194,36 +194,24 @@ enum BootHookPresentation {
         rows.append(PresentationRow(label: label, value: trimmed))
     }
 
-    /// A patch or restore plan's summary already says what the boot state means
-    /// for it: the device still waits for its power cycle or restart, or the
-    /// write leaves it running what it holds. A secondary rewrite leaves the
-    /// primary, and what it waits for, as they are.
+    /// The plan's summary already says what the boot state means for it (the
+    /// helper's FlashPlan.speaks_for_boot_state).
     private static func planSpeaksForBootState(_ plan: FlashPlanPayload?) -> Bool {
-        guard let plan, plan.mode == .patch || plan.mode == .restore else {
+        guard case .object(let raw)? = plan?.flashPlan, case .bool(let speaks)? = raw["speaks_for_boot_state"] else {
             return false
         }
-        if case .object(let raw) = plan.flashPlan, let refresh = raw["secondary_refresh"], refresh != .null {
-            return false
-        }
-        return true
+        return speaks
     }
 
     private static func byteCount(_ value: Int) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .file)
     }
 
-    /// The code each unsafe boot state refuses a plan with (flash_workflow's
-    /// _UNSAFE_BOOT_STATES). That refusal's card says what the state's warning
-    /// would, so the warning is not shown beside it.
-    static let bootStateRefusalCodes: [String: String] = [
-        "reads_disagree": "flash_reads_disagree",
-        "nothing_bootable": "flash_no_bootable_bank",
-        "primary_damaged": "flash_primary_damaged",
-    ]
-
+    /// The error shown is the refusal the boot state causes, whose card says
+    /// what the state's warning would.
     @MainActor
-    private static func refusalCardSaysIt(state: String, store: BootHookStore) -> Bool {
-        guard let code = store.error?.code, let refusal = bootStateRefusalCodes[state] else {
+    private static func refusalCardSaysIt(backup: FlashBackupPayload, store: BootHookStore) -> Bool {
+        guard let code = store.error?.code, let refusal = backup.bootRefusalCode else {
             return false
         }
         return code == refusal
@@ -235,7 +223,7 @@ enum BootHookPresentation {
         if store.backupSnapshotStale {
             warnings.append(L10n.string("flash.warning.snapshot_stale"))
         } else if let backup = store.backup, backup.bootNeedsAttention, let state = backup.bootState,
-                  !planSpeaksForBootState(store.plan), !refusalCardSaysIt(state: state, store: store) {
+                  !planSpeaksForBootState(store.plan), !refusalCardSaysIt(backup: backup, store: store) {
             // What the device needs before anything else (the helper's flash_boot).
             warnings.append(L10n.string("flash.warning.\(state)"))
         }

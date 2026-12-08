@@ -45,10 +45,12 @@ from timecapsulesmb.integrations.acp import ACPAuthError
 from timecapsulesmb.flash_payloads import AcpFlashPayload
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.flash_boot import BootState
-from timecapsulesmb.flash_workflow import require_primary_patch_ready
+from timecapsulesmb.flash_workflow import FlashPlan, require_primary_patch_ready
 from timecapsulesmb.transport.ssh import SshConnection, SshError
 
 from tests.flash_fixtures import (
+    LIVE_LOGIN_PRIMARY,
+    LIVE_LOGIN_SECONDARY,
     acpd_checksum,
     bank_checksum,
     bank_end_offset,
@@ -58,10 +60,12 @@ from tests.flash_fixtures import (
     flash_inputs,
     inspect_banks,
     make_bank,
+    make_payload,
     patched_bank,
     serve_apple_catalog,
     with_flipped_byte,
     without_footer,
+    save_live_login_backup,
     zopfli_available,
 )
 
@@ -86,6 +90,53 @@ class FlashAnalysisTests(unittest.TestCase):
         self.assertEqual(capture.call_count, 3)
         self.assertEqual([call.args[2] for call in get_property.mock_calls], ["cks1", "cks2", "syAP"])
         self.assertIn("Reading live /etc/rc.d/LOGIN...", logs)
+
+    def test_read_flash_inputs_rereads_each_banks_last_block(self) -> None:
+        # The second read is the dump's own last block read again, so a footer
+        # word misread once shows as two reads that disagree.
+        block = flash_service.FLASH_READ_BLOCK_SIZE
+        banks = {
+            "/dev/rflash0.raw": bytes(range(256)) * (2 * block // 256),
+            "/dev/rflash1.raw": b"\x5a" * (2 * block - 32) + bytes(range(32)),
+        }
+        commands: list[str] = []
+
+        def capture(_connection, command: str, **_kwargs: object) -> bytes:
+            commands.append(command)
+            if "LOGIN" in command:
+                return b"login"
+            device = command.split("if=")[1].split()[0]
+            if "skip=" not in command:
+                return banks[device]
+            # The secondary's read comes back short: whatever came back is kept.
+            return banks[device][block:] if device == "/dev/rflash0.raw" else banks[device][block:-40]
+
+        connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
+        with mock.patch("timecapsulesmb.services.flash.run_ssh_capture_bytes", side_effect=capture), \
+                mock.patch("timecapsulesmb.services.flash.get_property_int", side_effect=[11, 22, 113]):
+            inputs = flash_service.read_flash_inputs(connection, acp_host="10.0.0.2", password="pw")
+
+        self.assertEqual(commands[2:4], [
+            f"/bin/dd if=/dev/rflash0.raw bs={block} skip=1 count=1 2>/dev/null",
+            f"/bin/dd if=/dev/rflash1.raw bs={block} skip=1 count=1 2>/dev/null",
+        ])
+        self.assertEqual(inputs.primary_footer_reread, banks["/dev/rflash0.raw"][-32:])
+        self.assertEqual(inputs.secondary_footer_reread, banks["/dev/rflash1.raw"][block:-40])
+
+    def test_a_bank_that_is_not_whole_blocks_is_not_read_again(self) -> None:
+        # No block ends at its footer slot; the dump and ACPd's read decide alone.
+        block = flash_service.FLASH_READ_BLOCK_SIZE
+        for size in (7, block + block // 2):
+            with self.subTest(size=size):
+                bank = b"\x00" * size
+                with mock.patch("timecapsulesmb.services.flash.run_ssh_capture_bytes", side_effect=[bank, bank, b"login"]) as capture, \
+                        mock.patch("timecapsulesmb.services.flash.get_property_int", side_effect=[11, 22, 113]):
+                    inputs = flash_service.read_flash_inputs(
+                        SshConnection("root@10.0.0.2", "pw", "-o foo"), acp_host="10.0.0.2", password="pw",
+                    )
+                self.assertEqual(capture.call_count, 3)
+                self.assertIsNone(inputs.primary_footer_reread)
+                self.assertIsNone(inputs.secondary_footer_reread)
 
     def test_service_read_flash_inputs_stops_before_login_when_acp_fails(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
@@ -438,17 +489,6 @@ class FlashAnalysisTests(unittest.TestCase):
         self.assertIn("expected exactly one valid footer", payload["banks"][1]["analysis_error"])
 
 
-LIVE_LOGIN_PRIMARY = make_bank(login=PATCHED_LOGIN_SCRIPT, release=b"NetBSD 4.0_STABLE #0: current")
-LIVE_LOGIN_SECONDARY = make_bank(login=STOCK_LOGIN_NETBSD4_DUMMY, release=b"NetBSD 4.0_STABLE #0: current")
-
-
-def save_live_login_backup(backup_dir: Path, *, log=None, stage=None):
-    """Save a backup of a patched primary the device runs, beside a stock secondary."""
-    inputs = flash_inputs(LIVE_LOGIN_PRIMARY, LIVE_LOGIN_SECONDARY, syap="116", live_login=PATCHED_LOGIN_SCRIPT)
-    target = SimpleNamespace(acp_host="10.0.0.2", compatibility=SimpleNamespace(os_release="4.0_STABLE"))
-    return flash_service.save_flash_backup(target=target, inputs=inputs, backup_dir=backup_dir, log=log, stage=stage)
-
-
 class FlashBackupServiceTests(unittest.TestCase):
     """The backup a run saves is what planning reads back, for the CLI and the app."""
 
@@ -531,7 +571,7 @@ class FlashBackupServiceTests(unittest.TestCase):
         self.assertEqual(saved["syap"], "116")
         self.assertEqual(saved["live_login"]["classification"], "already_patched")
         self.assertEqual(saved["running_login"], "already_patched")
-        self.assertEqual(saved["boot"], {"state": "in_sync", "needs_attention": False})
+        self.assertEqual(saved["boot"], {"state": "in_sync", "needs_attention": False, "refusal_code": None})
         self.assertNotIn("active_selection", saved)
         # A backup builds no patch: patch builds its image from the build it writes.
         self.assertTrue(all("patch" not in bank for bank in saved["banks"]))
@@ -614,9 +654,15 @@ class FlashBackupServiceTests(unittest.TestCase):
         )
         plan = SimpleNamespace(
             target_name="primary", target_bank=SimpleNamespace(name="primary"), payload=object(), secondary_refresh=None,
+            write_requested=True,
         )
         with mock.patch("timecapsulesmb.services.flash.record_write_outcome") as record:
-            with mock.patch("timecapsulesmb.services.flash.write_and_validate_plan", return_value={"bank": "primary"}) as write:
+            # The real write tells write_flash_plan when it starts (on_writing).
+            def written(**kwargs: object) -> dict[str, object]:
+                kwargs["on_writing"]()  # type: ignore[operator]
+                return {"bank": "primary"}
+
+            with mock.patch("timecapsulesmb.services.flash.write_and_validate_plan", side_effect=written) as write:
                 result = flash_service.write_flash_plan(target=target, bundle=object(), plan=plan)
 
         self.assertEqual(result, {"bank": "primary"})
@@ -625,6 +671,64 @@ class FlashBackupServiceTests(unittest.TestCase):
             [call.kwargs["status"] for call in record.call_args_list],
             ["attempting", "validated"],
         )
+
+    def test_a_failed_write_is_recorded_with_the_stage_it_reached(self) -> None:
+        # write_flash_plan records the failure for the app and the CLI alike: the
+        # stage it reached, and whether the write had started.
+        target = SimpleNamespace(
+            router_mac=None,
+            connection=SshConnection("root@10.0.0.2", "pw", "-o foo"),
+            acp_host="10.0.0.2",
+            compatibility=SimpleNamespace(os_release="4.0_STABLE"),
+        )
+        plan = SimpleNamespace(
+            target_name="primary", target_bank=SimpleNamespace(name="primary"), payload=object(), secondary_refresh=None,
+            write_requested=True,
+        )
+        failure = FlashAnalysisError("Read-back firmware bank does not hold what was written after ACP write.")
+
+        def refused(**_kwargs: object) -> dict[str, object]:
+            raise FlashAnalysisError("Refusing to write the secondary bank through ACP: ACPd writes only the primary")
+
+        def read_back_failed(**kwargs: object) -> dict[str, object]:
+            kwargs["on_writing"]()  # type: ignore[operator]
+            kwargs["on_written"]()  # type: ignore[operator]
+            raise failure
+
+        cases = [
+            # (the write, stages heard, the failure's stage, the write had started)
+            (refused, [], "pre_write_validation", False),
+            (read_back_failed, ["write_primary_bank", "post_write_validation"], "post_write_validation", True),
+        ]
+        for write, stages, stage, started in cases:
+            with self.subTest(stage=stage):
+                heard: list[str] = []
+                with mock.patch("timecapsulesmb.services.flash.record_write_outcome") as record, \
+                        mock.patch("timecapsulesmb.services.flash.write_and_validate_plan", side_effect=write):
+                    with self.assertRaises(FlashAnalysisError):
+                        flash_service.write_flash_plan(target=target, bundle=object(), plan=plan, stage=heard.append)
+
+                self.assertEqual(heard, stages)
+                last = record.call_args_list[-1].kwargs
+                self.assertEqual((last["status"], last["stage"], last["write_may_have_modified_device"]),
+                                 ("failed", stage, started))
+                self.assertEqual([call.kwargs["status"] for call in record.call_args_list],
+                                 ["attempting", "failed"] if started else ["failed"])
+
+    def test_a_plan_with_nothing_to_write_is_never_sent(self) -> None:
+        # A restore with nothing to write still names its bank and build;
+        # sending it would rewrite the build the bank already holds.
+        target = SimpleNamespace(connection=SshConnection("root@10.0.0.2", "pw", "-o foo"), acp_host="10.0.0.2",
+                                 compatibility=SimpleNamespace(os_release="4.0_STABLE"))
+        satisfied = FlashPlan(mode="restore", target_bank=SimpleNamespace(name="primary"), payload=make_payload(),
+                              apple_match=None, already_satisfied=True)
+        with mock.patch("timecapsulesmb.services.flash.record_write_outcome") as record, \
+                mock.patch("timecapsulesmb.services.flash.write_and_validate_plan") as write:
+            with self.assertRaisesRegex(FlashAnalysisError, "Flash plan has nothing to write"):
+                flash_service.write_flash_plan(target=target, bundle=object(), plan=satisfied)
+
+        write.assert_not_called()
+        record.assert_not_called()
 
     def test_flash_live_login_read_uses_binary_capture(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")

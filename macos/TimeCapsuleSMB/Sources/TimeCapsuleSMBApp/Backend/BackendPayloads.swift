@@ -699,6 +699,8 @@ struct FlashBackupPayload: Decodable, Equatable {
     var bootState: String? = nil
     /// The state needs the user to do something, said in flash.warning.<state>.
     var bootNeedsAttention = false
+    /// The code the helper refuses a write with in this state, whose card says what the warning would.
+    var bootRefusalCode: String? = nil
     let banks: [FlashBankPayload]
     let counts: [String: Int]
     let summary: String
@@ -735,6 +737,9 @@ struct FlashBackupPayload: Decodable, Equatable {
             self.bootState = state
             if case .bool(let needsAttention)? = boot["needs_attention"] {
                 self.bootNeedsAttention = needsAttention
+            }
+            if case .string(let code)? = boot["refusal_code"] {
+                self.bootRefusalCode = code
             }
         }
         self.banks = try container.decodeIfPresent([FlashBankPayload].self, forKey: .banks) ?? []

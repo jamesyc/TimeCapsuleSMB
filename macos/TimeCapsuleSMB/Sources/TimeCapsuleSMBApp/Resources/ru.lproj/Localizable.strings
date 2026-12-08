@@ -1165,6 +1165,15 @@
 "backend.recovery.flash.flash_bank_unreadable.action.2" = "Если не удалось прочитать основной банк, переустановите прошивку в Утилите AirPort.";
 "backend.recovery.flash.flash_bank_unreadable.action.3" = "Чтобы переустановить прошивку, выберите устройство в Утилите AirPort, удерживая клавишу Option, нажмите номер его версии и выберите самую новую версию.";
 "backend.recovery.flash.flash_bank_unreadable.action.4" = "Если не удалось прочитать вторичный (резервный) банк, нажмите «Скопировать диагностику» и сообщите о проблеме на https://github.com/jamesyc/TimeCapsuleSMB/issues.";
+"backend.recovery.flash.flash_write_not_verified.title" = "Не удалось проверить запись прошивки";
+"backend.recovery.flash.flash_write_not_verified.message" = "Запись прошивки не удалось подтвердить: устройство не завершило ответ на нее, или при повторном чтении прошивки не обнаружено ожидаемое. Основной банк прошивки мог измениться.";
+"backend.recovery.flash.flash_write_not_verified.action.1" = "Прежде чем перезагрузить устройство или отключить его от питания, выберите «Снова создать резервную копию и проверить»: так будет видно, проходит ли каждый банк прошивки проверку контрольной суммы.";
+"backend.recovery.flash.flash_write_not_verified.action.2" = "Если ни один банк прошивки не проходит проверку контрольной суммы, не перезагружайте устройство и не отключайте его от питания: сейчас же переустановите прошивку в Утилите AirPort.";
+"backend.recovery.flash.flash_write_not_verified.action.3" = "Чтобы переустановить прошивку, выберите устройство в Утилите AirPort, удерживая клавишу Option, нажмите номер его версии и выберите самую новую версию.";
+"backend.recovery.flash.flash_secondary_write_not_verified.title" = "Не удалось перезаписать резервный банк прошивки";
+"backend.recovery.flash.flash_secondary_write_not_verified.message" = "Не удалось подтвердить перезапись вторичного (резервного) банка прошивки. Основной банк, с которого загружается устройство, не изменен.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Выберите «Снова создать резервную копию и проверить», затем спланируйте снова.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.2" = "Если ошибка повторяется, нажмите «Скопировать диагностику» и сообщите о проблеме на https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_not_selected.title" = "Прошивка не совпадает с выбранной";
 "backend.recovery.flash.flash_firmware_not_selected.message" = "Банк прошивки не соответствует выбранной версии или файлу прошивки Apple. Прошивка не изменена.";
 "backend.recovery.flash.flash_firmware_not_selected.action.1" = "Оставьте версию прошивки и путь к шаблону прошивки пустыми, чтобы сравнить со всем каталогом Apple, затем спланируйте снова.";

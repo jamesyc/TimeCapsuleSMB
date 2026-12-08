@@ -291,12 +291,16 @@ def _send_message(
         raise ACPConnectionError(f"ACP send failed: {exc}") from exc
 
 
-def _read_reply_header(sock: socket.socket, *, expected_command: int) -> ACPMessageHeader:
+def _read_reply_header(sock: socket.socket, *, expected_command: int, refused: str | None = None) -> ACPMessageHeader:
+    """The reply's header. A nonzero error code is a wrong password, unless
+    `refused` says what the request was: then ACPd refused that request."""
     header = _parse_header(_recv_exact(sock, HEADER.size))
     if header.command != expected_command:
         raise ACPProtocolError(
             f"ACP response command mismatch: got {header.command:#x}, expected {expected_command:#x}"
         )
+    if header.error_code != 0 and refused is not None:
+        raise ACPError(f"ACPd refused {refused} with error_code {_format_error_code(header.error_code)}")
     if header.error_code != 0:
         raise ACPAuthError(
             f"ACP command failed with error_code {_format_error_code(header.error_code)} "
@@ -433,12 +437,31 @@ def get_property_int(
     return property_uint32(name, value)
 
 
-def flash_firmware_bank(host: str, password: str, payload: bytes, *, timeout: float = 120.0) -> ACPFlashResult:
-    """Write `payload` into the primary bank: the only bank ACPd writes on shipping units."""
+def flash_firmware_bank(
+    host: str,
+    password: str,
+    payload: bytes,
+    *,
+    timeout: float = 120.0,
+    on_sending: Callable[[], None] | None = None,
+) -> ACPFlashResult:
+    """Write `payload` into the primary bank: the only bank ACPd writes on shipping units.
+
+    `on_sending` is called once ACPd has taken the connection, just before
+    the write is sent: an error before it means nothing reached ACPd.
+    """
     command = COMMAND_FLASH_PRIMARY
-    sock = _send_message(host, password, command, payload, timeout=timeout)
+    sock = _open_connection(host, timeout=timeout)
     try:
-        header = _read_reply_header(sock, expected_command=command)
+        if on_sending is not None:
+            on_sending()
+        try:
+            sock.sendall(_compose_message(command, password, payload))
+        except OSError as exc:
+            raise ACPConnectionError(f"ACP send failed: {exc}") from exc
+        # The plan behind every flash write read cks1 and cks2 through ACP with
+        # this password, so an error code here is ACPd refusing the image.
+        header = _read_reply_header(sock, expected_command=command, refused="the firmware write")
         return ACPFlashResult(command=command, reply_body=_read_reply_body(sock, header))
     finally:
         sock.close()

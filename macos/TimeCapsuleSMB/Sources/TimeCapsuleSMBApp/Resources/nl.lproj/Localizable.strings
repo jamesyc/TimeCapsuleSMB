@@ -1165,6 +1165,15 @@
 "backend.recovery.flash.flash_bank_unreadable.action.2" = "Kon de primaire bank niet worden gelezen, installeer de firmware dan opnieuw met AirPort-configuratieprogramma.";
 "backend.recovery.flash.flash_bank_unreadable.action.3" = "Om de firmware opnieuw te installeren, selecteert u het apparaat in AirPort-configuratieprogramma, klikt u met de Option-toets ingedrukt op het versienummer en kiest u daarna de nieuwste versie.";
 "backend.recovery.flash.flash_bank_unreadable.action.4" = "Kon de secundaire bank (reserve) niet worden gelezen, klik dan op ‘Diagnostische gegevens kopiëren’ en meld het probleem op https://github.com/jamesyc/TimeCapsuleSMB/issues.";
+"backend.recovery.flash.flash_write_not_verified.title" = "Schrijven van de firmware kon niet worden gecontroleerd";
+"backend.recovery.flash.flash_write_not_verified.message" = "Het schrijven van de firmware kon niet worden bevestigd: het apparaat heeft er niet volledig op geantwoord, of het teruglezen van de firmware toonde niet wat werd verwacht. De primaire firmwarebank is mogelijk gewijzigd.";
+"backend.recovery.flash.flash_write_not_verified.action.1" = "Kies ‘Back-up maken en opnieuw inspecteren’ voordat u het apparaat herstart of de stekker eruit haalt: zo ziet u of elke firmwarebank de controlesom nog doorstaat.";
+"backend.recovery.flash.flash_write_not_verified.action.2" = "Doorstaat geen enkele firmwarebank de controlesom, herstart het apparaat dan niet en haal de stekker er niet uit: installeer de firmware nu opnieuw met AirPort-configuratieprogramma.";
+"backend.recovery.flash.flash_write_not_verified.action.3" = "Om de firmware opnieuw te installeren, selecteert u het apparaat in AirPort-configuratieprogramma, klikt u met de Option-toets ingedrukt op het versienummer en kiest u daarna de nieuwste versie.";
+"backend.recovery.flash.flash_secondary_write_not_verified.title" = "Reservefirmwarebank kon niet opnieuw worden geschreven";
+"backend.recovery.flash.flash_secondary_write_not_verified.message" = "Het opnieuw schrijven van de secundaire firmwarebank (reserve) kon niet worden bevestigd. De primaire bank, waarvan het apparaat opstart, is niet gewijzigd.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Kies ‘Back-up maken en opnieuw inspecteren’ en plan daarna opnieuw.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.2" = "Mislukt het nog steeds, klik dan op ‘Diagnostische gegevens kopiëren’ en meld het probleem op https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_not_selected.title" = "Firmware komt niet overeen met de gekozen firmware";
 "backend.recovery.flash.flash_firmware_not_selected.message" = "De firmwarebank is niet de gekozen Apple-firmwareversie of het gekozen bestand. De firmware is niet gewijzigd.";
 "backend.recovery.flash.flash_firmware_not_selected.action.1" = "Laat de firmwareversie en het pad naar het firmwaresjabloon leeg om met de hele catalogus van Apple te vergelijken en plan daarna opnieuw.";

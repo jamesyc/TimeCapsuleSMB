@@ -1165,6 +1165,15 @@
 "backend.recovery.flash.flash_bank_unreadable.action.2" = "Wenn die primäre Bank nicht gelesen werden konnte, installieren Sie die Firmware mit dem AirPort-Dienstprogramm erneut.";
 "backend.recovery.flash.flash_bank_unreadable.action.3" = "Um die Firmware erneut zu installieren, wählen Sie das Gerät im AirPort-Dienstprogramm aus, klicken Sie bei gedrückter Wahltaste auf seine Versionsnummer und wählen Sie dann die neueste Version.";
 "backend.recovery.flash.flash_bank_unreadable.action.4" = "Wenn die sekundäre Bank (Backup) nicht gelesen werden konnte, klicken Sie auf „Diagnosedaten kopieren“ und melden Sie das Problem unter https://github.com/jamesyc/TimeCapsuleSMB/issues.";
+"backend.recovery.flash.flash_write_not_verified.title" = "Schreiben der Firmware konnte nicht bestätigt werden";
+"backend.recovery.flash.flash_write_not_verified.message" = "Das Schreiben der Firmware konnte nicht bestätigt werden: Das Gerät hat es nicht vollständig beantwortet, oder das Zurücklesen der Firmware zeigte nicht das Erwartete. Die primäre Firmware-Bank wurde möglicherweise geändert.";
+"backend.recovery.flash.flash_write_not_verified.action.1" = "Bevor Sie das Gerät neu starten oder vom Strom trennen, wählen Sie „Sichern und erneut prüfen“: Es zeigt, ob jede Firmware-Bank ihre Prüfsumme noch besteht.";
+"backend.recovery.flash.flash_write_not_verified.action.2" = "Wenn keine Firmware-Bank ihre Prüfsumme besteht, starten Sie das Gerät nicht neu und trennen Sie es nicht vom Strom: Installieren Sie die Firmware jetzt mit dem AirPort-Dienstprogramm erneut.";
+"backend.recovery.flash.flash_write_not_verified.action.3" = "Um die Firmware erneut zu installieren, wählen Sie das Gerät im AirPort-Dienstprogramm aus, klicken Sie bei gedrückter Wahltaste auf seine Versionsnummer und wählen Sie dann die neueste Version.";
+"backend.recovery.flash.flash_secondary_write_not_verified.title" = "Backup-Firmware-Bank konnte nicht neu geschrieben werden";
+"backend.recovery.flash.flash_secondary_write_not_verified.message" = "Das Neuschreiben der sekundären Firmware-Bank (Backup) konnte nicht bestätigt werden. Die primäre Bank, von der das Gerät startet, wurde nicht geändert.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Wählen Sie „Sichern und erneut prüfen“ und planen Sie dann erneut.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.2" = "Wenn es weiterhin fehlschlägt, klicken Sie auf „Diagnosedaten kopieren“ und melden Sie das Problem unter https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_not_selected.title" = "Firmware entspricht nicht der gewählten";
 "backend.recovery.flash.flash_firmware_not_selected.message" = "Die Firmware-Bank ist nicht die gewählte Apple-Firmware-Version oder -Datei. Die Firmware wurde nicht geändert.";
 "backend.recovery.flash.flash_firmware_not_selected.action.1" = "Lassen Sie die Firmware-Version und den Pfad zur Firmware-Vorlage leer, um mit Apples gesamtem Katalog zu vergleichen, und planen Sie dann erneut.";

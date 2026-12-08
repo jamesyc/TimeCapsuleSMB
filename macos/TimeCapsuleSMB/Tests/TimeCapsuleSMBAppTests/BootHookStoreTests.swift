@@ -400,18 +400,19 @@ final class BootHookStoreTests: XCTestCase {
 
     func testARefusalOverTheBootStateIsNotRepeatedAsAWarning() async throws {
         // The refusal's card says what the device needs, so the boot warning would say it twice.
-        // (backup boot state, the code the plan is refused with, whether the state's warning shows)
-        let cases: [(String, String, Bool)] = [
-            ("nothing_bootable", "flash_no_bootable_bank", false),
-            ("primary_damaged", "flash_primary_damaged", false),
-            ("reads_disagree", "flash_reads_disagree", false),
-            ("nothing_bootable", "flash_firmware_unchecked", true),
-            ("primary_damaged", "flash_no_bootable_bank", true),
+        // (backup boot state, the refusal code the helper names for it, the code the plan is
+        // refused with, whether the state's warning shows)
+        let cases: [(String, String, String, Bool)] = [
+            ("nothing_bootable", "flash_no_bootable_bank", "flash_no_bootable_bank", false),
+            ("primary_damaged", "flash_primary_damaged", "flash_primary_damaged", false),
+            ("reads_disagree", "flash_reads_disagree", "flash_reads_disagree", false),
+            ("nothing_bootable", "flash_no_bootable_bank", "flash_firmware_unchecked", true),
+            ("primary_damaged", "flash_primary_damaged", "flash_no_bootable_bank", true),
         ]
-        for (state, code, warned) in cases {
+        for (state, refusal, code, warned) in cases {
             let refused = BackendEvent(type: "error", operation: "flash", code: code, message: "Refusing to plan")
             let fixture = try BootHookTestFixture(responses: testBootHookResponses(
-                backup: testBootHookBackupPayload(bootState: state), failure: [refused]
+                backup: testBootHookBackupPayload(bootState: state, refusalCode: refusal), failure: [refused]
             ))
             try await fixture.run(.backup)
             XCTAssertEqual(bootWarnings(fixture.presentation).count, 1, state)
@@ -421,23 +422,6 @@ final class BootHookStoreTests: XCTestCase {
             XCTAssertEqual(fixture.store.error?.code, code, state)
             XCTAssertEqual(bootWarnings(fixture.presentation).count, warned ? 1 : 0, "\(state) \(code)")
         }
-    }
-
-    func testTheBootStateRefusalCodesAreTheHelpers() throws {
-        // flash_workflow's _UNSAFE_BOOT_STATES names the code each unsafe state refuses with.
-        let repo = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let source = try String(
-            contentsOf: repo.appendingPathComponent("src/timecapsulesmb/flash_workflow.py"), encoding: .utf8
-        )
-        let pattern = try NSRegularExpression(pattern: #"BootState\.([A-Z_]+): \(\s*ErrorCode\.([A-Z_]+),"#)
-        var helper: [String: String] = [:]
-        for match in pattern.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
-            let state = String(source[Range(match.range(at: 1), in: source)!]).lowercased()
-            helper[state] = String(source[Range(match.range(at: 2), in: source)!]).lowercased()
-        }
-        XCTAssertEqual(helper, BootHookPresentation.bootStateRefusalCodes)
     }
 
     func testPlanWarningsShowInTheAppLanguage() async throws {

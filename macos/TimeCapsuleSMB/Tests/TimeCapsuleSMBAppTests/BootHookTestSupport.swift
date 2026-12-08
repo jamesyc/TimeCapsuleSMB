@@ -82,12 +82,14 @@ private func helperBanks(_ name: String) -> [JSONValue] {
 /// secondary bank, as the helper reports it; `activeBank`, `banks` and the
 /// helper's flash_boot `bootState` replace its own. `needsAttention` defaults
 /// to what the helper says for each state: every state but in_sync and
-/// unknown has a next step.
+/// unknown has a next step. `refusalCode` is the code the helper names for
+/// the state's write refusal.
 func testBootHookBackupPayload(
     activeBank: String? = "primary",
     banks: [JSONValue]? = nil,
     bootState: String? = nil,
-    needsAttention: Bool? = nil
+    needsAttention: Bool? = nil,
+    refusalCode: String? = nil
 ) -> JSONValue {
     var overrides: [String: JSONValue] = ["active_bank": activeBank.map(JSONValue.string) ?? .null]
     if let bootState {
@@ -95,6 +97,7 @@ func testBootHookBackupPayload(
             "state": .string(bootState),
             "starts_from": activeBank.map(JSONValue.string) ?? .null,
             "needs_attention": .bool(needsAttention ?? !["in_sync", "unknown"].contains(bootState)),
+            "refusal_code": refusalCode.map(JSONValue.string) ?? .null,
         ])
     }
     if let banks {

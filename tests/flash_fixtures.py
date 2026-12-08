@@ -22,6 +22,7 @@ from timecapsulesmb.basebinary import (
     parse_nested_basebinary,
 )
 from timecapsulesmb.flash import (
+    PATCHED_LOGIN_SCRIPT,
     STOCK_LOGIN_NETBSD4_DUMMY,
     BankAnalysis,
     BankInspection,
@@ -29,6 +30,7 @@ from timecapsulesmb.flash import (
     FooterInfo,
     GzipMemberInfo,
     LoginInfo,
+    analyze_bank,
     find_footer,
     hook_image,
     inspect_flash_banks,
@@ -38,7 +40,7 @@ from timecapsulesmb.flash_boot import BootInfo, BootState
 from timecapsulesmb.transport.http import HttpError
 from timecapsulesmb.flash_payloads import AcpFlashPayload
 from timecapsulesmb.flash_workflow import plan_restore_apple
-from timecapsulesmb.services.flash import FlashInputs
+from timecapsulesmb.services.flash import FlashInputs, save_flash_backup
 
 
 def make_gzip_member(data: bytes) -> bytes:
@@ -220,13 +222,31 @@ def acpd_wrote(previous: bytes, image: bytes, *, erase_tail: bool = True) -> byt
     return bytes(bank)
 
 
+def acp_flash_write(reply: object = None, *, fails: Exception | None = None,
+                    refused: Exception | None = None) -> mock.Mock:
+    """A stand-in for integrations.acp.flash_firmware_bank. ACPd refuses the
+    connection with `refused`, so nothing is sent; otherwise it takes it (the
+    caller's on_sending), then fails with `fails` or answers `reply`."""
+    def flash(*_args: object, on_sending: Callable[[], None] | None = None, **_kwargs: object) -> object:
+        if refused is not None:
+            raise refused
+        if on_sending is not None:
+            on_sending()
+        if fails is not None:
+            raise fails
+        return reply
+
+    return mock.Mock(side_effect=flash)
+
+
 class FakeAcpdWriter:
     """ACPd writing the primary bank, for write tests.
 
     It records the basebinary ACP sends and reads the bank back as ACPd
     leaves it (acpd_wrote), with cks1 its footer checksum. Before a write it
     reads back `previous`. `damage` changes what is read back after a write;
-    `cks1_error` fails the cks1 read.
+    `cks1_error` fails the cks1 read; `connect_error` is ACPd refusing the
+    connection, before anything is sent.
     """
 
     def __init__(
@@ -236,11 +256,13 @@ class FakeAcpdWriter:
         erase_tail: bool = True,
         damage: Callable[[bytes], bytes] | None = None,
         cks1_error: Exception | None = None,
+        connect_error: Exception | None = None,
     ) -> None:
         self.previous = previous
         self.erase_tail = erase_tail
         self.damage = damage
         self.cks1_error = cks1_error
+        self.connect_error = connect_error
         self.payload: bytes | None = None
         self.writes = 0
 
@@ -250,7 +272,12 @@ class FakeAcpdWriter:
         assert self.payload is not None, "nothing was written"
         return parse_nested_basebinary(self.payload).inner.payload
 
-    def flash(self, _host: str, _password: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
+    def flash(self, _host: str, _password: str, payload: bytes, *,
+              on_sending: Callable[[], None] | None = None, **_kwargs: object) -> SimpleNamespace:
+        if self.connect_error is not None:
+            raise self.connect_error
+        if on_sending is not None:
+            on_sending()
         self.writes += 1
         self.payload = payload
         return SimpleNamespace(command=0x03, reply_body=b"")
@@ -329,10 +356,10 @@ class FakeFlashDevice:
 
     COMMAND = re.compile(r"^/sbin/flashctl (\S+) erase </dev/null && /bin/dd of=(\S+) ibs=4096 obs=65536$")
 
-    def __init__(self, *, primary: bytes, secondary: bytes, live_login: bytes = STOCK_LOGIN_NETBSD4_DUMMY) -> None:
+    def __init__(self, *, primary: bytes, secondary: bytes) -> None:
         self.banks = {"/dev/rflash0.raw": primary, "/dev/rflash1.raw": secondary}
         # The running /etc/rc.d/LOGIN: what the device booted.
-        self.live_login = live_login
+        self.live_login = STOCK_LOGIN_NETBSD4_DUMMY
         self.commands: list[tuple[str, int]] = []
         self.erased: list[str] = []
         self.unlocked = False
@@ -342,6 +369,7 @@ class FakeFlashDevice:
         self.flaky_reads = 0
         self.change_primary_on_write = False
         self.write_error: Exception | None = None
+        self.read_error: Exception | None = None
         self.cks_error: Exception | None = None
 
     @property
@@ -379,6 +407,8 @@ class FakeFlashDevice:
 
     def dump(self, connection, device: str, log=None) -> bytes:
         self.reads += 1
+        if self.read_error is not None:
+            raise self.read_error
         bank = self.banks[device]
         if self.flaky_reads:
             self.flaky_reads -= 1
@@ -573,3 +603,30 @@ def make_payload(*, expected_prefix: bytes = b"PATCHED!") -> AcpFlashPayload:
         inner_version=0x00070801,
         inner_payload_size=len(expected_prefix),
     )
+
+
+# A bank as Apple's current build leaves it, and an older one, for comparisons with Apple's builds.
+STOCK = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+OLD = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+
+
+def analysis(data: bytes, name: str = "primary") -> BankAnalysis:
+    """The bank's analysis, with the checksum ACPd reports for it."""
+    return analyze_bank(name=name, device=f"/dev/{name}", data=data, acp_checksum=bank_checksum(data),
+                        os_release="4.0_STABLE")
+
+
+def build_of(bank: bytes) -> bytes:
+    """The decrypted payload of the Apple build this bank was flashed from."""
+    return parse_nested_basebinary(firmware_template(bank, product_id=113)).inner.payload
+
+
+LIVE_LOGIN_PRIMARY = make_bank(login=PATCHED_LOGIN_SCRIPT, release=b"NetBSD 4.0_STABLE #0: current")
+LIVE_LOGIN_SECONDARY = make_bank(login=STOCK_LOGIN_NETBSD4_DUMMY, release=b"NetBSD 4.0_STABLE #0: current")
+
+
+def save_live_login_backup(backup_dir: Path, *, log=None, stage=None):
+    """Save a backup of a patched primary the device runs, beside a stock secondary."""
+    inputs = flash_inputs(LIVE_LOGIN_PRIMARY, LIVE_LOGIN_SECONDARY, syap="116", live_login=PATCHED_LOGIN_SCRIPT)
+    target = SimpleNamespace(acp_host="10.0.0.2", compatibility=SimpleNamespace(os_release="4.0_STABLE"))
+    return save_flash_backup(target=target, inputs=inputs, backup_dir=backup_dir, log=log, stage=stage)

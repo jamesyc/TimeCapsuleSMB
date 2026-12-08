@@ -46,6 +46,7 @@ from timecapsulesmb.flash import (
     bank_image,
     find_footer,
     inspect_flash_banks,
+    sha256_hex,
 )
 from timecapsulesmb.flash_workflow import (
     SECONDARY_BANK_WRITE_COMMAND,
@@ -410,6 +411,32 @@ class SecondaryRefreshWriteTests(unittest.TestCase):
                 with self.assertRaisesRegex(FlashAnalysisError, "was written but could not be verified(.|\\n)*\\nRead-back SHA-256"):
                     write_refresh(flash, refresh_plan())
 
+    def test_a_read_back_that_fails_over_ssh_once_is_read_again(self) -> None:
+        flash = device()
+        dump = flash.dump
+        failures = [SshError("ssh command failed with rc=255")]
+
+        def dump_after_one_failure(*args: object, **kwargs: object) -> bytes:
+            if failures:
+                raise failures.pop()
+            return dump(*args, **kwargs)
+
+        flash.dump = dump_after_one_failure  # type: ignore[method-assign]
+        result = write_refresh(flash, refresh_plan())
+
+        self.assertEqual(result["readback_sha256"], result["image_sha256"])
+        self.assertEqual(flash.reads, 1)
+
+    def test_a_read_back_that_fails_over_ssh_is_unverified_and_leaves_the_primary(self) -> None:
+        flash = device()
+        flash.read_error = SshError("ssh command failed with rc=255")
+
+        with self.assertRaisesRegex(FlashAnalysisError, "was written but could not be verified(.|\\n)*\\nRead-back failed: "
+                                    "ssh command failed with rc=255") as raised:
+            write_refresh(flash, refresh_plan())
+        self.assertIn("The primary firmware is unchanged; you can retry", str(raised.exception))
+        self.assertEqual(flash.primary, full_primary())
+
     def test_a_failed_write_command_says_the_bank_was_not_written(self) -> None:
         flash = device()
         flash.write_error = SshError("ssh command failed with rc=1")
@@ -428,6 +455,27 @@ class SecondaryRefreshWriteTests(unittest.TestCase):
         with self.assertRaisesRegex(FlashAnalysisError, "ACP cks2 0xdeadbeef, footer"):
             write_refresh(flash, refresh_plan())
 
+    def test_one_misread_of_acpds_checksums_after_the_write_is_read_again(self) -> None:
+        # cks2 is ACPd's own read of the rewritten bank, and cks1 its read of
+        # the primary: either can misread once on flash that reads differently.
+        for name, misread in (("cks2", 1), ("cks1", 2)):  # cks1's first read is the one before the write
+            with self.subTest(name):
+                flash = device()
+                real = flash.get_property
+                seen: list[str] = []
+
+                def get_property(host: str, password: str, prop: str, *, real=real, seen=seen, name=name,
+                                 misread=misread) -> int:
+                    seen.append(prop)
+                    value = real(host, password, prop)
+                    return value ^ 1 if prop == name and seen.count(name) == misread else value
+
+                flash.get_property = get_property  # type: ignore[method-assign]
+                result = write_refresh(flash, refresh_plan())
+
+                self.assertEqual(result["bank"], "secondary")
+                self.assertEqual(seen.count(name), misread + 1)
+
     def test_a_primary_that_changed_fails_the_write(self) -> None:
         flash = device()
         flash.change_primary_on_write = True
@@ -439,9 +487,11 @@ class SecondaryRefreshWriteTests(unittest.TestCase):
         flash = device()
         flash.cks_error = ACPError("timed out")
 
-        with self.assertRaisesRegex(FlashAnalysisError, "cks1 read failed before the secondary bank write"):
+        with self.assertRaisesRegex(FlashAnalysisError, "could not be read before the secondary bank write, so nothing "
+                                    "was written") as raised:
             write_refresh(flash, refresh_plan())
         self.assertEqual(flash.commands, [])
+        self.assertEqual(raised.exception.code, ErrorCode.REMOTE_ERROR)
 
     def test_a_plan_without_an_image_is_refused(self) -> None:
         plan = SimpleNamespace(secondary_refresh=None, payload=newest_firmware_payload(), mode="restore")
@@ -555,17 +605,31 @@ class SecondaryRefreshServiceTests(unittest.TestCase):
             secondary_refresh=None,
             target_bank=SimpleNamespace(name="primary", device="/dev/rflash0.raw", sha256="backup-sha"),
         )
-        with mock.patch("timecapsulesmb.services.flash.dump_remote_bank", return_value=b"changed bank"):
+        with mock.patch("timecapsulesmb.services.flash.dump_remote_bank", return_value=b"changed bank") as dump:
             with self.assertRaisesRegex(FlashAnalysisError, "live firmware bank changed") as raised:
                 flash_service.validate_live_device_matches_backup(
                     connection=CONNECTION, bundle=SimpleNamespace(manifest={}), plan=plan,
                 )
+        # Read twice: one misread alone is not a change.
+        self.assertEqual(dump.call_count, 2)
         self.assertEqual(raised.exception.code, ErrorCode.FLASH_BACKUP_OUTDATED)
         # The CLI's own words: each flash run backs up the banks first.
         self.assertEqual(
             cli_steps("flash", raised.exception.code),
             ("Run the same `tcapsule flash` command again: it backs up the banks first.",),
         )
+
+    def test_pre_write_check_reads_a_bank_again_after_one_misread(self) -> None:
+        for name, reads in (("misread", [b"misread bank", b"saved bank"]), ("ssh dropped", [SshError("reset"), b"saved bank"])):
+            plan = SimpleNamespace(
+                secondary_refresh=None,
+                target_bank=SimpleNamespace(name="primary", device="/dev/rflash0.raw", sha256=sha256_hex(b"saved bank")),
+            )
+            with self.subTest(name), mock.patch("timecapsulesmb.services.flash.dump_remote_bank", side_effect=reads) as dump:
+                flash_service.validate_live_device_matches_backup(
+                    connection=CONNECTION, bundle=SimpleNamespace(manifest={}), plan=plan,
+                )
+            self.assertEqual(dump.call_count, 2)
 
     def test_pre_write_check_refuses_a_backup_from_before_the_device_restarted(self) -> None:
         # The plan's follow-up came from the running boot script the backup
@@ -597,18 +661,54 @@ class SecondaryRefreshServiceTests(unittest.TestCase):
         with self.patched_device(flash):
             flash_service.validate_live_device_matches_backup(connection=CONNECTION, bundle=older, plan=plan)
 
-    def test_a_failed_write_is_recorded_as_possibly_modifying_the_device(self) -> None:
+    def write_with_events(self, flash: FakeFlashDevice) -> tuple[list[str], FlashAnalysisError | None]:
+        """write_flash_plan's stages, with the cks1 read and the write command between them."""
         bundle, plan = self.plan()
+        events: list[str] = []
+        read, write = flash.get_property, flash.run_write
+        flash.get_property = lambda *args, **kwargs: events.append("acp read") or read(*args, **kwargs)  # type: ignore[method-assign]
+        flash.run_write = lambda *args, **kwargs: events.append("write command") or write(*args, **kwargs)  # type: ignore[method-assign]
+        error = None
+        with self.patched_device(flash):
+            try:
+                flash_service.write_flash_plan(target=self.target, bundle=bundle, plan=plan, stage=events.append)
+            except FlashAnalysisError as exc:
+                error = exc
+        return events, error
+
+    def test_the_write_stage_starts_after_the_reads_before_it_and_the_read_back_follows(self) -> None:
+        events, error = self.write_with_events(device())
+
+        self.assertIsNone(error)
+        self.assertEqual(events[:4], ["acp read", "write_secondary_bank", "write command", "post_write_validation"])
+
+    def test_a_failed_write_is_recorded_as_possibly_modifying_the_device(self) -> None:
         flash = device()
         flash.write_protected = True
-        with self.patched_device(flash):
-            with self.assertRaisesRegex(FlashAnalysisError, "write-protected"):
-                flash_service.write_flash_plan(target=self.target, bundle=bundle, plan=plan)
+        events, error = self.write_with_events(flash)
         saved = flash_service.load_flash_manifest(self.backup_dir)
 
-        self.assertEqual(saved["write_outcome"]["status"], "attempting")
+        self.assertIn("write-protected", str(error))
+        self.assertEqual(error.code, ErrorCode.FLASH_SECONDARY_WRITE_NOT_VERIFIED)
+        self.assertEqual(saved["write_outcome"]["status"], "failed")
         self.assertTrue(saved["write_outcome"]["write_may_have_modified_device"])
-        self.assertEqual(saved["write_outcome"]["stage"], "write_secondary_bank")
+        # The write command finished; reading the bank back showed it unchanged.
+        self.assertEqual(saved["write_outcome"]["stage"], "post_write_validation")
+        self.assertIn("write-protected", saved["write_outcome"]["message"])
+
+    def test_a_read_before_the_write_that_fails_records_that_nothing_was_written(self) -> None:
+        flash = device()
+        flash.cks_error = ACPError("timed out")
+        events, error = self.write_with_events(flash)
+        saved = flash_service.load_flash_manifest(self.backup_dir)
+
+        self.assertEqual(error.code, ErrorCode.REMOTE_ERROR)
+        # No write stage, so the app never marks the backup as possibly changed.
+        self.assertEqual(events, ["acp read"])
+        self.assertEqual(flash.commands, [])
+        self.assertEqual(saved["write_outcome"]["status"], "failed")
+        self.assertFalse(saved["write_outcome"]["write_may_have_modified_device"])
+        self.assertEqual(saved["write_outcome"]["stage"], "pre_write_validation")
 
 
 class SecondaryRestoreCliTests(CliTestCase):
@@ -704,15 +804,17 @@ class SecondaryRestoreCliTests(CliTestCase):
         self.assertIn("Flash write cancelled.", text)
         self.assertEqual(command_context.result, "cancelled")
 
-    def test_reboot_is_refused_before_anything_is_written(self) -> None:
+    def test_reboot_is_skipped_with_a_note_after_a_secondary_rewrite(self) -> None:
+        # As for any restore that leaves no restart: the write goes ahead.
         flash = device()
 
         rc, text, command_context, _prompt = self.run_cli(["--restore", "--yes", "--reboot"], flash)
 
-        self.assertEqual(rc, 1)
-        self.assertEqual(flash.commands, [])
-        self.assertIn("--reboot does not apply", text)
-        self.assertEqual(command_context.result, "failure")
+        self.assertEqual(rc, 0)
+        self.assertEqual(flash.erased, ["/dev/rflash1.raw"])
+        self.assertIn("--reboot skipped: restore rewrote only the secondary (backup) bank, so no restart is asked for.",
+                      text)
+        self.assertEqual(command_context.result, "success")
 
     def test_patch_on_the_same_device_points_at_restore(self) -> None:
         flash = device()

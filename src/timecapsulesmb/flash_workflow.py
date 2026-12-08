@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 import struct
+from typing import TypeVar
 import zlib
 
 from timecapsulesmb.apple_firmware import FirmwareDownloads, normalize_syap
@@ -33,9 +34,16 @@ from timecapsulesmb.flash_payloads import (
     find_apple_firmware_match,
     hooked_payload,
 )
-from timecapsulesmb.flash_boot import KNOWN_LOGINS, BootInfo, BootState, FollowUp, after_primary_write, follow_up
+from timecapsulesmb.flash_boot import (
+    KNOWN_LOGINS,
+    UNSAFE_BOOT_STATES,
+    BootInfo,
+    FollowUp,
+    after_primary_write,
+    follow_up,
+)
 from timecapsulesmb.flash_catalog import BuildOutcome
-from timecapsulesmb.flash_state import APPLE_CONTENTS, BankContent, bank_content
+from timecapsulesmb.flash_state import BankContent, CheckOutcome, apple_check_result, bank_content
 from timecapsulesmb.integrations.acp import ACPError
 from timecapsulesmb.transport.ssh import SshConnection, SshError
 
@@ -76,32 +84,9 @@ SECONDARY_BANK_UNVERIFIED_MESSAGE = (
 )
 
 
-# The boot states no write may start from, even a forced one (flash_boot).
-_UNSAFE_BOOT_STATES = {
-    BootState.READS_DISAGREE: (
-        ErrorCode.FLASH_READS_DISAGREE,
-        "reads of a firmware bank disagree, so it is not clear which bank the device starts from",
-    ),
-    BootState.NOTHING_BOOTABLE: (
-        ErrorCode.FLASH_NO_BOOTABLE_BANK,
-        "neither firmware bank holds firmware the device can start from",
-    ),
-    BootState.PRIMARY_DAMAGED: (
-        ErrorCode.FLASH_PRIMARY_DAMAGED,
-        "the primary firmware bank fails its checksum, so the device starts from the secondary (backup) bank",
-    ),
-}
-
-
-def unsafe_boot_state_code(state: BootState) -> ErrorCode | None:
-    """The code a refusal over `state` carries; None when the state refuses nothing."""
-    unsafe = _UNSAFE_BOOT_STATES.get(state)
-    return None if unsafe is None else unsafe[0]
-
-
 def _refuse_unsafe_boot_state(inspection: FlashInspection, action: str) -> None:
-    """Refuse a write while the primary would not start or the reads disagree."""
-    unsafe = _UNSAFE_BOOT_STATES.get(inspection.boot.state)
+    """Refuse a write while the primary would not start or the reads disagree (flash_boot.UNSAFE_BOOT_STATES)."""
+    unsafe = UNSAFE_BOOT_STATES.get(inspection.boot.state)
     if unsafe is not None:
         code, reason = unsafe
         raise FlashAnalysisError(f"Refusing to {action}: {reason}", code=code, detail=_bank_status(inspection))
@@ -202,6 +187,13 @@ class FlashPlan:
         return _build_name(None, None) if payload is None else _build_name(payload.template_version, payload.template_source)
 
     @property
+    def speaks_for_boot_state(self) -> bool:
+        """The plan's summary says what the boot state means for it, so no
+        separate boot note is shown. A secondary rewrite leaves the primary,
+        and what it waits for, as they are."""
+        return self.mode in {"patch", "restore"} and self.secondary_refresh is None
+
+    @property
     def restart_follows(self) -> bool:
         """A restart finishes what this plan leaves. A secondary rewrite never asks for one: its
         confirmation promises none, even while the primary still waits for one."""
@@ -214,6 +206,7 @@ class FlashPlan:
             "secondary_refresh": None if self.secondary_refresh is None else self.secondary_refresh.to_jsonable(),
             "write_requested": self.write_requested,
             "already_satisfied": self.already_satisfied,
+            "speaks_for_boot_state": self.speaks_for_boot_state,
             "boot": None if self.boot is None else self.boot.to_jsonable(),
             "follow_up": self.follow_up.value,
             "not_in_catalog": self.not_in_catalog,
@@ -499,17 +492,6 @@ def _selected_active_for_read_plan(inspection: FlashInspection) -> BankAnalysis 
     return None
 
 
-def _is_apple(result: BankAppleFirmwareMatch) -> bool:
-    # A download-only result has no content: it says only whether the bank
-    # is byte for byte the one build downloaded.
-    return result.match.matched if result.content is None else result.content in APPLE_CONTENTS
-
-
-def _all_apple(matches: tuple[BankAppleFirmwareMatch, ...]) -> bool:
-    """Every bank checked is Apple firmware, with or without the boot hook."""
-    return bool(matches) and all(_is_apple(result) for result in matches)
-
-
 def _match_apple_firmware_for_candidates(
     candidates: tuple[BankAnalysis, ...],
     *,
@@ -753,13 +735,15 @@ def plan_check_apple(
         cache_dir=cache_dir,
     )
     # Each bank's result is in apple_matches (flash_state reads them); there is no single match.
+    # Nothing is left to do when the check is complete, as its title says.
+    outcome = apple_check_result({"apple_matches": [result.to_jsonable() for result in matches]}).outcome
     return FlashPlan(
         mode="check_apple",
         boot=inspection.boot,
         target_bank=_selected_active_for_read_plan(inspection),
         payload=None,
         apple_match=None,
-        already_satisfied=_all_apple(matches),
+        already_satisfied=outcome is CheckOutcome.COMPLETE,
         apple_matches=matches,
     )
 
@@ -790,7 +774,8 @@ def plan_download_only(
         )
         for bank in candidates
     )
-    all_apple = _all_apple(matches)
+    # Each bank is byte for byte the one build downloaded, or not.
+    all_apple = bool(matches) and all(result.match.matched for result in matches)
     selected_match = next((result.match for result in matches if active is not None and result.bank == active.name), None)
     if selected_match is None and matches:
         # No bank known to start: the first bank's match, matched only when every bank is.
@@ -851,6 +836,25 @@ def written_bank_problem(previous: bytes, readback: bytes, prefix: bytes) -> str
     return None
 
 
+_Read = TypeVar("_Read")
+
+
+def read_twice(read: Callable[[], _Read], accept: Callable[[_Read], bool]) -> _Read:
+    """What `read` returns, read once more when it raised SshError or `accept`
+    refused it: some units' flash reads differently from one read to the next,
+    and ACPd's checksums are its own reads of that flash. The second read's
+    result, or its SshError, is final."""
+    try:
+        data = read()
+    except SshError:
+        return read()
+    return data if accept(data) else read()
+
+
+def _not_verified(message: str, *, detail: str | None = None) -> FlashAnalysisError:
+    return FlashAnalysisError(message, code=ErrorCode.FLASH_WRITE_NOT_VERIFIED, detail=detail)
+
+
 def write_and_validate_plan(
     *,
     connection: SshConnection,
@@ -861,25 +865,57 @@ def write_and_validate_plan(
     dump_remote_bank_func: object,
     get_property_int_func: object,
     timeout: int,
+    on_writing: Callable[[], None] | None = None,
+    on_written: Callable[[], None] | None = None,
 ) -> dict[str, object]:
+    """Send the primary write through ACP, then prove it by reading the bank back.
+
+    `on_writing` is told once ACPd has taken the connection, just before the
+    write is sent, and `on_written` when ACPd has answered it, before the
+    read-back. A connection ACPd refuses writes nothing.
+    """
     if plan.target_bank is None or plan.payload is None:
         raise FlashAnalysisError("Flash plan has no write payload")
-    active = plan.target_bank
-    if active.name != "primary":
+    target = plan.target_bank
+    if target.name != "primary":
         # Shipping units' ACPd writes only the primary (see integrations.acp).
-        raise FlashAnalysisError(f"Refusing to write the {active.name} bank through ACP: ACPd writes only the primary")
+        raise FlashAnalysisError(f"Refusing to write the {target.name} bank through ACP: ACPd writes only the primary")
     payload = plan.payload
-    try:
-        result = flash_firmware_bank_func(acp_host, connection.password, payload.data, timeout=timeout)
-    except ACPError as exc:
-        raise FlashAnalysisError(f"ACP flash command failed: {exc}") from exc
+    sending = False
 
-    readback = dump_remote_bank_func(connection, active.device)
-    readback_sha256 = sha256_hex(readback)
+    def connected() -> None:
+        nonlocal sending
+        sending = True
+        if on_writing is not None:
+            on_writing()
+
+    try:
+        result = flash_firmware_bank_func(
+            acp_host, connection.password, payload.data, timeout=timeout, on_sending=connected,
+        )
+    except ACPError as exc:
+        if not sending:
+            raise FlashAnalysisError(
+                f"ACPd did not take the connection for the firmware write, so nothing was written: {exc}",
+                code=ErrorCode.REMOTE_ERROR,
+            ) from exc
+        # Once the write is sent the primary may have changed: every failure says the write is not verified.
+        raise _not_verified(f"ACP flash command failed: {exc}") from exc
+    if on_written is not None:
+        on_written()
+
     expected_prefix = payload.expected_prefix
-    problem = written_bank_problem(active.data, readback, expected_prefix)
+    try:
+        readback = read_twice(
+            lambda: dump_remote_bank_func(connection, target.device),  # type: ignore[operator]
+            lambda data: written_bank_problem(target.data, data, expected_prefix) is None,
+        )
+    except SshError as exc:
+        raise _not_verified(f"The {target.name} firmware bank could not be read back after the ACP write: {exc}") from exc
+    problem = written_bank_problem(target.data, readback, expected_prefix)
+    readback_sha256 = sha256_hex(readback)
     if problem is not None:
-        raise FlashAnalysisError(
+        raise _not_verified(
             "Read-back firmware bank does not hold what was written after ACP write.",
             detail=f"{problem}; read back {readback_sha256}.",
         )
@@ -887,29 +923,36 @@ def write_and_validate_plan(
 
     checksum_property = "cks1"
     try:
-        acp_checksum = get_property_int_func(acp_host, connection.password, checksum_property)
+        acp_checksum = read_twice(
+            lambda: get_property_int_func(acp_host, connection.password, checksum_property),  # type: ignore[operator]
+            lambda value: value == expected_footer_checksum,
+        )
     except ACPError as exc:
-        raise FlashAnalysisError(f"ACP checksum property {checksum_property} read failed after write: {exc}") from exc
-    readback_analysis = analyze_bank(
-        name=active.name,
-        device=active.device,
-        data=readback,
-        acp_checksum=acp_checksum,
-        os_release=os_release,
-    )
+        raise _not_verified(f"ACP checksum property {checksum_property} read failed after write: {exc}") from exc
+    try:
+        readback_analysis = analyze_bank(
+            name=target.name,
+            device=target.device,
+            data=readback,
+            acp_checksum=acp_checksum,
+            os_release=os_release,
+        )
+    except FlashAnalysisError as exc:
+        raise _not_verified(f"The read-back firmware bank could not be analyzed: {exc}") from exc
     # written_bank_problem has checked the footer slot holds the image's checksum and length.
     if readback_analysis.acp_checksum_matches is not True:
-        raise FlashAnalysisError(f"ACP {checksum_property} does not match read-back firmware footer after write")
-    if payload.expected_login_classification is not None and readback_analysis.login.classification != payload.expected_login_classification:
-        raise FlashAnalysisError(
+        raise _not_verified(f"ACP {checksum_property} does not match read-back firmware footer after write")
+    # Only a restore that writes nothing has no boot script to expect, and nothing writes it.
+    if readback_analysis.login.classification != payload.expected_login_classification:
+        raise _not_verified(
             "Read-back firmware bank LOGIN classification is not the expected one.",
             detail=f"Got {readback_analysis.login.classification}, expected {payload.expected_login_classification}.",
         )
 
     return {
         "mode": plan.mode,
-        "bank": active.name,
-        "device": active.device,
+        "bank": target.name,
+        "device": target.device,
         "command": f"0x{result.command:02x}",
         "reply_body_size": len(result.reply_body),
         "reply_body_sha256": sha256_hex(result.reply_body),
@@ -927,11 +970,29 @@ def write_and_validate_plan(
     }
 
 
-def _read_checksum_property(get_property_int_func: object, acp_host: str, password: str, name: str, when: str) -> int:
+def _read_checksum_property(
+    get_property_int_func: object, acp_host: str, password: str, name: str, when: str, *, expected: int | None = None,
+) -> int:
+    """ACPd's checksum `name`, read once more when it is not `expected` (read_twice)."""
     try:
-        return get_property_int_func(acp_host, password, name)  # type: ignore[operator]
+        return read_twice(
+            lambda: get_property_int_func(acp_host, password, name),  # type: ignore[operator]
+            lambda value: expected is None or value == expected,
+        )
     except ACPError as exc:
-        raise FlashAnalysisError(f"ACP checksum property {name} read failed {when} the secondary bank write: {exc}") from exc
+        if when == "before":
+            raise FlashAnalysisError(
+                f"ACP checksum property {name} could not be read before the secondary bank write, so nothing was "
+                f"written: {exc}",
+                code=ErrorCode.REMOTE_ERROR,
+            ) from exc
+        raise _secondary_not_verified(
+            SECONDARY_BANK_UNVERIFIED_MESSAGE, detail=f"ACP checksum property {name} read failed after the write: {exc}",
+        ) from exc
+
+
+def _secondary_not_verified(message: str, *, detail: str | None = None) -> FlashAnalysisError:
+    return FlashAnalysisError(message, code=ErrorCode.FLASH_SECONDARY_WRITE_NOT_VERIFIED, detail=detail)
 
 
 def write_and_validate_secondary_refresh(
@@ -943,8 +1004,14 @@ def write_and_validate_secondary_refresh(
     dump_remote_bank_func: object,
     get_property_int_func: object,
     timeout: int,
+    on_writing: Callable[[], None] | None = None,
+    on_written: Callable[[], None] | None = None,
 ) -> dict[str, object]:
     """Write the secondary bank image, then prove it with independent reads.
+
+    `on_writing` is told just before the write command starts, once ACPd's
+    checksum of the primary has been read, and `on_written` when the command
+    has finished, before the read-back.
 
     The kernel neither verifies a raw write nor reports an erase that left a
     sector unerased, so the whole bank is read back. ACPd's own cks2 (its
@@ -956,31 +1023,40 @@ def write_and_validate_secondary_refresh(
         raise FlashAnalysisError("Flash plan has no secondary bank image")
     password = connection.password
     cks1_before = _read_checksum_property(get_property_int_func, acp_host, password, "cks1", "before")
+    if on_writing is not None:
+        on_writing()
     try:
         run_write_func(connection, SECONDARY_BANK_WRITE_COMMAND, input_bytes=refresh.image, timeout=timeout)  # type: ignore[operator]
     except SshError as exc:
-        raise FlashAnalysisError(SECONDARY_BANK_WRITE_FAILED_MESSAGE, detail=str(exc)) from exc
+        raise _secondary_not_verified(SECONDARY_BANK_WRITE_FAILED_MESSAGE, detail=str(exc)) from exc
+    if on_written is not None:
+        on_written()
 
-    readback = dump_remote_bank_func(connection, SECONDARY_BANK_DEVICE)  # type: ignore[operator]
-    if readback != refresh.image:
-        # Some units' flash reads differently from one read to the next.
-        readback = dump_remote_bank_func(connection, SECONDARY_BANK_DEVICE)  # type: ignore[operator]
+    try:
+        readback = read_twice(
+            lambda: dump_remote_bank_func(connection, SECONDARY_BANK_DEVICE),  # type: ignore[operator]
+            lambda data: data == refresh.image,
+        )
+    except SshError as exc:
+        raise _secondary_not_verified(SECONDARY_BANK_UNVERIFIED_MESSAGE, detail=f"Read-back failed: {exc}") from exc
     readback_sha256 = sha256_hex(readback)
     if readback != refresh.image:
         if readback_sha256 == refresh.previous_secondary_sha256:
-            raise FlashAnalysisError(SECONDARY_BANK_WRITE_PROTECTED_MESSAGE)
-        raise FlashAnalysisError(
+            raise _secondary_not_verified(SECONDARY_BANK_WRITE_PROTECTED_MESSAGE)
+        raise _secondary_not_verified(
             SECONDARY_BANK_UNVERIFIED_MESSAGE, detail=f"Read-back SHA-256 {readback_sha256}, expected {refresh.image_sha256}.",
         )
 
-    cks2 = _read_checksum_property(get_property_int_func, acp_host, password, "cks2", "after")
+    cks2 = _read_checksum_property(get_property_int_func, acp_host, password, "cks2", "after",
+                                   expected=refresh.footer_checksum)
     if cks2 != refresh.footer_checksum:
-        raise FlashAnalysisError(
+        raise _secondary_not_verified(
             SECONDARY_BANK_UNVERIFIED_MESSAGE, detail=f"ACP cks2 0x{cks2:08x}, footer 0x{refresh.footer_checksum:08x}.",
         )
-    cks1_after = _read_checksum_property(get_property_int_func, acp_host, password, "cks1", "after")
+    cks1_after = _read_checksum_property(get_property_int_func, acp_host, password, "cks1", "after", expected=cks1_before)
     if cks1_after != cks1_before:
-        raise FlashAnalysisError(
+        # Nothing here writes the primary, yet ACPd's checksum of it moved: it may have changed.
+        raise _not_verified(
             "ACP cks1 changed during the secondary bank write.",
             detail=f"Before 0x{cks1_before:08x}, after 0x{cks1_after:08x}.",
         )

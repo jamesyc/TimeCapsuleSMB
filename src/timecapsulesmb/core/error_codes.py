@@ -220,6 +220,12 @@ class ErrorCode(str, Enum):
     FLASH_FIRMWARE_VERSION_UNLISTED = "flash_firmware_version_unlisted"
     # A bank passes its checksum but holds firmware this program cannot read.
     FLASH_BANK_UNREADABLE = "flash_bank_unreadable"
+    # A write was sent, and reading back the primary (or ACPd's checksum of
+    # it) did not show what was expected: the primary may have changed.
+    FLASH_WRITE_NOT_VERIFIED = "flash_write_not_verified"
+    # The secondary rewrite was sent and could not be confirmed; the primary
+    # was not written.
+    FLASH_SECONDARY_WRITE_NOT_VERIFIED = "flash_secondary_write_not_verified"
     # The primary has the boot hook, and the build it was patched from is not in Apple's catalog.
     FLASH_PATCHED_FIRMWARE_NOT_PUBLISHED = "flash_patched_firmware_not_published"
     # The primary's boot script is neither Apple's nor the boot hook, and it matches no catalog build.

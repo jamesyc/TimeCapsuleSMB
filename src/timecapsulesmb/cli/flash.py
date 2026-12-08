@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import signal
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -28,13 +31,19 @@ from timecapsulesmb.flash import (
     require_zopfli_gzip_available,
     sha256_hex,
 )
-from timecapsulesmb.flash_boot import BOOT_STATE_NOTES, BootInfo, BootState, FollowUp, starts_from_text
+from timecapsulesmb.flash_boot import (
+    BOOT_STATE_NOTES,
+    BootInfo,
+    BootState,
+    FollowUp,
+    starts_from_text,
+    unsafe_boot_state_code,
+)
 from timecapsulesmb.flash_state import apple_check_bank_line, apple_check_result
 from timecapsulesmb.flash_workflow import (
     REPLACES_UNRECOGNIZED_SCRIPT,
     FlashPlan,
     PatchChange,
-    unsafe_boot_state_code,
     write_plan_summary,
 )
 from timecapsulesmb.core.error_codes import ErrorCode
@@ -52,13 +61,13 @@ from timecapsulesmb.services.flash import (
     record_write_outcome,
     require_netbsd4_flash_target,
     save_flash_backup,
+    validate_live_device_matches_backup,
     write_flash_plan,
-    write_stage_for_plan,
 )
 from timecapsulesmb.services.reboot import RebootFlowError
 from timecapsulesmb.services.runtime import load_env_config, require_acpd_ready
 from timecapsulesmb.telemetry import TelemetryClient
-from timecapsulesmb.transport.ssh import SshError
+from timecapsulesmb.transport.ssh import SshConnection, SshError
 
 
 MAX_LOGIN_ERROR_UPLOAD_BYTES = 8192
@@ -66,16 +75,6 @@ POWERCYCLE_REQUIRED_MESSAGE = (
     "POWER-CYCLE REQUIRED: unplug the device, wait 10 seconds, then plug it back in."
 )
 ProgressLogger = LogCallback
-
-
-def _manifest_banks(manifest: dict[str, object]) -> list[dict[str, object]]:
-    banks = manifest.get("banks")
-    assert isinstance(banks, list)
-    typed_banks: list[dict[str, object]] = []
-    for bank in banks:
-        assert isinstance(bank, dict)
-        typed_banks.append(bank)
-    return typed_banks
 
 
 def _login_upload(live_login: bytes) -> dict[str, object] | None:
@@ -120,9 +119,8 @@ def _writes(plan: object) -> bool:
 
 
 def _speaks_for_boot_state(plan: object) -> bool:
-    """A patch or restore plan's summary says what the boot state means for it.
-    A secondary rewrite leaves the primary, and what it waits for, as they are."""
-    return _writes(plan) and not plan.get("secondary_refresh")  # type: ignore[union-attr]
+    """The plan's summary says what the boot state means for it (FlashPlan.speaks_for_boot_state)."""
+    return isinstance(plan, dict) and plan.get("speaks_for_boot_state") is True
 
 
 def _print_boot_note(boot: BootInfo) -> None:
@@ -238,7 +236,8 @@ def _operation_from_args(args: argparse.Namespace) -> str:
     return "read_only"
 
 
-def _confirmation_prompt(plan: FlashPlan) -> str:
+def _confirmation_prompt(plan: FlashPlan, *, reboot: bool = False) -> str:
+    """What the write does and what follows it; `reboot`: the run restarts the device once the write is verified."""
     assert plan.target_name is not None
     if plan.mode == "restore":
         payload = plan.payload
@@ -256,13 +255,18 @@ def _confirmation_prompt(plan: FlashPlan) -> str:
                 "firmware bank. The device still runs Apple's boot script, so no restart is needed after the write. "
                 "Continue?"
             )
+        after = (
+            "The device restarts once the write is verified." if reboot
+            else "Restart the device afterwards to finish removing the boot hook."
+        )
         return (
             f"This will flash Apple stock firmware {version} for product {product} "
-            f"to the {plan.target_name} firmware bank. Continue?"
+            f"to the {plan.target_name} firmware bank. {after} Continue?"
         )
     if plan.patch_change is PatchChange.REPLACES_FIRMWARE:
         return (f"This will replace the firmware in the primary bank with Apple firmware {plan.written_build} "
-                "and add the boot hook. Continue?")
+                "and add the boot hook. After the write, unplug the device, wait 10 seconds and plug it back in to "
+                "start the new firmware. Continue?")
     if plan.follow_up is FollowUp.NONE:
         return ("This will patch the primary firmware bank. The device still runs the boot hook, so no power cycle is "
                 "needed after the write. Continue?")
@@ -297,7 +301,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="With --patch, write the primary bank even when the firmware banks are not both valid backups",
+        help="With --patch, write the primary bank even when the secondary is not a valid backup or its reads "
+        "disagree; never while the primary fails its checksum or its reads disagree",
     )
     parser.add_argument(
         "--firmware-template",
@@ -308,8 +313,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--firmware-version",
         default=None,
-        help="Apple firmware version to write with --patch instead of the newest, or to restore, for example 7.8.1 "
-        "(not with --firmware-template)",
+        help="Apple firmware version, for example 7.8.1 (not with --firmware-template): the version --patch writes "
+        "instead of the newest, the one --restore must find in the primary bank (or writes, when it rewrites an "
+        "invalid secondary), or the one --check-apple compares with and --download-only downloads",
     )
     return parser
 
@@ -325,6 +331,8 @@ def _parse_args(argv: Optional[list[str]]) -> tuple[argparse.Namespace, str]:
         parser.error("--force is only valid with --patch")
     if args.firmware_template is not None and args.firmware_version is not None:
         parser.error("--firmware-version cannot be used with --firmware-template: the file is the build")
+    if operation == "read_only" and (args.firmware_template is not None or args.firmware_version is not None):
+        parser.error("--firmware-version and --firmware-template are not used with --read-only")
     if operation == "patch" and args.reboot:
         parser.error("flash --patch cannot use --reboot; power cycle manually after the validated write")
     if args.reboot and operation != "restore":
@@ -372,13 +380,17 @@ def _resolve_flash_target(
         update_fields=command_context.update_fields,
     )
     # Every flash read and write goes through ACPd, and a restore ends in an
-    # ACP reboot: refuse a stuck ACPd before the first read. Only the reboot
-    # could interrupt a disk check (`restarts`).
+    # ACP reboot: refuse a stuck ACPd before the first read.
+    _require_acpd_ready(command_context, connection, restarts=restarts)
+    emit_progress(log, f"Using ACP host {flash_target.acp_host}.")
+    return flash_target
+
+
+def _require_acpd_ready(command_context: CommandContext, connection: SshConnection, *, restarts: bool) -> None:
+    """Refuse a device whose ACPd cannot take the work. Only the reboot could interrupt a disk check (`restarts`)."""
     require_acpd_ready(connection, command_context.to_operation_callbacks(),
                        reading=command_context.reading_at(connection),
                        router_mac=saved_router_mac(command_context.config), restarts=restarts)
-    emit_progress(log, f"Using ACP host {flash_target.acp_host}.")
-    return flash_target
 
 
 def _read_flash(
@@ -475,40 +487,22 @@ def _plan_flash(
     return bundle, plan
 
 
-def _prepare_write(
+def _confirm_write(
     command_context: CommandContext,
     *,
     args: argparse.Namespace,
     operation: str,
+    target: FlashTarget,
     bundle: FlashAnalysisBundle,
     plan: FlashPlan,
-) -> tuple[bool, int]:
-    if plan.already_satisfied:
-        # The plan's summary, printed above, already says so and what the device still needs.
-        record_write_outcome(
-            bundle=bundle,
-            plan=plan,
-            status="not_needed",
-            write_validated=False,
-            write_may_have_modified_device=False,
-        )
-        command_context.succeed()
-        return False, 0
-
-    if plan.secondary_refresh is not None and args.reboot:
-        message = (
-            "--reboot does not apply: restore is rewriting the secondary (backup) firmware bank, "
-            "which needs no reboot. Run `tcapsule flash --restore` without --reboot."
-        )
-        record_flash_error(command_context, message, stage="plan_flash")
-        print(message)
-        command_context.fail()
-        return False, 1
-
+    log: ProgressLogger,
+) -> int | None:
+    """None when the write goes ahead; otherwise the exit code: the user said
+    no, or the device changed while the prompt waited."""
     if not args.yes:
         command_context.set_stage("confirm_write")
         proceed = confirm(
-            _confirmation_prompt(plan),
+            _confirmation_prompt(plan, reboot=args.reboot and plan.restart_follows),
             default=False,
             noninteractive_message=(
                 "No answer was read for the flash write confirmation. "
@@ -527,8 +521,56 @@ def _prepare_write(
                 message="Cancelled by user at flash write confirmation prompt.",
             )
             command_context.cancel_with_error("Cancelled by user at flash write confirmation prompt.")
-            return False, 0
-    return True, 0
+            return 0
+        # A prompt can wait for hours: the device may have restarted, its
+        # firmware changed or its ACPd stuck since the banks were read, as the
+        # app checks too.
+        if not _device_still_matches(command_context, target=target, bundle=bundle, plan=plan, log=log,
+                                     restarts=args.reboot and plan.restart_follows):
+            return 1
+    return None
+
+
+def _device_still_matches(
+    command_context: CommandContext,
+    *,
+    target: FlashTarget,
+    bundle: FlashAnalysisBundle,
+    plan: FlashPlan,
+    log: ProgressLogger,
+    restarts: bool,
+) -> bool:
+    command_context.set_stage("pre_write_validation")
+    # A refusal raises as the first check's did, before the banks were read.
+    _require_acpd_ready(command_context, target.connection, restarts=restarts)
+    try:
+        validate_live_device_matches_backup(connection=target.connection, bundle=bundle, plan=plan, log=log)
+    except FlashAnalysisError as exc:
+        record_flash_error(command_context, str(exc), stage="pre_write_validation")
+        print(command_context.with_next_steps(str(exc), exc))
+        command_context.fail()
+        return False
+    except SshError as exc:
+        message = f"The device could not be read again before the write, so nothing was written: {exc}"
+        record_flash_error(command_context, message, stage="pre_write_validation")
+        print(message)
+        command_context.fail()
+        return False
+    return True
+
+
+@contextmanager
+def _interrupts_ignored() -> Iterator[None]:
+    """Ignore Ctrl-C while firmware is written and read back, as the app
+    offers no Cancel then: an interrupt would end the run without saying the
+    primary may have changed. The ssh commands of a secondary rewrite or a
+    read-back still get the terminal's Ctrl-C; one that stops fails as a
+    write not done or not verified, with that error's steps."""
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _write_flash(
@@ -537,45 +579,31 @@ def _write_flash(
     target: FlashTarget,
     plan: FlashPlan,
     bundle: FlashAnalysisBundle,
-    live_login: bytes,
     log: ProgressLogger,
 ) -> dict[str, object] | None:
     assert plan.target_name is not None
-    stage = write_stage_for_plan(plan)
-    command_context.set_stage(stage)
+    # The stage a failure happened in: the reads before the write, the write
+    # itself, or the read-back after it (write_flash_plan reports each).
+    reached = ["pre_write_validation"]
+
+    def stage(name: str) -> None:
+        reached[0] = name
+        command_context.set_stage(name)
+
+    stage(reached[0])
     if plan.secondary_refresh is None:
         # write_flash_plan logs the secondary bank write command itself.
         emit_progress(log, f"Sending ACP flash command for {plan.target_name} bank...")
+    print("Do not interrupt the write or unplug the device; it takes a few minutes.", flush=True)
     try:
-        write_result = write_flash_plan(target=target, bundle=bundle, plan=plan, log=log)
+        # Every failure is a FlashAnalysisError that says whether the bank may
+        # have changed, and write_flash_plan has recorded it in the manifest.
+        with _interrupts_ignored():
+            write_result = write_flash_plan(target=target, bundle=bundle, plan=plan, log=log, stage=stage)
     except FlashAnalysisError as exc:
         message = str(exc)
-        record_write_outcome(
-            bundle=bundle,
-            plan=plan,
-            status="failed",
-            write_validated=False,
-            write_may_have_modified_device=True,
-            stage="post_write_validation",
-            message=message,
-        )
-        record_flash_error(command_context, message, stage="post_write_validation", live_login=live_login)
-        print(message)
-        command_context.fail()
-        return None
-    except SshError as exc:
-        message = f"SSH post-write validation failed: {exc}"
-        record_write_outcome(
-            bundle=bundle,
-            plan=plan,
-            status="failed",
-            write_validated=False,
-            write_may_have_modified_device=True,
-            stage="post_write_validation",
-            message=message,
-        )
-        record_flash_error(command_context, message, stage="post_write_validation", live_login=live_login)
-        print(message)
+        record_flash_error(command_context, message, stage=reached[0])
+        print(command_context.with_next_steps(message, exc))
         command_context.fail()
         return None
 
@@ -606,11 +634,15 @@ def _finish_write(
 ) -> int:
     """What follows a validated write, or a plan with nothing to write: the plan's follow-up decides (flash_boot)."""
     reboot = args.reboot and plan.restart_follows
-    if args.reboot and plan.secondary_refresh is None and plan.follow_up is FollowUp.NONE:
-        # Only restore takes --reboot. It needs no restart when the device runs
-        # Apple's boot script, or when it wrote nothing beside a script that is
-        # neither Apple's nor the boot hook (flash_boot's unknown state).
-        if bundle.inspection.running_login == "stock":
+    if args.reboot and not reboot:
+        # Only restore takes --reboot. It needs no restart after a secondary
+        # rewrite, when the device runs Apple's boot script, or when it wrote
+        # nothing beside a script that is neither Apple's nor the boot hook
+        # (flash_boot's unknown state).
+        if plan.secondary_refresh is not None:
+            print("--reboot skipped: restore rewrote only the secondary (backup) bank, so no restart is asked for.",
+                  flush=True)
+        elif bundle.inspection.running_login == "stock":
             print("--reboot skipped: the device already runs Apple's boot script, so it needs no restart.", flush=True)
         else:
             print("--reboot skipped: nothing was written, and the boot script the device runs is not known, so no "
@@ -716,20 +748,29 @@ def _run_flash(
         return 0
 
     assert plan is not None
-    should_write, rc = _prepare_write(command_context, args=args, operation=operation, bundle=bundle, plan=plan)
-    if not should_write:
-        if rc == 0 and plan.already_satisfied:
-            # Nothing to write, but --reboot still finishes a restart the restore waits for.
-            return _finish_write(command_context, args=args, operation=operation, target=target, bundle=bundle,
-                                 plan=plan, wrote=False)
-        return rc
+    if plan.already_satisfied:
+        # The plan's summary, printed above, already says so and what the device still needs.
+        record_write_outcome(
+            bundle=bundle,
+            plan=plan,
+            status="not_needed",
+            write_validated=False,
+            write_may_have_modified_device=False,
+        )
+        # Nothing to write, but --reboot still finishes a restart the restore waits for.
+        return _finish_write(command_context, args=args, operation=operation, target=target, bundle=bundle,
+                             plan=plan, wrote=False)
+    stopped = _confirm_write(
+        command_context, args=args, operation=operation, target=target, bundle=bundle, plan=plan, log=log,
+    )
+    if stopped is not None:
+        return stopped
 
     if _write_flash(
         command_context,
         target=target,
         plan=plan,
         bundle=bundle,
-        live_login=inputs.live_login,
         log=log,
     ) is None:
         return 1

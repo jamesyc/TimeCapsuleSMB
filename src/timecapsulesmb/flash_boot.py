@@ -84,6 +84,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from timecapsulesmb.core.error_codes import ErrorCode
+
 
 class BootState(str, Enum):
     IN_SYNC = "in_sync"
@@ -137,6 +139,31 @@ BOOT_STATE_NOTES = {
 }
 
 
+# The states no write may start from, even a forced one: each refusal's code
+# and reason (flash_workflow). The app shows that refusal's card instead of
+# the state's warning, which would say the same.
+UNSAFE_BOOT_STATES = {
+    BootState.READS_DISAGREE: (
+        ErrorCode.FLASH_READS_DISAGREE,
+        "reads of a firmware bank disagree, so it is not clear which bank the device starts from",
+    ),
+    BootState.NOTHING_BOOTABLE: (
+        ErrorCode.FLASH_NO_BOOTABLE_BANK,
+        "neither firmware bank holds firmware the device can start from",
+    ),
+    BootState.PRIMARY_DAMAGED: (
+        ErrorCode.FLASH_PRIMARY_DAMAGED,
+        "the primary firmware bank fails its checksum, so the device starts from the secondary (backup) bank",
+    ),
+}
+
+
+def unsafe_boot_state_code(state: BootState) -> ErrorCode | None:
+    """The code a refusal over `state` carries; None when the state refuses nothing."""
+    unsafe = UNSAFE_BOOT_STATES.get(state)
+    return None if unsafe is None else unsafe[0]
+
+
 @dataclass(frozen=True)
 class BootInfo:
     state: BootState
@@ -145,9 +172,15 @@ class BootInfo:
     starts_from: str | None
 
     def to_jsonable(self) -> dict[str, object]:
-        # needs_attention: the app shows flash.warning.<state>, the CLI the note.
-        # The bank it starts from is the inspection's active_bank.
-        return {"state": self.state.value, "needs_attention": self.state in BOOT_STATE_NOTES}
+        # needs_attention: the app shows flash.warning.<state>, the CLI the note,
+        # unless the error shown is refusal_code's. The bank it starts from is
+        # the inspection's active_bank.
+        code = unsafe_boot_state_code(self.state)
+        return {
+            "state": self.state.value,
+            "needs_attention": self.state in BOOT_STATE_NOTES,
+            "refusal_code": None if code is None else code.value,
+        }
 
 
 def boot_info(

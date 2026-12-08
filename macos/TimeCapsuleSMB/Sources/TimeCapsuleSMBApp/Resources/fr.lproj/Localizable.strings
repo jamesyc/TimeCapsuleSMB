@@ -1165,6 +1165,15 @@
 "backend.recovery.flash.flash_bank_unreadable.action.2" = "Si la banque principale n’a pas pu être lue, réinstallez le firmware avec Utilitaire AirPort.";
 "backend.recovery.flash.flash_bank_unreadable.action.3" = "Pour réinstaller le firmware, sélectionnez l’appareil dans Utilitaire AirPort, cliquez sur son numéro de version en maintenant la touche Option enfoncée, puis choisissez la version la plus récente.";
 "backend.recovery.flash.flash_bank_unreadable.action.4" = "Si la banque secondaire (de secours) n’a pas pu être lue, cliquez sur « Copier le diagnostic » et signalez le problème sur https://github.com/jamesyc/TimeCapsuleSMB/issues.";
+"backend.recovery.flash.flash_write_not_verified.title" = "L’écriture du firmware n’a pas pu être vérifiée";
+"backend.recovery.flash.flash_write_not_verified.message" = "L’écriture du firmware n’a pas pu être confirmée : l’appareil n’a pas fini d’y répondre, ou la relecture du firmware n’a pas montré ce qui était attendu. La banque de firmware principale a peut-être été modifiée.";
+"backend.recovery.flash.flash_write_not_verified.action.1" = "Avant de redémarrer ou de débrancher l’appareil, choisissez « Sauvegarder et inspecter à nouveau » : vous verrez si la somme de contrôle de chaque banque de firmware est toujours correcte.";
+"backend.recovery.flash.flash_write_not_verified.action.2" = "Si aucune banque de firmware n’a une somme de contrôle correcte, ne redémarrez pas l’appareil et ne le débranchez pas : réinstallez le firmware maintenant avec Utilitaire AirPort.";
+"backend.recovery.flash.flash_write_not_verified.action.3" = "Pour réinstaller le firmware, sélectionnez l’appareil dans Utilitaire AirPort, cliquez sur son numéro de version en maintenant la touche Option enfoncée, puis choisissez la version la plus récente.";
+"backend.recovery.flash.flash_secondary_write_not_verified.title" = "Impossible de réécrire la banque de firmware de secours";
+"backend.recovery.flash.flash_secondary_write_not_verified.message" = "La réécriture de la banque de firmware secondaire (de secours) n’a pas pu être confirmée. La banque principale, celle depuis laquelle l’appareil démarre, n’a pas été modifiée.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Choisissez « Sauvegarder et inspecter à nouveau », puis planifiez à nouveau.";
+"backend.recovery.flash.flash_secondary_write_not_verified.action.2" = "Si l’échec persiste, cliquez sur « Copier le diagnostic » et signalez le problème sur https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.flash.flash_firmware_not_selected.title" = "Le firmware ne correspond pas à celui choisi";
 "backend.recovery.flash.flash_firmware_not_selected.message" = "La banque de firmware n’est pas la version ou le fichier de firmware Apple choisi. Le firmware n’a pas été modifié.";
 "backend.recovery.flash.flash_firmware_not_selected.action.1" = "Laissez la version du firmware et le chemin du modèle de firmware vides pour comparer avec tout le catalogue Apple, puis planifiez à nouveau.";

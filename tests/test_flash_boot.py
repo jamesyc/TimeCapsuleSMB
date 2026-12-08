@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from timecapsulesmb.app import contracts
@@ -37,17 +38,19 @@ from timecapsulesmb.flash_workflow import (
 )
 from timecapsulesmb.services.flash import write_stage_for_plan
 from tests.flash_fixtures import (
+    STOCK,
     bank_end_offset,
     firmware_template,
     inspect_banks,
     make_bank,
+    make_inspection,
+    make_payload,
     patched_bank,
     serve_apple_catalog,
     zopfli_available,
 )
 from tests.test_summaries import catalog
 
-STOCK = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
 # Another build of the same release, which Apple's catalog does not list.
 FACTORY = make_bank(release=b"NetBSD 4.0_STABLE #0: factory")
 
@@ -92,7 +95,24 @@ class BootInfoTests(unittest.TestCase):
                 )
                 self.assertIs(info.state, state)
                 self.assertEqual(info.starts_from, starts_from)
-                self.assertEqual(info.to_jsonable(), {"state": state.value, "needs_attention": state in BOOT_STATE_NOTES})
+                payload = info.to_jsonable()
+                self.assertEqual((payload["state"], payload["needs_attention"]), (state.value, state in BOOT_STATE_NOTES))
+
+    def test_the_payload_names_the_code_a_write_in_each_state_is_refused_with(self) -> None:
+        # The app hides the state's warning beside that refusal's card, which says the same.
+        build = SimpleNamespace(image=b"x" * 16, name="Apple firmware 7.8.1")
+        for state in BootState:
+            inspection = make_inspection(boot=state)
+            refusal = inspection.boot.to_jsonable()["refusal_code"]
+            with self.subTest(state=state.value), \
+                    mock.patch("timecapsulesmb.flash_workflow.choose_patch_build", return_value=build), \
+                    mock.patch("timecapsulesmb.flash_workflow.hooked_payload", return_value=make_payload()):
+                try:
+                    plan_patch_primary(inspection, force=True, syap="116", firmware_template=None)
+                except FlashAnalysisError as exc:
+                    self.assertEqual(refusal, exc.code.value)
+                else:
+                    self.assertIsNone(refusal)
 
     def test_only_states_with_a_next_step_need_attention(self) -> None:
         self.assertEqual(set(BOOT_STATE_NOTES), set(BootState) - {BootState.IN_SYNC, BootState.UNKNOWN})

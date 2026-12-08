@@ -134,6 +134,37 @@ class ACPTests(unittest.TestCase):
         self.assertEqual(result.reply_body, b"accepted")
         self.assertIn(b"raw-bank", fake_socket.sent)
 
+    def test_flash_firmware_bank_tells_on_sending_only_once_acpd_takes_the_connection(self) -> None:
+        response = acp._compose_header(command=acp.COMMAND_FLASH_PRIMARY, payload=b"accepted") + b"accepted"
+        fake_socket = FakeSocket(response)
+        sent_before: list[bytes] = []
+        with mock.patch("timecapsulesmb.integrations.acp.socket.create_connection", return_value=fake_socket):
+            acp.flash_firmware_bank("10.0.0.2", "pw", b"raw-bank", on_sending=lambda: sent_before.append(fake_socket.sent))
+
+        # Called once, before any byte of the write went out.
+        self.assertEqual(sent_before, [b""])
+        self.assertIn(b"raw-bank", fake_socket.sent)
+
+        # A refused connection sends nothing and never calls it.
+        called: list[bool] = []
+        with mock.patch("timecapsulesmb.integrations.acp.socket.create_connection",
+                        side_effect=ConnectionRefusedError(61, "Connection refused")):
+            with self.assertRaises(acp.ACPConnectionError) as raised:
+                acp.flash_firmware_bank("10.0.0.2", "pw", b"raw-bank", on_sending=lambda: called.append(True))
+        self.assertEqual(called, [])
+        self.assertIn("Could not connect to ACP on 10.0.0.2", str(raised.exception))
+
+    def test_flash_firmware_bank_closes_the_socket_when_the_send_fails(self) -> None:
+        fake_socket = FakeSocket(b"")
+        fake_socket.sendall = mock.Mock(side_effect=BrokenPipeError(32, "Broken pipe"))  # type: ignore[method-assign]
+        called: list[bool] = []
+        with mock.patch("timecapsulesmb.integrations.acp.socket.create_connection", return_value=fake_socket):
+            with self.assertRaisesRegex(acp.ACPConnectionError, "ACP send failed"):
+                acp.flash_firmware_bank("10.0.0.2", "pw", b"raw-bank", on_sending=lambda: called.append(True))
+        # The connection was taken, so the caller heard the write start.
+        self.assertEqual(called, [True])
+        self.assertTrue(fake_socket.closed)
+
     def test_flash_firmware_bank_rejects_bad_reply_body_checksum(self) -> None:
         response = acp._compose_header(command=acp.COMMAND_FLASH_PRIMARY, payload=b"accepted") + b"acceptEd"
         fake_socket = FakeSocket(response)
@@ -142,6 +173,17 @@ class ACPTests(unittest.TestCase):
                 acp.flash_firmware_bank("10.0.0.2", "pw", b"raw-bank")
 
         self.assertIn("body checksum mismatch", str(raised.exception))
+
+    def test_flash_firmware_bank_reports_a_refused_write_without_blaming_the_password(self) -> None:
+        response = acp._compose_header(command=acp.COMMAND_FLASH_PRIMARY, error_code=-0x6722)
+        fake_socket = FakeSocket(response)
+        with mock.patch("timecapsulesmb.integrations.acp.socket.create_connection", return_value=fake_socket):
+            with self.assertRaises(acp.ACPError) as raised:
+                acp.flash_firmware_bank("10.0.0.2", "pw", b"raw-bank")
+
+        self.assertNotIsInstance(raised.exception, acp.ACPAuthError)
+        self.assertIn("ACPd refused the firmware write with error_code", str(raised.exception))
+        self.assertNotIn("password", str(raised.exception))
 
     def test_nonzero_acp_response_is_auth_error(self) -> None:
         response = acp._compose_header(command=acp.COMMAND_SETPROP, error_code=-0x1234)
