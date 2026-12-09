@@ -232,7 +232,7 @@ if (root/'record-acp').exists():
     import json
     with (root/'events').open('a') as out:
         out.write(json.dumps(dict(kind='command',role='acp',pid=os.getpid(),ppid=os.getppid(),group=os.getpgrp(),key=key,
-                                  method=sys.argv[2] if sys.argv[1:2]==['rpc'] else None))+'\\n')
+                                  method=sys.argv[2] if sys.argv[1:2]==['rpc'] else None,at=time.monotonic()))+'\\n')
 if key=='syNm' and (root/'bad-name').exists():sys.exit(1)
 if key=='syPW' and (root/'bad-auth').exists():sys.exit(1)
 if key=='MaSt':
@@ -354,7 +354,7 @@ def manager(manager_tools):
                  'mounts-after-diskd','diskd-probe-hold','diskd-probe-ignore-term','diskd-reply','missing-rpc','probe-fail','stock-diskd',
                  'diskd-lifetime','mast-hold','no-acpd',
                  'bufcache','bufcache.writes','bufcache.wakes','bufcache.tmp','bufcache.new','fork-fail','smbd-ignore-term',
-                 'report-hold','report-exit','report-answer-exit','report-bogus','report-bogus-exit','report-partial-exit','report-short','report-invalid','titles','trace','rsync-no-ipv6','fstat-fails','smbd-no-ipv6-probes','connections','audit-fail','smbd-worker','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status'):
+                 'report-hold','report-exit','report-answer-exit','report-bogus','report-bogus-exit','report-partial-exit','report-short','report-invalid','titles','trace','rsync-no-ipv6','fstat-fails','smbd-no-ipv6-probes','connections','audit-fail','smbd-worker','smbd-corrupt','smbd-exit-status','rsync-exit-status','discovery-exit-status','disk-events','audit-hold'):
         (root/name).unlink(missing_ok=True)
     (root/'wake').mkdir(exist_ok=True)
     (root/'procs').mkdir()
@@ -400,6 +400,11 @@ def manager(manager_tools):
                  'TC_TEST_REPORT_INVALID':str(root/'report-invalid'),
                  # Lines the manager records for events no output shows (testhook.h).
                  'TC_TEST_TRACE':str(root/'trace'),
+                 # A FIFO standing in for Apple's device notifications, when a
+                 # test makes one (common/events.c).
+                 'TC_TEST_DISK_EVENTS':str(root/'disk-events'),
+                 # Holds an audit after it read its process table (manager.c).
+                 'TC_TEST_AUDIT_HOLD':str(root/'audit-hold'),
                  # ACPd's listener for the acpd reads after a TERM: port 1,
                  # which nothing listens on, unless a test runs a fake.
                  'TC_TEST_ACPD_PORT':os.environ.get('TC_TEST_ACPD_PORT','1')})
@@ -458,14 +463,16 @@ def alive(pid):
 def started(role):return lambda events:any(e['kind']=='start' and e['role']==role for e in events)
 
 
-def processes(root,name,ps_lines,live=False,wmesg='-',slept=0,cpu_us=0):
+def processes(root,name,ps_lines,live=False,wmesg='-',slept=0,cpu_us=0,born=None):
     """Process-table rows (proctable.h) from "PID PPID PGID STATE NAME COMMAND" lines as ps prints them,
-    each sleeping on `wmesg` for `slept` seconds after `cpu_us` of CPU. STATE R is runnable."""
+    each sleeping on `wmesg` for `slept` seconds after `cpu_us` of CPU, started at `born` if given.
+    STATE R is runnable."""
     rows=[]
     for line in ps_lines.splitlines():
         pid,ppid,pgid,state,name_,command=line.split(None,5)
         stat=5 if 'Z' in state else 2 if state.startswith('R') else 3
-        rows.append(f"{'live ' if live else ''}{pid} {ppid} {pgid} {stat} 0x80 {slept} {cpu_us} {wmesg} {name_} {command}")
+        start='' if born is None else f' born={born}'
+        rows.append(f"{'live ' if live else ''}{pid} {ppid} {pgid} {stat} 0x80 {slept} {cpu_us} {wmesg} {name_}{start} {command}")
     write_rows(root,name,rows)
 
 
@@ -477,9 +484,9 @@ def write_rows(root,name,rows):
     os.replace(root/'procs'/f'.{name}.new',root/'procs'/name)
 
 
-def external(root,ps_lines,wmesg='-',slept=0):
+def external(root,ps_lines,wmesg='-',slept=0,born=None):
     """Processes the manager did not start, listed while they are alive."""
-    processes(root,'external',ps_lines,live=True,wmesg=wmesg,slept=slept)
+    processes(root,'external',ps_lines,live=True,wmesg=wmesg,slept=slept,born=born)
 
 
 # Apple's diskd idle in its event loop long enough to take its TERM (README F19).
@@ -2443,6 +2450,44 @@ def test_title_waits_for_a_second_pass_before_calling_the_payload_missing(manage
     assert not any('payload=missing' in title for title in manager_titles(root))
 
 
+def test_a_pass_sooner_than_the_recheck_does_not_confirm_a_missing_payload(manager):
+    # A disk event (or a settings change) runs another pass within
+    # TC_PAYLOAD_RECHECK_MS of the first that found no payload: two passes,
+    # but not far enough apart to tell a disk still enumerating from an erase.
+    # Every time here is the manager's own, from its trace.
+    root,start,_,wait,inventory,volumes=manager
+    os.mkfifo(root/'disk-events')
+    recheck=TIMINGS['TC_PAYLOAD_RECHECK_MS']
+    def trace():
+        path=root/'trace'
+        rows=[]
+        for line in (path.read_text().splitlines() if path.exists() else []):
+            what,sep,at=line.rpartition(' at ')
+            if sep and what.startswith(('storage pass','payload ')):
+                rows.append((what,int(at)))
+        return rows
+    process=start();wait(started('smbd'))
+    inventory(volumes[1:]);(root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
+    process.send_signal(signal.SIGHUP)
+    wait(lambda _:any(what=='storage pass: no payload' for what,_ in trace()),20)
+    fd=os.open(root/'disk-events',os.O_WRONLY|os.O_NONBLOCK)
+    try:os.write(fd,b'x')
+    finally:os.close(fd)
+    wait(lambda _:any(what=='payload missing' for what,_ in trace()),20)
+    rows=trace()
+    first=next(i for i,(what,_) in enumerate(rows) if what=='storage pass: no payload')
+    verdict=next(i for i,(what,_) in enumerate(rows) if what=='payload missing')
+    absent=rows[first:verdict];t0=absent[0][1]
+    # Every pass from the first that found no payload to the verdict found
+    # none; the disk event's came sooner than the recheck and confirmed
+    # nothing; the verdict came with the first pass the recheck time later.
+    assert all(what=='storage pass: no payload' for what,_ in absent), rows
+    assert len(absent)>=3 and absent[1][1]-t0<recheck, rows
+    assert all(at-t0<recheck for _,at in absent[1:-1]) and absent[-1][1]-t0>=recheck, rows
+    assert rows[verdict][1]==absent[-1][1], rows
+    wait(lambda _:manager_titles(root)[-1].endswith(' payload=missing'),20)
+
+
 def test_data_disk_removal_reloads_without_restarting_unaffected_samba(manager):
     root,start,events,wait,inventory,volumes=manager
     process=start();initial=wait(started('smbd'))
@@ -3276,6 +3321,35 @@ def test_apple_netbios_daemon_is_stopped_without_waiting_for_the_next_audit(mana
         apple.wait()
 
 
+def test_an_audit_signals_no_process_that_took_a_pid_after_it_read_its_table(manager):
+    root,start,events,wait,_,_=manager
+    (root/'record-audit').touch()
+    start();wait(started('smbd'))
+    other=sleeper()
+    try:
+        quiet_audits(events)
+        (root/'audit-hold').touch()
+        count=sum(e['role']=='audit' for e in events())
+        # A foreign wcifsnd appears: the next pass starts an audit, which
+        # reads it into its table and is held there.
+        external(root,f'{other.pid} 1 {other.pid} S wcifsnd /sbin/wcifsnd\n',born=1)
+        wait(lambda rows:sum(e['role']=='audit' for e in rows)>count)
+        # The audit's table is the manager's at the fork, and wcifsnd needs no
+        # command line read: the change below cannot reach it.
+        # The wcifsnd exits and its PID goes to another program, which the
+        # manager's own table read (every TC_BUFSTALL_SAMPLE_MS, 250 ms here)
+        # shows before the held audit ends.
+        external(root,f'{other.pid} 1 {other.pid} S sleep /bin/sleep 60\n',born=2)
+        time.sleep(12*TIMINGS['TC_BUFSTALL_SAMPLE_MS']/1000)
+        audits=sum(e['role']=='audit' for e in events())
+        (root/'audit-hold').unlink()
+        wait(lambda rows:sum(e['role']=='audit' for e in rows)>audits,40)
+        assert other.poll() is None, other.returncode
+    finally:
+        if other.poll() is None:other.kill()
+        other.wait()
+
+
 def quiet_audits(events,quiet=5,timeout=40):
     """The audit count once no audit has started for `quiet` seconds: the
     one-second cadence plus an audit job slowed by a loaded host, still well
@@ -3978,6 +4052,47 @@ def test_unreadable_state_is_logged_once_until_it_returns(manager):
     assert stderr(root).count('cannot read buffer-cache state')==1
     kernel(root)
     until(root,lambda:'buffer-cache state readable again' in stderr(root))
+
+
+def test_a_disk_event_while_running_reads_the_inventory_again_at_once(manager):
+    root,start,_,wait,_,_=manager
+    os.mkfifo(root/'disk-events');(root/'record-acp').touch()
+    process=start()
+    def mast_reads(events):return [e for e in events if e['role']=='acp' and e.get('key')=='MaSt']
+    seen=mast_reads(wait(lambda events:mast_reads(events)));first=seen[-1]
+    fd=os.open(root/'disk-events',os.O_WRONLY|os.O_NONBLOCK)
+    try:os.write(fd,b'x')
+    finally:os.close(fd)
+    # The next regular read starts INVENTORY_MS (10 s) after the first one:
+    # the event's read, timed by the fake acp itself, comes well before it,
+    # however late this test saw the first.
+    second=mast_reads(wait(lambda events:len(mast_reads(events))>len(seen),timeout=15))[len(seen)]
+    assert second['at']-first['at']<10-1.5, second['at']-first['at']
+    process.terminate();process.wait(timeout=30)
+
+
+def test_a_disk_event_during_a_stop_leaves_the_drain_idle(manager):
+    root,start,_,wait,_,_=manager
+    os.mkfifo(root/'disk-events')
+    (root/'smbd-ignore-term').touch()
+    process=start();wait(lambda events:started('smbd')(events) and started('discovery')(events))
+    # smbd ignores SIGTERM, so the drain lasts the grace period (5 s here).
+    process.terminate()
+    wait(lambda events:any(e['kind']=='stop' and e['role']=='discovery' for e in events))
+    # A disk detached while the manager drains: its notification must still
+    # be read, or select returns at once on every pass until the drain ends.
+    fd=os.open(root/'disk-events',os.O_WRONLY|os.O_NONBLOCK)
+    try:os.write(fd,b'x')
+    finally:os.close(fd)
+    # The manager's own CPU time, not its children's, across a window far
+    # inside the 5 s drain: passes every 250 ms take milliseconds of it, a
+    # loop that spins all of it.
+    before=manager_cpu_seconds(process)
+    time.sleep(.8)
+    spent=manager_cpu_seconds(process)-before
+    assert process.poll() is None, 'the drain ended before the measurement did'
+    assert spent<.3, spent
+    process.wait(timeout=30)
 
 
 def test_stall_while_stopping_is_still_recovered(manager):
@@ -4895,18 +5010,21 @@ def test_waiting_on_the_handoff_does_not_spin(manager):
     (root/'diskd-probe-hold').touch()
     process=start()
     wait(lambda rows:any(e['role']=='diskd-probe' for e in rows))
-    def cpu_seconds():
-        minutes,seconds=subprocess.run(['ps','-o','time=','-p',str(process.pid)],capture_output=True,text=True,
-                                       check=True).stdout.strip().split(':')[-2:]
-        return int(minutes)*60+float(seconds)
-    before=cpu_seconds();started=time.monotonic()
+    before=manager_cpu_seconds(process);started=time.monotonic()
     while time.monotonic()-started<4:time.sleep(.1)
     # A loop that spins burns about 4 s here; an idle one a few hundredths.
-    assert cpu_seconds()-before<0.8, runtime_log(root)
+    assert manager_cpu_seconds(process)-before<0.8, runtime_log(root)
 
 
 def manager_cpu_seconds(process):
-    # macOS prints M:SS.ss, Linux [[DD-]HH:]MM:SS: minutes and seconds are last.
+    """The manager's CPU time so far, user and system. Linux's ps rounds it to
+    whole seconds, too coarse for the bounds here: /proc gives clock ticks.
+    macOS's ps prints M:SS.ss."""
+    stat=f'/proc/{process.pid}/stat'
+    if os.path.exists(stat):
+        # The fields after the parenthesised name: utime and stime are the 12th and 13th.
+        with open(stat) as file:fields=file.read().rsplit(')',1)[1].split()
+        return (int(fields[11])+int(fields[12]))/os.sysconf('SC_CLK_TCK')
     minutes,seconds=subprocess.run(['ps','-o','time=','-p',str(process.pid)],capture_output=True,text=True,
                                    check=True).stdout.strip().split(':')[-2:]
     return int(minutes)*60+float(seconds)
@@ -4951,7 +5069,7 @@ def test_an_owner_exit_with_an_inventory_read_in_flight_does_not_spin(manager):
     # A loop that spins burns about 4 s here; an idle one a few hundredths.
     assert manager_cpu_seconds(process)-before<0.8, runtime_log(root)
     assert ':residual_mounts' in handoff(root)
-    assert 'MaSt read failed, timed out, or was stopped by a diskd owner change' in runtime_log(root)
+    assert 'MaSt read stopped by a diskd owner change' in runtime_log(root)
 
 
 def test_a_conflict_that_clears_asks_the_remaining_diskd_again(manager):

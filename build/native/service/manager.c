@@ -16,6 +16,8 @@
 #include "inspect.h"
 #include "proctable.h"
 #include "audit_schedule.h"
+#include "storage_schedule.h"
+#include "mast_schedule.h"
 #include "delivery.h"
 #include "lifecycle.h"
 #include "stuck.h"
@@ -223,7 +225,9 @@ struct mast_result {
 struct manager {
     struct tc_events events;
     struct tc_storage_settle topology;
-    struct tc_storage_retry storage_retry;
+    /* When the next storage pass is due, and the payload verdict
+     * (storage_schedule.h). */
+    struct tc_storage_schedule storage_schedule;
     uint32_t storage_request;
     struct tc_storage_snapshot storage, applied_storage, storage_result;
     struct tc_samba_settings settings, applied_settings, settings_result;
@@ -249,6 +253,8 @@ struct manager {
      * accepted storage snapshot belongs to: a new owner's first pass starts
      * from no previous snapshot, so every volume is claimed again. */
     unsigned storage_job_generation, storage_owner_generation;
+    /* The diskd owner the MaSt read in flight reads for (handoff.generation). */
+    unsigned mast_job_generation;
     struct tc_process_table audited;
     unsigned long long owners_signature;
     int diskd_child_execd;
@@ -265,11 +271,11 @@ struct manager {
     char discovery_name[16];
     int discovery_diskless, discovery_afp, discovery_debug;
     int have_settings, have_applied, stopping, tune_ata;
-    int storage_dirty, ownership_ready;
+    int ownership_ready;
     unsigned blocked;
     struct tc_stopper stopper;
-    unsigned storage_revision, storage_generation;
-    long long mast_at, settings_at, storage_at;
+    long long settings_at;
+    struct tc_mast_schedule mast;
     struct tc_audit_schedule audits;
     /* The title's wait= word as last shown. */
     char wait_shown[64];
@@ -281,10 +287,6 @@ struct manager {
      * Staging, and so Samba, waits while the kernel hostname is unset. */
     char hostname[256];
     int hostname_waiting;
-    /* Two storage passes TC_PAYLOAD_RECHECK_MS apart found no payload on any
-     * disk (title). payload_recheck_at is the second pass, 0 when none. */
-    int payload_missing, payload_absent_seen;
-    long long payload_recheck_at;
     /* Since when a disk MaSt lists has not mounted while no other holds the
      * Samba files, on the manager's clock, -1 while that is not so (the
      * title's unmounted=). unmounted_paused is how much of that diskd spent
@@ -345,10 +347,22 @@ static void lower(long long *deadline, long long value) {
     if (value >= 0 && (*deadline < 0 || value < *deadline))
         *deadline = value;
 }
+/* A test trace with the manager's clock (testhook.h), so a test reads when
+ * from the product, not from its own thread; nothing on a device. */
+static void trace_at(const char *what, long long now) {
+#ifdef TC_NATIVE_TEST
+    char line[64];
+    snprintf(line, sizeof(line), "%s at %lld", what, now);
+    tc_test_trace(line);
+#else
+    (void)what;
+    (void)now;
+#endif
+}
 /* The title's payload= word: Samba's files missing from every disk, else
  * Samba's own verdict; NULL for none. */
 static const char *payload_word(const struct manager *m) {
-    return m->payload_missing ? "missing" : verdict_names[m->samba_unit.shown];
+    return m->storage_schedule.missing ? "missing" : verdict_names[m->samba_unit.shown];
 }
 /* Doctor reads started=, payload=missing|damaged|unreadable, rsync=missing|damaged|unreadable, wait=, unmounted=
  * and stuck=PID:COMM:WAIT:SECONDS[,...] from the title (stuck.h tc_manager_title; ps shows a sleep time of at most
@@ -680,6 +694,12 @@ static int audit_job(void *opaque) {
      * lines can block on a process stuck on the disk, so only this job does. */
     if (tc_process_table_build(&result.table, &m->procs, tc_proctable_argv))
         return tc_worker_finish(1);
+#ifdef TC_NATIVE_TEST
+    /* Host tests hold the audit after it read its table (audit-hold), as a
+     * slow one would be held, while the processes it lists change. */
+    while (tc_test_file("TC_TEST_AUDIT_HOLD"))
+        usleep(50000);
+#endif
     for (i = 0; i < UNITS; i++) {
         const struct managed *role = m->units[i]->role;
         struct unit_probe *probe = &result.probes[i];
@@ -717,10 +737,7 @@ static void invalidate_storage(struct manager *m, long long now) {
      * files stay published unless the payload or the shares turn out to have
      * changed. */
     unit_superseded(&m->rsync_unit, now);
-    m->storage_generation++;
-    m->storage_dirty = 1;
-    m->storage_at = now;
-    memset(&m->storage_retry, 0, sizeof(m->storage_retry));
+    tc_storage_invalidate(&m->storage_schedule, now);
     if (m->storage_job.group)
         tc_child_stop(&m->storage_job, now, 1);
 }
@@ -739,8 +756,8 @@ static int samba_settings_equal(const struct tc_samba_settings *a, const struct 
 }
 static void physical_event(struct manager *m, long long now) {
     invalidate_storage(m, now);
-    m->mast_at = now;
-    m->storage_at = now + TC_STORAGE_SETTLE_MS;
+    tc_mast_request(&m->mast, now);
+    tc_storage_hold(&m->storage_schedule, now + TC_STORAGE_SETTLE_MS);
 }
 static int mast_job(void *unused) {
     struct mast_result result = {0};
@@ -758,31 +775,39 @@ static int mast_job(void *unused) {
     return tc_worker_finish(tc_worker_result(&result, sizeof(result)) ? 1 : 0);
 }
 static void pump_inventory(struct manager *m, long long now) {
+    long long due;
     if (m->mast_job.group && tc_child_poll(&m->mast_job, now)) {
         struct tc_inventory inventory;
         if (tc_child_ok(&m->mast_job) && !m->mast_job.stopping &&
             m->mast_job.used == sizeof(m->mast_result) && m->mast_result.status == ACP_OK &&
             !tc_mast_parse(&inventory, m->mast_result.text, m->mast_result.length)) {
+            tc_mast_finished(&m->mast, now, TC_MAST_READ, INVENTORY_MS, JOB_RETRY_MS);
             if (tc_storage_observe(&m->topology, &inventory, now))
                 invalidate_storage(m, now);
-            else if (!m->topology.pending && !m->storage_dirty && !m->storage_job.group &&
+            else if (!m->topology.pending && !m->storage_schedule.dirty && !m->storage_job.group &&
                      tc_storage_refresh_needed(&m->storage, &m->topology.stable))
                 invalidate_storage(m, now);
             if (m->topology.pending)
-                lower(&m->mast_at, m->topology.confirm_at > now ? m->topology.confirm_at : now + 1000);
+                tc_mast_soon(&m->mast, m->topology.confirm_at > now ? m->topology.confirm_at : now + 1000);
+        } else if (m->mast_job_generation != m->handoff.generation) {
+            /* Stopped by a diskd owner change, which cleared the inventory:
+             * the new owner's read starts once it is ready, not a retry later. */
+            timestamped_fprintf(stderr, "manager: MaSt read stopped by a diskd owner change\n");
+            tc_mast_finished(&m->mast, now, TC_MAST_OWNER_CHANGED, INVENTORY_MS, JOB_RETRY_MS);
         } else {
-            timestamped_fprintf(stderr, "manager: MaSt read failed, timed out, or was stopped by a diskd owner "
-                                        "change; retaining the last valid inventory (an owner change clears it)\n");
-            m->mast_at = now + JOB_RETRY_MS;
+            timestamped_fprintf(stderr, "manager: MaSt read failed or timed out; retaining the last valid inventory\n");
+            tc_mast_finished(&m->mast, now, TC_MAST_FAILED, INVENTORY_MS, JOB_RETRY_MS);
         }
         tc_child_close(&m->mast_job);
     }
     /* MaSt comes from diskd through ACPd: it is read for the current owner only. */
-    if (!m->mast_job.group && now >= m->mast_at && tc_diskd_ready(&m->handoff)) {
-        m->mast_at = now + INVENTORY_MS;
+    due = tc_mast_due(&m->mast);
+    if (!m->mast_job.group && due >= 0 && now >= due && tc_diskd_ready(&m->handoff)) {
+        tc_mast_started(&m->mast, now);
+        m->mast_job_generation = m->handoff.generation;
         if (tc_child_fork(&m->mast_job, mast_job, NULL, MANAGER_LOG, &m->mast_result,
                           sizeof(m->mast_result), now + 25000))
-            m->mast_at = now + JOB_RETRY_MS;
+            tc_mast_start_failed(&m->mast, now, JOB_RETRY_MS);
     }
 }
 static void pump_settings(struct manager *m, long long now) {
@@ -837,10 +862,11 @@ static int units_running(const struct manager *m) {
     return 0;
 }
 static void pump_storage(struct manager *m, long long now) {
+    struct tc_storage_schedule *schedule = &m->storage_schedule;
+    long long due;
     if (m->storage_job.group && tc_child_poll(&m->storage_job, now)) {
         if (tc_child_ok(&m->storage_job) && !m->storage_job.stopping &&
-            m->storage_job.used == sizeof(m->storage_result) &&
-            m->storage_revision == m->storage_generation) {
+            m->storage_job.used == sizeof(m->storage_result) && tc_storage_current(schedule)) {
             int projected_change = !storage_projection_same(&m->storage, &m->storage_result);
             /* Another payload, or none, is another file to copy and check,
              * for each unit. */
@@ -856,10 +882,7 @@ static void pump_storage(struct manager *m, long long now) {
                 unit_changed(&m->rsync_unit, now);
             m->storage = m->storage_result;
             m->storage_owner_generation = m->storage_job_generation;
-            m->storage_dirty = 0;
-            m->storage_at = 0;
             m->tune_ata = 0;
-            tc_storage_retry_finish(&m->storage_retry, now, storage_pending(m) != 0);
             if (projected_change) changed(m, now);
             if (m->storage.payload_index < 0) {
                 /* Explicit product policy: a missing payload stops Samba,
@@ -874,33 +897,26 @@ static void pump_storage(struct manager *m, long long now) {
                  * inspected; any of them may yet hold the payload. */
                 int absent = m->storage.payload_index < 0 && m->storage.available && !m->storage.readonly &&
                              !storage_pending(m);
-                int missing = absent && m->payload_absent_seen;
-                if (absent && !m->payload_absent_seen)
-                    m->payload_recheck_at = now + TC_PAYLOAD_RECHECK_MS;
-                else if (!absent)
-                    m->payload_recheck_at = 0;
-                m->payload_absent_seen = absent;
-                if (missing != m->payload_missing) {
-                    m->payload_missing = missing;
+                int missing = schedule->missing;
+                tc_storage_finished(schedule, now, 1, storage_pending(m) != 0, absent, TC_PAYLOAD_RECHECK_MS);
+                trace_at(absent ? "storage pass: no payload" : "storage pass", now);
+                if (schedule->missing != missing) {
+                    trace_at(schedule->missing ? "payload missing" : "payload found", now);
                     set_manager_title(m);
                 }
             }
-        } else {
-            tc_storage_retry_finish(&m->storage_retry, now, 1);
-            m->storage_at = m->storage_retry.at;
-        }
+        } else
+            /* Failed, or superseded by a newer request (invalidate_storage),
+             * which scheduled the next pass: the schedule tells them apart. */
+            tc_storage_finished(schedule, now, 0, 0, 0, TC_PAYLOAD_RECHECK_MS);
         tc_child_close(&m->storage_job);
     }
-    if (m->payload_recheck_at && now >= m->payload_recheck_at && !m->storage_job.group) {
-        m->payload_recheck_at = 0;
-        m->storage_dirty = 1;
-        m->storage_at = now;
-    }
-    if ((m->storage_dirty || (storage_pending(m) && now >= m->storage_retry.at)) && m->have_settings && m->topology.initialized && !m->topology.pending &&
-        !m->storage_job.group && !units_staging(m) && now >= m->storage_at && tc_diskd_ready(&m->handoff)) {
-        m->storage_revision = m->storage_generation;
+    tc_storage_tick(schedule, now, m->storage_job.group != 0);
+    due = tc_storage_due(schedule, storage_pending(m) != 0);
+    if (due >= 0 && now >= due && m->have_settings && m->topology.initialized && !m->topology.pending &&
+        !m->storage_job.group && !units_staging(m) && tc_diskd_ready(&m->handoff)) {
         m->storage_job_generation = m->handoff.generation;
-        m->storage_request = m->storage_dirty ? UINT32_MAX : storage_pending(m);
+        m->storage_request = tc_storage_started(schedule) ? UINT32_MAX : storage_pending(m);
         /* At most 16 disks, each with a bounded native activation. Child
          * death and TERM remain responsive throughout this setup job. */
         long long budget = 10000 + (long long)m->topology.stable.count *
@@ -909,7 +925,7 @@ static void pump_storage(struct manager *m, long long now) {
                                         45000);
         if (tc_child_fork(&m->storage_job, storage_job, m, MANAGER_LOG, &m->storage_result,
                           sizeof(m->storage_result), now + budget))
-            m->storage_at = now + JOB_RETRY_MS;
+            tc_storage_hold(schedule, now + JOB_RETRY_MS);
     }
 }
 static const char *role_name(enum tc_process_role role) {
@@ -1079,6 +1095,19 @@ static long long standing_audit(const struct manager *m, long long now) {
 static long long audit_due(const struct manager *m, long long now) {
     return tc_audit_due(&m->audits, AUDIT_MS, standing_audit(m, now));
 }
+/* The process the audit's table listed under `pid` is the one this pass's
+ * table lists: the same start time. The audit read its table when it started,
+ * up to its budget earlier, and the PID may since name another process. This
+ * pass's table is itself up to TC_BUFSTALL_SAMPLE_MS old; NetBSD hands out
+ * PIDs in turn, so one reused within that is not worth another read. */
+static int still_the_audited_process(const struct manager *m, const struct tc_process_table *table, pid_t pid) {
+    const struct tc_proc *live = tc_proctable_live(&m->procs, pid);
+    size_t i;
+    for (i = 0; i < table->count; i++)
+        if (table->processes[i].pid == pid)
+            return live && live->born == table->processes[i].born;
+    return 0;
+}
 static void apply_audit(struct manager *m, long long now) {
     static struct tc_stop_signal signals[TC_PROCESS_MAX];
     const struct tc_stop_ours ours = {m->smb.child.group, m->rsync.child.group, m->discovery.child.pid,
@@ -1098,6 +1127,8 @@ static void apply_audit(struct manager *m, long long now) {
      * retries native NBNS locally without surrendering a working socket. */
     count = tc_stopper_step(&m->stopper, table, &ours, now, signals, &blocked);
     for (i = 0; i < count; i++) {
+        if (!still_the_audited_process(m, table, signals[i].pid))
+            continue;
         /* SIGTERM is routine cleanup. A process that outlives it is rare and
          * worth one line; later audits resend SIGKILL quietly. */
         if (signals[i].first_kill)
@@ -1105,6 +1136,7 @@ static void apply_audit(struct manager *m, long long now) {
                                 role_name(signals[i].role), (int)signals[i].pid, (int)signals[i].group,
                                 signals[i].waited_ms);
         kill(signals[i].pid, signals[i].sig);
+        tc_stopper_sent(&m->stopper, &signals[i]);
     }
     m->blocked = blocked;
     /* A second later: whether the signalled processes went. */
@@ -1398,7 +1430,7 @@ static void pump_diskd(struct manager *m, long long now) {
     }
     if (before != TC_DISKD_READY && tc_diskd_ready(&m->handoff)) {
         invalidate_storage(m, now);
-        m->mast_at = now;
+        tc_mast_request(&m->mast, now);
     }
     report_handoff(m);
     watch = tc_diskd_watch(&m->handoff, now, m->procs_valid && m->sample_at == now);
@@ -1990,9 +2022,11 @@ static int finish_run(struct unit *u, long long now) {
         return 1;
     }
     k->discard();
+    /* A superseded run keeps the retry its supersede left (unit_changed
+     * starts the episode over): it failed nothing. */
     if (current && k->backs_off)
         tc_storage_retry_finish(&u->retry, now, 1);
-    else
+    else if (current)
         u->retry.at = now + JOB_RETRY_MS;
     if (!current)
         timestamped_fprintf(stderr, "manager: %s staging superseded; staging again\n", k->name);
@@ -2054,7 +2088,7 @@ static void pump_unit(struct manager *m, struct unit *u, long long now) {
             invalidate_storage(m, now);
     }
     if (!(u->dirty || tc_image_wanted(&u->image)) || !m->have_settings || !k->wanted(m) || !k->may_stage(m) ||
-        m->storage.payload_index < 0 || m->storage_dirty || m->topology.pending || m->storage_job.group ||
+        m->storage.payload_index < 0 || m->storage_schedule.dirty || m->topology.pending || m->storage_job.group ||
         u->job.group || !m->ownership_ready || (m->blocked & k->block) || now < next_run_at(u) ||
         !tc_diskd_ready(&m->handoff))
         return;
@@ -2067,7 +2101,7 @@ static void pump_unit(struct manager *m, struct unit *u, long long now) {
  * the files it published. */
 static int unit_may_start(const struct manager *m, const struct unit *u) {
     return m->have_settings && u->kind->wanted(m) && !u->dirty && u->image.state == TC_IMAGE_VERIFIED &&
-           !u->role->child.group && !(m->blocked & u->kind->block) && !m->storage_dirty &&
+           !u->role->child.group && !(m->blocked & u->kind->block) && !m->storage_schedule.dirty &&
            m->storage.payload_index >= 0 && m->ownership_ready && tc_diskd_ready(&m->handoff);
 }
 static int unit_always(const struct manager *m) {
@@ -2228,7 +2262,7 @@ static void reconcile_roles(struct manager *m, long long now) {
      * or no disk holds its payload, they go when nothing runs or stages
      * them; a staging run could otherwise write them again after the
      * unlink. Files an earlier manager left go the same way. */
-    if (m->have_settings && (!m->settings.config.rsync || (!m->storage_dirty && m->storage.payload_index < 0)) &&
+    if (m->have_settings && (!m->settings.config.rsync || (!m->storage_schedule.dirty && m->storage.payload_index < 0)) &&
         m->ownership_ready && !m->rsync.child.group && !m->rsync_unit.job.group && !(m->blocked & BLOCK_RSYNC) &&
         tc_image_in_ram(&m->rsync_unit.image) && (!unlink(TC_RSYNC_BIN) || errno == ENOENT) &&
         (!unlink(TC_RSYNC_CONF) || errno == ENOENT))
@@ -2318,9 +2352,10 @@ int tc_manager_main(int argc, char **argv) {
     m->disk_work_at = m->netbios_at = -1;
     tc_acpd_quiet_init(&m->acpd_quiet);
     m->unmounted_since = -1;
+    tc_storage_schedule_init(&m->storage_schedule);
+    tc_mast_init(&m->mast);
     m->telemetry.duplex = 1;
     set_manager_title(m);
-    m->storage_dirty = 1;
     timestamped_fprintf(stderr, "manager: starting native supervision\n");
     for (;;) {
         fd_set reads;
@@ -2344,14 +2379,12 @@ int tc_manager_main(int argc, char **argv) {
                 break;
         } else {
             observe_hostname(m, now);
-            if (tc_events_disks(&m->events))
+            if (events & TC_EVENT_DISK)
                 physical_event(m, now);
             if (events & TC_EVENT_RELOAD) {
-                if (storage_pending(m) || m->storage_dirty) {
-                    m->storage_retry.at = now;
-                    m->storage_at = now;
-                }
-                m->mast_at = m->settings_at = now;
+                tc_storage_reload(&m->storage_schedule, now, storage_pending(m) != 0);
+                tc_mast_request(&m->mast, now);
+                m->settings_at = now;
                 tc_audit_request(&m->audits, now);
             }
             pump_audit(m, now);
@@ -2381,19 +2414,17 @@ int tc_manager_main(int argc, char **argv) {
             tc_child_prepare(children[i], &reads, &maxfd, &deadline);
         if (!m->stopping) {
             /* MaSt is read only once the handoff is ready (pump_inventory):
-             * a past mast_at before then would spin this loop. */
+             * a past due time before then would spin this loop. */
             if (!m->mast_job.group && tc_diskd_ready(&m->handoff))
-                lower(&deadline, m->mast_at);
+                lower(&deadline, tc_mast_due(&m->mast));
             if (!m->settings_job.group)
                 lower(&deadline, m->settings_at);
             if (!m->audit_job.group)
                 lower(&deadline, audit_due(m, now));
             if (!m->storage_job.group && !units_staging(m) && m->have_settings &&
                 m->topology.initialized && !m->topology.pending && tc_diskd_ready(&m->handoff)) {
-                if (m->storage_dirty) lower(&deadline, m->storage_at);
-                else if (storage_pending(m))
-                    lower(&deadline, m->storage_retry.at > m->storage_at ? m->storage_retry.at : m->storage_at);
-                if (m->payload_recheck_at) lower(&deadline, m->payload_recheck_at);
+                /* The same due time pump_storage starts a pass at. */
+                lower(&deadline, tc_storage_due(&m->storage_schedule, storage_pending(m) != 0));
             }
         }
         if (tc_wait_until(&reads, maxfd, now, deadline) < 0) {

@@ -65,11 +65,32 @@ static void term_then_kill_logged_once(void) {
     /* Then SIGKILL, logged the first time only. */
     assert(tc_stopper_step(&s, &table, &OURS, 1000 + TC_STALE_KILL_MS, out, &blocked) == 1);
     assert(out[0].sig == SIGKILL && out[0].first_kill && out[0].waited_ms == TC_STALE_KILL_MS);
+    tc_stopper_sent(&s, &out[0]);
     assert(tc_stopper_step(&s, &table, &OURS, 2000 + TC_STALE_KILL_MS, out, &blocked) == 1);
     assert(out[0].sig == SIGKILL && !out[0].first_kill && blocked == BLOCK_RSYNC);
     /* Gone from the table: forgotten, and nothing blocks. */
     rows(p, 0);
     assert(tc_stopper_step(&s, &table, &OURS, 3000 + TC_STALE_KILL_MS, out, &blocked) == 0 && !blocked && !s.count);
+}
+static void a_kill_not_sent_is_logged_when_it_is(void) {
+    /* The manager skips a signal whose PID changed hands, or that it could
+     * not check: the next SIGKILL to the target is still its first. */
+    struct tc_stopper s = {0};
+    const struct tc_process_info p[] = {proc(904, 1, 904, TC_PROC_RSYNC), proc(903, 1, 903, TC_PROC_SMBD)};
+    rows(p, 2);
+    assert(tc_stopper_step(&s, &table, &OURS, 0, out, &blocked) == 2);
+    /* A TERM sent marks nothing. */
+    tc_stopper_sent(&s, &out[0]);
+    assert(tc_stopper_step(&s, &table, &OURS, TC_STALE_KILL_MS, out, &blocked) == 2);
+    assert(out[0].sig == SIGKILL && out[0].first_kill && out[1].sig == SIGKILL && out[1].first_kill);
+    /* Only 903's went. */
+    tc_stopper_sent(&s, &out[1]);
+    assert(tc_stopper_step(&s, &table, &OURS, TC_STALE_KILL_MS + 1000, out, &blocked) == 2);
+    assert(out[0].pid == 904 && out[0].first_kill && out[1].pid == 903 && !out[1].first_kill);
+    /* A target already gone from the table is ignored. */
+    const struct tc_stop_signal gone = {999, 999, TC_PROC_RSYNC, SIGKILL, 1, TC_STALE_KILL_MS};
+    tc_stopper_sent(&s, &gone);
+    assert(s.count == 2 && !s.entries[0].killed && s.entries[1].killed);
 }
 static void telemetry_is_never_killed(void) {
     struct tc_stopper s = {0};
@@ -107,6 +128,7 @@ int main(void) {
     ours_are_never_targets();
     each_role_blocks_its_own();
     term_then_kill_logged_once();
+    a_kill_not_sent_is_logged_when_it_is();
     telemetry_is_never_killed();
     reused_pid_is_a_new_target();
     several_at_once();

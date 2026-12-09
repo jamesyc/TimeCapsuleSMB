@@ -31,8 +31,9 @@ struct tc_stopper {
     struct tc_stop_entry entries[TC_PROCESS_MAX];
     size_t count;
 };
-/* One signal to send. first_kill: the first SIGKILL to this target, which
- * the manager logs once (a TERM is routine cleanup). */
+/* One signal to send. first_kill: no SIGKILL has gone to this target yet, so
+ * the manager logs this one (a TERM is routine cleanup); it stays set until
+ * tc_stopper_sent says one went. */
 struct tc_stop_signal {
     pid_t pid, group;
     enum tc_process_role role;
@@ -44,4 +45,7 @@ struct tc_stop_signal {
  * forgotten. */
 size_t tc_stopper_step(struct tc_stopper *, const struct tc_process_table *, const struct tc_stop_ours *, long long now,
                        struct tc_stop_signal *out, unsigned *blocked);
+/* The caller sent this signal: a SIGKILL marks its target killed. One the
+ * caller skipped (the PID changed hands) leaves the target as it was. */
+void tc_stopper_sent(struct tc_stopper *, const struct tc_stop_signal *);
 #endif

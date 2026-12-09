@@ -56,6 +56,8 @@ native/samba/image.c
 native/service/inspect.c
 native/service/lifecycle.c
 native/service/audit_schedule.c
+native/service/storage_schedule.c
+native/service/mast_schedule.c
 native/service/delivery.c
 native/service/manager.c
 native/service/diskd.c

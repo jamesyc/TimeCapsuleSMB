@@ -43,7 +43,6 @@ size_t tc_stopper_step(struct tc_stopper *s, const struct tc_process_table *tabl
         if (killable && now - e.since >= TC_STALE_KILL_MS) {
             out[count].sig = SIGKILL;
             out[count].first_kill = !e.killed;
-            e.killed = 1;
         }
         next[count++] = e;
         *blocked |= block;
@@ -51,4 +50,12 @@ size_t tc_stopper_step(struct tc_stopper *s, const struct tc_process_table *tabl
     memcpy(s->entries, next, count * sizeof(next[0]));
     s->count = count;
     return count;
+}
+void tc_stopper_sent(struct tc_stopper *s, const struct tc_stop_signal *sent) {
+    size_t i;
+    if (sent->sig != SIGKILL)
+        return;
+    for (i = 0; i < s->count; i++)
+        if (s->entries[i].id.pid == sent->pid)
+            s->entries[i].killed = 1;
 }

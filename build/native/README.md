@@ -325,6 +325,35 @@ the next. One that fails or loses its result is retried 5 s (`JOB_RETRY_MS`)
 later, and nothing audits sooner. Nothing overwrites another wish, so no
 event pushes a deadline audit later.
 
+## Storage schedule
+
+`service/storage_schedule.c` says when the next storage pass is due and
+whether the payload is missing, in place of separate flags and times in the
+manager. A full pass is due when the inventory, the settings or a disk
+changes (at once, or after the disk settles, 5 s); otherwise the retries
+the last pass left run at their retry time (5 s, then 15 s, then 60 s), and
+SIGHUP brings either forward. A pass that a newer change overtakes while it
+runs failed nothing: it takes no backoff step, and the change already
+scheduled the next pass. The payload is missing once two finished passes at
+least 30 s (`TC_PAYLOAD_RECHECK_MS`) apart found no payload on any disk: a
+pass sooner than that, for a settings change or a disk event, confirms
+nothing. The pass that rechecks waits for a disk still settling, and a pass
+that reaches the verdict by itself (it started before the recheck time and
+ended after it) leaves no recheck to run. The start gate and the select
+deadline both take the due time from the schedule.
+
+## MaSt schedule
+
+`service/mast_schedule.c` says when the manager next reads MaSt, the disk
+table diskd reports through ACPd. While a read runs nothing else is due; its
+end decides the next one. A read that worked is followed `INVENTORY_MS`
+(10 s) after it started, so a slow read does not push the polls apart; one
+that failed is retried 5 s after it ended; one a diskd owner change stopped
+is followed as soon as the new owner is ready. A disk event, SIGHUP or a new
+owner asks for a read now, and when it arrives during a read, the next one
+starts as soon as that read ends, whatever its outcome. A disk change waiting
+to be confirmed brings the next read forward to its confirmation time.
+
 ## Delivery
 
 `service/delivery.c` says whether the running program has the files its

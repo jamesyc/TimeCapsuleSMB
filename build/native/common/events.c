@@ -47,6 +47,12 @@ static int disk_events_open(void) {
 fail:
     close(fd);
     return -1;
+#elif defined(TC_NATIVE_TEST)
+    /* Host tests: a FIFO the test writes a byte to for each device event.
+     * Opened read-write, so this process is a writer too: a FIFO with none
+     * reads as end of file, which select would report on every pass. */
+    const char *path = getenv("TC_TEST_DISK_EVENTS");
+    return path ? open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC) : -1;
 #else
     return -1;
 #endif
@@ -103,6 +109,7 @@ void tc_events_prepare(const struct tc_events *events, fd_set *reads, int *maxfd
             *maxfd = events->disk;
     }
 }
+static int disk_events_take(struct tc_events *);
 unsigned tc_events_take(struct tc_events *events) {
     sigset_t mask, old;
     unsigned result;
@@ -114,9 +121,13 @@ unsigned tc_events_take(struct tc_events *events) {
     while (read(events->wake[0], bytes, sizeof(bytes)) > 0) {
     }
     sigprocmask(SIG_SETMASK, &old, NULL);
+    if (disk_events_take(events))
+        result |= TC_EVENT_DISK;
     return result;
 }
-int tc_events_disks(struct tc_events *events) {
+/* Reads every device notification waiting: 1 when one says a device came or
+ * went. */
+static int disk_events_take(struct tc_events *events) {
 #if defined(__NetBSD__)
     struct kevent changes[16];
     struct timespec zero = {0, 0};
@@ -143,6 +154,14 @@ failed:
     fputs("events: device notification failed; using inventory fallback\n", stderr);
     close(events->disk);
     events->disk = -1;
+    return changed;
+#elif defined(TC_NATIVE_TEST)
+    char bytes[64];
+    int changed = 0;
+    if (events->disk < 0)
+        return 0;
+    while (read(events->disk, bytes, sizeof(bytes)) > 0)
+        changed = 1;
     return changed;
 #else
     (void)events;
