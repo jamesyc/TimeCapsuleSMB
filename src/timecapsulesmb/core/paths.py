@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import json
 import os
 import platform
 import re
+import tempfile
 from importlib import resources
 from pathlib import Path
 
@@ -89,6 +91,30 @@ def manifest_artifact_paths() -> tuple[str, ...]:
 
 def _resolve_user_path(path: Path | str) -> Path:
     return Path(path).expanduser().resolve()
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Replace `path` with `data` whole, creating its folder.
+
+    A reader sees the old file or the new one, never part of one, and a
+    failed write (raised as OSError) leaves the old file and no temporary one.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as temp:
+            temp_path = Path(temp.name)
+            temp.write(data)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp_path, path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            with contextlib.suppress(OSError):
+                temp_path.unlink()
 
 
 def safe_path_part(value: str, *, default: str = "device") -> str:

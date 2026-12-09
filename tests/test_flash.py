@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import struct
 import sys
 import tempfile
@@ -759,6 +760,75 @@ class FlashBackupServiceTests(unittest.TestCase):
                 self.assertEqual((last.status.value, last.stage, last.may_have_modified), ("failed", stage, started))
                 self.assertEqual([call.kwargs["record"].status.value for call in record.call_args_list],
                                  ["attempting", "failed"] if started else ["failed"])
+
+    def _write_with_a_full_disk(self, *, saves_before_full: int, read_back_fails: bool) -> dict[str, object]:
+        """Run the primary write against a saved backup whose manifest saves
+        during the write fail once `saves_before_full` have succeeded; ACP is
+        faked, and only an on_sending that returns lets the write through."""
+        target = SimpleNamespace(connection=SshConnection("root@10.0.0.2", "pw", "-o foo"), acp_host="10.0.0.2",
+                                 compatibility=SimpleNamespace(os_release="4.0_STABLE"))
+        plan = FlashPlan(mode="restore", target_bank=SimpleNamespace(name="primary", device="/dev/rflash0.raw"),
+                         payload=make_payload(), apple_match=None, already_satisfied=False, follow_up=FollowUp.RESTART)
+        sent: list[bytes] = []
+
+        def flash(_host: str, _password: str, data: bytes, *, timeout: float, on_sending) -> SimpleNamespace:
+            on_sending()
+            sent.append(data)
+            return SimpleNamespace(command=0x03, reply_body=b"")
+
+        real_replace = os.replace
+        saves = [0]
+
+        def replace(source: object, destination: object) -> None:
+            saves[0] += 1
+            if saves[0] > saves_before_full:
+                raise OSError(28, "No space left on device")
+            real_replace(source, destination)
+
+        heard: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_dir = Path(tmp)
+            manifest: dict[str, object] = {"backup_dir": str(backup_dir)}
+            flash_service.save_flash_manifest(backup_dir=backup_dir, manifest=manifest)
+            bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir)
+            with mock.patch("timecapsulesmb.services.flash.flash_firmware_bank", side_effect=flash), \
+                    mock.patch("timecapsulesmb.services.flash.dump_remote_bank",
+                               side_effect=SshError("read-back timed out") if read_back_fails else None), \
+                    mock.patch("timecapsulesmb.core.paths.os.replace", side_effect=replace):
+                with self.assertRaises(FlashAnalysisError) as raised:
+                    flash_service.write_flash_plan(target=target, bundle=bundle, plan=plan, stage=heard.append)
+            on_disk = flash_service.load_flash_manifest(backup_dir).get("write_outcome")
+            leftovers = [path.name for path in backup_dir.iterdir() if path.name != "manifest.json"]
+        return {"error": raised.exception, "sent": sent, "heard": heard, "on_disk": on_disk,
+                "in_memory": flash_service.saved_write_record(bundle), "leftovers": leftovers}
+
+    def test_a_write_whose_record_cannot_be_saved_is_never_sent(self) -> None:
+        # The full disk refuses the record that the write is about to start.
+        run = self._write_with_a_full_disk(saves_before_full=0, read_back_fails=False)
+
+        self.assertIs(run["error"].code, ErrorCode.OPERATION_FAILED)
+        self.assertIn("nothing was written", str(run["error"]))
+        self.assertIn("No space left on device", str(run["error"]))
+        self.assertEqual((run["sent"], run["heard"]), ([], []))
+        # The manifest keeps what it held: no record, so the backup still describes the banks.
+        self.assertIsNone(run["on_disk"])
+        self.assertEqual((run["in_memory"].status.value, run["in_memory"].may_have_modified), ("failed", False))
+        self.assertEqual(run["leftovers"], [])
+
+    def test_a_failure_record_that_cannot_be_saved_does_not_hide_the_failure(self) -> None:
+        # "attempting" is saved, the write is sent, the read-back fails, and the
+        # disk is full by the time the failure is recorded.
+        run = self._write_with_a_full_disk(saves_before_full=1, read_back_fails=True)
+
+        self.assertIs(run["error"].code, ErrorCode.FLASH_WRITE_NOT_VERIFIED)
+        self.assertEqual(len(run["sent"]), 1)
+        self.assertEqual(run["heard"], ["write_primary_bank", "post_write_validation"])
+        # The manifest keeps "attempting", which is as cautious as the failure it could not save.
+        self.assertEqual((run["on_disk"]["status"], run["on_disk"]["write_may_have_modified_device"]),
+                         ("attempting", True))
+        self.assertEqual((run["in_memory"].status.value, run["in_memory"].stage, run["in_memory"].may_have_modified),
+                         ("failed", "post_write_validation", True))
+        self.assertEqual(run["leftovers"], [])
 
     def test_a_plan_with_nothing_to_write_is_never_sent(self) -> None:
         # A restore with nothing to write still names its bank and build;

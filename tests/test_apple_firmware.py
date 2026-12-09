@@ -79,7 +79,7 @@ class AppleFirmwareTests(unittest.TestCase):
             catalog_path.write_bytes(old_catalog)
 
             with mock.patch("timecapsulesmb.apple_firmware.http_get", return_value=new_catalog):
-                with mock.patch("timecapsulesmb.apple_firmware.os.replace", side_effect=OSError("disk full")):
+                with mock.patch("timecapsulesmb.core.paths.os.replace", side_effect=OSError("disk full")):
                     entries = load_apple_firmware_catalog(cache_dir=cache_dir)
 
             leftovers = list(cache_dir.glob(".version.xml.*.tmp"))
@@ -147,7 +147,7 @@ class AppleFirmwareTests(unittest.TestCase):
             path = cache_dir / "113" / "7.8.1.basebinary"
 
             with mock.patch("timecapsulesmb.apple_firmware.http_get", return_value=b"template"):
-                with mock.patch("timecapsulesmb.apple_firmware.os.replace", side_effect=OSError("disk full")):
+                with mock.patch("timecapsulesmb.core.paths.os.replace", side_effect=OSError("disk full")):
                     candidate = download_firmware_template_to_cache(
                         url="https://example.invalid/7.8.1.basebinary",
                         path=path,

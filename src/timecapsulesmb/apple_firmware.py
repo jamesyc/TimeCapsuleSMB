@@ -3,16 +3,14 @@ from __future__ import annotations
 from collections.abc import Iterable
 import contextlib
 from dataclasses import dataclass, field
-import os
 import plistlib
 import re
-import tempfile
 import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse
 
 from timecapsulesmb.core.error_codes import ErrorCode
-from timecapsulesmb.core.paths import default_user_data_dir, safe_path_part
+from timecapsulesmb.core.paths import atomic_write_bytes, default_user_data_dir, safe_path_part
 from timecapsulesmb.flash import FlashAnalysisError, sha256_hex
 from timecapsulesmb.transport.http import http_get
 
@@ -131,31 +129,6 @@ def normalize_syap(value: str | int | None) -> str:
         raise FlashAnalysisError(f"Cannot select firmware template because syAP is invalid: {text!r}") from exc
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temp:
-            temp_path = Path(temp.name)
-            temp.write(data)
-            temp.flush()
-            os.fsync(temp.fileno())
-        os.replace(temp_path, path)
-        temp_path = None
-    finally:
-        if temp_path is not None:
-            try:
-                temp_path.unlink()
-            except OSError:
-                pass
-
-
 def _parse_firmware_catalog(data: bytes) -> list[dict[str, object]]:
     try:
         catalog = plistlib.loads(data)
@@ -199,7 +172,7 @@ def _download_or_cached_catalog(*, cache_dir: Path, downloads: FirmwareDownloads
             )
         return cached
     try:
-        _atomic_write_bytes(catalog_path, catalog_data)
+        atomic_write_bytes(catalog_path, catalog_data)
     except OSError:
         # The cache only spares a later run the download: the catalog just
         # downloaded is still the newest one.
@@ -296,7 +269,7 @@ def download_firmware_template_to_cache(
         )
     cached_path: Path | None = path
     try:
-        _atomic_write_bytes(path, data)
+        atomic_write_bytes(path, data)
     except OSError:
         # The cache only spares a later run the download: the build
         # downloaded whole is still the one to use.

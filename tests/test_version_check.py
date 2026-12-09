@@ -236,7 +236,7 @@ class VersionCheckTests(unittest.TestCase):
             self.assertFalse(result.should_block)
             self.assertEqual(len(calls), 1)
             # The temp file beside an unwritable cache path is removed again.
-            self.assertEqual(list(cache_path.parent.glob(f"{cache_path.name}.*.tmp")), [])
+            self.assertEqual(list(cache_path.parent.glob(f".{cache_path.name}.*.tmp")), [])
 
     def test_cache_is_replaced_whole_and_leaves_no_temp_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -256,7 +256,7 @@ class VersionCheckTests(unittest.TestCase):
             save_cached_payload(self.metadata(), cache_path=cache_path, now=1000.0)
             before = cache_path.read_text()
 
-            with mock.patch("timecapsulesmb.services.version_check.os.replace", side_effect=OSError("disk full")):
+            with mock.patch("timecapsulesmb.core.paths.os.replace", side_effect=OSError("disk full")):
                 save_cached_payload(self.metadata(current_version=20009), cache_path=cache_path, now=2000.0)
 
             self.assertEqual(cache_path.read_text(), before)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -11,7 +12,7 @@ from timecapsulesmb.apple_firmware import firmware_source_field, normalize_syap
 from timecapsulesmb.core.config import AIRPORT_IDENTITIES_BY_SYAP
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.net import endpoint_host
-from timecapsulesmb.core.paths import default_user_data_dir, safe_path_part
+from timecapsulesmb.core.paths import atomic_write_bytes, default_user_data_dir, safe_path_part
 from timecapsulesmb.device.compat import DeviceCompatibility, is_netbsd4_payload_family, payload_family_description
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.flash import (
@@ -370,8 +371,9 @@ def save_flash_banks(*, backup_dir: Path, primary: bytes, secondary: bytes) -> N
 
 
 def save_flash_manifest(*, backup_dir: Path, manifest: dict[str, object]) -> None:
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    (backup_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    """Replace the manifest whole: a write records each step in it, and a save
+    that fails, on a full disk for example, keeps the one before."""
+    atomic_write_bytes(backup_dir / "manifest.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
 
 def load_flash_manifest(backup_dir: Path) -> dict[str, object]:
@@ -840,6 +842,12 @@ def write_flash_plan(
     secondary rewrite) and post_write_validation once the write itself has
     finished. A failure is recorded with the stage it reached and whether the
     write had started, then raised as the FlashAnalysisError it was.
+
+    Nothing is sent before the manifest says the write may have started. A
+    save that fails keeps the record before it (save_flash_manifest), which
+    is never less cautious than what happened. A full disk after a verified
+    write ends the run with its OSError, and the manifest still says the
+    write was attempting, so the backup reads as outdated.
     """
     # A plan with nothing to write still names its bank and build: writing it
     # would send the build the bank already holds.
@@ -857,7 +865,13 @@ def write_flash_plan(
 
     def writing() -> None:
         nonlocal record
-        record = save_write_record(bundle=bundle, plan=plan, record=record.attempting(stage=write_stage))
+        try:
+            record = save_write_record(bundle=bundle, plan=plan, record=record.attempting(stage=write_stage))
+        except OSError as exc:
+            raise FlashAnalysisError(
+                f"The backup's record of the firmware write could not be saved, so nothing was written: {exc}",
+                code=ErrorCode.OPERATION_FAILED,
+            ) from exc
         enter(write_stage)
 
     on_written = partial(enter, "post_write_validation")
@@ -889,8 +903,11 @@ def write_flash_plan(
                 on_written=on_written,
             )
     except FlashAnalysisError as exc:
-        # Sent or not, as the record knows: failed after attempting means it may have changed the bank.
-        save_write_record(bundle=bundle, plan=plan, record=record.failed(stage=reached, message=str(exc)))
+        # Sent or not, as the record knows: failed after attempting means it
+        # may have changed the bank. A save that fails here keeps the record
+        # before it, and must not hide this error.
+        with contextlib.suppress(OSError):
+            save_write_record(bundle=bundle, plan=plan, record=record.failed(stage=reached, message=str(exc)))
         raise
     save_write_record(bundle=bundle, plan=plan, record=record.validated(), write_result=write_result)
     return write_result

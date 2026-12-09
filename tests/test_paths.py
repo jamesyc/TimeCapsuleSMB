@@ -18,6 +18,7 @@ from timecapsulesmb.core.paths import (
     TCAPSULE_CONFIG_ENV,
     TCAPSULE_DISTRIBUTION_ROOT_ENV,
     TCAPSULE_STATE_DIR_ENV,
+    atomic_write_bytes,
     default_user_data_dir,
     manifest_artifact_paths,
     resolve_app_paths,
@@ -162,6 +163,32 @@ class PathResolutionTests(unittest.TestCase):
         self.assertFalse(validation.ok)
         self.assertGreaterEqual(len(validation.missing_artifacts), 1)
         self.assertTrue(any(path.startswith("bin/") for path in validation.missing_artifacts))
+
+
+class AtomicWriteTests(unittest.TestCase):
+    def test_a_write_replaces_the_file_whole_and_creates_its_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "new" / "folder" / "manifest.json"
+            atomic_write_bytes(path, b"first")
+            atomic_write_bytes(path, b"second, longer")
+            names = sorted(child.name for child in path.parent.iterdir())
+
+            self.assertEqual(path.read_bytes(), b"second, longer")
+        self.assertEqual(names, ["manifest.json"])
+
+    def test_a_failed_write_keeps_the_old_file_and_leaves_no_temporary_one(self) -> None:
+        for failure in ("replace", "write"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "manifest.json"
+                path.write_bytes(b"old")
+                target = "os.replace" if failure == "replace" else "os.fsync"
+                with mock.patch(f"timecapsulesmb.core.paths.{target}", side_effect=OSError(28, "No space left on device")):
+                    with self.assertRaises(OSError):
+                        atomic_write_bytes(path, b"new")
+                names = sorted(child.name for child in Path(tmp).iterdir())
+
+                self.assertEqual(path.read_bytes(), b"old")
+                self.assertEqual(names, ["manifest.json"])
 
 
 if __name__ == "__main__":

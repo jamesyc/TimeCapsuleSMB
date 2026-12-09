@@ -4,12 +4,10 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
-import os
 import re
-import tempfile
 
 from timecapsulesmb.core.net import ipv4_literal, ipv6_literal, is_link_local_ip, parse_endpoint
-from timecapsulesmb.core.paths import resolve_app_paths
+from timecapsulesmb.core.paths import atomic_write_bytes, resolve_app_paths
 from timecapsulesmb.core.smb_policy import validate_smb_protocol_options
 
 MAX_DNS_LABEL_BYTES = 63
@@ -709,25 +707,4 @@ def preserved_env_file_values(values: dict[str, str]) -> dict[str, str]:
 
 
 def write_env_file(path: Path, values: dict[str, str]) -> None:
-    text = render_env_text(values)
-    tmp_name: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_name = tmp.name
-            tmp.write(text)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp_name, path)
-    finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name)
-            except FileNotFoundError:
-                pass
+    atomic_write_bytes(path, render_env_text(values).encode("utf-8"))

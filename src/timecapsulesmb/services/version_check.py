@@ -1,15 +1,14 @@
 from __future__ import annotations
 
+import contextlib
 import json
-import os
-import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from xml.etree import ElementTree
 
 from timecapsulesmb.core.install import HOMEBREW_UPGRADE_COMMAND, installed_with_homebrew
-from timecapsulesmb.core.paths import resolve_app_paths
+from timecapsulesmb.core.paths import atomic_write_bytes, resolve_app_paths
 from timecapsulesmb.core.release import CLI_VERSION_CODE
 from timecapsulesmb.transport.http import HttpError, http_get
 
@@ -109,19 +108,10 @@ def _load_cache(cache_path: Path) -> dict[str, object]:
 
 def _write_cache(cache: dict[str, object], cache_path: Path) -> None:
     """Replace the cache file whole, so a run reading it at the same moment
-    sees the old file or the new one, never half of one."""
-    temp_path: str | None = None
-    try:
-        fd, temp_path = tempfile.mkstemp(dir=cache_path.parent, prefix=f"{cache_path.name}.", suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(cache, sort_keys=True) + "\n")
-        os.replace(temp_path, cache_path)
-    except OSError:
-        if temp_path is not None:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
+    sees the old file or the new one, never half of one. A cache that cannot
+    be written only costs a later run the download."""
+    with contextlib.suppress(OSError):
+        atomic_write_bytes(cache_path, (json.dumps(cache, sort_keys=True) + "\n").encode("utf-8"))
 
 
 def _is_fresh(fetched_at: object, now: float) -> bool:

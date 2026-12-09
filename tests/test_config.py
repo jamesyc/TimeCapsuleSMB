@@ -319,7 +319,7 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ".env"
             path.write_text("TC_HOST='root@10.0.0.2'\n")
-            with mock.patch("timecapsulesmb.core.config.os.replace", side_effect=OSError("replace failed")):
+            with mock.patch("timecapsulesmb.core.paths.os.replace", side_effect=OSError("replace failed")):
                 with self.assertRaisesRegex(OSError, "replace failed"):
                     write_env_file(path, values)
 
