@@ -1380,6 +1380,11 @@
 "backend.recovery.wipe_disk_busy.message" = "El dispositivo ya está borrando este disco, quizá con un borrado seguro iniciado en Utilidad AirPort, que puede tardar horas. Reiniciar el dispositivo ahora podría dejar el disco inutilizable.";
 "backend.recovery.wipe_disk_busy.action.1" = "Espere a que termine ese borrado.";
 "backend.recovery.wipe_disk_busy.action.2" = "Después, vuelva a ejecutar «Reformatear disco interno».";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.title" = "Ya hay otro borrado en curso";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "El dispositivo ya está borrando este disco, quizá con un borrado seguro iniciado en Utilidad AirPort, que puede tardar horas. La tabla de particiones del disco está borrada, así que sus volúmenes no aparecen en ningún sitio, y el uso compartido de archivos sigue desactivado hasta que el dispositivo se reinicie. Reiniciar el dispositivo ahora podría dejar el disco inutilizable.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.1" = "Espere a que termine ese borrado.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.2" = "Reinicie el dispositivo.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.3" = "Espere 2 minutos a que el dispositivo se inicie y vuelva a ejecutar «Reformatear disco interno».";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Apple ACPd se detuvo durante el reformateo";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "El servicio AirPort de Apple (ACPd) dejó de responder en el dispositivo después de borrarse la tabla de particiones del disco, así que el dispositivo no puede reiniciarse por sí mismo. Es un error del firmware de Apple, no de TimeCapsuleSMB.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.action.1" = "Si el dispositivo todavía está formateando el disco, espere a que termine.";

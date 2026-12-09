@@ -1092,6 +1092,8 @@ class RunWipeTests(unittest.TestCase):
                     device.run()
                 self.assertEqual(raised.exception.code, code)
                 self.assertNotIn("wipe", device.calls)
+                # Nothing was written, so nothing claims the table is gone.
+                self.assertNotIn(wipe_disk.ERASE_TABLE_CLEARED, str(raised.exception))
 
     def test_a_format_stuck_on_the_disk_after_the_prompts_stops_the_wipe(self) -> None:
         # The CLI's prompts can take minutes, and no preflight runs after
@@ -1192,6 +1194,22 @@ class RunWipeTests(unittest.TestCase):
             device.run()
         self.assertEqual((raised.exception.code, raised.exception.reason), (ErrorCode.WIPE_DISK_RESTART_NEEDED, "rpc_missing"))
         self.assertNotIn("wipe", device.calls)
+
+    def test_the_same_failure_restarts_the_device_only_once_the_erase_was_asked_for(self) -> None:
+        # An unregistered erase RPC: at the probe nothing was stopped, so
+        # nothing restarts; at the erase, sharing and AFP are stopped and the
+        # table cleared, so the run restarts the device (WipePhase).
+        probe = FakeDevice()
+        probe.probe = DiskdRpcReply(22, None, "-6727")
+        erase = FakeDevice()
+        erase.erase = DiskdRpcReply(22, None, "-6727")
+        for device, code, restarted in ((probe, ErrorCode.WIPE_DISK_RESTART_NEEDED, False),
+                                        (erase, ErrorCode.WIPE_DISK_ERASE_FAILED, True)):
+            with self.subTest(code=code):
+                with self.assertRaises(wipe_disk.WipeDiskError) as raised:
+                    device.run()
+                self.assertEqual((raised.exception.code, raised.exception.reason), (code, "rpc_missing"))
+                self.assertEqual(any(call.startswith("reboot") for call in device.calls), restarted)
 
     def test_a_disk_that_does_not_take_the_zeros_is_failing_and_is_not_erased(self) -> None:
         # A write the device saw fail, or zeros the disk did not keep, is
@@ -1360,6 +1378,30 @@ class RunWipeTests(unittest.TestCase):
         self.assertEqual((raised.exception.code, raised.exception.reason), (ErrorCode.WIPE_DISK_ERASE_FAILED, "unknown_disk"))
         # afpserver is stopped, which only a reboot may follow; nothing starts.
         self.assertEqual(device.calls[-1], "reboot autostart=None")
+
+    def test_an_erase_diskd_is_already_doing_after_the_zeroing_requests_no_reboot_and_says_sharing_is_off(self) -> None:
+        # The zeroing has cleared the table, but a restart could cut the other
+        # erase short: unlike the same answer to the probe, the card says what
+        # the zeroing left and when to restart.
+        from timecapsulesmb.app.recovery import recovery_for
+        device = FakeDevice()
+        device.erase = DiskdRpcReply(0, -6721, None)
+        stages: list[str] = []
+        with self.assertRaises(wipe_disk.WipeDiskError) as raised:
+            device.run(callbacks=OperationCallbacks(set_stage=stages.append))
+        self.assertEqual((raised.exception.code, raised.exception.reason), (ErrorCode.WIPE_DISK_BUSY, "erase_busy"))
+        self.assertIn("wipe", device.calls)
+        self.assertFalse(any(call.startswith("reboot") for call in device.calls))
+        # The message the CLI prints and telemetry records says it too.
+        self.assertEqual(str(raised.exception),
+                         f"{wipe_disk.BUSY_MESSAGE} {wipe_disk.ERASE_TABLE_CLEARED} {wipe_disk.ERASE_SHARING_OFF}")
+        recovery = recovery_for("wipe-disk", ErrorCode.WIPE_DISK_BUSY, stage=stages[-1])
+        self.assertEqual(recovery["localization_key"], "wipe-disk.wipe_disk_busy.erase_disk")
+        self.assertIn("file sharing stays off until the device restarts", recovery["message"])
+        self.assertEqual(recovery["actions"][:2], ["Wait until that erase finishes.", "Restart the device."])
+        # Before anything is written the same answer keeps the plain card.
+        self.assertEqual(recovery_for("wipe-disk", ErrorCode.WIPE_DISK_BUSY, stage="probe_erase")["localization_key"],
+                         "wipe_disk_busy")
 
     def test_the_wait_keeps_going_while_diskd_works_even_when_mast_does_not_answer(self) -> None:
         device = FakeDevice()
@@ -1976,6 +2018,44 @@ class FailingEvidenceTests(unittest.TestCase):
 
 
 class WipeRecoveryTests(unittest.TestCase):
+    def test_every_failure_left_for_the_user_after_the_zeroing_starts_says_to_restart_the_device(self) -> None:
+        # File sharing is off from the zeroing on, and only a restart brings it
+        # back: a card for a failure the run does not restart from says so.
+        from timecapsulesmb.app.recovery import recovery_for
+        left_to_restart = (
+            (ErrorCode.WIPE_DISK_CONNECTION_LOST, "wipe_disk"), (ErrorCode.WIPE_DISK_NO_RESPONSE, "wipe_disk"),
+            (ErrorCode.MANAGER_STOP_TIMEOUT, "wipe_disk"), (ErrorCode.WIPE_DISK_RESTART_NEEDED, "wipe_disk"),
+            (ErrorCode.WIPE_DISK_CHANGED, "wipe_disk"), (ErrorCode.DISK_FAILING, "wipe_disk"),
+            (ErrorCode.WIPE_DISK_NO_RESPONSE, "check_wipe"), (ErrorCode.WIPE_DISK_CONNECTION_LOST, "check_wipe"),
+            (ErrorCode.DISK_FAILING, "check_wipe"), (ErrorCode.WIPE_DISK_BUSY, "erase_disk"),
+            (ErrorCode.ACPD_BROKEN, "erase_disk"), (ErrorCode.DISK_NOT_RESPONDING, "erase_disk"),
+            (ErrorCode.WIPE_DISK_ERASE_RUNNING, "wait_for_erase"),
+        )
+        def restart_step(code: ErrorCode, stage: str) -> bool:
+            # A step to take, not the message: "Restarting the device now
+            # could leave the disk unusable" is a warning against one.
+            actions = recovery_for("wipe-disk", code, stage=stage)["actions"]
+            return any("restart" in step.lower() or "unplug" in step.lower() for step in actions)
+
+        for code, stage in left_to_restart:
+            with self.subTest(code=code.value, stage=stage):
+                self.assertTrue(restart_step(code, stage))
+        # Before anything is written sharing is still on: diskd's own erase
+        # gets no restart step.
+        self.assertFalse(restart_step(ErrorCode.WIPE_DISK_BUSY, "probe_erase"))
+
+    def test_the_outcome_names_the_code_for_sharing_that_did_not_start_again(self) -> None:
+        # The CLI prints that code's next steps and the app shows its card.
+        cases = (
+            (wipe_disk.WipeOutcome("uuid", "Data", True), None),
+            (wipe_disk.WipeOutcome("uuid", "Data", True, "no sharing"), ErrorCode.RUNTIME_NOT_RESTARTED),
+            (wipe_disk.WipeOutcome("uuid", "Data", True, "stuck", ErrorCode.MANAGER_STOP_TIMEOUT),
+             ErrorCode.MANAGER_STOP_TIMEOUT),
+        )
+        for outcome, code in cases:
+            with self.subTest(outcome=outcome):
+                self.assertEqual(outcome.error_code, code)
+
     def test_wipe_disks_own_errors_offer_no_wipe_disk_button_but_deploys_does(self) -> None:
         # Wipe Internal Disk's screen is the one showing its own errors.
         from timecapsulesmb.app.recovery import recovery_for

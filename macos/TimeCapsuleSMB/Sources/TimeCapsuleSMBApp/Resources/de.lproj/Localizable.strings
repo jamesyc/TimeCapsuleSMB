@@ -1380,6 +1380,11 @@
 "backend.recovery.wipe_disk_busy.message" = "Das Gerät löscht diese Festplatte bereits, vielleicht mit einem sicheren Löschen, das im AirPort-Dienstprogramm gestartet wurde und Stunden dauern kann. Ein Neustart des Geräts jetzt könnte die Festplatte unbrauchbar machen.";
 "backend.recovery.wipe_disk_busy.action.1" = "Warten Sie, bis dieser Löschvorgang abgeschlossen ist.";
 "backend.recovery.wipe_disk_busy.action.2" = "Führen Sie dann „Interne Festplatte neu formatieren“ erneut aus.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.title" = "Ein anderer Löschvorgang läuft";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "Das Gerät löscht diese Festplatte bereits, vielleicht mit einem sicheren Löschen, das im AirPort-Dienstprogramm gestartet wurde und Stunden dauern kann. Die Partitionstabelle der Festplatte ist gelöscht, sodass ihre Datenträger nirgends angezeigt werden, und die Dateifreigabe bleibt aus, bis das Gerät neu startet. Ein Neustart des Geräts jetzt könnte die Festplatte unbrauchbar machen.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.1" = "Warten Sie, bis dieser Löschvorgang abgeschlossen ist.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.2" = "Starten Sie das Gerät neu.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.3" = "Warten Sie 2 Minuten, bis das Gerät gestartet ist, und führen Sie dann „Interne Festplatte neu formatieren“ erneut aus.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Apple ACPd ist beim Neuformatieren ausgefallen";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "Der AirPort-Dienst von Apple (ACPd) auf dem Gerät antwortet nicht mehr, nachdem die Partitionstabelle der Festplatte gelöscht wurde, daher kann sich das Gerät nicht selbst neu starten. Das ist ein Fehler in der Firmware von Apple, nicht in TimeCapsuleSMB.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.action.1" = "Wenn das Gerät die Festplatte noch formatiert, warten Sie, bis es fertig ist.";

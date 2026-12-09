@@ -9,7 +9,6 @@ from typing import Optional
 
 from timecapsulesmb.checks.network import saved_router_mac
 from timecapsulesmb.cli.context import CommandContext
-from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.cli.runtime import (
     add_config_argument,
     add_no_input_argument,
@@ -236,12 +235,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             command_context.fail_with_error(str(exc))
             return 1
         if outcome.failure is not None:
-            # The steps of the code the app reports: a failed restart's own, or
-            # runtime_not_restarted; a plain fsck_hfs status has none.
-            restart_code = outcome.runtime_restart_code or (
-                ErrorCode.RUNTIME_NOT_RESTARTED if outcome.runtime_restart_error is not None else None
-            )
-            print(command_context.with_next_steps(outcome.failure, code=outcome.failure_code or restart_code))
+            # The steps of the code the app reports (FsckOutcome.error_code).
+            print(command_context.with_next_steps(outcome.failure, code=outcome.error_code))
             command_context.fail_with_error(outcome.failure)
             return 1
         command_context.succeed()

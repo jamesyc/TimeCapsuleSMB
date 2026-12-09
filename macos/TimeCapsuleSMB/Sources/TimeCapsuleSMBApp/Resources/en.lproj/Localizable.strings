@@ -1501,6 +1501,11 @@
 "backend.recovery.wipe_disk_busy.message" = "The device is already erasing this disk, perhaps with a secure erase started in AirPort Utility, which can take hours. Restarting the device now could leave the disk unusable.";
 "backend.recovery.wipe_disk_busy.action.1" = "Wait until that erase finishes.";
 "backend.recovery.wipe_disk_busy.action.2" = "Then run “Wipe Internal Disk” again.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.title" = "Another erase is running";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "The device is already erasing this disk, perhaps with a secure erase started in AirPort Utility, which can take hours. The disk's partition table is cleared, so its volumes do not show up anywhere, and file sharing stays off until the device restarts. Restarting the device now could leave the disk unusable.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.1" = "Wait until that erase finishes.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.2" = "Restart the device.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.3" = "Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Apple ACPd stopped during the wipe";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "Apple's AirPort service (ACPd) on the device stopped answering after the disk's partition table was cleared, so the device cannot restart itself. This is a bug in Apple's firmware, not TimeCapsuleSMB.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.action.1" = "If the device is still formatting the disk, wait until it finishes.";

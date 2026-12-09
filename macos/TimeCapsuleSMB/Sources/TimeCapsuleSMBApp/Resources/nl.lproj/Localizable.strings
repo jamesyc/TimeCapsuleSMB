@@ -1380,6 +1380,11 @@
 "backend.recovery.wipe_disk_busy.message" = "Het apparaat is deze schijf al aan het wissen, misschien met een veilige wisbewerking die in AirPort-configuratieprogramma is gestart en uren kan duren. Als u het apparaat nu herstart, kan de schijf onbruikbaar worden.";
 "backend.recovery.wipe_disk_busy.action.1" = "Wacht tot die wisbewerking klaar is.";
 "backend.recovery.wipe_disk_busy.action.2" = "Voer daarna ‘Interne schijf opnieuw formatteren’ opnieuw uit.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.title" = "Er loopt al een andere wisbewerking";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "Het apparaat is deze schijf al aan het wissen, misschien met een veilige wisbewerking die in AirPort-configuratieprogramma is gestart en uren kan duren. De partitietabel van de schijf is gewist, dus de volumes ervan verschijnen nergens, en bestandsdeling blijft uit tot het apparaat opnieuw opstart. Als u het apparaat nu herstart, kan de schijf onbruikbaar worden.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.1" = "Wacht tot die wisbewerking klaar is.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.2" = "Herstart het apparaat.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.3" = "Wacht 2 minuten tot het apparaat is opgestart en voer daarna ‘Interne schijf opnieuw formatteren’ opnieuw uit.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Apple ACPd is gestopt tijdens het formatteren";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "De AirPort-dienst van Apple (ACPd) op het apparaat reageerde niet meer nadat de partitietabel van de schijf was gewist, dus het apparaat kan zichzelf niet herstarten. Dit is een fout in de firmware van Apple, niet in TimeCapsuleSMB.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.action.1" = "Als het apparaat de schijf nog aan het formatteren is, wacht dan tot het klaar is.";

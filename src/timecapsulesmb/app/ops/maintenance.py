@@ -340,12 +340,9 @@ def fsck_operation(params: dict[str, object], context: AppOperationContext) -> O
     except DeviceError as exc:
         raise device_operation_error(context, exc) from exc
     if outcome.status is None:
-        raise AppOperationError(outcome.failure or FSCK_DID_NOT_RUN_MESSAGE, code=outcome.failure_code or ErrorCode.REMOTE_ERROR)
+        raise AppOperationError(outcome.failure or FSCK_DID_NOT_RUN_MESSAGE, code=outcome.error_code)
     if outcome.runtime_restart_error is not None:
-        raise AppOperationError(
-            outcome.failure or outcome.runtime_restart_error,
-            code=outcome.runtime_restart_code or ErrorCode.RUNTIME_NOT_RESTARTED,
-        )
+        raise AppOperationError(outcome.failure or outcome.runtime_restart_error, code=outcome.error_code)
     if outcome.failure is not None:
         context.set_error(outcome.failure)
     return OperationResult(outcome.failure is None, fsck_result_payload(
@@ -446,7 +443,7 @@ def wipe_disk_operation(params: dict[str, object], context: AppOperationContext)
     if outcome.runtime_restart_error is not None:
         raise AppOperationError(
             f"The disk was wiped and formatted. {outcome.runtime_restart_error}",
-            code=outcome.runtime_restart_code or ErrorCode.RUNTIME_NOT_RESTARTED,
+            code=outcome.error_code,
         )
     return OperationResult(True, wipe_disk_result_payload(
         disk=plan.disk.device,

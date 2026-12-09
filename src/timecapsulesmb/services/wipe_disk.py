@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 import functools
 import re
 import shlex
@@ -142,6 +143,7 @@ UNCONFIRMED_MESSAGE = (
 UNKNOWN_DISK_MESSAGE = "The device did not find this disk when it tried to format it."
 ERASE_FAILED_MESSAGE = "The device did not finish formatting the disk."
 ERASE_TABLE_CLEARED = "The disk's partition table was already cleared."
+ERASE_SHARING_OFF = "File sharing stays off until the device restarts."
 ERASE_STILL_FORMATTING = "The device is still formatting the disk."
 NOT_PERSISTED_MESSAGE = "The new volume was gone after the device restarted."
 
@@ -487,6 +489,14 @@ class WipeOutcome:
     runtime_restart_error: str | None = None
     runtime_restart_code: ErrorCode | None = None
 
+    @property
+    def error_code(self) -> ErrorCode | None:
+        """The code whose next steps the CLI prints and the app shows when file
+        sharing did not start again after the wipe; None when it did."""
+        if self.runtime_restart_error is None:
+            return None
+        return self.runtime_restart_code or ErrorCode.RUNTIME_NOT_RESTARTED
+
 
 def _check_identity(connection: SshConnection, plan: WipePlan, callbacks: OperationCallbacks) -> None:
     """The disk is still the one confirmed, and no other disk carries Apple's
@@ -533,6 +543,39 @@ def _raise_if_acpd_silent_after_wipe(connection: SshConnection, exc: TransportEr
                                 reason="disk_stalled", detail=silent.detail) from exc
         raise WipeDiskError(f"{silent} {ERASE_TABLE_CLEARED}{detail}", code=ErrorCode.ACPD_BROKEN,
                             reason="acpd_silent") from exc
+
+
+class WipePhase(str, Enum):
+    """How far run_wipe got: what a failure leaves, and whether the run
+    restarts the device after it (_restarts_after_failure).
+
+        phase      from                 the device and disk                 a failure
+        checking   the confirmation     as they were, sharing on            is reported; nothing to undo
+        zeroing    the wipe script      sharing stopping or stopped; the    is reported; its card says to
+                                        partition table may be cleared      restart the device
+        erasing    the erase request    sharing off, the table cleared      restarts the device when diskd
+                                                                            refused, lost or abandoned the
+                                                                            erase; otherwise as zeroing
+        rebooting  the final restart    the new volume formatted            is the restart's own
+
+    An erase failure that restarts nothing: diskd already erasing the disk (a
+    restart could cut that erase short), ACPd silent or waiting behind a
+    process stuck on the disk (the restart goes through ACPd), or diskd still
+    formatting when the wait ends.
+    """
+
+    CHECKING = "checking"
+    ZEROING = "zeroing"
+    ERASING = "erasing"
+    REBOOTING = "rebooting"
+
+
+# Erase failures after which the run restarts the device itself.
+_RESTART_AFTER_ERASE = frozenset({"erase_refused", "unknown_disk", "rpc_missing", "erase_cap", "erase_idle"})
+
+
+def _restarts_after_failure(phase: WipePhase, reason: str) -> bool:
+    return phase is WipePhase.ERASING and reason in _RESTART_AFTER_ERASE
 
 
 def _reboot_after_failure(connection: SshConnection, error: WipeDiskError, callbacks: OperationCallbacks) -> WipeDiskError:
@@ -592,11 +635,9 @@ def _wait_for_erase(
             if jobs is None or jobs:
                 raise WipeDiskError(STILL_FORMATTING_MESSAGE, code=ErrorCode.WIPE_DISK_ERASE_RUNNING,
                                     reason="still_formatting")
-            raise _reboot_after_failure(connection, WipeDiskError(
-                ERASE_FAILED_MESSAGE, code=ErrorCode.WIPE_DISK_ERASE_FAILED, reason="erase_cap"), callbacks)
+            raise WipeDiskError(ERASE_FAILED_MESSAGE, code=ErrorCode.WIPE_DISK_ERASE_FAILED, reason="erase_cap")
         if not jobs and jobs is not None and now - last_job >= ERASE_IDLE_SECONDS:
-            raise _reboot_after_failure(connection, WipeDiskError(
-                ERASE_FAILED_MESSAGE, code=ErrorCode.WIPE_DISK_ERASE_FAILED, reason="erase_idle"), callbacks)
+            raise WipeDiskError(ERASE_FAILED_MESSAGE, code=ErrorCode.WIPE_DISK_ERASE_FAILED, reason="erase_idle")
         sleep(ERASE_POLL_SECONDS)
 
 
@@ -648,121 +689,131 @@ def run_wipe(
 ) -> WipeOutcome:
     """Everything after the confirmation. Raises WipeDiskError (or
     RebootFlowError for the reboot)."""
-    callbacks.stage("check_disk_identity")
-    _check_identity(connection, plan, callbacks)
-    # The CLI's prompts can take minutes after prepare_wipe's check.
-    require_no_disk_jobs(connection, callbacks)
-    callbacks.stage("probe_erase")
-    _probe_erase_rpc(connection, plan, callbacks)
-
-    callbacks.stage("wipe_disk")
-    script = "\n".join([
-        *render_disk_maintenance_preamble(),
-        render_wipe_script(plan.disk.device, plan.raw_partition, plan.geometry, plan.offsets),
-    ])
-    wipe_started = clock()
-    timed_out = False
+    phase = WipePhase.CHECKING
     try:
-        proc = run_ssh(connection, f"/bin/sh -c {shlex.quote(script)}", check=False, timeout=WIPE_REMOTE_TIMEOUT_SECONDS)
-        output = proc.stdout or ""
-    except SshConnectTimeout:
-        # The device did not answer the connection: the wipe never started,
-        # so this is the connection's error, not the disk's.
+        callbacks.stage("check_disk_identity")
+        _check_identity(connection, plan, callbacks)
+        # The CLI's prompts can take minutes after prepare_wipe's check.
+        require_no_disk_jobs(connection, callbacks)
+        callbacks.stage("probe_erase")
+        _probe_erase_rpc(connection, plan, callbacks)
+
+        phase = WipePhase.ZEROING
+        callbacks.stage("wipe_disk")
+        script = "\n".join([
+            *render_disk_maintenance_preamble(),
+            render_wipe_script(plan.disk.device, plan.raw_partition, plan.geometry, plan.offsets),
+        ])
+        wipe_started = clock()
+        timed_out = False
+        try:
+            proc = run_ssh(connection, f"/bin/sh -c {shlex.quote(script)}", check=False, timeout=WIPE_REMOTE_TIMEOUT_SECONDS)
+            output = proc.stdout or ""
+        except SshConnectTimeout:
+            # The device did not answer the connection: the wipe never started,
+            # so this is the connection's error, not the disk's.
+            raise
+        except SshCommandTimeout:
+            output, timed_out = "", True
+        callbacks.update(wipe_seconds=round(clock() - wipe_started, 1))
+        # ssh exits 255 when the connection drops after logging in; the script
+        # itself exits 0 or 1. Whatever it printed so far says nothing of the disk.
+        if not timed_out and proc.returncode == 255 and WIPE_DONE_LINE not in output:
+            raise WipeDiskError(CONNECTION_LOST_MESSAGE, code=ErrorCode.WIPE_DISK_CONNECTION_LOST, reason="connection_lost",
+                                detail=output.strip()[-500:] or None)
+        if WIPE_LINE_PREFIX not in output:
+            if timed_out:
+                raise WipeDiskError(NO_RESPONSE_MESSAGE, code=ErrorCode.WIPE_DISK_NO_RESPONSE, reason="no_response")
+            # The managed stop failed before anything was written. A process it
+            # left waiting for the disk, or the manager, needs an unplug, as
+            # deploy reports it; one still exiting, or any other failure, a restart.
+            stop = stop_failure(output)
+            if stop is not None:
+                callbacks.debug(**stop.debug_fields())
+            code = ErrorCode.MANAGER_STOP_TIMEOUT if stop is not None and stop.stuck else ErrorCode.WIPE_DISK_RESTART_NEEDED
+            raise WipeDiskError(STOP_FAILED_MESSAGE, code=code, reason="stop_failed", detail=output.strip()[-500:] or None)
+        report = check_wipe_output(output, plan.offsets)
+        if not report.complete:
+            if report.reason == "disk_changed":
+                raise WipeDiskError(DISK_CHANGED_MESSAGE, code=ErrorCode.WIPE_DISK_CHANGED, reason="target_changed")
+            # A write the device saw fail is evidence of a failing disk; output
+            # that stopped short says only that the zeroing did not finish.
+            if report.reason in ("write_failed", "short_write"):
+                raise WipeDiskError(WRITE_FAILED_MESSAGE, code=ErrorCode.DISK_FAILING, reason=report.reason)
+            raise WipeDiskError(NO_RESPONSE_MESSAGE, code=ErrorCode.WIPE_DISK_NO_RESPONSE, reason=report.reason or "no_response")
+
+        callbacks.stage("check_wipe")
+        readback = f"/bin/sh -c {shlex.quote(readback_command(plan.disk.device, plan.raw_partition, plan.geometry))}"
+        try:
+            proc = run_ssh_input(connection, readback, timeout=120, raw_remote_status=True)
+        except SshCommandTimeout as exc:
+            # Nothing was read back: the disk may be stuck, or the link stalled.
+            raise WipeDiskError(READBACK_NO_RESPONSE_MESSAGE, code=ErrorCode.WIPE_DISK_NO_RESPONSE,
+                                reason="readback_no_response") from exc
+        except TransportError as exc:
+            raise WipeDiskError(CONNECTION_LOST_MESSAGE, code=ErrorCode.WIPE_DISK_CONNECTION_LOST,
+                                reason="readback_connection_lost", detail=str(exc)) from exc
+        data = proc.stdout or b""
+        if proc.returncode == 255:
+            raise WipeDiskError(CONNECTION_LOST_MESSAGE, code=ErrorCode.WIPE_DISK_CONNECTION_LOST,
+                                reason="readback_connection_lost")
+        if proc.returncode != 0:
+            # dd failed a read of the raw disk it just wrote.
+            raise WipeDiskError(READ_FAILED_MESSAGE, code=ErrorCode.DISK_FAILING, reason="readback_read_failed",
+                                detail=f"exit status {proc.returncode}, read {len(data)} bytes")
+        if not readback_is_blank(data, plan.geometry):
+            raise WipeDiskError(READBACK_MESSAGE, code=ErrorCode.DISK_FAILING, reason="readback",
+                                detail=f"read {len(data)} bytes")
+
+        # The other disks were last checked after the confirmation
+        # (_check_identity), before anything was written. A disk with Apple's
+        # labels plugged in during the zeroing (seconds; minutes on a failing
+        # disk) is not caught: a check here would refuse with the internal disk
+        # already cleared and file sharing stopped, and the window is too short
+        # to be worth that.
+        phase = WipePhase.ERASING
+        callbacks.stage("erase_disk")
+        erase_started = clock()
+        try:
+            reply = diskd_rpc_conn(connection, "eraseDisk", *erase_disk_arguments(
+                plan.disk.uuid, plan.disk.device, plan.volume_name, QUICK_ERASE_METHOD,
+            ), timeout=120)
+        except TransportError as exc:
+            # No answer: ACPd may have stopped (then nothing can reboot the
+            # device), or diskd may be busy with the erase it was asked for.
+            _raise_if_acpd_silent_after_wipe(connection, exc)
+            callbacks.update(wipe_erase_status=None, wipe_erase_error="no_answer")
+            reply = None
+        if reply is not None:
+            callbacks.update(wipe_erase_status=reply.status, wipe_erase_error=reply.error_code)
+        if reply is not None and reply.status == RPC_STATUS_BUSY:
+            # Unlike the same answer to the probe, the zeroing has cleared the
+            # table: the CLI and telemetry say so, as the app's card does.
+            raise WipeDiskError(f"{BUSY_MESSAGE} {ERASE_TABLE_CLEARED} {ERASE_SHARING_OFF}",
+                                code=ErrorCode.WIPE_DISK_BUSY, reason="erase_busy")
+        if reply is not None and reply.status != 0:
+            reason = "unknown_disk" if reply.status == RPC_STATUS_UNKNOWN_DISK else (
+                "rpc_missing" if reply.error_code is not None else "erase_refused")
+            message = UNKNOWN_DISK_MESSAGE if reason == "unknown_disk" else ERASE_FAILED_MESSAGE
+            raise WipeDiskError(message, code=ErrorCode.WIPE_DISK_ERASE_FAILED, reason=reason,
+                                detail=f"status {reply.status}, error {reply.error_code}")
+
+        callbacks.stage("wait_for_erase")
+        new_uuid = _wait_for_erase(connection, plan, callbacks=callbacks, clock=clock, sleep=sleep)
+        callbacks.update(wipe_erase_seconds=round(clock() - erase_started, 1), wipe_new_volume_uuid=new_uuid)
+
+        phase = WipePhase.REBOOTING
+        callbacks.stage("reboot")
+        restart = reboot_and_restart_sharing(
+            connection,
+            wait=True,
+            netbsd4_autostart=None if plan.offer_install else netbsd4_autostart,
+            callbacks=callbacks,
+            after_reboot=_check_persisted(plan, new_uuid, sleep),
+        )
+        callbacks.update(wipe_persisted=True)
+        return WipeOutcome(new_uuid, plan.volume_name, plan.offer_install, restart.error, restart.code)
+    except WipeDiskError as error:
+        if _restarts_after_failure(phase, error.reason):
+            raise _reboot_after_failure(connection, error, callbacks)
         raise
-    except SshCommandTimeout:
-        output, timed_out = "", True
-    callbacks.update(wipe_seconds=round(clock() - wipe_started, 1))
-    # ssh exits 255 when the connection drops after logging in; the script
-    # itself exits 0 or 1. Whatever it printed so far says nothing of the disk.
-    if not timed_out and proc.returncode == 255 and WIPE_DONE_LINE not in output:
-        raise WipeDiskError(CONNECTION_LOST_MESSAGE, code=ErrorCode.WIPE_DISK_CONNECTION_LOST, reason="connection_lost",
-                            detail=output.strip()[-500:] or None)
-    if WIPE_LINE_PREFIX not in output:
-        if timed_out:
-            raise WipeDiskError(NO_RESPONSE_MESSAGE, code=ErrorCode.WIPE_DISK_NO_RESPONSE, reason="no_response")
-        # The managed stop failed before anything was written. A process it
-        # left waiting for the disk, or the manager, needs an unplug, as
-        # deploy reports it; one still exiting, or any other failure, a restart.
-        stop = stop_failure(output)
-        if stop is not None:
-            callbacks.debug(**stop.debug_fields())
-        code = ErrorCode.MANAGER_STOP_TIMEOUT if stop is not None and stop.stuck else ErrorCode.WIPE_DISK_RESTART_NEEDED
-        raise WipeDiskError(STOP_FAILED_MESSAGE, code=code, reason="stop_failed", detail=output.strip()[-500:] or None)
-    report = check_wipe_output(output, plan.offsets)
-    if not report.complete:
-        if report.reason == "disk_changed":
-            raise WipeDiskError(DISK_CHANGED_MESSAGE, code=ErrorCode.WIPE_DISK_CHANGED, reason="target_changed")
-        # A write the device saw fail is evidence of a failing disk; output
-        # that stopped short says only that the zeroing did not finish.
-        if report.reason in ("write_failed", "short_write"):
-            raise WipeDiskError(WRITE_FAILED_MESSAGE, code=ErrorCode.DISK_FAILING, reason=report.reason)
-        raise WipeDiskError(NO_RESPONSE_MESSAGE, code=ErrorCode.WIPE_DISK_NO_RESPONSE, reason=report.reason or "no_response")
-
-    callbacks.stage("check_wipe")
-    readback = f"/bin/sh -c {shlex.quote(readback_command(plan.disk.device, plan.raw_partition, plan.geometry))}"
-    try:
-        proc = run_ssh_input(connection, readback, timeout=120, raw_remote_status=True)
-    except SshCommandTimeout as exc:
-        # Nothing was read back: the disk may be stuck, or the link stalled.
-        raise WipeDiskError(READBACK_NO_RESPONSE_MESSAGE, code=ErrorCode.WIPE_DISK_NO_RESPONSE,
-                            reason="readback_no_response") from exc
-    except TransportError as exc:
-        raise WipeDiskError(CONNECTION_LOST_MESSAGE, code=ErrorCode.WIPE_DISK_CONNECTION_LOST,
-                            reason="readback_connection_lost", detail=str(exc)) from exc
-    data = proc.stdout or b""
-    if proc.returncode == 255:
-        raise WipeDiskError(CONNECTION_LOST_MESSAGE, code=ErrorCode.WIPE_DISK_CONNECTION_LOST,
-                            reason="readback_connection_lost")
-    if proc.returncode != 0:
-        # dd failed a read of the raw disk it just wrote.
-        raise WipeDiskError(READ_FAILED_MESSAGE, code=ErrorCode.DISK_FAILING, reason="readback_read_failed",
-                            detail=f"exit status {proc.returncode}, read {len(data)} bytes")
-    if not readback_is_blank(data, plan.geometry):
-        raise WipeDiskError(READBACK_MESSAGE, code=ErrorCode.DISK_FAILING, reason="readback",
-                            detail=f"read {len(data)} bytes")
-
-    # The other disks were last checked after the confirmation
-    # (_check_identity), before anything was written. A disk with Apple's
-    # labels plugged in during the zeroing (seconds; minutes on a failing
-    # disk) is not caught: a check here would refuse with the internal disk
-    # already cleared and file sharing stopped, and the window is too short
-    # to be worth that.
-    callbacks.stage("erase_disk")
-    erase_started = clock()
-    try:
-        reply = diskd_rpc_conn(connection, "eraseDisk", *erase_disk_arguments(
-            plan.disk.uuid, plan.disk.device, plan.volume_name, QUICK_ERASE_METHOD,
-        ), timeout=120)
-    except TransportError as exc:
-        # No answer: ACPd may have stopped (then nothing can reboot the
-        # device), or diskd may be busy with the erase it was asked for.
-        _raise_if_acpd_silent_after_wipe(connection, exc)
-        callbacks.update(wipe_erase_status=None, wipe_erase_error="no_answer")
-        reply = None
-    if reply is not None:
-        callbacks.update(wipe_erase_status=reply.status, wipe_erase_error=reply.error_code)
-    if reply is not None and reply.status == RPC_STATUS_BUSY:
-        raise WipeDiskError(BUSY_MESSAGE, code=ErrorCode.WIPE_DISK_BUSY, reason="erase_busy")
-    if reply is not None and reply.status != 0:
-        reason = "unknown_disk" if reply.status == RPC_STATUS_UNKNOWN_DISK else (
-            "rpc_missing" if reply.error_code is not None else "erase_refused")
-        message = UNKNOWN_DISK_MESSAGE if reason == "unknown_disk" else ERASE_FAILED_MESSAGE
-        raise _reboot_after_failure(connection, WipeDiskError(
-            message, code=ErrorCode.WIPE_DISK_ERASE_FAILED, reason=reason,
-            detail=f"status {reply.status}, error {reply.error_code}",
-        ), callbacks)
-
-    callbacks.stage("wait_for_erase")
-    new_uuid = _wait_for_erase(connection, plan, callbacks=callbacks, clock=clock, sleep=sleep)
-    callbacks.update(wipe_erase_seconds=round(clock() - erase_started, 1), wipe_new_volume_uuid=new_uuid)
-
-    callbacks.stage("reboot")
-    restart = reboot_and_restart_sharing(
-        connection,
-        wait=True,
-        netbsd4_autostart=None if plan.offer_install else netbsd4_autostart,
-        callbacks=callbacks,
-        after_reboot=_check_persisted(plan, new_uuid, sleep),
-    )
-    callbacks.update(wipe_persisted=True)
-    return WipeOutcome(new_uuid, plan.volume_name, plan.offer_install, restart.error, restart.code)

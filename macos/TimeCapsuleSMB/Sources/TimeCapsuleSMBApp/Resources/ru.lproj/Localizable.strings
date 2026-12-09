@@ -1380,6 +1380,11 @@
 "backend.recovery.wipe_disk_busy.message" = "Устройство уже стирает этот диск, возможно, безопасным стиранием, запущенным в Утилите AirPort, которое может занять несколько часов. Перезагрузка устройства сейчас может сделать диск непригодным.";
 "backend.recovery.wipe_disk_busy.action.1" = "Подождите, пока это стирание завершится.";
 "backend.recovery.wipe_disk_busy.action.2" = "Затем снова запустите «Переформатировать внутренний диск».";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.title" = "Уже идет другое стирание";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "Устройство уже стирает этот диск, возможно, безопасным стиранием, запущенным в Утилите AirPort, которое может занять несколько часов. Таблица разделов диска стерта, поэтому его тома нигде не отображаются, а общий доступ к файлам останется выключенным до перезагрузки устройства. Перезагрузка устройства сейчас может сделать диск непригодным.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.1" = "Подождите, пока это стирание завершится.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.2" = "Перезагрузите устройство.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.3" = "Подождите 2 минуты, пока устройство запустится, затем снова запустите «Переформатировать внутренний диск».";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Служба Apple ACPd остановилась во время переформатирования";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "Служба AirPort от Apple (ACPd) на устройстве перестала отвечать после того, как таблица разделов диска была стерта, поэтому устройство не может перезагрузиться само. Это ошибка в прошивке Apple, а не в TimeCapsuleSMB.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.action.1" = "Если устройство еще форматирует диск, подождите, пока оно закончит.";

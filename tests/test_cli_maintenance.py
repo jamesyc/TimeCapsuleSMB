@@ -1167,6 +1167,27 @@ class CliMaintenanceTests(CliTestCase):
         self.assertEqual(self.device.calls, [])
         self.assertEqual(run_ssh_mock.call_args.kwargs["timeout"], maintenance_service.FSCK_REMOTE_COMMAND_TIMEOUT_SECONDS)
 
+    def test_fsck_that_never_ran_prints_the_steps_the_app_shows(self) -> None:
+        # No status line and no cause of its own: the app shows remote_error's
+        # card, and the CLI prints the same steps (FsckOutcome.error_code).
+        from timecapsulesmb.app.recovery import cli_steps
+        from timecapsulesmb.core.error_codes import ErrorCode
+        output = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch("timecapsulesmb.cli.fsck.load_env_config",
+                                           return_value=self.make_app_config(self.make_valid_env())))
+            self._patch_mast_volume_flow(stack, "fsck", mounted_volumes=(self._mast_volume("dk2"),))
+            stack.enter_context(mock.patch("timecapsulesmb.services.maintenance.run_ssh",
+                                           side_effect=streamed_fsck("stopping file sharing failed\n", returncode=1)))
+            with redirect_stdout(output):
+                rc = fsck.main(["--yes"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.device.calls, [])
+        steps = cli_steps("fsck", ErrorCode.REMOTE_ERROR)
+        self.assertTrue(steps)
+        for step in steps:
+            self.assertIn(step, output.getvalue())
+
     def test_fsck_prompt_decline_cancels_before_remote_actions(self) -> None:
         output = io.StringIO()
         prompt_text = []

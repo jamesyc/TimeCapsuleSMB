@@ -1380,6 +1380,11 @@
 "backend.recovery.wipe_disk_busy.message" = "设备已在抹掉这个磁盘，可能是在 AirPort 实用工具中开始的安全抹掉，可能需要数小时。现在重启设备可能导致磁盘无法使用。";
 "backend.recovery.wipe_disk_busy.action.1" = "等待该抹掉操作完成。";
 "backend.recovery.wipe_disk_busy.action.2" = "然后再次运行“重新格式化内部磁盘”。";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.title" = "另一个抹掉操作正在进行";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "设备已在抹掉这个磁盘，可能是在 AirPort 实用工具中开始的安全抹掉，可能需要数小时。磁盘的分区表已被清除，因此它的卷在任何地方都不会显示；在设备重启之前，文件共享会保持关闭。现在重启设备可能导致磁盘无法使用。";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.1" = "等待该抹掉操作完成。";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.2" = "请重启设备。";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.3" = "等待 2 分钟让设备完成启动，然后再次运行“重新格式化内部磁盘”。";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "苹果 ACPd 在重新格式化期间停止";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "磁盘的分区表被清除后，设备上的苹果 AirPort 服务（ACPd）停止响应，因此设备无法自行重启。这是苹果固件的缺陷，不是 TimeCapsuleSMB 的问题。";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.action.1" = "如果设备仍在格式化磁盘，请等待完成。";

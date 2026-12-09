@@ -29,6 +29,7 @@ from timecapsulesmb.services.maintenance import (
     FSCK_ALREADY_RUNNING_MESSAGE,
     FSCK_DETAIL_LINE_LIMIT,
     FSCK_DID_NOT_RUN_MESSAGE,
+    FsckOutcome,
     FSCK_PHASES,
     FSCK_NOT_UNMOUNTED_LINE,
     FSCK_NOT_UNMOUNTED_MESSAGE,
@@ -376,6 +377,22 @@ class RunFsckTests(FsckHarness, unittest.TestCase):
         self.assertEqual((outcome.reboot_requested, outcome.waited), (False, False))
         self.assertEqual(recorder.fields, {"returncode": 1})
         self.assertEqual(device.calls, ["run_ssh"])
+
+    def test_an_outcomes_code_is_why_fsck_never_ran_else_why_sharing_did_not_restart(self) -> None:
+        cases = (
+            (FsckOutcome(None, "did not run", False, False), ErrorCode.REMOTE_ERROR),
+            (FsckOutcome(None, "did not run", False, False, failure_code=ErrorCode.FSCK_ALREADY_RUNNING),
+             ErrorCode.FSCK_ALREADY_RUNNING),
+            (FsckOutcome(0, "no sharing", True, True, runtime_restart_error="no sharing"), ErrorCode.RUNTIME_NOT_RESTARTED),
+            (FsckOutcome(0, "no payload", True, True, runtime_restart_error="no payload",
+                         runtime_restart_code=ErrorCode.PAYLOAD_MISSING_FROM_DISK), ErrorCode.PAYLOAD_MISSING_FROM_DISK),
+            # A plain fsck_hfs status: the message says it all.
+            (FsckOutcome(8, "status 8", True, True), None),
+            (FsckOutcome(0, None, True, True), None),
+        )
+        for outcome, code in cases:
+            with self.subTest(outcome=outcome):
+                self.assertEqual(outcome.error_code, code)
 
     def test_a_process_that_would_not_stop_is_named_and_nothing_restarts(self) -> None:
         # The preamble's stop: one it left asleep on the disk is a stuck

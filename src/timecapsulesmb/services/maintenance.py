@@ -422,6 +422,17 @@ class FsckOutcome:
     # fsck_failure_code's: why a run without a status line has no result.
     failure_code: str | None = None
 
+    @property
+    def error_code(self) -> str | None:
+        """The code whose next steps the CLI prints and the app shows: why
+        fsck_hfs never ran, else why file sharing did not start again. A plain
+        fsck_hfs status has none."""
+        if self.status is None:
+            return self.failure_code or ErrorCode.REMOTE_ERROR
+        if self.runtime_restart_error is not None:
+            return self.runtime_restart_code or ErrorCode.RUNTIME_NOT_RESTARTED
+        return None
+
 
 @dataclass(frozen=True)
 class SharingRestart:

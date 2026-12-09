@@ -2172,6 +2172,24 @@ _STAGE_RECOVERY[("wipe-disk", ErrorCode.WIPE_DISK_NO_RESPONSE, "check_wipe")] = 
     localization_key="wipe-disk.wipe_disk_no_response.check_wipe",
 )
 
+# diskd answered the real erase that it is already erasing this disk: the
+# zeroing has cleared the partition table and file sharing is off, but a
+# restart before that erase ends could leave the disk unusable, so the run
+# asks for none.
+_STAGE_RECOVERY[("wipe-disk", ErrorCode.WIPE_DISK_BUSY, "erase_disk")] = RecoveryInfo(
+    "Another erase is running",
+    "The device is already erasing this disk, perhaps with a secure erase started in AirPort Utility, which can "
+    "take hours. The disk's partition table is cleared, so its volumes do not show up anywhere, and file sharing "
+    "stays off until the device restarts. Restarting the device now could leave the disk unusable.",
+    (
+        "Wait until that erase finishes.",
+        "Restart the device.",
+        "Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again.",
+    ),
+    retryable=True,
+    localization_key="wipe-disk.wipe_disk_busy.erase_disk",
+)
+
 # A device with no internal disk (an AirPort Extreme,
 # device.compat.device_has_no_internal_disk) gets these cards in place of
 # the ones offering Wipe Internal Disk, which refuses it: its disk is a USB

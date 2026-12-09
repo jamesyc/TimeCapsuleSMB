@@ -1380,6 +1380,11 @@
 "backend.recovery.wipe_disk_busy.message" = "O dispositivo já está apagando este disco, talvez com um apagamento seguro iniciado no Utilitário AirPort, que pode levar horas. Reiniciar o dispositivo agora pode deixar o disco inutilizável.";
 "backend.recovery.wipe_disk_busy.action.1" = "Aguarde até esse apagamento terminar.";
 "backend.recovery.wipe_disk_busy.action.2" = "Depois, execute “Reformatar disco interno” novamente.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.title" = "Outro apagamento está em andamento";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "O dispositivo já está apagando este disco, talvez com um apagamento seguro iniciado no Utilitário AirPort, que pode levar horas. A tabela de partições do disco foi apagada, então os volumes dele não aparecem em lugar nenhum, e o compartilhamento de arquivos fica desativado até o dispositivo reiniciar. Reiniciar o dispositivo agora pode deixar o disco inutilizável.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.1" = "Aguarde até esse apagamento terminar.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.2" = "Reinicie o dispositivo.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.3" = "Aguarde 2 minutos até o dispositivo iniciar e execute “Reformatar disco interno” novamente.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "O ACPd da Apple parou durante a reformatação";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "O serviço AirPort da Apple (ACPd) parou de responder no dispositivo depois que a tabela de partições do disco foi apagada, então o dispositivo não consegue reiniciar sozinho. Este é um erro no firmware da Apple, não no TimeCapsuleSMB.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.action.1" = "Se o dispositivo ainda estiver formatando o disco, aguarde até terminar.";

@@ -1380,6 +1380,11 @@
 "backend.recovery.wipe_disk_busy.message" = "L’appareil est déjà en train d’effacer ce disque, peut-être avec un effacement sécurisé lancé dans Utilitaire AirPort, qui peut prendre des heures. Redémarrer l’appareil maintenant pourrait rendre le disque inutilisable.";
 "backend.recovery.wipe_disk_busy.action.1" = "Attendez que cet effacement soit terminé.";
 "backend.recovery.wipe_disk_busy.action.2" = "Relancez ensuite « Reformater le disque interne ».";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.title" = "Un autre effacement est en cours";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "L’appareil est déjà en train d’effacer ce disque, peut-être avec un effacement sécurisé lancé dans Utilitaire AirPort, qui peut prendre des heures. La table de partitions du disque est effacée, donc ses volumes n’apparaissent nulle part, et le partage de fichiers reste désactivé jusqu’au redémarrage de l’appareil. Redémarrer l’appareil maintenant pourrait rendre le disque inutilisable.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.1" = "Attendez que cet effacement soit terminé.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.2" = "Redémarrez l’appareil.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.3" = "Attendez 2 minutes que l’appareil démarre, puis relancez « Reformater le disque interne ».";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Apple ACPd s’est arrêté pendant le reformatage";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "Le service AirPort d’Apple (ACPd) a cessé de répondre sur l’appareil après l’effacement de la table de partitions du disque, l’appareil ne peut donc pas redémarrer de lui-même. Il s’agit d’un bogue du firmware d’Apple, pas de TimeCapsuleSMB.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.action.1" = "Si l’appareil est encore en train de formater le disque, attendez qu’il ait terminé.";

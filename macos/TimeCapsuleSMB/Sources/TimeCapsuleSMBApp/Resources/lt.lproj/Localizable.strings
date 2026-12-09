@@ -1380,6 +1380,11 @@
 "backend.recovery.wipe_disk_busy.message" = "Įrenginys jau trina šį diską, galbūt saugiu ištrynimu, paleistu iš AirPort Utility, kuris gali užtrukti kelias valandas. Paleidus įrenginį iš naujo dabar, diskas gali tapti netinkamas naudoti.";
 "backend.recovery.wipe_disk_busy.action.1" = "Palaukite, kol tas ištrynimas baigsis.";
 "backend.recovery.wipe_disk_busy.action.2" = "Tada vėl paleiskite „Performatuoti vidinį diską“.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.title" = "Vyksta kitas ištrynimas";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "Įrenginys jau trina šį diską, galbūt saugiu ištrynimu, paleistu iš AirPort Utility, kuris gali užtrukti kelias valandas. Disko skaidinių lentelė išvalyta, todėl jo tomai niekur nesimato, o failų bendrinimas liks išjungtas, kol įrenginys bus paleistas iš naujo. Paleidus įrenginį iš naujo dabar, diskas gali tapti netinkamas naudoti.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.1" = "Palaukite, kol tas ištrynimas baigsis.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.2" = "Paleiskite įrenginį iš naujo.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.3" = "Palaukite 2 minutes, kol įrenginys pasileis, tada vėl paleiskite „Performatuoti vidinį diską“.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Apple ACPd sustojo performatuojant";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "Apple AirPort tarnyba (ACPd) įrenginyje nustojo atsakinėti po to, kai buvo išvalyta disko skaidinių lentelė, todėl įrenginys negali pats pasileisti iš naujo. Tai Apple programinės įrangos klaida, o ne TimeCapsuleSMB.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.action.1" = "Jei įrenginys dar formatuoja diską, palaukite, kol baigs.";

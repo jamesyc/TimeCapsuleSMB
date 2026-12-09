@@ -1380,6 +1380,11 @@
 "backend.recovery.wipe_disk_busy.message" = "Il dispositivo sta già cancellando questo disco, forse con una cancellazione sicura avviata in Utility AirPort, che può richiedere ore. Riavviare il dispositivo ora potrebbe rendere il disco inutilizzabile.";
 "backend.recovery.wipe_disk_busy.action.1" = "Attendi che quella cancellazione finisca.";
 "backend.recovery.wipe_disk_busy.action.2" = "Poi esegui di nuovo “Riformatta disco interno”.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.title" = "È in corso un’altra cancellazione";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "Il dispositivo sta già cancellando questo disco, forse con una cancellazione sicura avviata in Utility AirPort, che può richiedere ore. La tabella delle partizioni del disco è cancellata, quindi i suoi volumi non compaiono da nessuna parte, e la condivisione dei file resta disattivata finché il dispositivo non si riavvia. Riavviare il dispositivo ora potrebbe rendere il disco inutilizzabile.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.1" = "Attendi che quella cancellazione finisca.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.2" = "Riavvia il dispositivo.";
+"backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.action.3" = "Attendi 2 minuti che il dispositivo si avvii, poi esegui di nuovo “Riformatta disco interno”.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Apple ACPd si è fermato durante la riformattazione";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "Il servizio AirPort di Apple (ACPd) sul dispositivo ha smesso di rispondere dopo che la tabella delle partizioni del disco è stata cancellata, quindi il dispositivo non può riavviarsi da solo. È un bug del firmware di Apple, non di TimeCapsuleSMB.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.action.1" = "Se il dispositivo sta ancora formattando il disco, attendi che finisca.";
