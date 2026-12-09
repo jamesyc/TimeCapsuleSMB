@@ -1170,6 +1170,10 @@
 "backend.recovery.flash.flash_write_not_verified.action.1" = "Kies ‘Back-up maken en opnieuw inspecteren’ voordat u het apparaat herstart of de stekker eruit haalt: zo ziet u of elke firmwarebank de controlesom nog doorstaat.";
 "backend.recovery.flash.flash_write_not_verified.action.2" = "Doorstaat geen enkele firmwarebank de controlesom, herstart het apparaat dan niet en haal de stekker er niet uit: installeer de firmware nu opnieuw met AirPort-configuratieprogramma.";
 "backend.recovery.flash.flash_write_not_verified.action.3" = "Om de firmware opnieuw te installeren, selecteert u het apparaat in AirPort-configuratieprogramma, klikt u met de Option-toets ingedrukt op het versienummer en kiest u daarna de nieuwste versie.";
+"backend.recovery.flash.reboot_not_requested.title" = "De herstart is niet aangevraagd";
+"backend.recovery.flash.reboot_not_requested.message" = "Het apparaat reageerde vlak voor de herstart niet via AirPort ACP, dus TimeCapsuleSMB heeft geen herstart aangevraagd. De verbinding is misschien traag, of de AirPort-service van Apple is bezet of reageert niet meer op het netwerk (een fout in de firmware van Apple). De primaire bank bevat weer de firmware van Apple, maar tot de herstart draait het apparaat nog de firmware waarmee het is opgestart.";
+"backend.recovery.flash.reboot_not_requested.action.1" = "Probeer het apparaat te herstarten in het AirPort-configuratieprogramma, of haal de stekker er 10 seconden uit en steek hem er weer in.";
+"backend.recovery.flash.reboot_not_requested.action.2" = "Kies daarna ‘Back-up maken en opnieuw inspecteren’: zo ziet u of het apparaat nog een herstart nodig heeft.";
 "backend.recovery.flash.flash_secondary_write_not_verified.title" = "Reservefirmwarebank kon niet opnieuw worden geschreven";
 "backend.recovery.flash.flash_secondary_write_not_verified.message" = "Het opnieuw schrijven van de secundaire firmwarebank (reserve) kon niet worden bevestigd. De primaire bank, waarvan het apparaat opstart, is niet gewijzigd.";
 "backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Kies ‘Back-up maken en opnieuw inspecteren’ en plan daarna opnieuw.";

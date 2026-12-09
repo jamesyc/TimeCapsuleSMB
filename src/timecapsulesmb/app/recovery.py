@@ -137,12 +137,15 @@ _REINSTALL_STEP = (
     "To install the firmware again, select the device in AirPort Utility, hold Option and click its version number, "
     "then choose the newest version."
 )
-_REBOOT_NOT_REQUESTED = RecoveryInfo(
-    "The restart was not requested",
+_REBOOT_NOT_REQUESTED_CAUSE = (
     "The device did not answer AirPort ACP just before the restart, so TimeCapsuleSMB did not ask it to restart. "
     "The connection may be slow, or Apple's AirPort service may be busy or no longer answer the network (a bug in "
-    "Apple's firmware). The work before the restart is finished; file sharing may stay off until the device "
-    "restarts.",
+    "Apple's firmware)."
+)
+_REBOOT_NOT_REQUESTED = RecoveryInfo(
+    "The restart was not requested",
+    f"{_REBOOT_NOT_REQUESTED_CAUSE} The work before the restart is finished; file sharing may stay off until the "
+    "device restarts.",
     (
         _RESTART_OR_UNPLUG_STEP,
         "Then run “Checkup”.",
@@ -1755,6 +1758,21 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
             "If no firmware bank passes its checksum, do not restart or unplug the device: install the firmware again "
             "with AirPort Utility now.",
             _REINSTALL_STEP,
+        ),
+        retryable=False,
+    ),
+    # services.flash.finish_validated_write: a restore asks for the restart
+    # that finishes it only once its write is verified, so the primary holds
+    # Apple's firmware, and until a restart the device runs what it started
+    # with. Running the write again cannot ask for the restart: the backup is
+    # outdated, and a plan from a new one has nothing to write.
+    ("flash", ErrorCode.REBOOT_NOT_REQUESTED): RecoveryInfo(
+        "The restart was not requested",
+        f"{_REBOOT_NOT_REQUESTED_CAUSE} The primary bank holds Apple's firmware again, but the device still runs the "
+        "firmware it started with until it restarts.",
+        (
+            _RESTART_OR_UNPLUG_STEP,
+            "Then choose “Back Up and Inspect Again”: it shows whether the device still needs a restart.",
         ),
         retryable=False,
     ),

@@ -1253,6 +1253,11 @@
 "backend.recovery.flash.flash_write_not_verified.action.1" = "Before you restart or unplug the device, choose “Back Up and Inspect Again”: it shows whether each firmware bank still passes its checksum.";
 "backend.recovery.flash.flash_write_not_verified.action.2" = "If no firmware bank passes its checksum, do not restart or unplug the device: install the firmware again with AirPort Utility now.";
 "backend.recovery.flash.flash_write_not_verified.action.3" = "To install the firmware again, select the device in AirPort Utility, hold Option and click its version number, then choose the newest version.";
+// The cause is backend.recovery.reboot_not_requested.message's first two sentences; the last sentence says what a verified restore leaves until the restart.
+"backend.recovery.flash.reboot_not_requested.title" = "The restart was not requested";
+"backend.recovery.flash.reboot_not_requested.message" = "The device did not answer AirPort ACP just before the restart, so TimeCapsuleSMB did not ask it to restart. The connection may be slow, or Apple's AirPort service may be busy or no longer answer the network (a bug in Apple's firmware). The primary bank holds Apple's firmware again, but the device still runs the firmware it started with until it restarts.";
+"backend.recovery.flash.reboot_not_requested.action.1" = "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in.";
+"backend.recovery.flash.reboot_not_requested.action.2" = "Then choose “Back Up and Inspect Again”: it shows whether the device still needs a restart.";
 "backend.recovery.flash.flash_secondary_write_not_verified.title" = "Backup firmware bank could not be rewritten";
 "backend.recovery.flash.flash_secondary_write_not_verified.message" = "Rewriting the secondary (backup) firmware bank could not be confirmed. The primary bank, the one the device starts from, was not changed.";
 "backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Choose “Back Up and Inspect Again”, then plan again.";

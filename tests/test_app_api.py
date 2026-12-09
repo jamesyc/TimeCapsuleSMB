@@ -47,6 +47,7 @@ from timecapsulesmb.flash_workflow import (
     PatchChange,
 )
 from timecapsulesmb.flash_boot import BootState, FollowUp
+from timecapsulesmb.flash_record import WriteRecord
 from tests.flash_fixtures import inspect_banks, make_inspection, make_payload, plan_full_restore
 from tests.device_ps import stuck_stop_output
 from tests.reboot_support import DEVICE_AIRPORT_MAC
@@ -99,6 +100,7 @@ from timecapsulesmb.services.flash import (
     FLASH_UNSUPPORTED_DEVICE_MESSAGE,
     STALE_BACKUP_AFTER_WRITE_MESSAGE,
     require_backup_fresh_for_plan,
+    write_outcome_payload,
 )
 from timecapsulesmb.services.maintenance import FSCK_NOT_UNMOUNTED_MESSAGE
 from timecapsulesmb.services.reboot import RebootFlowError, reboot_device
@@ -304,6 +306,20 @@ def planned_from(bundle, plan):
 FLASH_TARGET = SimpleNamespace(acp_host="10.0.0.2", connection=SshConnection("root@10.0.0.2", "pw", "-o foo"))
 
 
+VALIDATED_WRITE = WriteRecord().attempting(stage="write_primary_bank").validated()
+
+
+def recorded_outcome(mode: str, record: WriteRecord, **plan_fields: object) -> dict[str, object]:
+    """A write_outcome as this version saves it: the plan's fields and the record (flash_record)."""
+    return {"mode": mode, **plan_fields, **record.to_jsonable()}
+
+
+def write_recorded(*, bundle: object, plan: FlashPlan, **_kwargs: object) -> dict[str, object]:
+    """The write as write_flash_plan records a validated one in the manifest."""
+    bundle.manifest["write_outcome"] = write_outcome_payload(plan=plan, record=VALIDATED_WRITE)  # type: ignore[attr-defined]
+    return {"bank": plan.target_name}
+
+
 class FlashWriteRun(CollectingSink):
     """A flash write request's events and exit code, and the mocks it ran against."""
 
@@ -329,6 +345,7 @@ def run_flash_write(
     `params` go over a write of the plan's mode from the backup's directory.
     The live-bank check, the write and the restart are mocks that return, or
     raise the given error; `write` may also be a function to run as the write.
+    By default the write records a validated write, as write_flash_plan does.
     """
     backup_dir = Path(str(manifest["backup_dir"]))
     bundle = SimpleNamespace(manifest=manifest, backup_dir=backup_dir, inspection=inspection or make_inspection())
@@ -338,7 +355,8 @@ def run_flash_write(
             mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=FLASH_TARGET) as resolve, \
             mock.patch("timecapsulesmb.app.ops.flash.validate_live_device_matches_backup",
                        side_effect=validate) as validate_mock, \
-            mock.patch("timecapsulesmb.app.ops.flash.write_flash_plan", side_effect=write) as write_mock, \
+            mock.patch("timecapsulesmb.app.ops.flash.write_flash_plan",
+                       side_effect=write_recorded if write is None else write) as write_mock, \
             mock.patch("timecapsulesmb.services.flash.reboot_device", return_value=None, side_effect=reboot) as reboot_mock:
         run.rc = service.run_api_request(
             {"operation": "flash",
@@ -1011,10 +1029,9 @@ class AppApiTests(unittest.TestCase):
 
     def test_a_patch_write_result_names_the_build_only_when_it_replaced_the_firmware(self) -> None:
         def result(**outcome: object) -> dict[str, object]:
-            return contracts.flash_write_payload({"backup_dir": "/tmp/flash-backup", "write_outcome": {
-                "status": "validated", "mode": "patch", "write_validated": True,
-                "post_write_action": "manual_power_cycle", **outcome,
-            }})
+            return contracts.flash_write_payload({"backup_dir": "/tmp/flash-backup", "write_outcome": recorded_outcome(
+                "patch", VALIDATED_WRITE.without_reboot(FollowUp.POWER_CYCLE), **outcome,
+            )})
 
         cases = [
             ({"patch_change": "replaces_firmware", "firmware": "7.8.1"}, "flash_patch_update_validated", ["7.8.1"]),
@@ -1120,14 +1137,7 @@ class AppApiTests(unittest.TestCase):
     def test_flash_write_requires_confirmation_then_validates_and_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp)
-            manifest = {
-                "backup_dir": str(backup_dir),
-                "write_outcome": {
-                    "status": "validated",
-                    "mode": "patch",
-                    "write_validated": True,
-                },
-            }
+            manifest = {"backup_dir": str(backup_dir)}
             plan = write_plan("patch", follow_up=FollowUp.POWER_CYCLE)
             inspection = make_inspection(boot=BootState.HOOK_WAITS_FOR_POWER_CYCLE)
 
@@ -1263,11 +1273,7 @@ class AppApiTests(unittest.TestCase):
     def test_flash_secondary_restore_confirms_its_own_text_and_never_reboots(self) -> None:
         plan, _download, _restore = plan_full_restore(inspect_banks())
         with tempfile.TemporaryDirectory() as tmp:
-            manifest = {
-                "backup_dir": tmp,
-                # As write_flash_plan records it: the bank it wrote.
-                "write_outcome": {"status": "validated", "mode": "restore", "write_validated": True, "bank": "secondary"},
-            }
+            manifest = {"backup_dir": tmp}
             params = {"mode": "restore"}
 
             first = run_flash_write(plan, manifest, params)
@@ -1323,15 +1329,15 @@ class AppApiTests(unittest.TestCase):
     def test_a_secondary_rewrite_is_summarized_as_one_whatever_the_primary_still_waits_for(self) -> None:
         # The primary was not written: a pending power cycle or restart is the
         # primary's, which the app's post-write notice says, not a restore of it.
-        for action in ("none", "manual_power_cycle", "manual_reboot"):
-            with self.subTest(post_write_action=action):
-                payload = contracts.flash_write_payload({"backup_dir": "/tmp/b", "write_outcome": {
-                    "status": "validated", "mode": "restore", "bank": "secondary", "write_validated": True,
-                    "post_write_action": action, "reboot_requested": False,
-                }})
+        for follow_up, step in ((FollowUp.NONE, False), (FollowUp.POWER_CYCLE, True), (FollowUp.RESTART, True)):
+            with self.subTest(follow_up=follow_up.value):
+                payload = contracts.flash_write_payload({"backup_dir": "/tmp/b", "write_outcome": recorded_outcome(
+                    "restore", VALIDATED_WRITE.without_reboot(follow_up), bank="secondary",
+                )})
                 self.assertEqual(payload["summary_key"], "flash_restore_secondary_write_validated")
                 self.assertEqual(payload["summary"], "Secondary (backup) firmware bank restored and verified.")
-                self.assertEqual(payload["post_write_action"], action)
+                # The app's notice says what the primary still waits for.
+                self.assertIs(payload["manual_step_required"], step)
 
     def test_flash_patch_refused_for_a_bad_secondary_points_the_app_at_restore(self) -> None:
         collector = CollectingSink()
@@ -1374,12 +1380,7 @@ class AppApiTests(unittest.TestCase):
     def test_flash_write_payload_patch_over_an_unrestarted_restore_needs_nothing(self) -> None:
         payload = contracts.flash_write_payload({
             "backup_dir": "/tmp/flash-backup",
-            "write_outcome": {
-                "status": "validated",
-                "mode": "patch",
-                "write_validated": True,
-                "post_write_action": "none",
-            },
+            "write_outcome": recorded_outcome("patch", VALIDATED_WRITE.without_reboot(FollowUp.NONE)),
         })
 
         self.assertEqual(payload["summary_key"], "flash_patch_write_validated_running")
@@ -1389,12 +1390,7 @@ class AppApiTests(unittest.TestCase):
     def test_flash_write_payload_restore_summary_mentions_manual_reboot_without_reboot_request(self) -> None:
         payload = contracts.flash_write_payload({
             "backup_dir": "/tmp/flash-backup",
-            "write_outcome": {
-                "status": "validated",
-                "mode": "restore",
-                "write_validated": True,
-                "post_write_action": "manual_reboot",
-            },
+            "write_outcome": recorded_outcome("restore", VALIDATED_WRITE.without_reboot(FollowUp.RESTART)),
         })
 
         self.assertEqual(payload["summary"], "Flash restore write validated; manual reboot required.")
@@ -1402,15 +1398,7 @@ class AppApiTests(unittest.TestCase):
     def test_flash_restore_write_defaults_to_reboot_and_wait(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp)
-            manifest = {
-                "backup_dir": str(backup_dir),
-                "write_outcome": {
-                    "status": "validated",
-                    "mode": "restore",
-                    "write_validated": True,
-                    "write_may_have_modified_device": True,
-                },
-            }
+            manifest = {"backup_dir": str(backup_dir)}
             plan = write_plan("restore", follow_up=FollowUp.RESTART, payload=make_payload())
             params = {
                 "action": "write",
@@ -1473,10 +1461,7 @@ class AppApiTests(unittest.TestCase):
         for mode, presentation_id, message, summary in cases:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 backup_dir = Path(tmp)
-                manifest = {
-                    "backup_dir": str(backup_dir),
-                    "write_outcome": {"status": "validated", "mode": mode, "write_validated": True, "bank": "primary"},
-                }
+                manifest = {"backup_dir": str(backup_dir)}
                 plan = write_plan(mode, follow_up=FollowUp.NONE, payload=make_payload() if mode == "restore" else None)
                 # The app's restore default asks for a reboot; nothing needs one.
                 params = {"action": "write", "backup_dir": str(backup_dir), "mode": mode}
@@ -1503,10 +1488,7 @@ class AppApiTests(unittest.TestCase):
     def test_flash_restore_write_reports_a_reboot_that_never_started(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp)
-            manifest = {
-                "backup_dir": str(backup_dir),
-                "write_outcome": {"status": "validated", "mode": "restore", "write_validated": True},
-            }
+            manifest = {"backup_dir": str(backup_dir)}
             plan = write_plan("restore", follow_up=FollowUp.RESTART)
             params: dict[str, object] = {"action": "write", "backup_dir": str(backup_dir), "mode": "restore"}
             params["confirmation_id"] = self.confirmation_id_for(
@@ -2614,17 +2596,10 @@ class AppApiTests(unittest.TestCase):
             )
             return service.OperationResult(True, contracts.flash_write_payload({
                 "backup_dir": "/tmp/flash-backup",
-                "write_outcome": {
-                    "status": "written",
-                    "mode": "restore",
-                    "target_bank": "primary",
-                    "write_validated": True,
-                    "write_may_have_modified_device": True,
-                    "post_write_action": "ssh_reboot",
-                    "reboot_requested": True,
-                    "rebooted": True,
-                    "waited_after_reboot": True,
-                },
+                "write_outcome": recorded_outcome(
+                    "restore", VALIDATED_WRITE.reboot_requested(wait=True).rebooted(), bank="primary",
+                    device="/dev/rflash0.raw",
+                ),
             }))
 
         with mock.patch.dict(service.OPERATIONS, {"flash": run_flash}):
@@ -2651,7 +2626,8 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(finished["details"]["flash_action"], "write")
         self.assertEqual(finished["details"]["flash_mode"], "restore")
         self.assertTrue(finished["details"]["backup_dir_provided"])
-        self.assertEqual(finished["details"]["write_status"], "written")
+        self.assertEqual(finished["details"]["write_status"], "validated")
+        self.assertEqual(finished["details"]["after_write"], "rebooted")
         self.assertTrue(finished["details"]["write_validated"])
         self.assertEqual(finished["details"]["target_bank"], "primary")
         self.assertTrue(finished["details"]["reboot_requested"])

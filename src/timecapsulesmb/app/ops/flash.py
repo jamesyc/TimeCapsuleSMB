@@ -17,6 +17,7 @@ from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.flash import FlashAnalysisError, FlashInspection
 from timecapsulesmb.flash_boot import FollowUp
+from timecapsulesmb.flash_record import WriteRecord
 from timecapsulesmb.flash_workflow import FlashPlan, PatchChange
 from timecapsulesmb.services.app import (
     AppOperationError,
@@ -35,8 +36,8 @@ from timecapsulesmb.services.flash import (
     plan_fields,
     plan_flash_from_backup,
     record_follow_up_without_reboot,
-    record_write_outcome,
     require_netbsd4_flash_target,
+    save_write_record,
     validate_live_device_matches_backup,
     write_flash_plan,
 )
@@ -278,13 +279,7 @@ def _write_operation(params: dict[str, object], context: AppOperationContext) ->
         raise AppOperationError("Flash write has no plan", code=ErrorCode.VALIDATION_FAILED)
     context.update_fields(**plan_fields(plan))
     if plan.already_satisfied:
-        record_write_outcome(
-            bundle=bundle,
-            plan=plan,
-            status="not_needed",
-            write_validated=False,
-            write_may_have_modified_device=False,
-        )
+        save_write_record(bundle=bundle, plan=plan, record=WriteRecord().not_needed())
         # Nothing was confirmed, so no restart is asked for, as the CLI asks
         # only under --reboot; the plan's summary says what the device needs.
         record_follow_up_without_reboot(bundle=bundle, plan=plan)

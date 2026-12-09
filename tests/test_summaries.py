@@ -317,7 +317,7 @@ class SummaryProducerTests(unittest.TestCase):
         from timecapsulesmb.app import contracts
 
         plan = contracts.flash_plan_payload({"flash_plan": {"mode": "mystery"}})
-        write = contracts.flash_write_payload({"write_outcome": {"status": "written", "mode": "mystery", "write_validated": True}})
+        write = contracts.flash_write_payload({"write_outcome": {"status": "validated", "mode": "mystery"}})
 
         self.assertEqual(plan["summary"], "Flash mystery plan generated.")
         self.assertNotIn("summary_key", plan)

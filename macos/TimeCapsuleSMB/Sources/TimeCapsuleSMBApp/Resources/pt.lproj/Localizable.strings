@@ -1170,6 +1170,10 @@
 "backend.recovery.flash.flash_write_not_verified.action.1" = "Antes de reiniciar o dispositivo ou desconectá-lo da tomada, escolha “Fazer backup e inspecionar novamente”: isso mostra se cada banco de firmware ainda passa na soma de verificação.";
 "backend.recovery.flash.flash_write_not_verified.action.2" = "Se nenhum banco de firmware passar na soma de verificação, não reinicie o dispositivo nem o desconecte da tomada: reinstale o firmware agora com o Utilitário AirPort.";
 "backend.recovery.flash.flash_write_not_verified.action.3" = "Para reinstalar o firmware, selecione o dispositivo no Utilitário AirPort, mantenha a tecla Option pressionada, clique no número da versão e escolha a versão mais recente.";
+"backend.recovery.flash.reboot_not_requested.title" = "A reinicialização não foi solicitada";
+"backend.recovery.flash.reboot_not_requested.message" = "O dispositivo não respondeu ao AirPort ACP logo antes da reinicialização, então o TimeCapsuleSMB não pediu que ele reiniciasse. A conexão pode estar lenta, ou o serviço AirPort da Apple pode estar ocupado ou não responder mais à rede (um bug no firmware da Apple). O banco principal tem de novo o firmware da Apple, mas até reiniciar, o dispositivo ainda executa o firmware com que iniciou.";
+"backend.recovery.flash.reboot_not_requested.action.1" = "Tente reiniciar o dispositivo no Utilitário AirPort, ou desconecte-o da tomada por 10 segundos e conecte-o de novo.";
+"backend.recovery.flash.reboot_not_requested.action.2" = "Depois escolha “Fazer backup e inspecionar novamente”: isso mostra se o dispositivo ainda precisa de uma reinicialização.";
 "backend.recovery.flash.flash_secondary_write_not_verified.title" = "Não foi possível regravar o banco de firmware de reserva";
 "backend.recovery.flash.flash_secondary_write_not_verified.message" = "Não foi possível confirmar a regravação do banco de firmware secundário (de reserva). O banco principal, a partir do qual o dispositivo inicia, não foi alterado.";
 "backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Escolha “Fazer backup e inspecionar novamente” e depois planeje de novo.";

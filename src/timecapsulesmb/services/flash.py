@@ -23,7 +23,7 @@ from timecapsulesmb.flash import (
     require_zopfli_gzip_available,
     sha256_hex,
 )
-from timecapsulesmb.flash_boot import FollowUp
+from timecapsulesmb.flash_record import WriteRecord
 from timecapsulesmb.flash_workflow import (
     SECONDARY_BANK_DEVICE,
     SECONDARY_BANK_WRITE_COMMAND,
@@ -39,7 +39,7 @@ from timecapsulesmb.flash_workflow import (
 )
 from timecapsulesmb.integrations.acp import ACPError, flash_firmware_bank, get_property_int
 from timecapsulesmb.services.callbacks import OperationCallbacks
-from timecapsulesmb.services.reboot import reboot_device
+from timecapsulesmb.services.reboot import RebootFlowError, reboot_device
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh_capture_bytes, run_ssh_input
 
 
@@ -662,6 +662,11 @@ def plan_flash_from_backup(
         on_inspected(bundle.inspection)
     syap = _backup_syap(bundle.manifest)
     bundle.manifest.pop("flash_plan_error", None)
+    # An earlier run's write record goes with the plan it was made for.
+    # inspect_backup has refused a record that may have changed the banks,
+    # so only one that left them as backed up is dropped, and what follows a
+    # write (saved_write_record) can find only this run's record.
+    bundle.manifest.pop("write_outcome", None)
     bundle.manifest["operation"] = operation
     bundle.manifest["flash_plan_params"] = {
         "operation": operation,
@@ -699,21 +704,9 @@ def plan_flash_from_backup(
     return bundle, plan
 
 
-def write_outcome_payload(
-    *,
-    plan: FlashPlan,
-    status: str,
-    write_validated: bool,
-    write_may_have_modified_device: bool,
-    stage: str | None = None,
-    message: str | None = None,
-) -> dict[str, object]:
-    outcome: dict[str, object] = {
-        "status": status,
-        "mode": plan.mode,
-        "write_validated": write_validated,
-        "write_may_have_modified_device": write_may_have_modified_device,
-    }
+def write_outcome_payload(*, plan: FlashPlan, record: WriteRecord) -> dict[str, object]:
+    """The manifest's write_outcome: the plan's bank and build, and what the write did (flash_record)."""
+    outcome: dict[str, object] = {"mode": plan.mode}
     if plan.secondary_refresh is not None:
         outcome.update({"bank": "secondary", "device": SECONDARY_BANK_DEVICE})
     elif plan.target_bank is not None:
@@ -731,10 +724,7 @@ def write_outcome_payload(
             "expected_prefix_sha256": plan.payload.expected_prefix_sha256,
             "expected_prefix_size": len(plan.payload.expected_prefix),
         })
-    if stage is not None:
-        outcome["stage"] = stage
-    if message is not None:
-        outcome["message"] = message
+    outcome.update(record.to_jsonable())
     return outcome
 
 
@@ -745,49 +735,27 @@ def write_stage_for_plan(plan: FlashPlan) -> str:
     return "write_primary_bank"
 
 
-def record_write_outcome(
+def save_write_record(
     *,
     bundle: FlashAnalysisBundle,
     plan: FlashPlan,
-    status: str,
-    write_validated: bool,
-    write_may_have_modified_device: bool,
-    stage: str | None = None,
-    message: str | None = None,
+    record: WriteRecord,
     write_result: dict[str, object] | None = None,
-) -> None:
-    bundle.manifest["write_outcome"] = write_outcome_payload(
-        plan=plan,
-        status=status,
-        write_validated=write_validated,
-        write_may_have_modified_device=write_may_have_modified_device,
-        stage=stage,
-        message=message,
-    )
+) -> WriteRecord:
+    """Save the write's record (flash_record) in the backup's manifest, and return it."""
+    bundle.manifest["write_outcome"] = write_outcome_payload(plan=plan, record=record)
     if write_result is not None:
         bundle.manifest["write_result"] = write_result
     save_flash_manifest(backup_dir=bundle.backup_dir, manifest=bundle.manifest)
+    return record
 
 
-def record_post_write_action(
-    *,
-    bundle: FlashAnalysisBundle,
-    post_write_action: str,
-    reboot_requested: bool,
-    rebooted: bool,
-    waited_after_reboot: bool,
-) -> None:
-    outcome = bundle.manifest.get("write_outcome")
-    if not isinstance(outcome, dict):
-        outcome = {}
-        bundle.manifest["write_outcome"] = outcome
-    outcome.update({
-        "post_write_action": post_write_action,
-        "reboot_requested": reboot_requested,
-        "rebooted": rebooted,
-        "waited_after_reboot": waited_after_reboot,
-    })
-    save_flash_manifest(backup_dir=bundle.backup_dir, manifest=bundle.manifest)
+def saved_write_record(bundle: FlashAnalysisBundle) -> WriteRecord:
+    """The record this run saved: what follows the write always comes after it."""
+    record = WriteRecord.from_manifest(bundle.manifest.get("write_outcome"))
+    if record is None:
+        raise ValueError("flash write record: nothing was recorded before what follows the write")
+    return record
 
 
 def validate_live_device_matches_backup(
@@ -879,7 +847,7 @@ def write_flash_plan(
         raise FlashAnalysisError("Flash plan has nothing to write")
     write_stage = write_stage_for_plan(plan)
     reached = "pre_write_validation"
-    started = False
+    record = WriteRecord()
 
     def enter(name: str) -> None:
         nonlocal reached
@@ -888,16 +856,8 @@ def write_flash_plan(
             stage(name)
 
     def writing() -> None:
-        nonlocal started
-        started = True
-        record_write_outcome(
-            bundle=bundle,
-            plan=plan,
-            status="attempting",
-            write_validated=False,
-            write_may_have_modified_device=True,
-            stage=write_stage,
-        )
+        nonlocal record
+        record = save_write_record(bundle=bundle, plan=plan, record=record.attempting(stage=write_stage))
         enter(write_stage)
 
     on_written = partial(enter, "post_write_validation")
@@ -929,44 +889,16 @@ def write_flash_plan(
                 on_written=on_written,
             )
     except FlashAnalysisError as exc:
-        record_write_outcome(
-            bundle=bundle,
-            plan=plan,
-            status="failed",
-            write_validated=False,
-            write_may_have_modified_device=started,
-            stage=reached,
-            message=str(exc),
-        )
+        # Sent or not, as the record knows: failed after attempting means it may have changed the bank.
+        save_write_record(bundle=bundle, plan=plan, record=record.failed(stage=reached, message=str(exc)))
         raise
-    record_write_outcome(
-        bundle=bundle,
-        plan=plan,
-        status="validated",
-        write_validated=True,
-        write_may_have_modified_device=True,
-        write_result=write_result,
-    )
+    save_write_record(bundle=bundle, plan=plan, record=record.validated(), write_result=write_result)
     return write_result
-
-
-# What a plan's follow-up leaves the user to do when no reboot is requested.
-_MANUAL_POST_WRITE_ACTIONS = {
-    FollowUp.NONE: "none",
-    FollowUp.POWER_CYCLE: "manual_power_cycle",
-    FollowUp.RESTART: "manual_reboot",
-}
 
 
 def record_follow_up_without_reboot(*, bundle: FlashAnalysisBundle, plan: FlashPlan) -> None:
     """Record in the manifest what the plan leaves the user to do (flash_boot's follow-up), with no reboot asked."""
-    record_post_write_action(
-        bundle=bundle,
-        post_write_action=_MANUAL_POST_WRITE_ACTIONS[plan.follow_up],
-        reboot_requested=False,
-        rebooted=False,
-        waited_after_reboot=False,
-    )
+    save_write_record(bundle=bundle, plan=plan, record=saved_write_record(bundle).without_reboot(plan.follow_up))
 
 
 def finish_validated_write(
@@ -985,33 +917,25 @@ def finish_validated_write(
     boot hook; a restart, which ACPd is asked for only when `reboot` is set
     and the plan rewrote no secondary (that confirmation promises none).
     A plan with nothing to write still finishes a restart it is waiting for.
-    Raises RebootFlowError when the reboot request or wait fails.
+    Raises RebootFlowError when the reboot request or wait fails, after
+    recording that it failed.
     """
     if not (reboot and plan.restart_follows):
         record_follow_up_without_reboot(bundle=bundle, plan=plan)
         return
 
-    record_post_write_action(
-        bundle=bundle,
-        post_write_action="ssh_reboot",
-        reboot_requested=True,
-        rebooted=False,
-        waited_after_reboot=wait,
-    )
-    reboot_device(
-        target.connection.host,
-        target.connection.password,
-        wait=wait,
-        callbacks=callbacks,
-        no_down_message=FLASH_RESTORE_REBOOT_NO_DOWN_MESSAGE,
-        ssh=target.connection,
-    )
-    if not wait:
-        return
-    record_post_write_action(
-        bundle=bundle,
-        post_write_action="ssh_reboot",
-        reboot_requested=True,
-        rebooted=True,
-        waited_after_reboot=True,
-    )
+    record = save_write_record(bundle=bundle, plan=plan, record=saved_write_record(bundle).reboot_requested(wait=wait))
+    try:
+        reboot_device(
+            target.connection.host,
+            target.connection.password,
+            wait=wait,
+            callbacks=callbacks,
+            no_down_message=FLASH_RESTORE_REBOOT_NO_DOWN_MESSAGE,
+            ssh=target.connection,
+        )
+    except RebootFlowError:
+        save_write_record(bundle=bundle, plan=plan, record=record.reboot_failed())
+        raise
+    if wait:
+        save_write_record(bundle=bundle, plan=plan, record=record.rebooted())

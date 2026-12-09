@@ -299,8 +299,10 @@ def _details_flash(params: Mapping[str, object], payload: object | None) -> dict
             _copy_payload_key(plan, details, "write_may_modify_device")
         outcome = payload.get("write_outcome")
         if isinstance(outcome, Mapping):
-            _copy_payload_key(outcome, details, "target_bank")
+            # The record names the bank it wrote "bank".
+            _copy_payload_key(outcome, details, "bank", to_key="target_bank")
             _copy_payload_key(outcome, details, "write_may_have_modified_device")
+            _copy_payload_key(outcome, details, "after_write")
     return details
 
 

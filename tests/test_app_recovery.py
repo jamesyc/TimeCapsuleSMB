@@ -335,6 +335,30 @@ class AppRecoveryTests(unittest.TestCase):
         self.assertEqual(recovery_for("deploy", "reboot_not_started")["localization_key"], "reboot_not_started")
         self.assertEqual(recovery_for("deploy", "reboot_not_finished")["localization_key"], "deploy.reboot_not_finished")
 
+    def test_a_restore_whose_restart_was_not_requested_says_what_the_device_still_runs(self) -> None:
+        card = recovery_for("flash", "reboot_not_requested", stage="wait_for_reboot_down")
+        shared = recovery_for("fsck", "reboot_not_requested", stage="wait_for_reboot_down")
+
+        self.assertEqual(card["localization_key"], "flash.reboot_not_requested")
+        # The same cause as every restart that was not requested, then what a verified restore leaves.
+        self.assertTrue(card["message"].startswith(shared["message"].split(" The work before")[0]))
+        self.assertIn("The primary bank holds Apple's firmware again", card["message"])
+        self.assertNotIn("file sharing", card["message"])
+        self.assertEqual(card["actions"][0], shared["actions"][0])
+        self.assertIn("“Back Up and Inspect Again”", card["actions"][1])
+        # Running the write again finds an outdated backup, and the Checkup is not what a restore needs next.
+        self.assertFalse(card["retryable"])
+        self.assertEqual((card["action_ids"], card["suggested_operation"]), ([], None))
+        self.assertEqual(cli_steps("flash", ErrorCode.REBOOT_NOT_REQUESTED)[1],
+                         "Then run `tcapsule flash --read-only`: it shows whether the device still needs a restart.")
+        # Every other operation keeps its own card.
+        for operation, key in (("fsck", "reboot_not_requested"), ("uninstall", "reboot_not_requested"),
+                               ("deploy", "deploy.reboot_not_requested")):
+            with self.subTest(operation=operation):
+                other = recovery_for(operation, "reboot_not_requested")
+                self.assertEqual(other["localization_key"], key)
+                self.assertIn("file sharing may stay off", other["message"])
+
     def test_ssh_still_enabled_points_back_to_ssh_access(self) -> None:
         recovery = recovery_for("set-ssh", "ssh_still_enabled", stage="wait_for_reboot_up")
 

@@ -764,16 +764,17 @@ final class BootHookStoreTests: XCTestCase {
         // The primary still waits for the power cycle its patch needs, or the restart
         // its restore needs; rewriting the secondary leaves that as it was, and asks
         // for no restart itself, so the notice says to unplug the device.
-        for action in ["manual_power_cycle", "manual_reboot"] {
+        for outcome in [BootHookWriteOutcome.restoredSecondaryBankPowerCyclePending, .restoredSecondaryBankRestartPending] {
             let fixture = try BootHookTestFixture(responses: testBootHookResponses(
                 plan: testBootHookNamedPlanPayload("flash_restore_secondary_write_plan"),
-                write: testBootHookWritePayload(.restoredSecondaryBank, ["post_write_action": .string(action)])
+                write: testBootHookWritePayload(outcome)
             ))
             try await fixture.run(.backup, .plan(.restore), .write(.restore))
 
-            XCTAssertEqual(fixture.store.state, .writeValidatedSnapshotStale, action)
-            XCTAssertTrue(fixture.store.showsManualPowerCycleNotice, action)
-            XCTAssertEqual(fixture.presentation.statusMessage, "Secondary (backup) firmware bank restored and verified.", action)
+            XCTAssertEqual(fixture.store.state, .writeValidatedSnapshotStale, outcome.rawValue)
+            XCTAssertTrue(fixture.store.showsManualPowerCycleNotice, outcome.rawValue)
+            XCTAssertEqual(fixture.presentation.statusMessage, "Secondary (backup) firmware bank restored and verified.",
+                           outcome.rawValue)
         }
     }
 
@@ -1274,17 +1275,12 @@ final class BootHookStoreTests: XCTestCase {
         }
     }
 
-    func testEitherSignOfAWriteMarksTheBackupStale() async throws {
-        // A write that may have changed the device without being validated,
-        // and a validated write whose record says nothing about the device.
+    func testAWriteTheHelperSaysMayHaveChangedTheBanksMarksTheBackupStale() async throws {
+        // The helper's record decides: one that began writing and was never
+        // validated, and a validated one, both leave the backup out of date.
         let cases: [(name: String, write: JSONValue)] = [
             ("may have changed the device", testBootHookWritePayload(.unvalidated)),
-            ("validated", testBootHookWritePayload(.patchNeedsPowerCycle, [
-                "write_outcome": .object([
-                    "status": .string("validated"), "mode": .string("patch"), "write_validated": .bool(true),
-                    "write_may_have_modified_device": .bool(false),
-                ])
-            ])),
+            ("validated", testBootHookWritePayload(.patchNeedsPowerCycle)),
         ]
         for (name, write) in cases {
             let fixture = try BootHookTestFixture(responses: testBootHookResponses(plan: testBootHookPlanPayload(mode: .patch), write: write))

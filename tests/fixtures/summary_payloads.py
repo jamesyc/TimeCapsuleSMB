@@ -29,8 +29,10 @@ from timecapsulesmb.core.messages import netbsd4_activation_summary
 from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.deploy.migration import OversizedSummary, OversizedValue, SkippedEntry, SkippedSummary
 from timecapsulesmb.flash import PATCHED_LOGIN_SCRIPT, STOCK_LOGIN_NETBSD4_DUMMY, FlashInspection
+from timecapsulesmb.flash_boot import FollowUp
 from timecapsulesmb.flash_catalog import BuildCheck, BuildOutcome, catalog_verdict
 from timecapsulesmb.flash_payloads import AcpFlashPayload, AppleFirmwareMatch, FirmwareNotPublishedError
+from timecapsulesmb.flash_record import WriteRecord
 from timecapsulesmb.flash_state import BankContent
 from timecapsulesmb.flash_workflow import (
     BankAppleFirmwareMatch,
@@ -43,9 +45,8 @@ from timecapsulesmb.flash_workflow import (
 from timecapsulesmb.services.flash import (
     FlashInputs,
     manifest_from_inspection,
-    record_post_write_action,
-    record_write_outcome,
     save_acp_flash_payload,
+    save_write_record,
 )
 from timecapsulesmb.services.maintenance import fsck_failure_message, fsck_plan_to_jsonable, FsckTarget
 from timecapsulesmb.services.reachability import ReachabilityCheck, ReachabilityResult, result_from_checks, run_reachability
@@ -356,21 +357,19 @@ def _validate_apple_restore(version: str | None, product: str | None) -> dict[st
                                                syap=FLASH_SYAP, firmware_template=None, firmware_version=version))
 
 
-def _flash_write(plan: FlashPlan, status: str = "validated", **post_write: object) -> dict[str, object]:
-    """A write result as the write operation records it: record_write_outcome
-    with `status`, then, after a validated write, record_post_write_action with
-    `post_write`."""
+_VALIDATED = WriteRecord().attempting(stage="write_primary_bank").validated()
+
+
+def _flash_write(plan: FlashPlan, record: WriteRecord) -> dict[str, object]:
+    """A write result as the write operation records it (flash_record)."""
     bundle = SimpleNamespace(manifest={"backup_dir": BACKUP_DIR}, backup_dir=Path(BACKUP_DIR))
     with mock.patch("timecapsulesmb.services.flash.save_flash_manifest"):
-        record_write_outcome(bundle=bundle, plan=plan, status=status, write_validated=status == "validated",
-                             write_may_have_modified_device=status != "not_needed")
-        if post_write:
-            record_post_write_action(bundle=bundle, **post_write)
+        save_write_record(bundle=bundle, plan=plan, record=record)
     return contracts.flash_write_payload(bundle.manifest)
 
 
-def _no_reboot(action: str) -> dict[str, object]:
-    return {"post_write_action": action, "reboot_requested": False, "rebooted": False, "waited_after_reboot": False}
+def _no_reboot(follow_up: FollowUp) -> WriteRecord:
+    return _VALIDATED.without_reboot(follow_up)
 
 
 def _kept_values_logs() -> list[tuple[str, str, str, bool, object]]:
@@ -530,33 +529,37 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
         ("flash_patch_plan_warnings", result, "flash", True, _plan_result(_patch_warnings_plan())),
         ("flash_patch_plan_read_mismatch_warning", result, "flash", True, _plan_result(_patch_read_mismatch_warning_plan())),
         ("flash_patch_update_validated", result, "flash", True, _flash_write(
-            _patch_update_plan(), **_no_reboot("manual_power_cycle"))),
+            _patch_update_plan(), _no_reboot(FollowUp.POWER_CYCLE))),
         ("flash_restore_write_plan", result, "flash", True, _plan_result(_restore_plan())),
         ("flash_restore_secondary_write_plan", result, "flash", True, _plan_result(_secondary_refresh_plan())),
-        ("flash_write_not_needed", result, "flash", True, _flash_write(_satisfied_patch_plan(), "not_needed")),
+        ("flash_write_not_needed", result, "flash", True, _flash_write(_satisfied_patch_plan(), WriteRecord().not_needed())),
         ("flash_patch_write_validated", result, "flash", True, _flash_write(
-            _patch_plan(), **_no_reboot("manual_power_cycle"))),
+            _patch_plan(), _no_reboot(FollowUp.POWER_CYCLE))),
         ("flash_patch_write_validated_running", result, "flash", True, _flash_write(
-            _patch_over_unrestarted_restore_plan(), **_no_reboot("none"))),
+            _patch_over_unrestarted_restore_plan(), _no_reboot(FollowUp.NONE))),
         ("flash_restore_write_validated_running", result, "flash", True, _flash_write(
-            _restore_before_power_cycle_plan(), **_no_reboot("none"))),
+            _restore_before_power_cycle_plan(), _no_reboot(FollowUp.NONE))),
         # Writes that leave the device running what the flash then holds.
         ("flash_patch_write_plan_running", result, "flash", True, _plan_result(_patch_over_unrestarted_restore_plan())),
         ("flash_restore_write_plan_running", result, "flash", True, _plan_result(_restore_before_power_cycle_plan())),
         ("flash_restore_write_rebooted", result, "flash", True, _flash_write(
-            _restore_plan(), post_write_action="ssh_reboot", reboot_requested=True, rebooted=True,
-            waited_after_reboot=True)),
+            _restore_plan(), _VALIDATED.reboot_requested(wait=True).rebooted())),
         ("flash_restore_write_reboot_requested", result, "flash", True, _flash_write(
-            _restore_plan(), post_write_action="ssh_reboot", reboot_requested=True, rebooted=False,
-            waited_after_reboot=False)),
+            _restore_plan(), _VALIDATED.reboot_requested(wait=False))),
         ("flash_restore_write_manual_reboot", result, "flash", True, _flash_write(
-            _restore_plan(), **_no_reboot("manual_reboot"))),
+            _restore_plan(), _no_reboot(FollowUp.RESTART))),
         ("flash_restore_secondary_write_validated", result, "flash", True, _flash_write(
-            _secondary_refresh_plan(), **_no_reboot("none"))),
+            _secondary_refresh_plan(), _no_reboot(FollowUp.NONE))),
+        # The secondary rewritten while the primary waits for its own power cycle or restart.
+        ("flash_restore_secondary_write_power_cycle_pending", result, "flash", True, _flash_write(
+            _secondary_refresh_plan(), _no_reboot(FollowUp.POWER_CYCLE))),
+        ("flash_restore_secondary_write_restart_pending", result, "flash", True, _flash_write(
+            _secondary_refresh_plan(), _no_reboot(FollowUp.RESTART))),
         # A write recorded as started and never validated. The app never gets
         # such a result (a failed write arrives as an error); this row gives
         # the contract's last branch a fixture.
-        ("flash_write_completed", result, "flash", True, _flash_write(_patch_plan(), "attempting")),
+        ("flash_write_completed", result, "flash", True, _flash_write(
+            _patch_plan(), WriteRecord().attempting(stage="write_primary_bank"))),
     ]
     for name, ssh_result in _set_ssh_results():
         rows.append((name, result, "set-ssh", True, contracts.set_ssh_payload(ssh_result)))

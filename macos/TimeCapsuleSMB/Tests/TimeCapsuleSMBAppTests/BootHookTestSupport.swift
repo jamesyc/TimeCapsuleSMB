@@ -248,6 +248,9 @@ enum BootHookWriteOutcome: String {
     case restoreRebooted = "flash_restore_write_rebooted"
     case restoreNeedsManualReboot = "flash_restore_write_manual_reboot"
     case restoredSecondaryBank = "flash_restore_secondary_write_validated"
+    /// The secondary rewritten while the primary still waits for its power cycle, or its restart.
+    case restoredSecondaryBankPowerCyclePending = "flash_restore_secondary_write_power_cycle_pending"
+    case restoredSecondaryBankRestartPending = "flash_restore_secondary_write_restart_pending"
 
     /// What a write of `mode` does unless told otherwise: a patch leaves the
     /// restart to the user, a restore reboots the device.

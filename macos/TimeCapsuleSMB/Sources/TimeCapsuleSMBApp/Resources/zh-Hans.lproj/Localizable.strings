@@ -1170,6 +1170,10 @@
 "backend.recovery.flash.flash_write_not_verified.action.1" = "在重启设备或拔掉电源之前，请选择“再次备份并检查”：它会显示每个固件区是否仍通过校验和验证。";
 "backend.recovery.flash.flash_write_not_verified.action.2" = "如果没有固件区通过校验和验证，不要重启设备，也不要拔掉电源：立即用 AirPort 实用工具重新安装固件。";
 "backend.recovery.flash.flash_write_not_verified.action.3" = "要重新安装固件，请在 AirPort 实用工具中选择设备，按住 Option 键点按其版本号，然后选择最新版本。";
+"backend.recovery.flash.reboot_not_requested.title" = "未请求重启";
+"backend.recovery.flash.reboot_not_requested.message" = "设备在重启前没有响应 AirPort ACP，因此 TimeCapsuleSMB 没有请求它重启。可能是连接速度慢，也可能是苹果的 AirPort 服务繁忙或不再响应网络（苹果固件的错误）。主固件区已恢复为苹果固件，但在重启之前，设备仍在运行启动时的固件。";
+"backend.recovery.flash.reboot_not_requested.action.1" = "请尝试在 AirPort 实用工具中重启设备，或拔掉电源 10 秒钟后再插回。";
+"backend.recovery.flash.reboot_not_requested.action.2" = "然后选择“再次备份并检查”：它会显示设备是否仍需要重启。";
 "backend.recovery.flash.flash_secondary_write_not_verified.title" = "无法重写备用固件区";
 "backend.recovery.flash.flash_secondary_write_not_verified.message" = "无法确认第二（备用）固件区已重写。设备启动所用的主固件区未被更改。";
 "backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "选择“再次备份并检查”，然后重新规划。";

@@ -44,8 +44,11 @@ from timecapsulesmb.flash import (
 from timecapsulesmb.integrations.acp import ACPAuthError
 from timecapsulesmb.flash_payloads import AcpFlashPayload
 from timecapsulesmb.core.error_codes import ErrorCode
-from timecapsulesmb.flash_boot import BootState
+from timecapsulesmb.app.contracts import flash_plan_payload
+from timecapsulesmb.flash_boot import BootState, FollowUp
+from timecapsulesmb.flash_record import WriteRecord
 from timecapsulesmb.flash_workflow import FlashPlan, require_primary_patch_ready
+from timecapsulesmb.telemetry.operation import telemetry_details_from_payload
 from timecapsulesmb.transport.ssh import SshConnection, SshError
 
 from tests.flash_fixtures import (
@@ -643,6 +646,48 @@ class FlashBackupServiceTests(unittest.TestCase):
         self.assertNotIn("flash_plan_error", saved)
         self.assertEqual(saved["operation"], "read_only")
 
+    def test_a_new_plan_drops_an_earlier_record_that_left_the_banks_alone(self) -> None:
+        earlier_records = [
+            WriteRecord().not_needed().without_reboot(FollowUp.RESTART),
+            WriteRecord().cancelled(stage="confirm_write", message="no"),
+            WriteRecord().failed(stage="pre_write_validation", message="ACPd refused the connection"),
+        ]
+        for earlier in earlier_records:
+            with self.subTest(status=earlier.status.value), tempfile.TemporaryDirectory() as tmp:
+                backup_dir = Path(tmp) / "backup"
+                self.save_backup(backup_dir)
+                bundle, plan = self.plan_restore(backup_dir)
+                flash_service.save_write_record(bundle=bundle, plan=plan, record=earlier)
+
+                bundle, plan = self.plan_restore(backup_dir)
+                saved = flash_service.load_flash_manifest(backup_dir)
+
+                self.assertNotIn("write_outcome", saved)
+                self.assertEqual(saved["flash_plan"]["mode"], "restore")
+                # What follows a write cannot attach itself to the earlier run's record.
+                with self.assertRaises(ValueError):
+                    flash_service.saved_write_record(bundle)
+                # The plan's telemetry says nothing about the earlier write.
+                details = telemetry_details_from_payload("flash", {"action": "plan"}, flash_plan_payload(saved))
+                self.assertNotIn("after_write", details)
+                self.assertNotIn("write_may_have_modified_device", details)
+
+    def test_a_record_that_may_have_changed_the_banks_refuses_the_plan_and_stays(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_dir = Path(tmp) / "backup"
+            self.save_backup(backup_dir)
+            bundle, plan = self.plan_restore(backup_dir)
+            flash_service.save_write_record(bundle=bundle, plan=plan,
+                                            record=WriteRecord().attempting(stage="write_primary_bank"))
+
+            with self.assertRaises(FlashAnalysisError) as raised:
+                self.plan_restore(backup_dir)
+            saved = flash_service.load_flash_manifest(backup_dir)
+
+        self.assertIs(raised.exception.code, ErrorCode.FLASH_BACKUP_OUTDATED)
+        self.assertEqual(saved["write_outcome"]["status"], "attempting")
+        self.assertTrue(saved["write_outcome"]["write_may_have_modified_device"])
+
     def test_flash_write_waits_600_seconds_for_acpd_to_finish_the_bank(self) -> None:
         # ACPd replies only after it has erased, written and verified the bank;
         # field writes took up to 200 s and a 300 s wait cut some replies off.
@@ -656,7 +701,7 @@ class FlashBackupServiceTests(unittest.TestCase):
             target_name="primary", target_bank=SimpleNamespace(name="primary"), payload=object(), secondary_refresh=None,
             write_requested=True,
         )
-        with mock.patch("timecapsulesmb.services.flash.record_write_outcome") as record:
+        with mock.patch("timecapsulesmb.services.flash.save_write_record", side_effect=lambda **kw: kw["record"]) as record:
             # The real write tells write_flash_plan when it starts (on_writing).
             def written(**kwargs: object) -> dict[str, object]:
                 kwargs["on_writing"]()  # type: ignore[operator]
@@ -668,7 +713,7 @@ class FlashBackupServiceTests(unittest.TestCase):
         self.assertEqual(result, {"bank": "primary"})
         self.assertEqual(write.call_args.kwargs["timeout"], 600)
         self.assertEqual(
-            [call.kwargs["status"] for call in record.call_args_list],
+            [call.kwargs["record"].status.value for call in record.call_args_list],
             ["attempting", "validated"],
         )
 
@@ -703,16 +748,16 @@ class FlashBackupServiceTests(unittest.TestCase):
         for write, stages, stage, started in cases:
             with self.subTest(stage=stage):
                 heard: list[str] = []
-                with mock.patch("timecapsulesmb.services.flash.record_write_outcome") as record, \
+                with mock.patch("timecapsulesmb.services.flash.save_write_record",
+                                side_effect=lambda **kw: kw["record"]) as record, \
                         mock.patch("timecapsulesmb.services.flash.write_and_validate_plan", side_effect=write):
                     with self.assertRaises(FlashAnalysisError):
                         flash_service.write_flash_plan(target=target, bundle=object(), plan=plan, stage=heard.append)
 
                 self.assertEqual(heard, stages)
-                last = record.call_args_list[-1].kwargs
-                self.assertEqual((last["status"], last["stage"], last["write_may_have_modified_device"]),
-                                 ("failed", stage, started))
-                self.assertEqual([call.kwargs["status"] for call in record.call_args_list],
+                last = record.call_args_list[-1].kwargs["record"]
+                self.assertEqual((last.status.value, last.stage, last.may_have_modified), ("failed", stage, started))
+                self.assertEqual([call.kwargs["record"].status.value for call in record.call_args_list],
                                  ["attempting", "failed"] if started else ["failed"])
 
     def test_a_plan_with_nothing_to_write_is_never_sent(self) -> None:
@@ -722,7 +767,7 @@ class FlashBackupServiceTests(unittest.TestCase):
                                  compatibility=SimpleNamespace(os_release="4.0_STABLE"))
         satisfied = FlashPlan(mode="restore", target_bank=SimpleNamespace(name="primary"), payload=make_payload(),
                               apple_match=None, already_satisfied=True)
-        with mock.patch("timecapsulesmb.services.flash.record_write_outcome") as record, \
+        with mock.patch("timecapsulesmb.services.flash.save_write_record") as record, \
                 mock.patch("timecapsulesmb.services.flash.write_and_validate_plan") as write:
             with self.assertRaisesRegex(FlashAnalysisError, "Flash plan has nothing to write"):
                 flash_service.write_flash_plan(target=target, bundle=object(), plan=satisfied)

@@ -39,6 +39,7 @@ from timecapsulesmb.flash_boot import (
     starts_from_text,
     unsafe_boot_state_code,
 )
+from timecapsulesmb.flash_record import WriteRecord
 from timecapsulesmb.flash_state import apple_check_bank_line, apple_check_result
 from timecapsulesmb.flash_workflow import (
     REPLACES_UNRECOGNIZED_SCRIPT,
@@ -58,9 +59,10 @@ from timecapsulesmb.services.flash import (
     finish_validated_write,
     inspection_fields,
     plan_flash_from_backup,
-    record_write_outcome,
     require_netbsd4_flash_target,
     save_flash_backup,
+    save_write_record,
+    saved_write_record,
     validate_live_device_matches_backup,
     write_flash_plan,
 )
@@ -511,15 +513,9 @@ def _confirm_write(
         )
         if not proceed:
             print("Flash write cancelled.", flush=True)
-            record_write_outcome(
-                bundle=bundle,
-                plan=plan,
-                status="cancelled",
-                write_validated=False,
-                write_may_have_modified_device=False,
-                stage="confirm_write",
-                message="Cancelled by user at flash write confirmation prompt.",
-            )
+            save_write_record(bundle=bundle, plan=plan, record=WriteRecord().cancelled(
+                stage="confirm_write", message="Cancelled by user at flash write confirmation prompt.",
+            ))
             command_context.cancel_with_error("Cancelled by user at flash write confirmation prompt.")
             return 0
         # A prompt can wait for hours: the device may have restarted, its
@@ -582,15 +578,7 @@ def _write_flash(
     log: ProgressLogger,
 ) -> dict[str, object] | None:
     assert plan.target_name is not None
-    # The stage a failure happened in: the reads before the write, the write
-    # itself, or the read-back after it (write_flash_plan reports each).
-    reached = ["pre_write_validation"]
-
-    def stage(name: str) -> None:
-        reached[0] = name
-        command_context.set_stage(name)
-
-    stage(reached[0])
+    command_context.set_stage("pre_write_validation")
     if plan.secondary_refresh is None:
         # write_flash_plan logs the secondary bank write command itself.
         emit_progress(log, f"Sending ACP flash command for {plan.target_name} bank...")
@@ -599,10 +587,13 @@ def _write_flash(
         # Every failure is a FlashAnalysisError that says whether the bank may
         # have changed, and write_flash_plan has recorded it in the manifest.
         with _interrupts_ignored():
-            write_result = write_flash_plan(target=target, bundle=bundle, plan=plan, log=log, stage=stage)
+            write_result = write_flash_plan(target=target, bundle=bundle, plan=plan, log=log,
+                                            stage=command_context.set_stage)
     except FlashAnalysisError as exc:
         message = str(exc)
-        record_flash_error(command_context, message, stage=reached[0])
+        # The stage it failed in, as write_flash_plan recorded it: the reads
+        # before the write, the write itself, or the read-back after it.
+        record_flash_error(command_context, message, stage=saved_write_record(bundle).stage)
         print(command_context.with_next_steps(message, exc))
         command_context.fail()
         return None
@@ -750,13 +741,7 @@ def _run_flash(
     assert plan is not None
     if plan.already_satisfied:
         # The plan's summary, printed above, already says so and what the device still needs.
-        record_write_outcome(
-            bundle=bundle,
-            plan=plan,
-            status="not_needed",
-            write_validated=False,
-            write_may_have_modified_device=False,
-        )
+        save_write_record(bundle=bundle, plan=plan, record=WriteRecord().not_needed())
         # Nothing to write, but --reboot still finishes a restart the restore waits for.
         return _finish_write(command_context, args=args, operation=operation, target=target, bundle=bundle,
                              plan=plan, wrote=False)

@@ -1170,6 +1170,10 @@
 "backend.recovery.flash.flash_write_not_verified.action.1" = "Prima di riavviare il dispositivo o di scollegarlo dall’alimentazione, scegli “Esegui il backup e ispeziona di nuovo”: mostra se ogni banco firmware supera ancora il proprio checksum.";
 "backend.recovery.flash.flash_write_not_verified.action.2" = "Se nessun banco firmware supera il proprio checksum, non riavviare il dispositivo e non scollegarlo dall’alimentazione: reinstalla subito il firmware con Utility AirPort.";
 "backend.recovery.flash.flash_write_not_verified.action.3" = "Per reinstallare il firmware, seleziona il dispositivo in Utility AirPort, fai clic sul suo numero di versione tenendo premuto il tasto Opzione, poi scegli la versione più recente.";
+"backend.recovery.flash.reboot_not_requested.title" = "Il riavvio non è stato richiesto";
+"backend.recovery.flash.reboot_not_requested.message" = "Il dispositivo non ha risposto ad AirPort ACP subito prima del riavvio, quindi TimeCapsuleSMB non gli ha chiesto di riavviarsi. La connessione potrebbe essere lenta, oppure il servizio AirPort di Apple potrebbe essere occupato o non rispondere più alla rete (un bug del firmware Apple). Il banco primario contiene di nuovo il firmware Apple, ma finché non si riavvia il dispositivo esegue ancora il firmware con cui si è avviato.";
+"backend.recovery.flash.reboot_not_requested.action.1" = "Prova a riavviare il dispositivo in Utility AirPort, oppure scollegalo dall’alimentazione per 10 secondi e ricollegalo.";
+"backend.recovery.flash.reboot_not_requested.action.2" = "Poi scegli “Esegui il backup e ispeziona di nuovo”: mostra se il dispositivo ha ancora bisogno di un riavvio.";
 "backend.recovery.flash.flash_secondary_write_not_verified.title" = "Impossibile riscrivere il banco firmware di riserva";
 "backend.recovery.flash.flash_secondary_write_not_verified.message" = "Non è stato possibile confermare la riscrittura del banco firmware secondario (di riserva). Il banco primario, da cui si avvia il dispositivo, non è stato modificato.";
 "backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Scegli “Esegui il backup e ispeziona di nuovo”, poi pianifica di nuovo.";

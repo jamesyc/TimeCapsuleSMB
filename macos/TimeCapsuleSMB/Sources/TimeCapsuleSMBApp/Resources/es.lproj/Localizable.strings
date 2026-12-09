@@ -1170,6 +1170,10 @@
 "backend.recovery.flash.flash_write_not_verified.action.1" = "Antes de reiniciar o desenchufar el dispositivo, elija «Crear copia de seguridad e inspeccionar de nuevo»: muestra si cada banco de firmware sigue superando su suma de comprobación.";
 "backend.recovery.flash.flash_write_not_verified.action.2" = "Si ningún banco de firmware supera su suma de comprobación, no reinicie ni desenchufe el dispositivo: vuelva a instalar el firmware ahora con Utilidad AirPort.";
 "backend.recovery.flash.flash_write_not_verified.action.3" = "Para volver a instalar el firmware, seleccione el dispositivo en Utilidad AirPort, mantenga pulsada la tecla Opción, haga clic en su número de versión y elija la versión más reciente.";
+"backend.recovery.flash.reboot_not_requested.title" = "No se solicitó el reinicio";
+"backend.recovery.flash.reboot_not_requested.message" = "El dispositivo no respondió a AirPort ACP justo antes del reinicio, así que TimeCapsuleSMB no le pidió que se reiniciara. Puede que la conexión sea lenta, o que el servicio AirPort de Apple esté ocupado o ya no responda a la red (un error del firmware de Apple). El banco principal vuelve a tener el firmware de Apple, pero hasta que se reinicie, el dispositivo sigue ejecutando el firmware con el que arrancó.";
+"backend.recovery.flash.reboot_not_requested.action.1" = "Intente reiniciar el dispositivo en Utilidad AirPort, o desenchúfelo durante 10 segundos y vuelva a enchufarlo.";
+"backend.recovery.flash.reboot_not_requested.action.2" = "Después elija «Crear copia de seguridad e inspeccionar de nuevo»: muestra si el dispositivo aún necesita un reinicio.";
 "backend.recovery.flash.flash_secondary_write_not_verified.title" = "No se pudo volver a escribir el banco de firmware de respaldo";
 "backend.recovery.flash.flash_secondary_write_not_verified.message" = "No se pudo confirmar que se volviera a escribir el banco de firmware secundario (de respaldo). El banco principal, desde el que arranca el dispositivo, no se modificó.";
 "backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Elija «Crear copia de seguridad e inspeccionar de nuevo» y luego planifique de nuevo.";

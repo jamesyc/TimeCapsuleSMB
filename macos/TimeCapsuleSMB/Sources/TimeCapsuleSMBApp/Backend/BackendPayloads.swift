@@ -995,19 +995,17 @@ struct FlashPlanPayload: Decodable, Equatable {
     }
 }
 
+/// A write's result. The helper decides from its write record (flash_record)
+/// whether the backup still describes the banks and whether the user must
+/// unplug or restart the device; the app follows those two answers.
 struct FlashWritePayload: Decodable, Equatable {
     let schemaVersion: Int
     let backupDir: String
     let mode: FlashPlanMode
     let writeStatus: String
     let writeValidated: Bool
-    let writeOutcome: JSONValue?
-    let writeResult: JSONValue?
     let writeMayHaveModifiedDevice: Bool
-    let postWriteAction: String
-    let rebootRequested: Bool
-    let rebooted: Bool
-    let waitedAfterReboot: Bool
+    let manualStepRequired: Bool
     let summary: String
     var summaryKey: String? = nil
     var summaryArgs: [JSONValue]? = nil
@@ -1018,12 +1016,8 @@ struct FlashWritePayload: Decodable, Equatable {
         case mode
         case writeStatus = "write_status"
         case writeValidated = "write_validated"
-        case writeOutcome = "write_outcome"
-        case writeResult = "write_result"
-        case postWriteAction = "post_write_action"
-        case rebootRequested = "reboot_requested"
-        case rebooted
-        case waitedAfterReboot = "waited_after_reboot"
+        case writeMayHaveModifiedDevice = "write_may_have_modified_device"
+        case manualStepRequired = "manual_step_required"
         case summary
         case summaryKey = "summary_key"
         case summaryArgs = "summary_args"
@@ -1036,45 +1030,12 @@ struct FlashWritePayload: Decodable, Equatable {
         self.mode = try container.decodeIfPresent(FlashPlanMode.self, forKey: .mode) ?? .patch
         self.writeStatus = try container.decodeIfPresent(String.self, forKey: .writeStatus) ?? ""
         self.writeValidated = try container.decodeIfPresent(Bool.self, forKey: .writeValidated) ?? false
-        self.writeOutcome = try container.decodeIfPresent(JSONValue.self, forKey: .writeOutcome)
-        self.writeResult = try container.decodeIfPresent(JSONValue.self, forKey: .writeResult)
-        self.writeMayHaveModifiedDevice = Self.decodeWriteMayHaveModifiedDevice(from: writeOutcome)
-        self.postWriteAction = try container.decodeIfPresent(String.self, forKey: .postWriteAction)
-            ?? Self.stringValue(from: writeOutcome, key: "post_write_action")
-            ?? ""
-        self.rebootRequested = try container.decodeIfPresent(Bool.self, forKey: .rebootRequested)
-            ?? Self.boolValue(from: writeOutcome, key: "reboot_requested")
-            ?? false
-        self.rebooted = try container.decodeIfPresent(Bool.self, forKey: .rebooted)
-            ?? Self.boolValue(from: writeOutcome, key: "rebooted")
-            ?? false
-        self.waitedAfterReboot = try container.decodeIfPresent(Bool.self, forKey: .waitedAfterReboot)
-            ?? Self.boolValue(from: writeOutcome, key: "waited_after_reboot")
-            ?? false
+        // Required: a result that does not say leaves the backup in doubt.
+        self.writeMayHaveModifiedDevice = try container.decode(Bool.self, forKey: .writeMayHaveModifiedDevice)
+        self.manualStepRequired = try container.decode(Bool.self, forKey: .manualStepRequired)
         self.summary = try container.decode(String.self, forKey: .summary)
         self.summaryKey = try container.decodeIfPresent(String.self, forKey: .summaryKey)
         self.summaryArgs = try container.decodeIfPresent([JSONValue].self, forKey: .summaryArgs)
-    }
-
-    private static func decodeWriteMayHaveModifiedDevice(from value: JSONValue?) -> Bool {
-        boolValue(from: value, key: "write_may_have_modified_device") ?? false
-    }
-
-    private static func stringValue(from value: JSONValue?, key: String) -> String? {
-        guard let value, case .object(let values) = value, case .string(let string)? = values[key] else {
-            return nil
-        }
-        return string
-    }
-
-    private static func boolValue(from value: JSONValue?, key: String) -> Bool? {
-        guard let value, case .object(let values) = value else {
-            return nil
-        }
-        guard case .bool(let boolValue)? = values[key] else {
-            return nil
-        }
-        return boolValue
     }
 }
 
