@@ -131,7 +131,8 @@ final class AddDeviceViewSmokeTests: XCTestCase {
                         type: "error",
                         operation: "configure",
                         code: "confirmation_required",
-                        message: "Enable SSH?"
+                        message: "Enable SSH?",
+                        details: .object(["confirmation_id": .string("confirm-ssh")])
                     )
                 ])
             ],

@@ -81,7 +81,8 @@ final class DeviceDashboardViewSmokeTests: XCTestCase {
                         type: "error",
                         operation: "deploy",
                         code: "confirmation_required",
-                        message: "Deployment needs confirmation."
+                        message: "Deployment needs confirmation.",
+                        details: .object(["confirmation_id": .string("confirm-1")])
                     )
                 ])
             ],

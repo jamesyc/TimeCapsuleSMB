@@ -1322,6 +1322,9 @@ final class BootHookStoreTests: XCTestCase {
         // The run is over: a field change drops the plan at once.
         store.firmwareVersion = "7.9.1"
         XCTAssertNil(store.plan)
+        // And nothing is left in flight, so a refusal is recorded.
+        store.rejectAlreadyRunning()
+        XCTAssertEqual(store.error?.code, "operation_already_running")
     }
 
     func testPlansThatCannotWriteAPatchKeepTheirOwnSummary() async throws {

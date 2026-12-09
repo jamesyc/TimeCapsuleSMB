@@ -9,6 +9,9 @@ final class MaintenanceWorkflowOperation {
     private let lane: OperationLane
     private var backend: BackendClient { lane.backend }
     private let operationObserver = BackendOperationObserver()
+    /// Whether a run of this workflow is in flight, followed from the helper's
+    /// events (WorkflowRun). The store's own state says what the run found.
+    private(set) var run = WorkflowRun()
     private var cancellables: Set<AnyCancellable> = []
     private var eventHandler: (BackendEvent, ActiveOperation) -> Void = { _, _ in }
     private var runningChangedHandler: () -> Void = {}
@@ -53,6 +56,7 @@ final class MaintenanceWorkflowOperation {
     func clear() {
         backend.clear()
         operationObserver.clear()
+        run.reduce(.cleared)
     }
 
     func resetForRun() {
@@ -64,10 +68,10 @@ final class MaintenanceWorkflowOperation {
     }
 
     /// Refuses a start because a job is already running. A store whose own job
-    /// runs keeps that job's state and keeps following it; only an idle store
-    /// records the refusal.
+    /// runs, or whose helper is still finishing it, keeps that job's state;
+    /// any other store records the refusal (WorkflowRun.showsRefusal).
     func refuseAlreadyRunning(record: () -> Void) -> OperationStartResult {
-        if !isBusy {
+        if run.showsRefusal(laneOperation: backend.activeOperationName, own: name) {
             record()
         }
         return .rejected(WorkflowLocalError.operationAlreadyRunning.message)
@@ -96,6 +100,7 @@ final class MaintenanceWorkflowOperation {
         switch start {
         case .started(let operation):
             operationObserver.start(operation)
+            run.reduce(.started(operation))
         case .rejected(let message):
             rejectRun(message)
         }
@@ -104,7 +109,31 @@ final class MaintenanceWorkflowOperation {
 
     private func process(_ events: [BackendEvent]) {
         operationObserver.process(events) { event, operation in
+            if event.operation == name, let runEvent = Self.runEvent(event) {
+                run.reduce(runEvent)
+            }
             eventHandler(event, operation)
+        }
+    }
+
+    /// What a helper event does to the run, before the store reads it: a
+    /// stage, an outcome or a confirmation. Logs, progress and checks change
+    /// nothing. A confirmation the app cannot read never gets here: the
+    /// backend client turns it into a contract error.
+    nonisolated static func runEvent(_ event: BackendEvent) -> WorkflowRun.Event? {
+        switch (event.type, event.code) {
+        case ("error", "confirmation_required"):
+            return .confirmationRequired
+        case ("error", "confirmation_cancelled"):
+            return .confirmationCancelled
+        case ("error", _):
+            return .failed
+        case ("result", _):
+            return event.ok == false ? .failed : .succeeded
+        case ("stage", _):
+            return .stage
+        default:
+            return nil
         }
     }
 
@@ -120,8 +149,11 @@ final class MaintenanceWorkflowOperation {
         BackendErrorViewModel(event: event)
     }
 
-    func contractDecodeError(_ decodeError: Error) -> BackendErrorViewModel {
-        BackendErrorViewModel(
+    /// The run took the result as succeeded before the store read it; a
+    /// result the store cannot decode failed it. Returns the error to show.
+    func resultUnreadable(_ decodeError: Error) -> BackendErrorViewModel {
+        run.reduce(.resultUnreadable)
+        return BackendErrorViewModel(
             operation: name,
             code: "contract_decode_failed",
             message: decodeError.localizedDescription

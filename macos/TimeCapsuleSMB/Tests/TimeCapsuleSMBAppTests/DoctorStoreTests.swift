@@ -155,6 +155,55 @@ final class DoctorStoreTests: XCTestCase {
         try await waitUntilStoreState { !store.isRunning }
     }
 
+    func testASecondStartLeavesTheRunningCheckupAlone() async throws {
+        let runner = PausingStoreTestRunner(responses: [
+            .init(events: [
+                BackendEvent(type: "result", operation: "doctor", ok: true, payload: testDoctorPayload(
+                    fatal: false,
+                    checks: [check(status: "PASS", message: "smbd is running", domain: "device")]
+                ))
+            ], pauseBeforeEvents: true)
+        ])
+        defer { runner.finishAll() }
+        let store = DoctorStore(coordinator: OperationCoordinator(backend: BackendClient(runner: runner)))
+        XCTAssertNotNil(store.runDoctor(password: "pw").operation)
+        try await waitUntilStoreState { runner.calls.count == 1 }
+
+        XCTAssertEqual(store.runDoctor(password: "pw").rejectionMessage, WorkflowLocalError.operationAlreadyRunning.message)
+        XCTAssertEqual(store.state, .running)
+        XCTAssertNil(store.error)
+
+        // The store still follows its own Checkup to the end.
+        runner.finishAll()
+        try await waitUntilStoreState { store.state == .passed && !store.isRunning }
+        XCTAssertNil(store.error)
+        XCTAssertEqual(runner.calls.count, 1)
+    }
+
+    func testAStartRefusedWhileTheHelperFinishesKeepsTheCheckupResult() async throws {
+        // The result is in, but the helper still runs (it sends telemetry
+        // after it): the lane is busy with this store's own finished Checkup.
+        let runner = PausingStoreTestRunner(responses: [
+            .init(events: [
+                BackendEvent(type: "result", operation: "doctor", ok: true, payload: testDoctorPayload(
+                    fatal: false,
+                    checks: [check(status: "PASS", message: "smbd is running", domain: "device")]
+                ))
+            ], pauseAfterEvents: true)
+        ])
+        defer { runner.finishAll() }
+        let store = DoctorStore(coordinator: OperationCoordinator(backend: BackendClient(runner: runner)))
+        store.runDoctor(password: "pw")
+        try await waitUntilStoreState { store.state == .passed && store.isRunning }
+
+        XCTAssertEqual(store.runDoctor(password: "pw").rejectionMessage, WorkflowLocalError.operationAlreadyRunning.message)
+        XCTAssertEqual(store.state, .passed)
+        XCTAssertNil(store.error)
+        runner.finishAll()
+        try await waitUntilStoreState { !store.isRunning }
+        XCTAssertEqual(store.state, .passed)
+    }
+
     func testWarningResultMovesToWarning() async throws {
         let runner = StoreTestRunner(responses: [
             .init(events: [

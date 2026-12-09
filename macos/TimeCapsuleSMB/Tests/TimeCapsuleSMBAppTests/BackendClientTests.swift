@@ -160,6 +160,62 @@ final class BackendClientTests: XCTestCase {
         XCTAssertEqual(client.pendingConfirmation?.params["dry_run"], .bool(false))
     }
 
+    func testAConfirmationWithoutAnIDIsKeptAsTheContractErrorItIs() async throws {
+        let runner = RecordingHelperRunner(
+            events: [
+                BackendEvent(type: "stage", operation: "deploy", stage: "check_compatibility"),
+                BackendEvent(type: "error", operation: "deploy", code: "confirmation_required", message: "Confirm deploy.",
+                             details: .object(["title": .string("Confirm deployment")]))
+            ],
+            result: HelperRunResult(exitCode: 1, sawTerminalEvent: true, stderr: "")
+        )
+        let client = BackendClient(runner: runner)
+
+        client.run(operation: "deploy", requestID: "request-1")
+
+        try await waitUntil { !client.isRunning }
+        // Nothing to confirm: no dialog opens, and every reader of the
+        // events (each workflow store, the timeline, the diagnostics export)
+        // sees the failure.
+        XCTAssertNil(client.pendingConfirmation)
+        XCTAssertEqual(client.events.map(\.type), ["stage", "error"])
+        let error = try XCTUnwrap(client.events.last)
+        XCTAssertEqual(error.operation, "deploy")
+        XCTAssertEqual(error.code, "contract_decode_failed")
+        XCTAssertEqual(error.requestId, "request-1")
+        XCTAssertEqual(error.message, BackendContractError.payloadDecodeFailed(
+            operation: "deploy", payloadType: "PendingConfirmation", message: "no confirmation_id"
+        ).localizedDescription)
+        XCTAssertEqual(OperationTimelineBuilder.timeline(from: client.events).last?.state, .failed)
+    }
+
+    func testCancelAfterTheConfirmationArrivesAnswersItInsteadOfOpeningIt() async throws {
+        // The helper asks for confirmation, then reports telemetry before it
+        // exits; Cancel pressed in between must not leave the dialog to open.
+        let runner = ConfirmThenLingerRunner(confirmation: BackendEvent(
+            type: "error", operation: "flash", code: "confirmation_required", message: "Confirm the write.",
+            details: .object(["title": .string("Confirm"), "message": .string("Write."),
+                              "action_title": .string("Write Firmware"), "confirmation_id": .string("confirm-1")])
+        ))
+        let client = BackendClient(runner: runner)
+        client.run(operation: "flash")
+        try await waitUntil { client.pendingConfirmation != nil }
+        XCTAssertTrue(client.isRunning)
+        XCTAssertTrue(client.canCancel)
+
+        client.cancel()
+
+        try await waitUntil { !client.isRunning }
+        XCTAssertNil(client.pendingConfirmation)
+        XCTAssertEqual(client.events.last?.code, "confirmation_cancelled")
+        // A later run starts clean: its own confirmation opens as usual.
+        client.run(operation: "flash")
+        try await waitUntil { client.pendingConfirmation != nil }
+        runner.release()
+        try await waitUntil { !client.isRunning }
+        XCTAssertNotNil(client.pendingConfirmation)
+    }
+
     func testAFailingDiskWarningIsLocalizedAndMakesCancelTheDefault() throws {
         // The helper's English quotes a kernel line; the app shows its own
         // text, and Cancel answers Return because going on cannot help.
@@ -503,6 +559,45 @@ private actor CancellationRecorder {
 
     func markCancelled() {
         didCancel = true
+    }
+}
+
+/// Sends a confirmation request, then lingers until cancelled or released,
+/// as the helper does while it reports telemetry before exiting.
+private final class ConfirmThenLingerRunner: HelperRunning, @unchecked Sendable {
+    private let confirmation: BackendEvent
+    private let lock = NSLock()
+    private var released = false
+
+    init(confirmation: BackendEvent) {
+        self.confirmation = confirmation
+    }
+
+    func release() {
+        lock.lock()
+        released = true
+        lock.unlock()
+    }
+
+    private var isReleased: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return released
+    }
+
+    func run(
+        helperPath: String?,
+        operation: String,
+        params: [String: JSONValue],
+        requestID: String,
+        context: DeviceRuntimeContext?,
+        onEvent: @escaping @Sendable (BackendEvent) async -> Void
+    ) async -> HelperRunResult {
+        await onEvent(confirmation.withRequestId(requestID))
+        while !Task.isCancelled && !isReleased {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return HelperRunResult(exitCode: Task.isCancelled ? 130 : 1, sawTerminalEvent: true, stderr: "")
     }
 }
 

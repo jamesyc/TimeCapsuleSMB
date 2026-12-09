@@ -534,6 +534,62 @@ final class OperationCompletionTests: XCTestCase {
         }
     }
 
+    func testASecondInstallStartMidInstallLeavesTheRunningOneToFinish() async throws {
+        let fixture = try await makeFixture(responses: [
+            .init("deploy"): [.init(events: [BackendEvent(type: "result", operation: "deploy", ok: true,
+                                                         payload: testDeployResultPayload())], pauseBeforeEvents: true)]
+        ])
+        defer { fixture.runner.finishAll() }
+        let registry = fixture.app.deviceRegistry
+        let session = DeviceDashboardSession(profile: fixture.profile, appStore: fixture.app)
+        session.runInstall(profile: fixture.profile)
+        try await waitUntilStoreState { fixture.runner.calls.count == 1 && session.deployStore.state == .deploying }
+
+        // An "Install Samba" recovery button, say, pressed again mid-install.
+        session.runInstall(profile: fixture.profile)
+        XCTAssertEqual(session.deployStore.state, .deploying)
+        XCTAssertNil(session.deployStore.error)
+        // Saving is queued: let what the refusal queued land first.
+        var drained = false
+        registry.enqueueOperationUpdate { drained = true }
+        try await waitUntilStoreState { drained }
+        XCTAssertNotEqual(registry.profile(id: fixture.profile.id)?.lastDeployState?.status, .failed)
+
+        fixture.runner.finish(.init("deploy"))
+        try await waitUntilStoreState {
+            session.deployStore.state == .deployed
+                && registry.profile(id: fixture.profile.id)?.lastDeployState?.status == .succeeded
+        }
+        XCTAssertEqual(fixture.runner.calls.map(\.operation), ["deploy"])
+    }
+
+    func testACheckupRefusedWhileAnInstallRunsSavesNoCheckup() async throws {
+        let fixture = try await makeFixture(responses: [
+            .init("deploy"): [.init(events: [BackendEvent(type: "result", operation: "deploy", ok: true,
+                                                         payload: testDeployResultPayload())], pauseBeforeEvents: true)]
+        ])
+        defer { fixture.runner.finishAll() }
+        let registry = fixture.app.deviceRegistry
+        let session = DeviceDashboardSession(profile: fixture.profile, appStore: fixture.app)
+        session.runInstall(profile: fixture.profile)
+        try await waitUntilStoreState { fixture.runner.calls.count == 1 && session.deployStore.state == .deploying }
+
+        // The device runs the install, so the Checkup is refused: no Checkup
+        // ran, and the install's saved state is its own.
+        session.runCheckup(profile: fixture.profile)
+        try await waitUntilStoreState { session.doctorStore.error?.code == "operation_rejected" }
+        var drained = false
+        registry.enqueueOperationUpdate { drained = true }
+        try await waitUntilStoreState { drained }
+        XCTAssertNil(registry.profile(id: fixture.profile.id)?.lastCheckup)
+        XCTAssertNotEqual(registry.profile(id: fixture.profile.id)?.lastDeployState?.status, .failed)
+
+        fixture.runner.finish(.init("deploy"))
+        try await waitUntilStoreState { registry.profile(id: fixture.profile.id)?.lastDeployState?.status == .succeeded }
+        XCTAssertNil(registry.profile(id: fixture.profile.id)?.lastCheckup)
+        XCTAssertEqual(fixture.runner.calls.map(\.operation), ["deploy"])
+    }
+
     func testCancelledInstallFinishesDashboardAndSurvivesReload() async throws {
         let fixture = try await makeFixture(responses: [
             .init("deploy"): [.init(events: [confirmation("deploy", id: "cancel")])]

@@ -225,6 +225,8 @@ final class DoctorStore: ObservableObject {
     private let laneKey: OperationLaneKey
 
     private let operationObserver = BackendOperationObserver()
+    /// Whether a Checkup of this store's own is in flight (WorkflowRun).
+    @Published private(set) var run = WorkflowRun()
     private var cancellables: Set<AnyCancellable> = []
 
     convenience init() {
@@ -291,7 +293,12 @@ final class DoctorStore: ObservableObject {
         localNetworkPreflight: LocalNetworkPreflightResult? = nil
     ) -> OperationStartResult {
         guard !isBusy else {
-            rejectRun(.operationAlreadyRunning)
+            // A Checkup of this store's own, running or still finishing in
+            // the helper, keeps its state; any other store records the
+            // refusal (WorkflowRun.showsRefusal).
+            if run.showsRefusal(laneOperation: backend.activeOperationName, own: "doctor") {
+                rejectRun(.operationAlreadyRunning)
+            }
             return .rejected(WorkflowLocalError.operationAlreadyRunning.message)
         }
         backend.clear()
@@ -318,6 +325,7 @@ final class DoctorStore: ObservableObject {
             return start
         }
         operationObserver.start(operation)
+        run.reduce(.started(operation))
         resetForRun()
         checkedSettings = profile?.settings
         passwordInvalidProfileID = nil
@@ -334,6 +342,7 @@ final class DoctorStore: ObservableObject {
         }
         backend.clear()
         resetForRun()
+        run.reduce(.preparing)
     }
 
     private func resetForRun() {
@@ -362,7 +371,7 @@ final class DoctorStore: ObservableObject {
         error = nil
         currentStage = nil
         passwordInvalidProfileID = nil
-        operationObserver.finish()
+        endRun(.cleared)
     }
 
     func cancel() {
@@ -391,7 +400,7 @@ final class DoctorStore: ObservableObject {
             }
             error = BackendErrorViewModel(event: event)
             state = .runFailed
-            operationObserver.finish()
+            endRun(.failed)
             return
         }
 
@@ -415,7 +424,7 @@ final class DoctorStore: ObservableObject {
             default:
                 state = decoded.fatal || event.ok == false ? .failed : .passed
             }
-            operationObserver.finish()
+            endRun(.succeeded)
         } catch {
             self.error = BackendErrorViewModel(
                 operation: "doctor",
@@ -423,8 +432,15 @@ final class DoctorStore: ObservableObject {
                 message: error.localizedDescription
             )
             state = .runFailed
-            operationObserver.finish()
+            endRun(.failed)
         }
+    }
+
+    /// Stops following the helper and ends the run: every way a run ends
+    /// goes through here, so the dashboard always sees it end.
+    private func endRun(_ event: WorkflowRun.Event) {
+        operationObserver.finish()
+        run.reduce(event)
     }
 
     private func rejectRun(_ message: String) {
@@ -435,14 +451,14 @@ final class DoctorStore: ObservableObject {
         )
         currentStage = nil
         state = .runFailed
-        operationObserver.finish()
+        endRun(.failed)
     }
 
     private func rejectRun(_ localError: WorkflowLocalError) {
         error = BackendErrorViewModel(operation: "doctor", localError: localError)
         currentStage = nil
         state = .runFailed
-        operationObserver.finish()
+        endRun(.failed)
     }
 
 }

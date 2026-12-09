@@ -96,6 +96,9 @@ final class AppReadinessStore: ObservableObject {
     private var runtimeMode: BundleRuntimeMode = .developmentCheckout
     private var checksVersion = false
     private var pendingOperation: PendingReadinessOperation?
+    /// A start asked for while the lane ran something (a discovery, or a
+    /// readiness run for the helper path before): it runs once the lane is free.
+    private var startWhenIdle = false
     private let operationObserver = BackendOperationObserver()
     private var cancellables: Set<AnyCancellable> = []
 
@@ -128,7 +131,13 @@ final class AppReadinessStore: ObservableObject {
                 self?.objectWillChange.send()
                 guard !isRunning else { return }
                 Task { @MainActor in
-                    self?.runPendingOperation()
+                    guard let self else { return }
+                    if self.startWhenIdle {
+                        self.startWhenIdle = false
+                        self.start()
+                    } else {
+                        self.runPendingOperation()
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -144,7 +153,11 @@ final class AppReadinessStore: ObservableObject {
     }
 
     func start() {
-        guard !backend.isRunning else { return }
+        guard !backend.isRunning else {
+            startWhenIdle = true
+            return
+        }
+        startWhenIdle = false
         backend.clear()
         capabilities = nil
         validation = nil
@@ -189,6 +202,7 @@ final class AppReadinessStore: ObservableObject {
         issues = []
         currentStage = nil
         pendingOperation = nil
+        startWhenIdle = false
         operationObserver.clear()
         state = .idle
     }

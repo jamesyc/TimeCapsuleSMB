@@ -54,6 +54,9 @@ final class WipeDiskStore: ObservableObject {
         return start
     }
 
+    /// This workflow's run: which operation it follows and how it ended.
+    var run: WorkflowRun { operation.run }
+
     @discardableResult
     func rejectAlreadyRunning() -> OperationStartResult {
         operation.refuseAlreadyRunning { rejectRun(.operationAlreadyRunning) }
@@ -96,7 +99,7 @@ final class WipeDiskStore: ObservableObject {
             error = nil
             operation.finishObserver()
         } catch {
-            self.error = operation.contractDecodeError(error)
+            self.error = operation.resultUnreadable(error)
             state = .failed
             operation.finishObserver()
         }

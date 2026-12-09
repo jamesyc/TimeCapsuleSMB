@@ -224,6 +224,24 @@ final class MovedDeviceBannerTests: XCTestCase {
         XCTAssertEqual(editor.draft.host, "10.0.0.80")
     }
 
+    func testAnSSHConfirmationTheAppCannotReadFailsTheSave() async throws {
+        // No confirmation_id: nothing to confirm, so the save fails instead
+        // of waiting for a dialog that never opens.
+        let fixture = try await makeFixture([.init(events: [BackendEvent(
+            type: "error", operation: "configure", code: "confirmation_required", message: "SSH is closed."
+        )], result: HelperRunResult(exitCode: 1, sawTerminalEvent: true, stderr: ""))])
+        let profile = try await saveOldProfile(fixture)
+        let editor = DeviceProfileEditorStore(profile: profile, appStore: fixture.appStore)
+        editor.draft.host = "10.0.0.80"
+        await editor.save(profile: profile)
+        let lane = fixture.coordinator.lane(for: .deviceWorkflow(profile.id, .configure))
+        try await waitUntilStoreState { editor.state == .failed && !lane.backend.isRunning }
+
+        XCTAssertEqual(editor.error?.code, "contract_decode_failed")
+        XCTAssertNil(fixture.coordinator.pendingConfirmation)
+        XCTAssertEqual(fixture.registry.profile(id: profile.id)?.host, profile.host)
+    }
+
     func testAnErrorAboutTheSavedAddressLooksForTheDeviceAgain() async throws {
         // A saved link-local address on an adapter this Mac no longer has needs
         // the device's current address as much as a device that moved does.

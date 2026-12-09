@@ -667,6 +667,71 @@ final class MaintenanceStoreTests: XCTestCase {
         }
     }
 
+    func testAConfirmationTheAppCannotReadFailsEveryWorkflow() async throws {
+        // No confirmation_id: nothing to confirm. Each store shows the
+        // contract error rather than waiting for a dialog that never opens.
+        let cases: [(MaintenanceWorkflow, String, (MaintenanceStore) -> OperationStartResult)] = [
+            (.activate, "activate", { $0.runActivation(password: "pw") }),
+            (.uninstall, "uninstall", { $0.runUninstall(password: "pw") }),
+            (.wipeDisk, "wipe-disk", { $0.runWipeDisk(password: "pw") }),
+            (.sshAccess, "set-ssh", { $0.checkSSHAccess() }),
+            (.fsck, "fsck", { $0.refreshFsckTargets(password: "pw") }),
+        ]
+        for (workflow, operation, start) in cases {
+            let runner = StoreTestRunner(responses: [.init(events: [
+                BackendEvent(type: "error", operation: operation, code: "confirmation_required", message: "Confirm?")
+            ], result: HelperRunResult(exitCode: 1, sawTerminalEvent: true, stderr: ""))])
+            let store = MaintenanceStore(backend: BackendClient(runner: runner))
+            XCTAssertNotNil(start(store).operation, "\(workflow)")
+            try await waitUntilStoreState { store.error(for: workflow) != nil && !store.isRunning }
+            XCTAssertEqual(store.error(for: workflow)?.code, "contract_decode_failed", "\(workflow)")
+            XCTAssertNotEqual(store.state(for: workflow), .operation(.awaitingConfirmation), "\(workflow)")
+        }
+    }
+
+    func testAResultTheStoreCannotReadEndsTheRunTheDashboardReadsAsFailed() async throws {
+        // ok true, but nothing the store can decode: the run took it as a
+        // success before the store read it, and ends failed as the store does.
+        let cases: [(MaintenanceWorkflow, String, (MaintenanceStore) -> OperationStartResult, (MaintenanceStore) -> WorkflowRun)] = [
+            (.uninstall, "uninstall", { $0.runUninstall(password: "pw") }, { $0.uninstallStore.run }),
+            (.wipeDisk, "wipe-disk", { $0.runWipeDisk(password: "pw") }, { $0.wipeDiskStore.run }),
+        ]
+        for (workflow, operation, start, run) in cases {
+            let runner = StoreTestRunner(responses: [.init(events: [
+                BackendEvent(type: "result", operation: operation, ok: true, payload: .string("unreadable"))
+            ])])
+            let store = MaintenanceStore(backend: BackendClient(runner: runner))
+            let started = try XCTUnwrap(start(store).operation, "\(workflow)")
+            try await waitUntilStoreState { store.error(for: workflow) != nil && !store.isRunning }
+            XCTAssertEqual(store.error(for: workflow)?.code, "contract_decode_failed", "\(workflow)")
+            XCTAssertEqual(store.state(for: workflow), .operation(.failed), "\(workflow)")
+            XCTAssertEqual(run(store).phase, .finished(started, .failed), "\(workflow)")
+        }
+    }
+
+    func testAStartRefusedWhileTheHelperFinishesKeepsTheResult() async throws {
+        // The outcome is in, but the helper still runs (it sends telemetry
+        // after it): the lane is busy with the workflow's own finished job,
+        // and its error and recovery stay on screen.
+        let failure = { (operation: String) in
+            BackendEvent(type: "error", operation: operation, code: "remote_error", message: "\(operation) failed")
+        }
+        let cases: [(MaintenanceWorkflow, String, (MaintenanceStore) -> OperationStartResult)] = [
+            (.uninstall, "uninstall", { $0.runUninstall(password: "pw") }),
+            (.sshAccess, "set-ssh", { $0.checkSSHAccess() }),
+        ]
+        for (workflow, operation, start) in cases {
+            let runner = PausingStoreTestRunner(responses: [.init(events: [failure(operation)], pauseAfterEvents: true)])
+            defer { runner.finishAll() }
+            let store = MaintenanceStore(backend: BackendClient(runner: runner))
+            XCTAssertNotNil(start(store).operation, "\(workflow)")
+            try await waitUntilStoreState { store.error(for: workflow)?.code == "remote_error" && store.isRunning }
+
+            XCTAssertEqual(start(store).rejectionMessage, WorkflowLocalError.operationAlreadyRunning.message, "\(workflow)")
+            XCTAssertEqual(store.error(for: workflow)?.code, "remote_error", "\(workflow)")
+        }
+    }
+
     func testAnIdleWorkflowSaysWhyItDidNotStartWhileAnotherRuns() async throws {
         let runner = PausingStoreTestRunner(responses: [
             .init(events: [

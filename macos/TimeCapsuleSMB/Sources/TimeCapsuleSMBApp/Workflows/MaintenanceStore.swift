@@ -98,7 +98,7 @@ final class MaintenanceStore: ObservableObject {
     }
 
     /// Each workflow gets a lane of its own, so a store whose lane is busy is
-    /// running its own job; a refused second start relies on that.
+    /// running its own job.
     private static func workflowLaneKey(_ workflow: MaintenanceWorkflow, in laneKey: OperationLaneKey) -> OperationLaneKey {
         let lane = workflow.deviceWorkflowLane
         return laneKey.deviceProfileID.map { .deviceWorkflow($0, lane) } ?? .appWorkflow(lane)

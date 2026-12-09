@@ -21,6 +21,10 @@ final class BackendClient: ObservableObject {
     private let runner: any HelperRunning
     private var runTask: Task<Void, Never>?
     private var activeCall: BackendCall?
+    /// Cancel was pressed during the current run. The helper can ask for a
+    /// confirmation and still be running (it reports telemetry before it
+    /// exits): that Cancel answers the confirmation once the run ends.
+    private var cancelRequested = false
 
     init(
         runner: any HelperRunning = HelperRunner(),
@@ -73,6 +77,7 @@ final class BackendClient: ObservableObject {
             runParams["lan_router_mac"] = .string(lanRouterMAC)
         }
         isRunning = true
+        cancelRequested = false
         lastExitCode = nil
         pendingConfirmation = nil
         currentStage = nil
@@ -106,6 +111,7 @@ final class BackendClient: ObservableObject {
 
     func cancel() {
         guard canCancel else { return }
+        cancelRequested = true
         runTask?.cancel()
     }
 
@@ -138,6 +144,7 @@ final class BackendClient: ObservableObject {
         if let requestID = event.requestId, requestID != activeCall?.requestID {
             return
         }
+        let event = Self.readable(event)
         if event.type == "stage" {
             currentStage = event.stage
             currentRisk = event.risk
@@ -161,12 +168,33 @@ final class BackendClient: ObservableObject {
         events.append(event)
     }
 
+    /// A `confirmation_required` the app cannot read (no confirmation_id)
+    /// has nothing to confirm: it is kept as the contract error it is, so no
+    /// workflow waits for a confirmation that never comes, and the timeline
+    /// and diagnostics show the failure.
+    private static func readable(_ event: BackendEvent) -> BackendEvent {
+        guard event.type == "error", event.code == "confirmation_required",
+              PendingConfirmation(confirmationEvent: event, originalParams: [:]) == nil else {
+            return event
+        }
+        let decodeError = BackendContractError.payloadDecodeFailed(
+            operation: event.operation, payloadType: "PendingConfirmation", message: "no confirmation_id"
+        )
+        return BackendEvent.error(operation: event.operation, code: "contract_decode_failed",
+                                  message: decodeError.localizedDescription, requestId: event.requestId)
+    }
+
     fileprivate func finishRun(exitCode: Int32) {
         lastExitCode = exitCode
         isRunning = false
         runTask = nil
         activeCall = nil
         activeOperationName = nil
+        if cancelRequested {
+            cancelRequested = false
+            // No dialog opens after the user pressed Cancel.
+            cancelPendingConfirmation()
+        }
     }
 }
 

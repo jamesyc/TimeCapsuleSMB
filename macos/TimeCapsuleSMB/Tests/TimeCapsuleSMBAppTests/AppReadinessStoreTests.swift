@@ -52,6 +52,31 @@ final class AppReadinessStoreTests: XCTestCase {
         XCTAssertEqual(summary.validationCounts["pass"], 1)
     }
 
+    func testAStartWhileTheLaneRunsADiscoveryRunsOnceTheLaneIsFree() async throws {
+        // The helper path changed in Settings while a discovery ran on the
+        // shared lane: the new path is checked once the discovery ends.
+        let runner = PausingStoreTestRunner(responses: [
+            .init(events: [BackendEvent(type: "result", operation: "discover", ok: true, payload: .object([:]))],
+                  pauseBeforeEvents: true),
+            .init(events: [BackendEvent(type: "result", operation: "capabilities", ok: true, payload: capabilitiesPayload())]),
+            .init(events: [BackendEvent(type: "result", operation: "validate-install", ok: true,
+                                        payload: validationPayload(ok: true))])
+        ])
+        defer { runner.finishAll() }
+        let backend = BackendClient(runner: runner)
+        let store = AppReadinessStore(backend: backend, runtimeResolver: TestRuntimeResolver(issues: [], resolveError: nil),
+                                      helperPathProvider: { "" })
+        backend.run(operation: "discover")
+        try await waitUntilStoreState { runner.calls.count == 1 && backend.isRunning }
+
+        store.start()
+        XCTAssertEqual(runner.calls.map(\.operation), ["discover"])
+
+        runner.finishAll()
+        try await waitUntilStoreState { store.state.kind == .ready }
+        XCTAssertEqual(runner.calls.map(\.operation), ["discover", "capabilities", "validate-install"])
+    }
+
     func testReadinessVersionCheckRunsBeforeCapabilitiesWhenConfigured() async throws {
         let runner = StoreTestRunner(responses: [
             .init(events: [

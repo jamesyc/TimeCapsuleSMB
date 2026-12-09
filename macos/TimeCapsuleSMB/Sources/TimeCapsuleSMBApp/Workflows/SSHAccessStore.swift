@@ -386,7 +386,7 @@ final class SSHAccessMaintenanceStore: ObservableObject {
     }
 
     private func failContract(_ decodeError: Error) {
-        error = operation.contractDecodeError(decodeError)
+        error = operation.resultUnreadable(decodeError)
         state = .failed
         operation.finishObserver()
     }

@@ -8,10 +8,6 @@ final class DeviceDashboardStateSynchronizer {
     private let deployStore: DeployWorkflowStore
     private let maintenanceStore: MaintenanceStore
 
-    private var activeCheckupOperation: ActiveOperation?
-    private var activeDeployOperation: ActiveOperation?
-    private var activeUninstallOperation: ActiveOperation?
-    private var activeWipeDiskOperation: ActiveOperation?
     private var cancellables: Set<AnyCancellable> = []
 
     init(
@@ -35,22 +31,9 @@ final class DeviceDashboardStateSynchronizer {
         observeCredentialInvalidProfileIDs(maintenanceStore.bootHookStore.$passwordInvalidProfileID)
     }
 
-    func trackCheckupStart(_ operation: ActiveOperation) {
-        activeCheckupOperation = operation
-    }
-
     func trackDeployStart(_ operation: ActiveOperation, profile: DeviceProfile) {
-        activeDeployOperation = operation
         persistStartedDeployState(operation: operation, profile: profile)
         invalidateCheckup(for: operation)
-    }
-
-    func trackUninstallStart(_ operation: ActiveOperation) {
-        activeUninstallOperation = operation
-    }
-
-    func trackWipeDiskStart(_ operation: ActiveOperation) {
-        activeWipeDiskOperation = operation
     }
 
     func invalidateCheckupIfStarted(_ start: OperationStartResult) {
@@ -60,15 +43,21 @@ final class DeviceDashboardStateSynchronizer {
         invalidateCheckup(for: operation)
     }
 
+    /// Each store's run (WorkflowRun) names the operation it reports on, so a
+    /// refused start or a later run is never saved against another one; a
+    /// phase is handled once, when the run reaches it.
     private func observeSnapshots() {
-        doctorStore.$state
-            .sink { [weak self] state in
-                self?.updateCheckupSnapshot(state: state)
+        doctorStore.$run
+            .removeDuplicates()
+            .sink { [weak self] run in
+                guard case .finished(let operation, _) = run.phase else { return }
+                self?.updateCheckupSnapshot(operation: operation)
             }
             .store(in: &cancellables)
-        deployStore.$state
-            .sink { [weak self] state in
-                self?.updateDeployState(state: state)
+        deployStore.$run
+            .removeDuplicates()
+            .sink { [weak self] run in
+                self?.updateDeployState(run: run)
             }
             .store(in: &cancellables)
         deployStore.$currentStage
@@ -100,15 +89,10 @@ final class DeviceDashboardStateSynchronizer {
             .store(in: &cancellables)
     }
 
-    private func updateCheckupSnapshot(state: DoctorWorkflowState) {
-        guard [.passed, .warning, .failed, .runFailed].contains(state) else {
-            return
-        }
-        defer {
-            activeCheckupOperation = nil
-        }
+    private func updateCheckupSnapshot(operation: ActiveOperation) {
+        let state = doctorStore.state
         guard [.passed, .warning, .failed].contains(state),
-              let profileID = activeCheckupOperation?.profileID,
+              let profileID = operation.profileID,
               let summary = doctorStore.summary else {
             return
         }
@@ -176,7 +160,7 @@ final class DeviceDashboardStateSynchronizer {
 
     private func updateCurrentDeployStage(stage: OperationStageState?) {
         guard [.deploying, .awaitingConfirmation].contains(deployStore.state),
-              let operation = activeDeployOperation,
+              let operation = deployStore.run.operation,
               let profileID = operation.profileID else {
             return
         }
@@ -204,26 +188,23 @@ final class DeviceDashboardStateSynchronizer {
         }
     }
 
-    private func updateDeployState(state: DeployWorkflowState) {
-        guard let operation = activeDeployOperation,
-              let profileID = operation.profileID else {
-            return
+    private func updateDeployState(run: WorkflowRun) {
+        switch run.phase {
+        case .awaitingConfirmation(let operation):
+            if let profileID = operation.profileID {
+                persistAwaitingConfirmationDeployState(operation: operation, profileID: profileID)
+            }
+        case .finished(let operation, let outcome):
+            guard let profileID = operation.profileID else { return }
+            // A cancelled confirmation is saved as a failed install.
+            if outcome == .succeeded {
+                persistSucceededDeployState(operation: operation, profileID: profileID)
+            } else {
+                persistFailedDeployState(operation: operation, profileID: profileID)
+            }
+        case .idle, .preparing, .running:
+            break
         }
-        if state == .awaitingConfirmation {
-            persistAwaitingConfirmationDeployState(operation: operation, profileID: profileID)
-            return
-        }
-        guard [.deployed, .deployFailed].contains(state) else {
-            return
-        }
-        defer {
-            activeDeployOperation = nil
-        }
-        if state == .deployFailed {
-            persistFailedDeployState(operation: operation, profileID: profileID)
-            return
-        }
-        persistSucceededDeployState(operation: operation, profileID: profileID)
     }
 
     private func persistFailedDeployState(operation: ActiveOperation, profileID: DeviceProfile.ID) {
@@ -315,16 +296,11 @@ final class DeviceDashboardStateSynchronizer {
     }
 
     private func updateUninstallSnapshot(state: MaintenanceOperationState) {
-        // The raw store publishes synchronously. Idle ends cancellation/reset
-        // tracking without interpreting it as a successful uninstall.
-        guard [.idle, .succeeded, .failed].contains(state) else {
-            return
-        }
-        defer {
-            activeUninstallOperation = nil
-        }
+        // The run the store followed (updated before the store reads the
+        // event) names the device the uninstall ran on.
         guard state == .succeeded,
-              let profileID = activeUninstallOperation?.profileID else {
+              case .finished(let operation, .succeeded) = maintenanceStore.uninstallStore.run.phase,
+              let profileID = operation.profileID else {
             return
         }
         appStore.deviceRegistry.enqueueOperationUpdate { [self] in
@@ -337,16 +313,10 @@ final class DeviceDashboardStateSynchronizer {
     /// wipe the app cannot tell where the files were, so the install state
     /// stays; the Checkup the wipe cleared when it started tells.
     private func updateWipeDiskSnapshot(state: MaintenanceOperationState) {
-        // idle: the confirmation was cancelled.
-        guard [.idle, .succeeded, .failed].contains(state) else {
-            return
-        }
-        defer {
-            activeWipeDiskOperation = nil
-        }
         guard state == .succeeded,
               maintenanceStore.wipeDiskStore.result?.offerInstall == true,
-              let profileID = activeWipeDiskOperation?.profileID else {
+              case .finished(let operation, .succeeded) = maintenanceStore.wipeDiskStore.run.phase,
+              let profileID = operation.profileID else {
             return
         }
         appStore.deviceRegistry.enqueueOperationUpdate { [self] in

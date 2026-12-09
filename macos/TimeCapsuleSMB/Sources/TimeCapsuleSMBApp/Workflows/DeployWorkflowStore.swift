@@ -128,6 +128,8 @@ final class DeployWorkflowStore: ObservableObject {
     private let laneKey: OperationLaneKey
 
     private let operationObserver = BackendOperationObserver()
+    /// Whether an install of this store's own is in flight (WorkflowRun).
+    @Published private(set) var run = WorkflowRun()
     private var cancellables: Set<AnyCancellable> = []
 
     convenience init() {
@@ -195,14 +197,21 @@ final class DeployWorkflowStore: ObservableObject {
 
     @discardableResult
     func runDeploy(password: String, profile: DeviceProfile? = nil) -> OperationStartResult {
+        guard !isBusy else {
+            // An install of this store's own, running, waiting for its
+            // confirmation or still finishing in the helper, keeps its state;
+            // any other store records the refusal (WorkflowRun.showsRefusal).
+            // Checked before the options, whose failure would end the running
+            // install's state.
+            if run.showsRefusal(laneOperation: backend.activeOperationName, own: "deploy") {
+                rejectRun(state: .deployFailed, localError: .operationAlreadyRunning)
+            }
+            return .rejected(WorkflowLocalError.operationAlreadyRunning.message)
+        }
         guard let options = currentOptions else {
             let localError = deployOptionsValidationError ?? .deployOptionsInvalid
             failLocally(state: .deployFailed, localError: localError)
             return .rejected(localError.message)
-        }
-        guard !isBusy else {
-            rejectRun(state: .deployFailed, localError: .operationAlreadyRunning)
-            return .rejected(WorkflowLocalError.operationAlreadyRunning.message)
         }
         backend.clear()
         let start = coordinator.run(
@@ -238,6 +247,7 @@ final class DeployWorkflowStore: ObservableObject {
             return start
         }
         operationObserver.start(operation)
+        run.reduce(.started(operation))
         state = .deploying
         result = nil
         error = nil
@@ -257,7 +267,7 @@ final class DeployWorkflowStore: ObservableObject {
         currentStage = nil
         runOptions = nil
         passwordInvalidProfileID = nil
-        operationObserver.finish()
+        endRun(.cleared)
     }
 
     func cancel() {
@@ -333,6 +343,7 @@ final class DeployWorkflowStore: ObservableObject {
 
         if let stage = OperationStageState(event: event) {
             currentStage = stage
+            run.reduce(.stage)
             if state == .awaitingConfirmation {
                 state = .deploying
             }
@@ -367,7 +378,7 @@ final class DeployWorkflowStore: ObservableObject {
             result = try event.decodePayload(DeployResultPayload.self)
             error = nil
             state = .deployed
-            operationObserver.finish()
+            endRun(.succeeded)
         } catch {
             failContract(state: .deployFailed, error: error)
         }
@@ -377,6 +388,7 @@ final class DeployWorkflowStore: ObservableObject {
         if event.code == "confirmation_required" {
             error = nil
             state = .awaitingConfirmation
+            run.reduce(.confirmationRequired)
             return
         }
         if event.code == "confirmation_cancelled" {
@@ -388,20 +400,20 @@ final class DeployWorkflowStore: ObservableObject {
         }
         error = BackendErrorViewModel(event: event)
         state = .deployFailed
-        operationObserver.finish()
+        endRun(.failed)
     }
 
     private func applyConfirmationCancelled(_ event: BackendEvent) {
         error = BackendErrorViewModel(event: event)
         currentStage = nil
         state = .deployFailed
-        operationObserver.finish()
+        endRun(.confirmationCancelled)
     }
 
     private func applyFailureResult(_ event: BackendEvent) {
         error = BackendErrorViewModel(event: event)
         state = .deployFailed
-        operationObserver.finish()
+        endRun(.failed)
     }
 
     private func failContract(state: DeployWorkflowState, error: Error) {
@@ -411,25 +423,21 @@ final class DeployWorkflowStore: ObservableObject {
             message: error.localizedDescription
         )
         self.state = state
-        operationObserver.finish()
-    }
-
-    private func failLocally(state: DeployWorkflowState, message: String) {
-        error = BackendErrorViewModel(
-            operation: "deploy",
-            code: "validation_failed",
-            message: message
-        )
-        currentStage = nil
-        self.state = state
-        operationObserver.finish()
+        endRun(.failed)
     }
 
     private func failLocally(state: DeployWorkflowState, localError: WorkflowLocalError) {
         error = BackendErrorViewModel(operation: "deploy", localError: localError)
         currentStage = nil
         self.state = state
+        endRun(.failed)
+    }
+
+    /// Stops following the helper and ends the run: every way a run ends
+    /// goes through here, so the dashboard always sees it end.
+    private func endRun(_ event: WorkflowRun.Event) {
         operationObserver.finish()
+        run.reduce(event)
     }
 
     private func rejectRun(state: DeployWorkflowState, message: String) {
@@ -440,14 +448,14 @@ final class DeployWorkflowStore: ObservableObject {
         )
         currentStage = nil
         self.state = state
-        operationObserver.finish()
+        endRun(.failed)
     }
 
     private func rejectRun(state: DeployWorkflowState, localError: WorkflowLocalError) {
         error = BackendErrorViewModel(operation: "deploy", localError: localError)
         currentStage = nil
         self.state = state
-        operationObserver.finish()
+        endRun(.failed)
     }
 
 }

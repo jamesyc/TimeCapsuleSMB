@@ -257,7 +257,7 @@ final class BootHookStore: ObservableObject {
             error = nil
             currentStage = nil
         } catch {
-            self.error = operation.contractDecodeError(error)
+            self.error = operation.resultUnreadable(error)
             model.reduce(.failed(backupOutdated: false))
         }
         finishRun()
@@ -265,15 +265,8 @@ final class BootHookStore: ObservableObject {
 
     private func applyError(_ event: BackendEvent, activeOperation: ActiveOperation) {
         if event.code == "confirmation_required" {
-            // Without a confirmation the app can read there is nothing to
-            // confirm, and the helper has already exited: the write failed.
-            guard PendingConfirmation(confirmationEvent: event, originalParams: [:]) != nil else {
-                error = operation.contractDecodeError(BackendContractError.payloadDecodeFailed(
-                    operation: operation.name, payloadType: "PendingConfirmation", message: "no confirmation_id"
-                ))
-                fail()
-                return
-            }
+            // One the app cannot read arrives as a contract error instead
+            // (BackendClient.appendEvent).
             error = nil
             model.reduce(.confirmationRequired)
             return

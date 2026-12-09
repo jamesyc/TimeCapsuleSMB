@@ -734,6 +734,29 @@ final class AddDeviceFlowStoreTests: XCTestCase {
         XCTAssertEqual(fixture.registry.profiles, [])
     }
 
+    func testAnSSHConfirmationTheAppCannotReadFailsTheAdd() async throws {
+        // No confirmation_id: nothing to confirm, so the add fails instead of
+        // waiting for a dialog that never opens.
+        let fixture = try await makeStore(responses: [
+            .init(events: [BackendEvent(type: "error", operation: "configure", code: "confirmation_required",
+                                        message: "SSH is closed.")],
+                  result: HelperRunResult(exitCode: 1, sawTerminalEvent: true, stderr: ""))
+        ])
+        fixture.store.startManualEntry()
+        fixture.store.manualHost = "10.0.0.2"
+        fixture.store.password = "secret"
+
+        fixture.store.runConfigure()
+
+        try await waitUntilStoreState {
+            fixture.store.state == .failed && !fixture.store.isRunning && !fixture.store.coordinator.appLane.isBusy
+        }
+        XCTAssertEqual(fixture.store.error?.code, "contract_decode_failed")
+        XCTAssertNil(fixture.store.coordinator.readyConfirmation)
+        XCTAssertNil(fixture.store.savedProfile)
+        XCTAssertEqual(fixture.registry.profiles, [])
+    }
+
     func testNewManualProfileUsesAppDefaultDeviceSettings() async throws {
         let fixture = try await makeStore(responses: [
             testConfigureResponse(host: "root@10.0.0.2")

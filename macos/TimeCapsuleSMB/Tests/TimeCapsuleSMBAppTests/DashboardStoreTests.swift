@@ -1656,6 +1656,76 @@ final class DashboardStoreTests: XCTestCase {
         XCTAssertEqual(session.selectedTab, .install)
     }
 
+    func testRecoveryRunCheckupAndInstallAreNotOfferedWhileTheDeviceRunsAJob() async throws {
+        let fixture = try await makeFixture(responses: [
+            .init(events: [
+                BackendEvent(type: "result", operation: "uninstall", ok: true,
+                             payload: testUninstallResultPayload(waited: true, verified: true))
+            ], pauseBeforeEvents: true)
+        ])
+        defer { fixture.runner.finishAll() }
+        let profile = try await fixture.registry.storeTestProfile(
+            configuredDevice: testConfiguredDevice(host: "10.0.0.2"),
+            discoveredDevice: nil,
+            passwordState: .available,
+            preferredID: "device-one"
+        )
+        let session = DashboardStore(appStore: fixture.appStore).session(for: profile)
+        let error = BackendErrorViewModel(operation: "deploy", code: "operation_failed", message: "Needs recovery.")
+        let kinds: [RecoveryActionKind] = [.runCheckup, .installSMB, .retry]
+        for kind in kinds {
+            XCTAssertNotNil(session.recoveryAction(kind, error: error, profile: profile), "\(kind)")
+        }
+
+        // Uninstall runs in a lane of its own, which neither Checkup's nor
+        // Install's store sees: the device refuses them until it ends.
+        _ = fixture.appStore.operationCoordinator.run(
+            operation: "uninstall", params: [:], context: nil, activeDeviceID: profile.id,
+            password: "pw", laneKey: .deviceWorkflow(profile.id, .maintenance)
+        )
+        try await waitUntilStoreState { fixture.appStore.operationCoordinator.isDeviceBusy(profile) }
+        for kind in kinds {
+            XCTAssertNil(session.recoveryAction(kind, error: error, profile: profile), "\(kind)")
+        }
+
+        fixture.runner.finishAll()
+        try await waitUntilStoreState { !fixture.appStore.operationCoordinator.isDeviceBusy(profile) }
+        for kind in kinds {
+            XCTAssertNotNil(session.recoveryAction(kind, error: error, profile: profile), "\(kind)")
+        }
+    }
+
+    func testRecoveryRunCheckupAndInstallAreNotOfferedWhileACheckupWaitsForMacOS() async throws {
+        // Before its helper starts, a Checkup waits for macOS's Local Network
+        // check: no lane is busy yet, but a second start would be refused.
+        let checker = GatedLocalNetworkPreflightChecker()
+        let fixture = try await makeFixture(responses: [
+            .init(events: [BackendEvent(type: "result", operation: "doctor", ok: true, payload: testDoctorPayload(checks: [
+                testDoctorCheck(status: "PASS", message: "smbd is running", domain: "device")
+            ]))])
+        ], checker: checker)
+        let profile = try await fixture.registry.storeTestProfile(
+            configuredDevice: testConfiguredDevice(host: "10.0.0.2"),
+            discoveredDevice: nil,
+            passwordState: .available,
+            preferredID: "device-one"
+        )
+        try fixture.passwordStore.save("pw", for: profile.keychainAccount)
+        let session = DashboardStore(appStore: fixture.appStore).session(for: profile)
+        let error = BackendErrorViewModel(operation: "deploy", code: "operation_failed", message: "Needs recovery.")
+
+        session.runCheckup(profile: profile)
+        try await waitUntilStoreState { checker.isWaiting }
+        XCTAssertFalse(fixture.appStore.operationCoordinator.isDeviceBusy(profile))
+        for kind in [RecoveryActionKind.runCheckup, .installSMB, .retry] {
+            XCTAssertNil(session.recoveryAction(kind, error: error, profile: profile), "\(kind)")
+        }
+
+        checker.finish(.allowed)
+        try await waitUntilStoreState { fixture.runner.calls.count == 1 && !fixture.appStore.operationCoordinator.isDeviceBusy(profile) }
+        XCTAssertNotNil(session.recoveryAction(.installSMB, error: error, profile: profile))
+    }
+
     func testRecoveryRetryUsesFailedOperation() async throws {
         let fixture = try await makeFixture(responses: [
             .init(events: [

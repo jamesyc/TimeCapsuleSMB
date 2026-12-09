@@ -280,9 +280,6 @@ final class DeviceDashboardSession: ObservableObject, Identifiable {
         case .runUninstall:
             if let password = maintenancePassword(for: profile) {
                 let start = maintenanceStore.runUninstall(password: password, profile: profile)
-                if case .started(let operation) = start {
-                    stateSynchronizer.trackUninstallStart(operation)
-                }
                 stateSynchronizer.invalidateCheckupIfStarted(start)
             }
         case .findVolumes:
@@ -301,9 +298,6 @@ final class DeviceDashboardSession: ObservableObject, Identifiable {
         case .runWipeDisk:
             if let password = maintenancePassword(for: profile) {
                 let start = maintenanceStore.runWipeDisk(password: password, profile: profile)
-                if case .started(let operation) = start {
-                    stateSynchronizer.trackWipeDiskStart(operation)
-                }
                 stateSynchronizer.invalidateCheckupIfStarted(start)
             }
         case .installSMB:
@@ -383,10 +377,7 @@ final class DeviceDashboardSession: ObservableObject, Identifiable {
         // Settings saved during the Local Network check: the Checkup
         // compares the device with them, not with the ones it was asked with.
         let profile = latestProfile(for: profile)
-        let start = doctorStore.runDoctor(password: password, profile: profile, localNetworkPreflight: localNetworkPreflight)
-        if case .started(let operation) = start {
-            stateSynchronizer.trackCheckupStart(operation)
-        }
+        doctorStore.runDoctor(password: password, profile: profile, localNetworkPreflight: localNetworkPreflight)
     }
 
     func runInstall(profile: DeviceProfile) {
@@ -415,6 +406,15 @@ final class DeviceDashboardSession: ObservableObject, Identifiable {
         return password
     }
 
+    /// A job runs on the device, in any of its lanes, or a Checkup or Enable
+    /// SSH still waits for macOS's Local Network check before its helper
+    /// starts. A Checkup started now is refused, or does nothing during that
+    /// wait; an Install would take the device from the waiting job, which
+    /// would then be refused.
+    private func deviceJobUnderway(_ profile: DeviceProfile) -> Bool {
+        appStore.operationCoordinator.isDeviceBusy(profile.id) || localNetworkPreflight != nil
+    }
+
     /// What the dashboard does for a recovery action, or nil where it can do
     /// nothing; an error box shows a button only for an action that does
     /// something. A tab adds Diagnostics.
@@ -423,8 +423,15 @@ final class DeviceDashboardSession: ObservableObject, Identifiable {
         case .retry:
             return retryAction(for: error, profile: profile)
         case .runCheckup:
+            // No button while a job runs on the device: it would only be refused.
+            guard !deviceJobUnderway(profile) else {
+                return nil
+            }
             return { [weak self] in self?.runCheckup(profile: profile) }
         case .installSMB:
+            guard !deviceJobUnderway(profile) else {
+                return nil
+            }
             return { [weak self] in self?.runInstall(profile: profile) }
         case .startSMB:
             return { [weak self] in self?.showMaintenance(.activate) }
@@ -696,6 +703,10 @@ final class DeviceDashboardSession: ObservableObject, Identifiable {
     /// for confirmation first, and their error box sits beside the button that
     /// does that; a profile save and the boot hook steps have buttons of their own.
     func retryAction(for error: BackendErrorViewModel, profile: DeviceProfile) -> (() -> Void)? {
+        // A refused retry would replace the error it is shown beside.
+        guard !deviceJobUnderway(profile) else {
+            return nil
+        }
         switch error.operation {
         case "doctor":
             return { [weak self] in self?.runCheckup(profile: profile) }

@@ -226,6 +226,34 @@ final class DeployWorkflowStoreTests: XCTestCase {
         try await waitUntilStoreState { !store.isRunning }
     }
 
+    func testASecondStartLeavesTheRunningInstallAlone() async throws {
+        let runner = PausingStoreTestRunner(responses: [
+            .init(events: [
+                BackendEvent(type: "result", operation: "deploy", ok: true, payload: deployResultPayload())
+            ], pauseBeforeEvents: true)
+        ])
+        defer { runner.finishAll() }
+        let store = DeployWorkflowStore(coordinator: OperationCoordinator(backend: BackendClient(runner: runner)))
+        XCTAssertNotNil(store.runDeploy(password: "pw").operation)
+        try await waitUntilStoreState { runner.calls.count == 1 }
+
+        XCTAssertEqual(store.runDeploy(password: "pw").rejectionMessage, WorkflowLocalError.operationAlreadyRunning.message)
+        XCTAssertEqual(store.state, .deploying)
+        XCTAssertNil(store.error)
+        // Options that do not validate are refused as a second start too,
+        // not as a failure of the install running.
+        store.ataIdleSeconds = "bad"
+        XCTAssertEqual(store.runDeploy(password: "pw").rejectionMessage, WorkflowLocalError.operationAlreadyRunning.message)
+        XCTAssertEqual(store.state, .deploying)
+        XCTAssertNil(store.error)
+
+        // The store still follows its own install to the end.
+        runner.finishAll()
+        try await waitUntilStoreState { store.state == .deployed && !store.isRunning }
+        XCTAssertNil(store.error)
+        XCTAssertEqual(runner.calls.count, 1)
+    }
+
     func testMalformedDeployPayloadMovesToDeployFailed() async throws {
         let runner = StoreTestRunner(responses: [
             .init(events: [
@@ -384,6 +412,68 @@ final class DeployWorkflowStoreTests: XCTestCase {
         XCTAssertEqual(store.currentStage?.stage, "pre_upload_actions")
         XCTAssertEqual(runner.calls.count, 2)
         XCTAssertEqual(runner.calls[1].params["confirmation_id"], .string("confirm-1"))
+    }
+
+    func testAStartRefusedWhileTheHelperFinishesKeepsTheInstallResult() async throws {
+        // The result is in, but the helper still runs (it sends telemetry
+        // after it): the lane is busy with this store's own finished install.
+        let runner = PausingStoreTestRunner(responses: [
+            .init(events: [
+                BackendEvent(type: "result", operation: "deploy", ok: true, payload: deployResultPayload())
+            ], pauseAfterEvents: true)
+        ])
+        defer { runner.finishAll() }
+        let store = DeployWorkflowStore(coordinator: OperationCoordinator(backend: BackendClient(runner: runner)))
+        store.runDeploy(password: "pw")
+        try await waitUntilStoreState { store.state == .deployed && store.isRunning }
+
+        XCTAssertEqual(store.runDeploy(password: "pw").rejectionMessage, WorkflowLocalError.operationAlreadyRunning.message)
+        XCTAssertEqual(store.state, .deployed)
+        XCTAssertNil(store.error)
+        XCTAssertNotNil(store.result)
+    }
+
+    func testASecondStartWhileWaitingForConfirmationKeepsTheConfirmation() async throws {
+        let runner = StoreTestRunner(responses: [
+            .init(events: [
+                BackendEvent(
+                    type: "error",
+                    operation: "deploy",
+                    code: "confirmation_required",
+                    message: "Confirm deployment.",
+                    details: .object(["confirmation_id": .string("confirm-1")])
+                )
+            ], result: HelperRunResult(exitCode: 1, sawTerminalEvent: true, stderr: ""))
+        ])
+        let backend = BackendClient(runner: runner)
+        let store = DeployWorkflowStore(backend: backend)
+        store.runDeploy(password: "pw")
+        try await waitUntilStoreState { store.state == .awaitingConfirmation && backend.pendingConfirmation != nil && !backend.isRunning }
+
+        XCTAssertEqual(store.runDeploy(password: "pw").rejectionMessage, WorkflowLocalError.operationAlreadyRunning.message)
+        XCTAssertEqual(store.state, .awaitingConfirmation)
+        XCTAssertNil(store.error)
+        XCTAssertNotNil(backend.pendingConfirmation)
+        XCTAssertEqual(runner.calls.count, 1)
+    }
+
+    func testAConfirmationTheAppCannotReadFailsTheInstall() async throws {
+        // No confirmation_id: nothing to confirm, and the helper has exited.
+        let runner = StoreTestRunner(responses: [
+            .init(events: [
+                BackendEvent(type: "error", operation: "deploy", code: "confirmation_required", message: "Confirm?")
+            ], result: HelperRunResult(exitCode: 1, sawTerminalEvent: true, stderr: ""))
+        ])
+        let backend = BackendClient(runner: runner)
+        let store = DeployWorkflowStore(backend: backend)
+        let operation = try XCTUnwrap(store.runDeploy(password: "pw").operation)
+        try await waitUntilStoreState { store.state == .deployFailed && !backend.isRunning }
+
+        XCTAssertEqual(store.error?.code, "contract_decode_failed")
+        XCTAssertNil(backend.pendingConfirmation)
+        // The run is over, so the next start is not refused as a second one.
+        XCTAssertEqual(store.run.phase, .finished(operation, .failed))
+        XCTAssertTrue(store.canDeploy)
     }
 
     func testCancellingDirectDeployConfirmationFinishesAsFailed() async throws {
