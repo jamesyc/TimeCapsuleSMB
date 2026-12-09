@@ -644,35 +644,34 @@ def discover_snapshot_merged_detailed(service: str | None = None, timeout: float
             now = time.monotonic()
             # Admission closes at the browse deadline; withdrawals of admitted
             # services must still invalidate their in-flight work during grace.
-            if now < end:
-                for i, (stype, io) in enumerate(streams):
-                    io.read()
-                    raw = io.output["stdout"]
-                    begin = offsets.get(i, 0)
-                    cut = raw.rfind(b"\n", begin) + 1
-                    if cut > begin:
-                        events, unparsed = _parse_dns_sd_browse_output(stype, bytes(raw[begin:cut]).decode("utf-8", "replace"))
-                        offsets[i] = cut
-                        browses[i].unparsed_lines.extend(unparsed)
-                        for event in events:
-                            if len(browses[i].events) < 100:
-                                browses[i].events.append(event)
-                            canonical = _dns_sd_service_type_domain(event.service_type, event.domain)
-                            key = (canonical, event.name, event.interface_index)
-                            if event.action.lower() == "rmv":
-                                instances.pop(key, None)
-                                records.pop(key, None)
+            for i, (stype, io) in enumerate(streams):
+                io.read()
+                raw = io.output["stdout"]
+                begin = offsets.get(i, 0)
+                cut = raw.rfind(b"\n", begin) + 1
+                if cut > begin:
+                    events, unparsed = _parse_dns_sd_browse_output(stype, bytes(raw[begin:cut]).decode("utf-8", "replace"))
+                    offsets[i] = cut
+                    browses[i].unparsed_lines.extend(unparsed)
+                    for event in events:
+                        if len(browses[i].events) < 100:
+                            browses[i].events.append(event)
+                        canonical = _dns_sd_service_type_domain(event.service_type, event.domain)
+                        key = (canonical, event.name, event.interface_index)
+                        if event.action.lower() == "rmv":
+                            instances.pop(key, None)
+                            records.pop(key, None)
+                            generations[key] = generations.get(key, 0) + 1
+                        elif event.action.lower() == "add" and event.name:
+                            if key not in instances and now < browse_end:
                                 generations[key] = generations.get(key, 0) + 1
-                            elif event.action.lower() == "add" and event.name:
-                                if key not in instances and now < browse_end:
-                                    generations[key] = generations.get(key, 0) + 1
-                                    instances[key] = BonjourServiceInstance(canonical, event.name, f"{event.name}.{canonical}", event.interface_index)
-                                    pending.append(key)
-                    error = _command_error(io.text("stdout"), io.text("stderr"), io.proc.poll(), False, operation="-B")
-                    if error == "Bonjour query error -65570":
-                        raise BonjourPermissionDenied(error)
-                    if error and error not in errors:
-                        errors.append(error)
+                                instances[key] = BonjourServiceInstance(canonical, event.name, f"{event.name}.{canonical}", event.interface_index)
+                                pending.append(key)
+                error = _command_error(io.text("stdout"), io.text("stderr"), io.proc.poll(), False, operation="-B")
+                if error == "Bonjour query error -65570":
+                    raise BonjourPermissionDenied(error)
+                if error and error not in errors:
+                    errors.append(error)
             finish_work()
             busy = {k for k, _generation in futures.values()}
             for _ in range(len(pending)):
