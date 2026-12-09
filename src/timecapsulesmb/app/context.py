@@ -83,14 +83,24 @@ class AppOperationContext:
 
         The app offers Cancel unless the stage's policy says otherwise, so a
         stage that must not be interrupted (a Flash write before its flush,
-        the second firmware bank) runs to its end and the operation stops at
-        the next one that can be cancelled. `stage` is the stage about to
-        start; without it, this is a checkpoint inside the current stage.
+        the second firmware bank, every stage of deploy's install window) runs
+        to its end and the operation stops at the next one that can be
+        cancelled. `stage` is the stage about to start; without it, this is a
+        checkpoint inside the current stage.
+
+        An app lost during a stage it could cancel also stops at the next
+        stage, whatever that one's policy: Cancel there would have stopped the
+        operation, and nothing of the next stage has run yet.
         """
+        client = self.sink.client
         current = stage or self.sink.current_stage(self.operation)
-        policy = stage_policy(self.operation, current) if current else None
-        if policy is None or policy.cancellable:
-            self.sink.client.stop_if_disconnected(stage)
+        if self._cancellable(current) or (stage is not None and self._cancellable(client.disconnected_during)):
+            client.stop_if_disconnected(stage)
+
+    def _cancellable(self, stage: str | None) -> bool:
+        # The app offers Cancel for a stage without a policy, and before any.
+        policy = stage_policy(self.operation, stage) if stage else None
+        return policy is None or policy.cancellable
 
     def log(self, message: str, *, level: str = "info") -> None:
         self.sink.log(self.operation, message, level=level)

@@ -2293,10 +2293,12 @@ class AppApiTests(unittest.TestCase):
         # cancel run to the next one it can: a Flash write reaches its flush,
         # a firmware write is read back before a restore's reboot.
         cases = (
-            ("deploy", ("migrate_xattrs_copy", "replace_software", "check_flash_capacity", "upload_payload"),
-             "log", ("migrate_xattrs_copy", "replace_software"), "check_flash_capacity", "migrate_xattrs_copy"),
-            ("deploy", ("upload_payload", "upload_smbd", "post_upload_actions", "verify_payload_upload", "flush_payload_upload"),
-             "log", ("upload_payload", "upload_smbd", "post_upload_actions"), "verify_payload_upload", "upload_payload"),
+            # Deploy's install window runs to its end, its checks included.
+            ("deploy", ("migrate_xattrs_copy", "replace_software", "check_flash_capacity", "upload_payload",
+                        "verify_payload_upload", "flush_payload_upload", "reboot", "wait_for_reboot_down"),
+             "log", ("migrate_xattrs_copy", "replace_software", "check_flash_capacity", "upload_payload",
+                     "verify_payload_upload", "flush_payload_upload", "reboot"), "wait_for_reboot_down",
+             "migrate_xattrs_copy"),
             ("deploy", ("migrate_xattrs_cleanup", "install_runtime_config", "enable_boot", "flush_boot_hook", "reboot",
                         "wait_for_reboot_down", "post_reboot_activation"),
              "log", ("migrate_xattrs_cleanup", "install_runtime_config", "enable_boot", "flush_boot_hook", "reboot"),
@@ -2310,8 +2312,15 @@ class AppApiTests(unittest.TestCase):
              "log", ("migrate_xattrs_copy",), "unlisted_stage", "migrate_xattrs_copy"),
             # The pipe breaks at a stage event: the stage that was running then
             # is the one the app was lost during.
-            ("deploy", ("migrate_xattrs_copy", "replace_software", "check_flash_capacity"),
-             "replace_software", ("migrate_xattrs_copy", "replace_software"), "check_flash_capacity", "migrate_xattrs_copy"),
+            ("deploy", ("migrate_xattrs_copy", "replace_software", "wait_for_reboot_down"),
+             "replace_software", ("migrate_xattrs_copy", "replace_software"), "wait_for_reboot_down", "migrate_xattrs_copy"),
+            # Lost during a stage the app could cancel: the operation stops
+            # before the next stage even when that one cannot be cancelled,
+            # as Cancel would have; deploy's install window never opens.
+            ("deploy", ("check_disk_space", "pre_upload_actions", "migrate_xattrs_copy"),
+             "log", ("check_disk_space",), "pre_upload_actions", "check_disk_space"),
+            ("deploy", ("check_disk_space", "pre_upload_actions", "migrate_xattrs_copy"),
+             "pre_upload_actions", ("check_disk_space",), "pre_upload_actions", "check_disk_space"),
         )
         for operation, stages, break_on, ran, stopped_before, during in cases:
             with self.subTest(operation=operation, during=during, break_on=break_on):

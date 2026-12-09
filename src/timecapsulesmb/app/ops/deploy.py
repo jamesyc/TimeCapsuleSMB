@@ -43,7 +43,6 @@ from timecapsulesmb.services.deploy import (
     DeploymentStartupMode,
     complete_deployment_after_upload,
     deployment_plan_to_jsonable,
-    deploy_upload_stage,
     payload_family_description,
     prepare_deploy_preflight,
     prepare_deployment_plan,
@@ -268,16 +267,6 @@ def deploy_operation(params: dict[str, object], context: AppOperationContext) ->
             netbsd4=is_netbsd4,
         ))
 
-    current_upload_stage: str | None = None
-
-    def stage_upload(transfer) -> None:
-        nonlocal current_upload_stage
-        stage = deploy_upload_stage(transfer)
-        if stage == current_upload_stage:
-            return
-        current_upload_stage = stage
-        context.stage(stage)
-
     try:
         upload_and_verify_deployment_payload(
             config,
@@ -285,8 +274,6 @@ def deploy_operation(params: dict[str, object], context: AppOperationContext) ->
             prepared_plan=prepared_plan,
             runtime_config=DeployRuntimeConfig.from_settings(settings, telemetry_enabled=telemetry_enabled),
             callbacks=context.to_operation_callbacks(),
-            initial_upload_stage=None,
-            on_uploading=stage_upload,
             on_before_flush=lambda: context.log("Flushing deployed payload to disk..."),
             on_verified=lambda verification: context.log(verification.detail),
         )

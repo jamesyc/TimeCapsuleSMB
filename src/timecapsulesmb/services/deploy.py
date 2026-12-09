@@ -810,21 +810,27 @@ def deploy_upload_stage(transfer: FileTransfer) -> str:
 
 
 @contextmanager
-def _report_interrupted_install(connection: SshConnection) -> Iterator[None]:
-    """Name a lost connection as an interrupted install.
+def _install_window(connection: SshConnection, callbacks: OperationCallbacks) -> Iterator[None]:
+    """The install window: from the stop of the old runtime until the boot hook
+    is flushed, the device shares nothing until an install finishes.
 
-    From the stop of the old runtime until the boot hook is flushed, the device
-    shares nothing until an install finishes. Timeouts keep their own message:
-    a slow disk or link shows up as one, and so does a device that did not
-    answer a new login in time (transport.errors.SshConnectTimeout). A failure
-    the device reported, or our own command killing its shell, leaves the
-    shared connection up and keeps its own message too.
+    The app cannot cancel any stage in it (each one's stage policy says so),
+    and a lost app lets it finish. Ctrl-C, or a lost connection, inside it is
+    an interrupted install, which a rerun completes. Timeouts keep their own
+    message: a slow disk or link shows up as one, and so does a device that did
+    not answer a new login in time (transport.errors.SshConnectTimeout). A
+    failure the device reported, or our own command killing its shell, leaves
+    the shared connection up and keeps its own message too.
     """
     try:
         yield
+    except KeyboardInterrupt as exc:
+        callbacks.debug(install_interrupted_by="keyboard_interrupt")
+        raise DeployDeviceError(INSTALL_INTERRUPTED_MESSAGE, code=ErrorCode.INSTALL_INTERRUPTED) from exc
     except Exception as exc:
         if is_ssh_timeout_error(exc) or ssh_master_alive(connection):
             raise
+        callbacks.debug(install_interrupted_by="connection_lost")
         raise DeployDeviceError(INSTALL_INTERRUPTED_MESSAGE, code=ErrorCode.INSTALL_INTERRUPTED) from exc
 
 
@@ -1388,12 +1394,10 @@ def upload_and_verify_deployment_payload(
     runtime_config: DeployRuntimeConfig,
     *,
     callbacks: OperationCallbacks | None = None,
-    initial_upload_stage: str | None = "upload_payload",
     on_pre_upload_action_done: Callable[[RemoteAction, int, int], None] | None = None,
     on_before_upload: Callable[[], None] | None = None,
     on_after_upload: Callable[[], None] | None = None,
     on_uploaded: Callable[[FileTransfer], None] | None = None,
-    on_uploading: Callable[[FileTransfer], None] | None = None,
     on_before_post_upload_actions: Callable[[], None] | None = None,
     on_before_verify: Callable[[], None] | None = None,
     on_before_flush: Callable[[], None] | None = None,
@@ -1407,6 +1411,18 @@ def upload_and_verify_deployment_payload(
     read_volume_space_func=None,
 ) -> None:
     callbacks = callbacks or OperationCallbacks()
+    # Each upload names its stage (deploy_upload_stage) when its first file
+    # starts, unless that stage is already the current one, named by this
+    # function (rc.local's enable_boot) or by an earlier file.
+    named_stage: str | None = None
+    reported = callbacks
+
+    def name_stage(stage: str) -> None:
+        nonlocal named_stage
+        named_stage = stage
+        reported.stage(stage)
+
+    callbacks = replace(callbacks, set_stage=name_stage)
     if run_remote_actions_func is None:
         run_remote_actions_func = run_remote_actions
     if upload_payload_func is None:
@@ -1438,7 +1454,7 @@ def upload_and_verify_deployment_payload(
     def share_path(path: str) -> str:
         return _share_path(path, inventory.volumes, internal_root)
 
-    def raise_migration_failure(phase: str, started: float, log: str | None, exc: Exception) -> None:
+    def raise_migration_failure(phase: str, started: float, log: str | None, exc: BaseException) -> None:
         elapsed = round(time.monotonic() - started, 3)
         stalled = isinstance(exc, MigrationStalledError)
         timed_out = is_ssh_timeout_error(exc)
@@ -1476,6 +1492,10 @@ def upload_and_verify_deployment_payload(
                 callbacks.message(line)
         callbacks.debug(**{f"xattr_migration_{phase}_failure": diagnostic,
                            f"xattr_migration_{phase}_error": str(exc)})
+        if not isinstance(exc, Exception):
+            # Ctrl-C: recorded like any failure, then left for the install
+            # window, which reports an interrupted install.
+            raise exc
         verdict = coded_error_in(exc)
         if verdict is not None and verdict.code != ErrorCode.REMOTE_ERROR:
             # A cause one of the migration's reads found (a disk not
@@ -1538,7 +1558,7 @@ def upload_and_verify_deployment_payload(
                     inventory=inventory,
                     claims=claims,
                 )
-        except Exception as exc:
+        except BaseException as exc:
             raise_migration_failure(phase, migration_started, migration_log, exc)
         oversized = migration_result.oversized
         # Only cleanup's retirement drops verified rows from a lone database.
@@ -1620,8 +1640,12 @@ def upload_and_verify_deployment_payload(
             boot_assets,
         )
         _check_payload_disk_capacity(connection, plan, upload_sources, inventory, callbacks, read_volume_space_func)
+        # Closed once the boot hook is flushed: the install is complete, so a
+        # Ctrl-C in the cleanup after it is a plain cancel, not an interrupted
+        # install; file sharing then stays off until the device restarts.
+        install_window = boot_assets.enter_context(ExitStack())
+        install_window.enter_context(_install_window(connection, callbacks))
         callbacks.stage("pre_upload_actions")
-        boot_assets.enter_context(_report_interrupted_install(connection))
         with _naming_device_write_errors(connection), \
                 stuck_stop_as(MANAGER_STOP_TIMEOUT_MESSAGE, callbacks=callbacks, error=DeployDeviceError):
             run_remote_actions_func(connection, plan.pre_upload_actions, on_action_done=on_pre_upload_action_done)
@@ -1645,8 +1669,8 @@ def upload_and_verify_deployment_payload(
             nonlocal active_upload
             active_upload = transfer
             upload_starts[transfer.source_id] = time.monotonic()
-            if on_uploading is not None:
-                on_uploading(transfer)
+            if (stage := deploy_upload_stage(transfer)) != named_stage:
+                callbacks.stage(stage)
 
         def record_uploaded(transfer: FileTransfer) -> None:
             nonlocal active_upload
@@ -1669,8 +1693,6 @@ def upload_and_verify_deployment_payload(
 
         if inventory.candidates:
             migration_transfer = plan.migration_upload
-            if on_uploading is None:
-                callbacks.stage("upload_xattr_migrator")
             record_uploading(migration_transfer)
             try:
                 migration_plan = replace(plan, uploads=[migration_transfer])
@@ -1680,7 +1702,8 @@ def upload_and_verify_deployment_payload(
                     "claims": claims,
                 }
                 upload_payload_func(migration_plan, **migration_upload_kwargs)
-            except Exception as exc:
+            except BaseException as exc:
+                # Ctrl-C included, as for the payload batch below.
                 started = upload_starts.get(migration_transfer.source_id)
                 callbacks.measurement(
                     "upload",
@@ -1710,7 +1733,7 @@ def upload_and_verify_deployment_payload(
             inspection_started = time.monotonic()
             try:
                 inspect_sources(connection, inventory)
-            except Exception as exc:
+            except BaseException as exc:
                 raise_migration_failure("inspect", inspection_started, None, exc)
             run_xattr_migration_phase("copy")
         else:
@@ -1768,8 +1791,6 @@ def upload_and_verify_deployment_payload(
                 detail=f"Available {available_flash_bytes} bytes, need {required_flash_bytes} bytes.",
             )
 
-        if initial_upload_stage is not None:
-            callbacks.stage(initial_upload_stage)
         upload_batch_started = time.monotonic()
         upload_batch_result = "success"
 
@@ -1782,7 +1803,8 @@ def upload_and_verify_deployment_payload(
         }
         try:
             upload_payload_func(plan, **upload_kwargs)
-        except Exception as exc:
+        except BaseException as exc:
+            # Ctrl-C included: neither the batch nor the file in flight finished.
             upload_batch_result = "failure"
             if active_upload is not None:
                 started = upload_starts.get(active_upload.source_id)
@@ -1865,6 +1887,7 @@ def upload_and_verify_deployment_payload(
         callbacks.stage("flush_boot_hook")
         flush_remote_writes(connection)
         migration_helper_cleanup_safe = True
+        install_window.close()
 
 
 def complete_deployment_after_upload(

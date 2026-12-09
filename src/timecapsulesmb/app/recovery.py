@@ -1526,8 +1526,10 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         retryable=True,
         suggested_operation="deploy",
     ),
-    # services.deploy raises it only when the connection to the device was lost
-    # while the old runtime was stopped and the install unfinished.
+    # services.deploy raises it when the connection to the device was lost, or
+    # a SIGINT (Ctrl-C in the CLI, or an app Cancel that landed after the
+    # window opened) stopped it, while the old runtime was stopped and the
+    # install unfinished (its install window, which the app cannot cancel).
     ("deploy", ErrorCode.INSTALL_INTERRUPTED): RecoveryInfo(
         "Install interrupted",
         "The install was interrupted. Run “Install / Update Samba” again to complete the install.",

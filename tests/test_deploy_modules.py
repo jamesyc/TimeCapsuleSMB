@@ -22,6 +22,7 @@ if str(SRC_ROOT) not in sys.path:
 from tests.native.build import header_define
 from tests.test_xattr_migration import fake_inventory
 from timecapsulesmb.app.recovery import cli_steps
+from timecapsulesmb.app.stage_policy import stage_policy
 from timecapsulesmb.device.migration_jobs import MigrationActivity, MigrationProgress, RunningMigration
 from timecapsulesmb.checks.doctor_steps import DOCTOR_STARTUP_WINDOW_SECONDS, TRANSIENT_SMBD_READINESS_FAILURES
 from timecapsulesmb.core.messages import NETBSD4_ACTIVATION_COMPLETED, netbsd4_activation_summary
@@ -162,6 +163,7 @@ from timecapsulesmb.services.deploy import (
     _share_path,
     _skipped_summaries,
     complete_deployment_after_upload,
+    deploy_upload_stage,
     device_has_no_internal_disk,
     mast_no_volume_error,
     prepare_deployment_plan,
@@ -1694,17 +1696,21 @@ class DeployModuleTests(unittest.TestCase):
         migrate.assert_not_called()
 
     def _deploy_failing(self, *, master_alive: bool, error: BaseException | None = None, step: str | None = None,
-                        stage: str | None = None, migrate=None, wait_for_previous=None):
+                        stage: str | None = None, migrate=None, wait_for_previous=None,
+                        debug: dict[str, object] | None = None):
         """Run a deploy whose remote actions, upload or flush (step) raise error
         in the given stage, with the shared SSH connection up or gone at the
         failure. Returns the exception raised, the master check and the stage
-        the deploy was in when it failed."""
+        the deploy was in when it failed; `debug` collects the debug fields."""
         connection = SshConnection("host", "pw", "-o foo")
         alive = mock.Mock(return_value=master_alive)
         stages: list[str] = []
 
         def fails(name):
-            def call(*_args, **_kwargs):
+            def call(*args, **kwargs):
+                # An upload names its stage when its first file starts.
+                if kwargs.get("on_uploading") is not None:
+                    kwargs["on_uploading"](args[0].uploads[0])
                 if step == name and stages[-1] == stage:
                     raise error
             return call
@@ -1718,7 +1724,8 @@ class DeployModuleTests(unittest.TestCase):
                     mock.patch("timecapsulesmb.services.deploy.wait_for_previous_migration", wait_for_previous))
             upload_and_verify_deployment_payload(
                 AppConfig.from_values({}), connection, self._prepared_deploy_plan(), DeployRuntimeConfig(),
-                callbacks=OperationCallbacks(set_stage=stages.append),
+                callbacks=OperationCallbacks(set_stage=stages.append,
+                                             add_debug_fields=(debug if debug is not None else {}).update),
                 run_remote_actions_func=fails("actions"),
                 upload_payload_func=fails("upload"),
                 migrate_xattrs_func=migrate or mock.Mock(return_value=XattrMigrationResult("migration=complete", ())),
@@ -1777,7 +1784,7 @@ class DeployModuleTests(unittest.TestCase):
             {"step": "upload", "stage": "upload_xattr_migrator"},
             {"migrate": mock.Mock(side_effect=lost_migration), "stage": "migrate_xattrs_copy"},
             {"step": "actions", "stage": "replace_software"},
-            {"step": "upload", "stage": "upload_payload"},
+            {"step": "upload", "stage": "upload_smbd"},
             {"step": "flush", "stage": "flush_payload_upload"},
             {"step": "upload", "stage": "enable_boot"},
             {"step": "flush", "stage": "flush_boot_hook"},
@@ -1786,10 +1793,13 @@ class DeployModuleTests(unittest.TestCase):
             migration = "migrate" in point
             for master_alive in (False, True):
                 with self.subTest(step=point.get("step", "migrate"), stage=point["stage"], master_alive=master_alive):
+                    debug: dict[str, object] = {}
                     error, alive, failed_in = self._deploy_failing(
-                        master_alive=master_alive, error=dropped, **point)
+                        master_alive=master_alive, error=dropped, debug=debug, **point)
                     self.assertEqual(failed_in, point["stage"])
                     alive.assert_called_once()
+                    # Telemetry tells a lost connection from a Ctrl-C.
+                    self.assertEqual(debug.get("install_interrupted_by"), None if master_alive else "connection_lost")
                     if master_alive:
                         # Our own command killing its shell also makes ssh exit
                         # 255, but the shared connection survives: the failure
@@ -1829,6 +1839,221 @@ class DeployModuleTests(unittest.TestCase):
         self.assertIs(error, dropped)
         self.assertIsNone(failed_in)
         alive.assert_not_called()
+
+    def test_each_upload_stage_is_named_once_when_its_first_file_starts(self) -> None:
+        # The app and the CLI get the same stages from the callbacks. rc.local
+        # is uploaded inside enable_boot, which the service names itself: its
+        # upload does not name it a second time.
+        prepared_plan = self._prepared_deploy_plan()
+        stages: list[str] = []
+
+        def fake_upload(plan, *, connection, source_resolver, claims, on_uploading=None, on_uploaded=None):
+            for transfer in plan.uploads:
+                if on_uploading is not None:  # the migrator's upload reports its own start
+                    on_uploading(transfer)
+                if on_uploaded is not None:
+                    on_uploaded(transfer)
+
+        upload_and_verify_deployment_payload(
+            AppConfig.from_values({}),
+            SshConnection("host", "pw", "-o foo"),
+            prepared_plan,
+            DeployRuntimeConfig(),
+            callbacks=OperationCallbacks(set_stage=stages.append),
+            run_remote_actions_func=mock.Mock(),
+            upload_payload_func=fake_upload,
+            migrate_xattrs_func=mock.Mock(return_value=XattrMigrationResult("migration=complete", ())),
+            probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
+            read_volume_space_func=roomy_payload_disk,
+            flush_remote_writes=mock.Mock(),
+            verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
+        )
+
+        self.assertEqual([stage for previous, stage in zip([None, *stages], stages) if stage == previous], [])
+        self.assertEqual(stages[stages.index("pre_upload_actions") + 1], "upload_xattr_migrator")
+        self.assertEqual(stages[stages.index("check_flash_capacity") + 1:stages.index("post_upload_actions")],
+                         ["upload_smbd", "upload_rsync", "upload_payload", "upload_boot_files"])
+        self.assertEqual(stages[-4:], ["install_runtime_config", "upload_runtime_config", "enable_boot", "flush_boot_hook"])
+
+    def test_ctrl_c_mid_install_says_to_run_the_install_again(self) -> None:
+        # The old runtime is stopped: stopping here leaves nothing sharing until
+        # an install finishes, whatever the connection.
+        for point in ({"step": "actions", "stage": "pre_upload_actions"},
+                      {"step": "upload", "stage": "upload_smbd"},
+                      {"step": "flush", "stage": "flush_boot_hook"}):
+            with self.subTest(stage=point["stage"]):
+                interrupt = KeyboardInterrupt()
+                debug: dict[str, object] = {}
+                error, alive, failed_in = self._deploy_failing(master_alive=True, error=interrupt, debug=debug, **point)
+                self.assertEqual(failed_in, point["stage"])
+                self.assertIsInstance(error, DeployDeviceError)
+                self.assertEqual(error.code, "install_interrupted")
+                self.assertEqual(str(error), INSTALL_INTERRUPTED_MESSAGE)
+                self.assertIs(error.__cause__, interrupt)
+                self.assertEqual(debug["install_interrupted_by"], "keyboard_interrupt")
+                alive.assert_not_called()
+
+    def test_ctrl_c_mid_migration_records_the_step_and_says_to_run_the_install_again(self) -> None:
+        # The migrator's copy and cleanup, and the inspection before them:
+        # each is measured as failed, then reported as an interrupted install.
+        for phase in ("inspect", "copy", "cleanup"):
+            with self.subTest(phase=phase):
+                interrupt = KeyboardInterrupt()
+                measurements: list[tuple[str, dict[str, object]]] = []
+                debug: dict[str, object] = {}
+
+                def migrate(_connection, _plan, *, phase: str, target=phase, **_kwargs):
+                    if phase == target:
+                        raise interrupt
+                    return XattrMigrationResult("migration=complete", ())
+
+                with mock.patch("timecapsulesmb.services.deploy.inspect_sources",
+                                side_effect=interrupt if phase == "inspect" else None), \
+                        self.assertRaises(DeployDeviceError) as raised:
+                    upload_and_verify_deployment_payload(
+                        AppConfig.from_values({}), SshConnection("host", "pw", "-o foo"), self._prepared_deploy_plan(),
+                        DeployRuntimeConfig(),
+                        callbacks=OperationCallbacks(
+                            add_debug_fields=debug.update,
+                            record_execution_measurement=lambda kind, **fields: measurements.append((kind, fields))),
+                        run_remote_actions_func=mock.Mock(),
+                        upload_payload_func=mock.Mock(),
+                        migrate_xattrs_func=migrate,
+                        probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
+                        read_volume_space_func=roomy_payload_disk,
+                        flush_remote_writes=mock.Mock(),
+                        verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
+                    )
+                self.assertEqual(raised.exception.code, "install_interrupted")
+                self.assertIs(raised.exception.__cause__, interrupt)
+                self.assertEqual(debug["install_interrupted_by"], "keyboard_interrupt")
+                failed = [fields for kind, fields in measurements
+                          if kind == "xattr_migration" and fields["result"] == "failure"]
+                self.assertEqual([(fields["phase"], fields["error_type"]) for fields in failed],
+                                 [(phase, "KeyboardInterrupt")])
+
+    def test_ctrl_c_before_the_install_starts_stays_a_cancel(self) -> None:
+        with mock.patch("timecapsulesmb.services.deploy.wait_for_previous_migration",
+                        side_effect=KeyboardInterrupt()), \
+                self.assertRaises(KeyboardInterrupt):
+            upload_and_verify_deployment_payload(
+                AppConfig.from_values({}), SshConnection("host", "pw", "-o foo"), self._prepared_deploy_plan(),
+                DeployRuntimeConfig(), callbacks=OperationCallbacks(),
+            )
+
+    def test_ctrl_c_mid_upload_records_the_upload_as_failed(self) -> None:
+        # The migrator's own upload and the payload batch alike.
+        for source in (BINARY_XATTR_MIGRATOR_SOURCE, BINARY_SMBD_SOURCE):
+            with self.subTest(source=source):
+                prepared_plan = self._prepared_deploy_plan()
+                measurements: list[tuple[str, dict[str, object]]] = []
+                interrupt = KeyboardInterrupt()
+
+                def upload(plan, *, connection, source_resolver, claims, on_uploading=None, on_uploaded=None,
+                           source=source):
+                    if plan.uploads[0].source_id == source:
+                        if on_uploading is not None:
+                            on_uploading(plan.uploads[0])
+                        raise interrupt
+
+                with self.assertRaises(DeployDeviceError) as raised:
+                    upload_and_verify_deployment_payload(
+                        AppConfig.from_values({}), SshConnection("host", "pw", "-o foo"), prepared_plan,
+                        DeployRuntimeConfig(),
+                        callbacks=OperationCallbacks(
+                            record_execution_measurement=lambda kind, **fields: measurements.append((kind, fields))),
+                        run_remote_actions_func=mock.Mock(),
+                        upload_payload_func=upload,
+                        migrate_xattrs_func=mock.Mock(return_value=XattrMigrationResult("migration=complete", ())),
+                        probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
+                        read_volume_space_func=roomy_payload_disk,
+                        flush_remote_writes=mock.Mock(),
+                        verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
+                    )
+                self.assertEqual(raised.exception.code, "install_interrupted")
+                self.assertIs(raised.exception.__cause__, interrupt)
+                failed = [fields for kind, fields in measurements if kind == "upload" and fields["source_id"] == source]
+                self.assertEqual([(fields["result"], fields["error_type"]) for fields in failed],
+                                 [("failure", "KeyboardInterrupt")])
+                if source == BINARY_SMBD_SOURCE:
+                    self.assertEqual([fields["result"] for kind, fields in measurements if kind == "upload_batch"],
+                                     ["failure"])
+
+    def test_ctrl_c_in_the_cleanup_after_the_boot_hook_is_flushed_stays_a_cancel(self) -> None:
+        # The install is complete: removing the migrator from the RAM disk
+        # after it is outside the install window, so this is a plain cancel,
+        # not an interrupted install. Sharing still waits for the restart.
+        stages: list[str] = []
+
+        def actions(_connection, actions, **_kwargs):
+            if RemovePathsAction((RAM_HELPER,)) in actions:
+                self.assertEqual(stages[-1], "flush_boot_hook")
+                raise KeyboardInterrupt()
+
+        with mock.patch("timecapsulesmb.services.deploy.flush_remote_filesystem_writes"), \
+                self.assertRaises(KeyboardInterrupt):
+            upload_and_verify_deployment_payload(
+                AppConfig.from_values({}), SshConnection("host", "pw", "-o foo"), self._prepared_deploy_plan(),
+                DeployRuntimeConfig(),
+                callbacks=OperationCallbacks(set_stage=stages.append),
+                run_remote_actions_func=actions,
+                upload_payload_func=mock.Mock(),
+                migrate_xattrs_func=mock.Mock(return_value=XattrMigrationResult("migration=complete", ())),
+                probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
+                read_volume_space_func=roomy_payload_disk,
+                verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
+            )
+        self.assertEqual(stages[-1], "flush_boot_hook")
+
+    def test_the_app_cannot_cancel_any_stage_from_stopping_the_old_runtime_to_flushing_the_boot_hook(self) -> None:
+        # Every stage the install window names has a policy the app cannot
+        # cancel, so a lost app lets the window finish (AppOperationContext.
+        # stop_if_disconnected); a stage with no policy could be cancelled.
+        stages: list[str] = []
+
+        def upload(plan, *, connection, source_resolver, claims, on_uploading=None, on_uploaded=None):
+            for transfer in plan.uploads:
+                if on_uploading is not None:
+                    on_uploading(transfer)
+
+        with mock.patch("timecapsulesmb.services.deploy.flush_remote_filesystem_writes"):
+            upload_and_verify_deployment_payload(
+                AppConfig.from_values({}), SshConnection("host", "pw", "-o foo"), self._prepared_deploy_plan(),
+                DeployRuntimeConfig(),
+                callbacks=OperationCallbacks(set_stage=stages.append),
+                run_remote_actions_func=mock.Mock(),
+                upload_payload_func=upload,
+                migrate_xattrs_func=mock.Mock(return_value=XattrMigrationResult("migration=complete", ())),
+                probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
+                read_volume_space_func=roomy_payload_disk,
+                verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
+            )
+
+        window = stages[stages.index("pre_upload_actions"):stages.index("flush_boot_hook") + 1]
+        self.assertIn("check_flash_capacity", window)
+        self.assertIn("verify_payload_upload", window)
+        for stage in window:
+            with self.subTest(stage=stage):
+                policy = stage_policy("deploy", stage)
+                self.assertIsNotNone(policy)
+                self.assertFalse(policy.cancellable)
+        # The stages before the window can still be cancelled.
+        self.assertTrue(stage_policy("deploy", stages[stages.index("pre_upload_actions") - 1]).cancellable)
+
+    def test_the_app_cannot_cancel_any_upload_stage(self) -> None:
+        # Every upload runs inside the install window, whichever file it
+        # starts with: every name deploy_upload_stage gives, its fallback for
+        # a source it does not know included.
+        plan = self._prepared_deploy_plan().plan
+        transfers = [*plan.uploads, plan.migration_upload, plan.config_upload, plan.boot_upload,
+                     replace(plan.uploads[0], source_id="a source added later")]
+        names = {deploy_upload_stage(transfer) for transfer in transfers}
+        self.assertIn("upload_payload", names)
+        for name in sorted(names):
+            with self.subTest(stage=name):
+                policy = stage_policy("deploy", name)
+                self.assertIsNotNone(policy)
+                self.assertFalse(policy.cancellable)
 
     def test_upload_and_verify_waits_for_a_previous_migration_before_inventory(self) -> None:
         prepared_plan = self._prepared_deploy_plan()

@@ -56,8 +56,8 @@ class AppClient:
     the helper learns at its next write; every stage starts with one. The
     operation then stops where the app's Cancel button would have let the
     user stop it (AppOperationContext.stop_if_disconnected): the stage in
-    progress and any later stages that cannot be cancelled, such as a Flash
-    write and its flush, finish first.
+    progress finishes, and when it could not be cancelled, so do the later
+    stages that cannot, such as a Flash write and its flush.
     """
 
     def __init__(self, on_disconnect: Callable[[], None] | None = None) -> None:

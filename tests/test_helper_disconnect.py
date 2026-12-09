@@ -92,10 +92,12 @@ def read_until_stage(process: subprocess.Popen[bytes], stage: str) -> list[dict[
 # Each case: the stages, those that still run after the app quits during the
 # first, and the stage the helper stops before.
 CASES = {
-    # The copy finishes and the old software is removed (the app offers no
-    # Cancel there either); the helper stops before the Flash capacity check.
-    "migration": (("migrate_xattrs_copy", "replace_software", "check_flash_capacity", "upload_payload"),
-                  ("migrate_xattrs_copy", "replace_software"), "check_flash_capacity"),
+    # The install window runs to its end (the app offers no Cancel in it, its
+    # checks included); the helper stops before the reboot wait.
+    "migration": (("migrate_xattrs_copy", "replace_software", "check_flash_capacity", "upload_payload",
+                   "wait_for_reboot_down"),
+                  ("migrate_xattrs_copy", "replace_software", "check_flash_capacity", "upload_payload"),
+                  "wait_for_reboot_down"),
     # The boot hook written to Flash is always flushed.
     "flash_write": (("enable_boot", "flush_boot_hook", "wait_for_reboot_down"),
                     ("enable_boot", "flush_boot_hook"), "wait_for_reboot_down"),
