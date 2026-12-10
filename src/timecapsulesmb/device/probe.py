@@ -1606,21 +1606,26 @@ def _bonjour_registration_step(title: str, *, expected: bool) -> tuple[str, str]
 
 
 def _append_guard_steps(steps: list[ProbeStepResult], listing: str, native_nbns: NativeNbnsCheck) -> None:
-    """boot.sh replaces Apple's /sbin/diskd and /sbin/wcifsnd, hard links to
-    the multi-call /sbin/ACPd, with guards that ignore ACPd's starts. A name
-    still on ACPd's inode means boot.sh could not install its guard
-    (rc.local.log says why)."""
+    """boot.sh replaces Apple's /sbin/diskd, /sbin/wcifsnd and (5th generation
+    firmware only) /sbin/statsd, hard links to the multi-call /sbin/ACPd, with
+    guards that ignore ACPd's starts. A name still on ACPd's inode means
+    boot.sh could not install its guard (rc.local.log says why)."""
     inodes: dict[str, str] = {}
     for line in listing.splitlines():
         fields = line.split()
         if len(fields) == 2 and fields[0].isdigit():
             inodes[fields[1].rsplit("/", 1)[-1]] = fields[0]
     apple = inodes.get("ACPd")
-    for name, harm, required in (
-        ("diskd", "an ACPd start of diskd can delete diskd.useVolume until reboot", True),
-        ("wcifsnd", "ACPd's wcifsnd starts take the NBNS ports until the manager stops them", native_nbns == "required"),
+    for name, harm, required, firmware_may_lack in (
+        ("diskd", "an ACPd start of diskd can delete diskd.useVolume until reboot", True, False),
+        ("wcifsnd", "ACPd's wcifsnd starts take the NBNS ports until the manager stops them",
+         native_nbns == "required", False),
+        # Older firmware has no statsd, so ls lists nothing for it there.
+        ("statsd", "Apple's statsd can wake the internal disk every hour", False, True),
     ):
         path = f"/sbin/{name}"
+        if firmware_may_lack and name not in inodes:
+            continue
         if apple is None or name not in inodes:
             status, detail = "fail", f"could not read {path} and /sbin/ACPd to check boot.sh's {name} guard"
         elif inodes[name] == apple:
@@ -1664,7 +1669,7 @@ if [ ! -x "$RUNTIME_SERVICE_BIN" ]; then
     exit 3
 fi
 echo "$RUNTIME_SERVICE_BIN"
-/bin/ls -i /sbin/ACPd /sbin/diskd /sbin/wcifsnd 2>/dev/null
+/bin/ls -i /sbin/ACPd /sbin/diskd /sbin/wcifsnd /sbin/statsd 2>/dev/null
 exit 0
 '''
     binary_step, binary_proc = _run_timed_probe_step(

@@ -26,8 +26,19 @@ if name=='mount' and os.environ.get('MOUNTED')=='1':print('tmpfs on '+str(root/'
 if name=='uname':print(os.environ.get('KERNEL','6.0'))
 if name=='sysctl' and sys.argv[1]=='-n':print(os.environ.get('BUFCACHE','5'))
 ''')
-    # The RAM root the diskd and wcifsnd guards edit: a fake multi-call ACPd
-    # records the name it was started as (argv[0]'s basename) and its arguments.
+    # pkill records its arguments and whether /sbin/statsd was already the
+    # guard when it ran; PKILL_STATUS=1 is pkill finding no process.
+    write_executable(tools / 'pkill', f'#!{sys.executable}\n' + '''
+import os,sys,json
+from pathlib import Path
+root=Path(os.environ['BOOT_ROOT']);statsd=root/'ram/sbin/statsd'
+state='guard' if statsd.exists() and statsd.read_text(errors='replace').startswith('#!/bin/sh') else 'apple'
+with (root/'calls').open('a') as log:log.write(json.dumps(['pkill',*sys.argv[1:],state])+'\\n')
+sys.exit(int(os.environ.get('PKILL_STATUS','0')))
+''')
+    # The RAM root the guards edit: a fake multi-call ACPd records the name it
+    # was started as (argv[0]'s basename) and its arguments. Only 5th
+    # generation firmware has /sbin/statsd (_fifth_generation adds it).
     ram = tmp_path / 'ram'
     (ram / 'sbin').mkdir(parents=True)
     (ram / 'usr/libexec').mkdir(parents=True)
@@ -39,6 +50,7 @@ with (Path(os.environ['BOOT_ROOT'])/'calls').open('a') as log:log.write(json.dum
     text = load_boot_asset_text('boot.sh')
     replacements = {'/mnt/Memory': str(tmp_path / 'Memory'), '/mnt/Locks': str(tmp_path / 'Locks'),
                     '/sbin/ACPd': str(ram / 'sbin/ACPd'), '/sbin/$1': str(ram / 'sbin/$1'),
+                    '/sbin/statsd': str(ram / 'sbin/statsd'), '/usr/bin/pkill': shlex.quote(str(tools / 'pkill')),
                     '/sbin/.$1.': str(ram / 'sbin/.$1.'), '/usr/libexec/': str(ram / 'usr/libexec') + '/',
                     '/root': str(tmp_path / 'root'), '/mnt/Flash/service': shlex.quote(str(tools / 'service')),
                     **{f'/sbin/{name}': shlex.quote(str(tools / name)) for name in ('mount', 'mount_mfs', 'mount_tmpfs', 'sysctl')},
@@ -125,6 +137,17 @@ def _wrapper(root, name='diskd'):
 GUARDS = ['diskd', 'wcifsnd']
 
 
+def _fifth_generation(root):
+    """5th generation firmware: /sbin/statsd is another name of ACPd's binary."""
+    os.link(root/'ram/sbin/ACPd', root/'ram/sbin/statsd')
+    return [*GUARDS, 'statsd']
+
+
+# The daemons whose guard keeps a /usr/libexec link to Apple's binary, because
+# the runtime still runs them; nothing runs Apple's statsd.
+LINKED = set(GUARDS)
+
+
 def _guard_start(root, calls, name, *args):
     before = len(calls())
     result = subprocess.run([str(_wrapper(root, name)), *args], capture_output=True, text=True, timeout=10,
@@ -132,7 +155,7 @@ def _guard_start(root, calls, name, *args):
     return result.returncode, calls()[before:]
 
 
-def test_boot_installs_both_guards_and_still_prepares_and_starts(boot):
+def test_boot_without_statsd_installs_the_diskd_and_wcifsnd_guards_and_still_starts(boot):
     root, run, calls = boot
     result = run(KERNEL='4.0')
     assert result.returncode == 0, result.stderr
@@ -214,16 +237,90 @@ def test_guards_keep_working_after_uninstall_removes_the_runtime(boot):
     assert not (root/'Memory/samba4').exists()
 
 
-def test_rerunning_boot_keeps_one_link_and_the_same_guard_for_each_daemon(boot):
+def test_older_firmware_gets_no_statsd_guard_and_nothing_is_stopped(boot):
+    # NetBSD 4 firmware has no statsd: boot creates neither name and runs no pkill.
+    root, run, calls = boot
+    result = run()
+    assert result.returncode == 0, result.stderr
+    assert not (root/'ram/sbin/statsd').exists()
+    assert not (root/'ram/usr/libexec/statsd').exists()
+    assert not [call for call in calls() if call[0] == 'pkill']
+    assert calls()[-1] == ['service', 'manager']
+
+
+def test_statsd_guard_ignores_acpd_and_a_statsd_started_first_is_stopped(boot):
+    root, run, calls = boot
+    guards = _fifth_generation(root)
+    result = run()
+    assert result.returncode == 0, result.stderr
+    assert sorted(path.name for path in (root/'ram/sbin').iterdir()) == sorted(['ACPd', *guards])
+    # Nothing runs Apple's statsd, so its guard leaves no /usr/libexec link.
+    assert sorted(path.name for path in (root/'ram/usr/libexec').iterdir()) == sorted(LINKED)
+    operations = calls()
+    # One stop, made once the guard is in place and before the manager starts.
+    assert [call for call in operations if call[0] == 'pkill'] == [['pkill', '-x', 'statsd', 'guard']]
+    assert operations.index(['pkill', '-x', 'statsd', 'guard']) < operations.index(['service', 'manager'])
+    # ACPd's start: Apple's statsd never runs, and the start is one log line.
+    assert _guard_start(root, calls, 'statsd') == (0, [])
+    log = root/'Memory/samba4/var/runtime.log'
+    assert [line.split(' ', 2)[2] for line in log.read_text().splitlines()] == ['statsd guard: ignored ACPd start']
+    # Uninstall removes the runtime but the guard stays until the reboot.
+    import shutil
+    shutil.rmtree(root/'Memory/samba4')
+    assert _guard_start(root, calls, 'statsd') == (0, [])
+    assert not (root/'Memory/samba4').exists()
+
+
+@pytest.mark.parametrize('pkill', ['finds nothing', 'missing'])
+def test_boot_continues_when_no_statsd_is_stopped(boot, pkill):
+    root, run, calls = boot
+    _fifth_generation(root)
+    if pkill == 'missing':
+        (root/'tools/pkill').unlink()
+    result = run(PKILL_STATUS='1')
+    assert result.returncode == 0, result.stderr
+    assert _wrapper(root, 'statsd').read_text().startswith('#!/bin/sh\n')
+    assert calls()[-1] == ['service', 'manager']
+
+
+def test_statsd_guard_failure_keeps_apple_statsd_but_still_stops_it(boot):
+    root, run, calls = boot
+    _fifth_generation(root)
+    (root/'ram/sbin').chmod(0o555)  # no guard can be written beside the names
+    try:
+        result = run()
+    finally:
+        (root/'ram/sbin').chmod(0o755)
+    assert result.returncode == 0, result.stderr
+    assert (root/'ram/sbin/statsd').stat().st_ino == (root/'ram/sbin/ACPd').stat().st_ino
+    # No temporary guard file is left behind, and statsd gets no link either way.
+    assert sorted(path.name for path in (root/'ram/sbin').iterdir()) == sorted(['ACPd', 'statsd'])
+    assert not (root/'ram/usr/libexec/statsd').exists()
+    log = (root/'Memory/samba4/var/rc.local.log').read_text()
+    assert "statsd guard unavailable; ACPd may start Apple's statsd" in log
+    # ACPd never restarts statsd, so stopping this boot's one still keeps the disk asleep.
+    assert ['pkill', '-x', 'statsd', 'apple'] in calls()
+    assert calls()[-1] == ['service', 'manager']
+
+
+@pytest.mark.parametrize('fifth_generation', [False, True])
+def test_rerunning_boot_keeps_one_link_and_the_same_guard_for_each_daemon(boot, fifth_generation):
     root, run, _ = boot
+    guards = _fifth_generation(root) if fifth_generation else GUARDS
+
+    def state(name):
+        link = root/'ram/usr/libexec'/name
+        return (link.stat().st_ino if link.exists() else None), _wrapper(root, name).read_text()
+
     assert run(MOUNTED='1').returncode == 0
-    before = {name: ((root/'ram/usr/libexec'/name).stat().st_ino, _wrapper(root, name).read_text()) for name in GUARDS}
+    before = {name: state(name) for name in guards}
     assert run(MOUNTED='1').returncode == 0
     # The second run links from /sbin/ACPd, never from the guard now at /sbin/NAME.
-    for name in GUARDS:
-        assert ((root/'ram/usr/libexec'/name).stat().st_ino, _wrapper(root, name).read_text()) == before[name]
-        assert before[name][0] == (root/'ram/sbin/ACPd').stat().st_ino
-    assert sorted(path.name for path in (root/'ram/sbin').iterdir()) == ['ACPd', *GUARDS]
+    for name in guards:
+        assert state(name) == before[name]
+        expected = (root/'ram/sbin/ACPd').stat().st_ino if name in LINKED else None
+        assert before[name][0] == expected
+    assert sorted(path.name for path in (root/'ram/sbin').iterdir()) == sorted(['ACPd', *guards])
 
 
 def test_guard_failure_keeps_apple_daemons_and_still_boots(boot):

@@ -210,7 +210,9 @@ The device's own `mDNSResponder` is the only mDNS responder on the device, and T
 
 Apple's `diskd` registers `_smb._tcp`, `_adisk._tcp` and `_afpovertcp._tcp` for Apple's own file servers, which would send Finder to Apple's SMB and AFP. `diskd` also provides the disk list (`acp -q MaSt`) and mounts volumes (`diskd.useVolume`), so it has to keep running. The manager starts it as `/usr/libexec/diskd -i lo0 -d local.`, which keeps both of those working and limits its registrations to loopback.
 
-`boot.sh` replaces `/sbin/diskd` with a guard that ignores every start through that path. The manager uses the native hard link directly. A second diskd started by ACPd would break the first one's RPC names until the next reboot. `/sbin/wcifsnd` gets a guard too, so ACPd cannot take the NBNS ports from the `wcifsnd` that discovery runs. Uninstall leaves both guards in place until the next reboot brings back the stock daemons.
+`boot.sh` replaces `/sbin/diskd` with a guard that ignores every start through that path. The manager uses the native hard link directly. A second diskd started by ACPd would break the first one's RPC names until the next reboot. `/sbin/wcifsnd` gets a guard too, so ACPd cannot take the NBNS ports from the `wcifsnd` that discovery runs. Uninstall leaves the guards in place until the next reboot brings back the stock daemons.
+
+On 5th generation models `boot.sh` also guards `/sbin/statsd`, Apple's diagnostics reporter, and stops one that is already running. ACPd starts it once at boot, and only when the ACP setting `sttE` is on. About once an hour statsd walks the whole share looking for Time Machine backups. Apple's firmware skips that walk while it has the disk powered off, but the ATA idle timer (`TC_ATA_IDLE_SECONDS`) only puts the drive in standby, so each walk would wake the disk. Nothing else on the device uses statsd. Older models have no statsd.
 
 | Process | Owner | Role |
 | --- | --- | --- |
@@ -268,7 +270,7 @@ Each saved device is identified by its AirPort MAC address (`TC_AIRPORT_MAC`). I
 
 ## Registered mDNS records
 
-- `boot.sh` prepares directories, installs the diskd and wcifsnd guards and the locks filesystem, then runs `service manager`, which starts Apple's loopback `diskd`
+- `boot.sh` prepares directories, installs the diskd, wcifsnd and statsd guards and the locks filesystem, then runs `service manager`, which starts Apple's loopback `diskd`
 - the manager starts `/mnt/Flash/service discovery` with the Samba name and one ADisk row per share; discovery reads everything else from ACP, the interface table and the flash config
 - discovery registers again when the network changes, and deregisters everything at shutdown so the daemon sends goodbye packets
 - with no Samba payload on any disk, none of our records are registered; Apple's `_airport` and `_device-info` stay up either way
@@ -276,7 +278,7 @@ Each saved device is identified by its AirPort MAC address (`TC_AIRPORT_MAC`). I
 
 ## Boot flow
 
-`rc.local` starts `boot.sh` in the background so Apple's startup can continue. `boot.sh` prepares RAM directories, the diskd and wcifsnd guards, and a 6 MiB locks filesystem (`/mnt/Locks`: tmpfs on NetBSD 6, MFS on NetBSD 4). It leaves Apple's kernel settings alone and then runs `/mnt/Flash/service manager`.
+`rc.local` starts `boot.sh` in the background so Apple's startup can continue. `boot.sh` prepares RAM directories, the diskd, wcifsnd and statsd guards, and a 6 MiB locks filesystem (`/mnt/Locks`: tmpfs on NetBSD 6, MFS on NetBSD 4). It leaves Apple's kernel settings alone and then runs `/mnt/Flash/service manager`.
 
 ### The optional user hook
 
@@ -288,7 +290,7 @@ The flash is small: about 1 MiB, with roughly 500 KiB free once TimeCapsuleSMB i
 
 Never write a log to `/mnt/Flash`: every write wears out its flash cells. A log in `/` or `/mnt/Memory` is fine, since both are RAM disks, but keep it very small and never let it grow without a limit.
 
-Many of Apple's daemons are hard links to one multi-call binary: `ACPd`, `afpserver`, `diskd`, `printd`, `iCloudd`, `hostapd`, etc. are all the same file. Writing into one of those paths changes every one of them. To replace one, write the new file in `/sbin` and rename it over the old path, as `boot.sh` does for its `diskd` and `wcifsnd` guards. Both names are in the same directory, so `mv` renames: the path gets a new inode and the other names keep Apple's binary.
+Many of Apple's daemons are hard links to one multi-call binary: `ACPd`, `afpserver`, `diskd`, `printd`, `iCloudd`, `hostapd`, etc. are all the same file. Writing into one of those paths changes every one of them. To replace one, write the new file in `/sbin` and rename it over the old path, as `boot.sh` does for its guards. Both names are in the same directory, so `mv` renames: the path gets a new inode and the other names keep Apple's binary.
 
 ```sh
 printf '#!/bin/sh\nexit 0\n' > /sbin/.afpserver.$$ && chmod 555 /sbin/.afpserver.$$ && mv -f /sbin/.afpserver.$$ /sbin/afpserver
@@ -889,7 +891,7 @@ Validation:
 - `TC_SSH_OPTS` is written by `configure` with the old SSH options AirPort firmware needs.
 - The share, browsing, AFP, protocol and security, Netatalk metadata, `vfs_aio_fork` and debug settings above must be `true` or `false`.
 - Required encryption cannot be combined with `TC_ANY_PROTOCOL=true` or `TC_DISABLE_SMB_ENCRYPTION=true`.
-- `TC_ATA_IDLE_SECONDS` is an optional whole number up to `86400` (one day), `300` by default; `0` turns the ATA idle timer off with `atactl setidle 0`. The device runs a larger value as `300`. configure and the app refuse one; deploy and doctor read one saved by an older release as `300`, and the next configure saves it that way.
+- `TC_ATA_IDLE_SECONDS` is an optional whole number up to `86400` (one day), `300` by default; `0` turns the ATA idle timer off with `atactl setidle 0`. The device runs a larger value as `300`. configure and the app refuse one; deploy and doctor read one saved by an older release as `300`, and the next configure saves it that way. On 5th generation models `boot.sh` also stops Apple's statsd, which would otherwise wake the disk about once an hour ([why](#how-we-use-apples-mdnsresponder)).
 - `TC_ATA_STANDBY` is an optional whole number; blank leaves standby as it is, and `0` turns it off with `atactl setstandby 0`.
 - `TC_CONFIGURE_ID` is a local revision ID and is not checked.
 

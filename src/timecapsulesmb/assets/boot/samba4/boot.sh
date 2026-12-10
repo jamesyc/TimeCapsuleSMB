@@ -24,20 +24,22 @@ chmod 755 "$RAM_ROOT" "$RAM_ROOT/sbin" "$RAM_ROOT/etc" "$RAM_ROOT/var" \
 chmod 700 "$RAM_ROOT/private" "$RAM_ROOT/var/cores" || exit 1
 exec >>"$RAM_ROOT/var/rc.local.log" 2>&1
 
-# ACPd starts two Apple daemons that would take over from ours, so boot.sh
-# replaces each with a guard that exits at once. /sbin and /usr/libexec are on
-# the RAM root, recreated at every boot. The hard link from /usr/libexec keeps
-# the process named after the daemon (the multi-call binary dispatches on
-# argv[0]'s basename); renaming the guard into place never writes through that
-# shared inode. Without the link, /sbin keeps Apple's binary.
+# ACPd starts Apple daemons that would take over from ours or wake the disk,
+# so boot.sh replaces each with a guard that exits at once. /sbin and
+# /usr/libexec are on the RAM root, recreated at every boot. For a daemon the
+# runtime still runs (diskd, wcifsnd), a hard link from /usr/libexec keeps the
+# process named after it (the multi-call binary dispatches on argv[0]'s
+# basename), and without that link /sbin keeps Apple's binary. A second
+# argument of nolink skips the link for a daemon nothing runs. Renaming the
+# guard into place never writes through the shared inode.
 tc_guard() {
-    ln -f /sbin/ACPd "/usr/libexec/$1" &&
+    { [ "${2-}" = nolink ] || ln -f /sbin/ACPd "/usr/libexec/$1"; } &&
         cat >"/sbin/.$1.$$" &&
         chmod 555 "/sbin/.$1.$$" &&
         mv -f "/sbin/.$1.$$" "/sbin/$1" &&
         return 0
     rm -f "/sbin/.$1.$$"
-    echo "boot: $1 guard unavailable; ACPd may start a second $1"
+    echo "boot: $1 guard unavailable; ACPd may start Apple's $1"
 }
 # ACPd starts diskd at boot and whenever it applies a sharing setting. The
 # manager already runs diskd on loopback. ACPd keeps one table of diskd.* RPC
@@ -66,6 +68,26 @@ tc_guard wcifsnd <<'EOF'
     >>/mnt/Memory/samba4/var/runtime.log; } 2>/dev/null
 exit 0
 EOF
+# Only 5th generation firmware has statsd. ACPd starts it once per boot when
+# the ACP property sttE is on, and never restarts it. About once an hour
+# statsd builds reports for Apple; one claims the internal volume and walks the
+# whole share for Time Machine backups. It skips that walk only while Apple's
+# disk power switch (the GPIO behind ACP dSpn) has the disk powered off. The
+# ATA idle timer puts the drive in standby without that switch, so statsd
+# would wake the disk each time. Nothing else on the device calls statsd: the
+# statsd.inet.reachability and statsd.wifi.stats handlers in ACPd only feed it
+# (build/native/README.md, F23).
+if [ -e /sbin/statsd ]; then
+    tc_guard statsd nolink <<'EOF'
+#!/bin/sh
+# TimeCapsuleSMB statsd guard: see /mnt/Flash/boot.sh.
+{ echo "$(/bin/date '+%Y-%m-%d %H:%M:%S') statsd guard: ignored ACPd start" \
+    >>/mnt/Memory/samba4/var/runtime.log; } 2>/dev/null
+exit 0
+EOF
+    # A statsd that ACPd started before the guard would run until the next boot.
+    /usr/bin/pkill -x statsd 2>/dev/null || :
+fi
 
 tc_prepare_locks() {
     mkdir -p "$LOCKS_ROOT" || return 1

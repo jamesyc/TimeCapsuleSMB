@@ -3300,9 +3300,30 @@ describe_managed_smbd_status "" ""
                 self.assertEqual(result.ready, ready, result.lines)
                 self.assertIn(line, result.lines)
 
+    def test_probe_managed_mdns_reports_the_statsd_guard_only_where_firmware_has_statsd(self) -> None:
+        rc_log = "(see /mnt/Memory/samba4/var/rc.local.log)"
+        cases = (
+            ("guarded", self.BINARY_V31 + "1240 /sbin/statsd\n",
+             "PASS:boot.sh guards /sbin/statsd against ACPd's starts"),
+            # A missing statsd guard costs disk sleep, not file sharing: info only.
+            ("unguarded", self.BINARY_V31 + "19 /sbin/statsd\n",
+             "INFO:boot.sh's /sbin/statsd guard is missing: Apple's statsd can wake the internal disk "
+             f"every hour {rc_log}"),
+        )
+        for name, binary, line in cases:
+            with self.subTest(name):
+                result = self._mdns_probe_with(self.PS_V31, binary=binary)
+                self.assertTrue(result.ready, result.lines)
+                self.assertIn(line, result.lines)
+        # Firmware without statsd (NetBSD 4): ls lists nothing for it, and no step judges it.
+        older = self._mdns_probe_with(self.PS_V31)
+        self.assertTrue(older.ready, older.lines)
+        self.assertFalse([line for line in older.lines if "statsd" in line], older.lines)
+
     def test_probe_managed_mdns_guard_listing_comes_from_the_real_script(self) -> None:
         # Run the probe's own script against a /sbin of hard links, as on the
-        # device: ACPd's multi-call binary, a guarded diskd, an unguarded wcifsnd.
+        # device: ACPd's multi-call binary, a guarded diskd, an unguarded
+        # wcifsnd and statsd.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sbin = root / "sbin"
@@ -3310,6 +3331,7 @@ describe_managed_smbd_status "" ""
             (sbin / "ACPd").write_bytes(b"apple")
             (sbin / "diskd").write_text("#!/bin/sh\nexit 0\n")
             os.link(sbin / "ACPd", sbin / "wcifsnd")  # Path.hardlink_to needs Python 3.10
+            os.link(sbin / "ACPd", sbin / "statsd")
             service = root / "service"
             service.write_text("#!/bin/sh\n")
             service.chmod(0o755)
@@ -3330,6 +3352,8 @@ describe_managed_smbd_status "" ""
                 result = probe_managed_mdns_conn(SshConnection("host", "pw", "-o foo"))
         self.assertIn("PASS:boot.sh guards /sbin/diskd against ACPd's starts", result.lines)
         self.assertTrue(any(line.startswith("FAIL:boot.sh's /sbin/wcifsnd guard is missing") for line in result.lines),
+                        result.lines)
+        self.assertTrue(any(line.startswith("INFO:boot.sh's /sbin/statsd guard is missing") for line in result.lines),
                         result.lines)
 
     def test_probe_managed_mdns_reads_bonjour_registration_from_the_discovery_title(self) -> None:
