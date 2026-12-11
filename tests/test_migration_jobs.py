@@ -406,3 +406,40 @@ class ProgressEventTests(unittest.TestCase):
                 context.print_progress(stage, entries=entries, now=lambda at=at: at)
         self.assertEqual(out.getvalue().splitlines(),
                          ["  1,000 files checked", "  50 files checked", "  70 files checked"])
+
+
+class FindLegacyDatabasesTests(unittest.TestCase):
+    """The legacy databases on mounted volumes, found by the same shell loop
+    the device runs, under every payload name deploy looks in."""
+
+    def run_finder(self, roots, config: str = ""):
+        from timecapsulesmb.device.migration_jobs import FLASH_CONFIG_PATH, find_legacy_databases
+        commands: list[str] = []
+
+        def run_ssh(_connection, command, **_kwargs):
+            commands.append(command)
+            if FLASH_CONFIG_PATH in command:
+                return subprocess.CompletedProcess(command, 0, config, "")
+            return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True)
+
+        with mock.patch("timecapsulesmb.device.migration_jobs.run_ssh", side_effect=run_ssh):
+            return find_legacy_databases(object(), roots), commands
+
+    def test_every_legacy_layout_and_the_configured_name_are_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dk2, dk4 = Path(tmp, "dk2"), Path(tmp, "dk4")
+            expected = [dk2 / ".samba4/private/xattr.tdb", dk2 / "tc-netbsd7/var/locks/xattr.tdb",
+                        dk4 / "Custom/private/xattr.tdb"]
+            # Set aside or unrelated: never reported.
+            ignored = [dk2 / ".samba4/private/xattr.tdb.orphaned.1", dk2 / "Other/private/xattr.tdb",
+                       dk4 / ".samba4/private/xattr.tdb.migration-progress.json"]
+            for path in expected + ignored:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"")
+            found, commands = self.run_finder([str(dk4), str(dk2)], config="PAYLOAD_DIR_NAME=Custom\n")
+            self.assertEqual(sorted(found), sorted(map(str, expected)))
+            self.assertEqual(len(commands), 2)
+
+    def test_no_volume_reads_nothing(self) -> None:
+        found, commands = self.run_finder([])
+        self.assertEqual((found, commands), ((), []))

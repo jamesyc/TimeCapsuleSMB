@@ -199,6 +199,7 @@ Releases before native storage kept Mac metadata in `.samba4/private/xattr.tdb` 
 - Deploy stops every writer, Apple's `afpserver` included, and copies the metadata into native HFS storage. After it installs the new software, it verifies each value, removes the migrated `._` files and retires the old database.
 - An interrupted deploy can be rerun: the old files are only read until their values are verified. When databases disagree about an attribute, the newest file wins.
 - A disk that is not attached keeps its rows in the database. Attach it and deploy again to migrate them.
+- Doctor lists a legacy database that is still there, as information: some of its metadata is not migrated yet.
 - `xattr.tdb.migration-progress.json`, beside the database, lists the finished volumes so later deploys skip them. If it is lost, the next deploy scans those volumes again.
 - The migration keeps 21 bytes per database row in the device's memory. If the device cannot spare that much (its free memory, less an eighth of its RAM), deploy stops migrating, finishes the install and says so. The database stays as it was, and the next deploy tries again. If memory runs short while copying, metadata not copied yet is not visible over SMB. If it runs short during cleanup, everything was copied and only the old database is left.
 - Rows for files that are gone from a fully scanned disk are kept: the database is renamed `xattr.tdb.orphaned.N`. Only Uninstall and Wipe Internal Disk delete these files.

@@ -138,7 +138,7 @@ from timecapsulesmb.device.storage import (
     parse_mast_xml_inventory,
     seagate_disk_failed,
 )
-from timecapsulesmb.device.migration_jobs import probe_migration_activity
+from timecapsulesmb.device.migration_jobs import find_legacy_databases, probe_migration_activity
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.diskd import handoff_log_fields
 from timecapsulesmb.device.errors import DeviceRestartingError
@@ -310,6 +310,8 @@ DOCTOR_CODE_RUNTIME_NOT_STARTED = "runtime_not_started"
 # A migration an interrupted deploy left running; the installed version and
 # runtime are whatever that deploy had reached, so nothing after it applies.
 DOCTOR_CODE_METADATA_MIGRATION_IN_PROGRESS = "metadata_migration_in_progress"
+# A legacy xattr.tdb that a deploy has not finished migrating.
+DOCTOR_CODE_LEGACY_METADATA_PENDING = "legacy_metadata_pending"
 DOCTOR_CODE_PAYLOAD_MISSING_FROM_DISK = "payload_missing_from_disk"
 # The manager's title says a disk MaSt lists has not mounted for 10 minutes
 # and no other holds the Samba files, so Samba is off: Apple's diskd can hang
@@ -3317,13 +3319,15 @@ def _acpd_silent(sink: DoctorSink) -> bool:
     )
 
 
-def _doctor_check_disk_health(target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> None:
+def _doctor_check_disk_health(
+    target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink,
+) -> tuple[MaStDiskSnapshot, ...]:
     """Each disk's SMART verdict and space from MaSt, which never wakes a
     sleeping disk, so it runs on every check, even when what follows stops
     early. An ACPd the check before found silent is not asked: acp would
-    wait out the read's timeout to say the same."""
+    wait out the read's timeout to say the same. Returns the disks it read."""
     if not remote.remote_checks_enabled:
-        return
+        return ()
     disks: tuple[MaStDiskSnapshot, ...] = ()
     if _acpd_silent(sink):
         reason: str | None = ACPD_SILENT_REASON
@@ -3358,6 +3362,33 @@ def _doctor_check_disk_health(target: DoctorTarget, remote: RemoteAccess, sink: 
         _doctor_check_in_memory_volumes(target, disks, sink)
     elif disks:
         _doctor_check_disks_without_hfs(target, disks, sink)
+    return disks
+
+
+def _doctor_check_legacy_metadata(
+    target: DoctorTarget, remote: RemoteAccess, disks: tuple[MaStDiskSnapshot, ...], sink: DoctorSink,
+) -> None:
+    """A legacy Samba database still on a mounted volume holds metadata no
+    deploy has migrated yet. INFO, not a warning: a disk that held some of its
+    rows may be gone for good, and Samba works without it."""
+    if not remote.remote_checks_enabled:
+        return
+    roots = [f"/Volumes/{partition.device}" for disk in disks for partition in disk.partitions
+             if partition.format == "hfs"]
+    try:
+        found = find_legacy_databases(target.connection, roots)
+    except TransportError:
+        # Informational only; the checks after this one still run.
+        return
+    if not found:
+        return
+    sink.add(CheckResult(
+        "INFO",
+        f"older Samba metadata is not fully migrated yet ({', '.join(found)}): some Mac metadata may not be visible "
+        "over SMB. Install / Update Samba migrates it once every disk that held it is connected and the device "
+        "has enough free memory",
+        details={"code": DOCTOR_CODE_LEGACY_METADATA_PENDING, "databases": len(found)},
+    ))
 
 
 # What fixes a USB disk's in-memory volume: Wipe Internal Disk never takes one,

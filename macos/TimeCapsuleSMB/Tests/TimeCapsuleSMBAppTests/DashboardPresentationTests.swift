@@ -473,6 +473,31 @@ final class DashboardPresentationTests: XCTestCase {
         XCTAssertFalse(row.message.contains("tcapsule deploy"))
     }
 
+    func testCheckupPresentationLocalizesLegacyMetadataPendingCheck() throws {
+        let originalLanguage = L10n.currentLanguage
+        defer { L10n.apply(language: originalLanguage) }
+        L10n.apply(language: .english)
+
+        let payload = try testDoctorPayload(checks: [
+            testDoctorCheck(
+                status: "INFO",
+                message: "older Samba metadata is not fully migrated yet (/Volumes/dk2/.samba4/private/xattr.tdb): some Mac metadata may not be visible over SMB. Install / Update Samba migrates it once every disk that held it is connected and the device has enough free memory",
+                domain: "device",
+                code: "legacy_metadata_pending"
+            )
+        ]).decode(DoctorPayload.self)
+        let summary = DoctorSummary(payload: payload)
+
+        let presentation = CheckupPresentation(summary: summary, state: .passed)
+        let row = try XCTUnwrap(presentation.domains.first?.rows.first)
+
+        XCTAssertEqual(
+            row.message,
+            "Older Samba metadata on a disk is not fully migrated yet, so some Mac metadata may not be visible over SMB. “Install / Update Samba” migrates it once every disk that held it is connected and the device has enough free memory."
+        )
+        XCTAssertFalse(row.message.contains("/Volumes"))
+    }
+
     func testCheckupPresentationLocalizesDiskNotMountingCheck() throws {
         let originalLanguage = L10n.currentLanguage
         defer { L10n.apply(language: originalLanguage) }

@@ -17,6 +17,7 @@ import uuid
 
 from timecapsulesmb.core.config import MANAGED_PAYLOAD_DIR_NAME
 from timecapsulesmb.device.storage import MaStVolume, VolumeClaims, ensure_volume_root_mounted_conn, read_mast_volumes_conn
+from timecapsulesmb.device.migration_jobs import FLASH_CONFIG_PATH, LEGACY_TDB_SUFFIXES, legacy_payload_names
 from timecapsulesmb.transport.errors import SshError
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh, run_ssh_input
 
@@ -415,17 +416,10 @@ def _read_receipt(connection: SshConnection, path: str) -> bytes | None:
 def inventory_metadata(connection: SshConnection, plan, *, claims: VolumeClaims) -> MigrationInventory:
     volumes = tuple(read_mast_volumes_conn(connection))
     candidates, payload_dirs, unavailable = [], [], []
-    old_config = _read(connection, "/mnt/Flash/tcapsulesmb.conf").decode("utf-8", "replace")
+    old_config = _read(connection, FLASH_CONFIG_PATH).decode("utf-8", "replace")
     # Recognize incomplete installs as well as v2.2.9 and earlier directory
     # layouts. No executable/version-marker prerequisite and no recursive walk.
-    names = {PurePosixPath(plan.payload_dir).name, ".samba4", "samba4", "tc-netbsd4", "tc-netbsd4le", "tc-netbsd4be", "tc-netbsd7"}
-    for raw in re.findall(r"^\s*(?:TC_)?PAYLOAD_DIR_NAME\s*=(.*)$", old_config, re.M):
-        try:
-            fields = shlex.split(raw, comments=True)
-        except ValueError:
-            continue
-        if len(fields) == 1 and fields[0] not in {"", ".", ".."} and "/" not in fields[0]:
-            names.add(fields[0])
+    names = legacy_payload_names(PurePosixPath(plan.payload_dir).name, old_config)
     seen_uuids = set()
     for volume in volumes:
         if not ensure_volume_root_mounted_conn(
@@ -445,7 +439,7 @@ def inventory_metadata(connection: SshConnection, plan, *, claims: VolumeClaims)
             if probe.returncode:
                 raise RuntimeError(f"Could not inspect legacy payload {directory}")
             payload_dirs.append(directory)
-            for suffix in ("private/xattr.tdb", "var/locks/xattr.tdb"):
+            for suffix in LEGACY_TDB_SUFFIXES:
                 path = directory + "/" + suffix
                 # A stop after the database was retired, before migrate_phase
                 # removed its receipt, leaves the receipt describing nothing,

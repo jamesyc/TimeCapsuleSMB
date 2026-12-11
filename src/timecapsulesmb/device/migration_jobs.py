@@ -7,12 +7,13 @@ both treating the device as idle.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import re
 import shlex
 import threading
 
+from timecapsulesmb.core.config import MANAGED_PAYLOAD_DIR_NAME
 from timecapsulesmb.device.processes import parse_ps_rows, ps_rows_command
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh
 
@@ -30,6 +31,44 @@ PROBE_TIMEOUT_SECONDS = 30
 # The migrator writes a progress line every 5 s (TC_PROGRESS_INTERVAL_SECONDS).
 PROGRESS_POLL_SECONDS = 5
 _FIELD = re.compile(r"(\w+)=(\S+)")
+# Where a legacy xattr.tdb sits inside a payload directory.
+LEGACY_TDB_SUFFIXES = ("private/xattr.tdb", "var/locks/xattr.tdb")
+FLASH_CONFIG_PATH = "/mnt/Flash/tcapsulesmb.conf"
+
+
+def legacy_payload_names(payload_name: str, old_config: str) -> set[str]:
+    """The payload directory names a legacy database may sit under: this
+    install's, the v2.2.9 and earlier layouts, incomplete installs, and any
+    the device's config names."""
+    names = {payload_name, ".samba4", "samba4", "tc-netbsd4", "tc-netbsd4le", "tc-netbsd4be", "tc-netbsd7"}
+    for raw in re.findall(r"^\s*(?:TC_)?PAYLOAD_DIR_NAME\s*=(.*)$", old_config, re.M):
+        try:
+            fields = shlex.split(raw, comments=True)
+        except ValueError:
+            continue
+        if len(fields) == 1 and fields[0] not in {"", ".", ".."} and "/" not in fields[0]:
+            names.add(fields[0])
+    return names
+
+
+def find_legacy_databases(connection: SshConnection, volume_roots: Iterable[str]) -> tuple[str, ...]:
+    """The legacy xattr.tdb files on the given volumes. A deploy deletes or
+    sets aside each one once it is migrated, so one still there holds metadata
+    that is not migrated yet: a disk that held its rows was not connected, or
+    the device ran short of memory. Only volumes already mounted are looked
+    at; this never mounts one."""
+    roots = sorted(set(volume_roots))
+    if not roots:
+        return ()
+    config = run_ssh(connection, f"cat {FLASH_CONFIG_PATH} 2>/dev/null; true", check=False,
+                     timeout=PROBE_TIMEOUT_SECONDS).stdout
+    names = sorted(legacy_payload_names(MANAGED_PAYLOAD_DIR_NAME, config))
+    script = (f"for v in {shlex.join(roots)}; do for n in {shlex.join(names)}; do "
+              f"for s in {shlex.join(LEGACY_TDB_SUFFIXES)}; do "
+              'p="$v/$n/$s"; [ -f "$p" ] && echo "$p"; done; done; done; true')
+    found = run_ssh(connection, script, check=False, timeout=PROBE_TIMEOUT_SECONDS).stdout
+    prefixes = tuple(root + "/" for root in roots)
+    return tuple(line for line in found.splitlines() if line.startswith(prefixes))
 
 
 @dataclass(frozen=True)

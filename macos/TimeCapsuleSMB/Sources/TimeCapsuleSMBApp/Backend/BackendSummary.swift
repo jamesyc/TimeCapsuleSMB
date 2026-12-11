@@ -261,6 +261,10 @@ extension DoctorCheckPayload {
         switch code {
         case "metadata_migration_in_progress":
             return L10n.string("doctor.check.metadata_migration_in_progress")
+        // A legacy database no deploy has finished migrating: the helper's
+        // line lists the paths, which the catalog leaves out.
+        case "legacy_metadata_pending":
+            return L10n.string("doctor.check.legacy_metadata_pending")
         case "disk_not_mounting":
             return L10n.string("doctor.check.disk_not_mounting")
         // The manager has not taken over the disks from Apple's diskd: the

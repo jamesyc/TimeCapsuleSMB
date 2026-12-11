@@ -360,6 +360,7 @@ class CheckTests(unittest.TestCase):
         runtime_naming_identity: RuntimeNamingIdentityProbeResult | None = None,
         deployed_config_present: bool = True,
         migration_activity: MigrationActivity | Exception | None = None,
+        legacy_databases: tuple[str, ...] = (),
         deployed_version: DeployedVersionProbeResult | None = None,
         runtime_ram_root_present: bool = True,
         client_source: str | None = None,
@@ -474,6 +475,8 @@ class CheckTests(unittest.TestCase):
                        else {"return_value": migration_activity or MigrationActivity(())}),
                 )
             )
+            mocks.find_legacy_databases = stack.enter_context(mock.patch(
+                "timecapsulesmb.checks.doctor_steps.find_legacy_databases", return_value=legacy_databases))
             mocks.flash_runtime_config_present_conn = stack.enter_context(
                 mock.patch(
                     "timecapsulesmb.checks.doctor_steps.flash_runtime_config_present_conn",
@@ -10848,3 +10851,38 @@ class DiscoveryLogMergeTests(unittest.TestCase):
         self.assertIn("validated", self._plan_line({self.PAYLOAD: f"2026-09-16 07:40:00 {self.VALIDATED}"}))
         self.assertEqual(build_mdns_boot_context({}), [])
         self.assertEqual(build_mdns_boot_context({self.RAM: None, self.PAYLOAD: 7}), [])
+
+
+class LegacyMetadataCheckTests(unittest.TestCase):
+    """A legacy xattr.tdb still on a mounted volume: metadata no deploy has
+    migrated yet, reported as INFO."""
+
+    DISKS = (MaStDiskSnapshot("wd0", "Internal", None, True, (
+        MaStPartitionSnapshot("dk1", "APswap", "unknown"),
+        MaStPartitionSnapshot("dk2", "Data", "hfs"),
+    )), MaStDiskSnapshot("sd0", "USB", None, False, (MaStPartitionSnapshot("dk4", "Photos", "hfs"),)))
+
+    def check(self, found=(), *, enabled=True, error=None):
+        sink = DoctorSink(None, None)
+        target = SimpleNamespace(connection=object())
+        with mock.patch.object(doctor_steps_module, "find_legacy_databases",
+                               **({"side_effect": error} if error else {"return_value": found})) as finder:
+            doctor_steps_module._doctor_check_legacy_metadata(
+                target, SimpleNamespace(remote_checks_enabled=enabled), self.DISKS, sink)
+        return sink.results, finder
+
+    def test_a_database_still_there_is_reported_with_its_count(self) -> None:
+        found = ("/Volumes/dk2/.samba4/private/xattr.tdb", "/Volumes/dk4/tc-netbsd7/private/xattr.tdb")
+        results, finder = self.check(found)
+        # Only HFS volumes are looked at.
+        self.assertEqual(sorted(finder.call_args.args[1]), ["/Volumes/dk2", "/Volumes/dk4"])
+        self.assertEqual([(r.status, r.details) for r in results],
+                         [("INFO", {"code": "legacy_metadata_pending", "databases": 2})])
+        self.assertIn("/Volumes/dk4/tc-netbsd7/private/xattr.tdb", results[0].message)
+
+    def test_nothing_is_reported_without_a_database_a_reading_or_remote_checks(self) -> None:
+        self.assertEqual(self.check(())[0], [])
+        self.assertEqual(self.check(error=SshCommandTimeout("timed out"))[0], [])
+        results, finder = self.check(("/Volumes/dk2/.samba4/private/xattr.tdb",), enabled=False)
+        self.assertEqual(results, [])
+        finder.assert_not_called()

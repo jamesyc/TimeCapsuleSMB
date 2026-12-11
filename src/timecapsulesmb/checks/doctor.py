@@ -23,6 +23,7 @@ from timecapsulesmb.checks.doctor_steps import (
     _doctor_check_authenticated_smb,
     _doctor_check_local_smbclient,
     _doctor_check_deployed_config,
+    _doctor_check_legacy_metadata,
     _doctor_check_running_migration,
     _doctor_check_deployed_version,
     _doctor_settings_state,
@@ -134,7 +135,7 @@ def run_doctor_checks(
         return sink.results, sink.fatal()
     # Apple's diskd reports the disks with or without our runtime, so ahead of
     # every check that can stop on it.
-    _doctor_check_disk_health(target, remote, sink)
+    disks = _doctor_check_disk_health(target, remote, sink)
 
     if _doctor_check_running_migration(target, remote, sink).stop:
         return sink.results, sink.fatal()
@@ -166,6 +167,7 @@ def run_doctor_checks(
         _doctor_add_fatal_runtime_log_tails(target, remote, sink, processes)
         return sink.results, sink.fatal()
     _doctor_check_diskd_handoff(target, remote, manager, sink)
+    _doctor_check_legacy_metadata(target, remote, disks, sink)
 
     naming = _doctor_check_runtime_naming_identity(target, remote, sink)
     probed_mac = _doctor_check_device_compatibility(inputs, target, remote, sink)
