@@ -406,6 +406,8 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "Flash atminties atkūrimo įrašymas patvirtintas; paprašyta paleisti iš naujo.";
 "backend.summary.flash_restore_write_validated_rebooted" = "Flash atminties atkūrimo įrašymas patvirtintas; įrenginys paleistas iš naujo.";
 "backend.summary.flash_write_completed" = "Įrašymas į flash atmintį baigtas.";
+"backend.summary.migration.not_converted_memory" = "Įrenginys neturėjo pakankamai laisvos atminties senosios Samba duomenų bazės perkėlimui užbaigti. Duomenų bazė liko nepakeista, todėl kai kurie Mac metaduomenys gali būti nematomi per SMB, o kiekvienas vėlesnis diegimas bandys dar kartą.";
+"backend.summary.migration.not_removed_memory" = "Įrenginio diskų Mac metaduomenys nukopijuoti, tačiau įrenginys neturėjo pakankamai laisvos atminties senosios Samba duomenų bazės šalinimui užbaigti. Senoji duomenų bazė lieka, kur yra, o kiekvienas vėlesnis diegimas bandys dar kartą.";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "Įrenginys negalėjo perskaityti šio aplanko: %@";
 "backend.summary.deploy.disk_space" = "„%1$@“ turi %2$@ MB laisvos vietos, o diegimui reikia apie %3$@ MB.";

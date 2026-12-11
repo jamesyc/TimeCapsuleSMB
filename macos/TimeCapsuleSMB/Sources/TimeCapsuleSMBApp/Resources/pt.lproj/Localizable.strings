@@ -406,6 +406,8 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "Gravação de restauração na memória flash verificada; reinicialização solicitada.";
 "backend.summary.flash_restore_write_validated_rebooted" = "Gravação de restauração na memória flash verificada; dispositivo reiniciado.";
 "backend.summary.flash_write_completed" = "Gravação na memória flash concluída.";
+"backend.summary.migration.not_converted_memory" = "O dispositivo não tinha memória livre suficiente para concluir a migração do banco de dados antigo do Samba. O banco de dados ficou como estava, então alguns metadados do Mac podem não ficar visíveis via SMB, e cada instalação seguinte tenta de novo.";
+"backend.summary.migration.not_removed_memory" = "Os metadados do Mac dos discos conectados foram copiados, mas o dispositivo não tinha memória livre suficiente para concluir a remoção do banco de dados antigo do Samba. O banco de dados antigo fica onde está, e cada instalação seguinte tenta de novo.";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "O dispositivo não conseguiu ler esta pasta: %@";
 "backend.summary.deploy.disk_space" = "“%1$@” tem %2$@ MB livres, e a instalação precisa de cerca de %3$@ MB.";

@@ -11,6 +11,11 @@
 #include "source3/modules/airport_native_xattr.h"
 #include "lib/util/sys_rw.h"
 #include <sys/time.h>
+#if defined(__NetBSD__)
+#include <sys/param.h>
+#include <sys/sysctl.h>
+#include <uvm/uvm_extern.h>
+#endif
 
 /* Apple's kernel (hfs_vnop_setxattr, Darwin 8's inline-only HFS code) caps a
  * native attribute at (attributes B-tree node size - 20) / 2 - 284, rounded
@@ -42,6 +47,10 @@
 #define TC_RESOURCE_MARKER_XATTR "user.TimeCapsuleSMB.ResourceMigration"
 #define TC_RESOURCE_MARKER_MAGIC "TCV4RSRC"
 #define TC_STALL_EXIT 75
+/* multi: the source databases' records need more memory than the device can
+ * spare (tc_reserve_tdb_keys). Nothing was written; deploy installs without
+ * converting them and tries again at the next deploy. */
+#define TC_MEMORY_EXIT 5
 #define TC_QUARANTINE_SUFFIX ".orphaned."
 #define TC_QUARANTINE_MAX_SLOTS 99
 #define TC_FNV64_OFFSET 0xcbf29ce484222325ULL
@@ -74,6 +83,9 @@ static struct tc_inactivity_guard tc_guard = { .previous_stderr = -1 };
 #define TC_PROGRESS_STRIDE 256
 #endif
 #define TC_PROGRESS_INTERVAL_SECONDS 5
+/* Collecting a database's keys re-arms the stall guard once per this many
+ * records: each re-arm is a system call, and a database can hold millions. */
+#define TC_COLLECT_PROGRESS_STRIDE 1024
 
 static void tc_stall_handler(int signal_number)
 {
@@ -372,6 +384,11 @@ struct tc_migration {
 	enum tc_phase phase;
 	struct tc_tdb_key *tdb_keys;
 	size_t num_tdb_keys;
+	/* The records counted before collecting (tc_reserve_tdb_keys). */
+	size_t tdb_keys_capacity;
+	/* The memory tc_reserve_tdb_keys found it could take, reported to deploy
+	 * (UINT64_MAX where the kernel does not say). */
+	uint64_t memory_available;
 	int tdb_collect_error;
 	/* st_dev of the root being walked; entries on another device are
 	 * nested mounts and are skipped rather than crossed. */
@@ -483,51 +500,142 @@ static struct file_id tc_file_id(const struct stat *st)
 	return id;
 }
 
+/* Bytes this process may still take: free pages and clean file pages (the
+ * pagedaemon reclaims those, and reading the TDB fills them), less the
+ * pagedaemon's free target and an eighth of physical memory left for Apple's
+ * daemons and the walk's directory listings. UINT64_MAX where the kernel does
+ * not say, as on the hosts the tests run on.
+ *
+ * The devices have no swap. Past free memory NetBSD kills whichever process
+ * next faults on a new page ("out of swap"), ACPd as likely as this one, and
+ * NetBSD 6's allocator takes large blocks with mmap, which the data limit
+ * does not bound. NetBSD 4's phkmalloc stops at the 128 MiB data limit, so
+ * there an allocation fails first. */
+static uint64_t tc_memory_available(void)
+{
+#if defined(__NetBSD__)
+	struct uvmexp_sysctl u;
+	int mib[2] = {CTL_VM, VM_UVMEXP2};
+	size_t length = sizeof(u);
+	int64_t pages;
+
+	memset(&u, 0, sizeof(u));
+	if (sysctl(mib, 2, &u, &length, NULL, 0) != 0 || u.pagesize <= 0 ||
+	    length < offsetof(struct uvmexp_sysctl, filepages) + sizeof(u.filepages))
+	{
+		return UINT64_MAX;
+	}
+	pages = u.free + u.filepages - u.freetarg - u.npages / 8;
+	return pages > 0 ? (uint64_t)pages * (uint64_t)u.pagesize : 0;
+#else
+	return UINT64_MAX;
+#endif
+}
+#ifndef TC_MEMORY_AVAILABLE
+#define TC_MEMORY_AVAILABLE() tc_memory_available()
+#endif
+
+/* The first pass only counts, for tc_reserve_tdb_keys. */
+static int tc_count_tdb_key(struct db_record *record, void *private_data)
+{
+	size_t *counted = private_data;
+
+	(void)record;
+	if ((*counted)++ % TC_COLLECT_PROGRESS_STRIDE == 0) {
+		tc_progress();
+	}
+	return 0;
+}
+
+/* One allocation of exactly the counted keys. Growing an array instead would
+ * copy it, holding both copies for a moment, and leave up to half of it
+ * unused through the walk. */
+static int tc_reserve_tdb_keys(struct tc_migration *migration, size_t count)
+{
+	/* Deploy gives each key a coverage byte too (tc_multi_open). */
+	uint64_t need = (uint64_t)count * (sizeof(migration->tdb_keys[0]) + 1);
+	uint64_t available = migration->multi ? TC_MEMORY_AVAILABLE() : UINT64_MAX;
+	const char *path = migration->tdb_path != NULL ? migration->tdb_path : "-";
+
+	migration->memory_available = available;
+	if (migration->multi) {
+		/* Logged when it fits too: how close each database came. */
+		fprintf(stderr, "memory records=%zu need_kib=%"PRIu64" available_kib=%"PRIu64"\n",
+			count, need / 1024, available / 1024);
+	}
+	if (need > available) {
+		fprintf(stderr, "not enough memory for the records of %s: %zu records need "
+			"%"PRIu64" KiB, %"PRIu64" KiB available\n",
+			path, count, need / 1024, available / 1024);
+		migration->tdb_collect_error = ENOMEM;
+		return -1;
+	}
+	if (count == 0) {
+		return 0;
+	}
+	/* talloc_realloc from NULL allocates: the call the regression driver
+	 * fails to test a refused allocation. */
+	migration->tdb_keys = talloc_realloc(migration->mem_ctx, NULL, struct tc_tdb_key, count);
+	if (migration->tdb_keys == NULL) {
+		/* NetBSD 4's phkmalloc stops at the 128 MiB data limit, which
+		 * the free memory above does not show. */
+		fprintf(stderr, "not enough memory for the records of %s: %zu records need "
+			"%"PRIu64" KiB, %"PRIu64" KiB available, and the allocation failed\n",
+			path, count, need / 1024, available / 1024);
+		migration->tdb_collect_error = ENOMEM;
+		return -1;
+	}
+	migration->tdb_keys_capacity = count;
+	return 0;
+}
+
 static int tc_collect_tdb_key(struct db_record *record, void *private_data)
 {
 	struct tc_migration *migration = private_data;
-	struct tc_tdb_key *keys;
+	struct tc_tdb_key *keys = migration->tdb_keys;
 	TDB_DATA key = dbwrap_record_get_key(record);
 
-	if (key.dsize != sizeof(migration->tdb_keys[0].data)) {
+	if (key.dsize != sizeof(keys[0].data)) {
 		migration->tdb_collect_error = errno = EINVAL;
 		return -1;
 	}
-	/* Bound deploy coverage memory on the appliance. */
-	if (migration->multi && migration->num_tdb_keys >= 262144) {
-		migration->tdb_collect_error = errno = E2BIG;
+	/* A record added since the count: nothing else writes a source while
+	 * it is migrated, so a rerun finds the database still. */
+	if (migration->num_tdb_keys == migration->tdb_keys_capacity) {
+		migration->tdb_collect_error = errno = EAGAIN;
 		return -1;
 	}
-	keys = talloc_realloc(
-		migration->mem_ctx,
-		migration->tdb_keys,
-		struct tc_tdb_key,
-		migration->num_tdb_keys + 1);
-	if (keys == NULL) {
-		migration->tdb_collect_error = errno = ENOMEM;
-		return -1;
-	}
-	migration->tdb_keys = keys;
 	memcpy(keys[migration->num_tdb_keys].data, key.dptr, key.dsize);
 	keys[migration->num_tdb_keys].matched = false;
 	keys[migration->num_tdb_keys].retired = false;
 	keys[migration->num_tdb_keys].kept = false;
 	keys[migration->num_tdb_keys].reported = false;
-	migration->num_tdb_keys++;
-	tc_progress();
+	if (migration->num_tdb_keys++ % TC_COLLECT_PROGRESS_STRIDE == 0) {
+		tc_progress();
+	}
 	return 0;
 }
 
 static int tc_collect_tdb_keys(struct tc_migration *migration)
 {
 	NTSTATUS status;
+	size_t counted = 0;
+	int count = 0;
 
 	if (migration->db == NULL) {
 		return 0;
 	}
 	migration->tdb_collect_error = 0;
-	status = dbwrap_traverse_read(
-		migration->db, tc_collect_tdb_key, migration, NULL);
+	/* The keys of this database replace any an earlier one gave; their
+	 * array stays with mem_ctx. */
+	migration->tdb_keys = NULL;
+	migration->num_tdb_keys = 0;
+	migration->tdb_keys_capacity = 0;
+	status = dbwrap_traverse_read(migration->db, tc_count_tdb_key, &counted, &count);
+	if (NT_STATUS_IS_OK(status) && tc_reserve_tdb_keys(migration, (size_t)count) == 0) {
+		status = dbwrap_traverse_read(
+			migration->db, tc_collect_tdb_key, migration, NULL);
+	}
 	/* TDB returns a positive record count when a callback stops traversal,
 	 * so preserve callback failures separately from the NTSTATUS result. */
 	if (migration->tdb_collect_error != 0) {
@@ -2518,7 +2626,6 @@ static int tc_scan_roots_file(struct tc_migration *migration,
  * retirement is deferred (tc_multi_drop_verified). */
 #define TC_MULTI_VERSION 1
 #define TC_MULTI_MAX_SOURCES 32
-#define TC_MULTI_MAX_KEYS 262144
 #define TC_MULTI_LINE_MAX (PATH_MAX * 4 + 1024)
 /* Rows dropped per TDB transaction. A transaction holds a copy of every page
  * it touches, and the NetBSD 4 appliances have little memory to spare. */
@@ -2558,6 +2665,10 @@ struct tc_multi {
 	/* The request's D line: a deferred retire of the lone source drops its
 	 * verified rows. Only deploy decides this, knowing the whole cohort. */
 	bool drop_verified;
+	/* A source's records did not fit in memory (tc_reserve_tdb_keys). The
+	 * sources are all collected before anything is written, so the run
+	 * changed nothing; it exits TC_MEMORY_EXIT. */
+	bool short_of_memory;
 	/* The copy made before dropping any row. */
 	char *backup;
 	struct tc_oversized_report oversized;
@@ -2738,7 +2849,7 @@ static int tc_multi_file(struct tc_migration *migration, int fd, const char *pat
 	file.multi = NULL;
 	file.legacy_metadata = "stream"; /* Records need not contain FinderInfo. */
 	file.db = db_open_rbt(frame);
-	file.mem_ctx = frame; file.tdb_keys = &one; file.num_tdb_keys = 1;
+	file.mem_ctx = frame; file.tdb_keys = &one; file.num_tdb_keys = 1; file.tdb_keys_capacity = 1;
 	if (file.db == NULL) goto done;
 	for (i = 0; i < multi->count; i++) ordered[i] = &multi->sources[i];
 	qsort(ordered, multi->count, sizeof(ordered[0]), tc_rank_compare);
@@ -2836,16 +2947,24 @@ static int tc_multi_open(struct tc_multi *multi, struct tc_multi_source *source)
 	source->scan.db = dbwrap_local_open(multi->ctx, source->path, 0,
 		TDB_DEFAULT, multi->drop_verified ? O_RDWR : O_RDONLY, 0,
 		DBWRAP_LOCK_ORDER_2, DBWRAP_FLAG_NONE);
-	if (source->scan.db == NULL || tc_collect_tdb_keys(&source->scan)) return -1;
+	if (source->scan.db == NULL) return -1;
+	if (tc_collect_tdb_keys(&source->scan)) {
+		multi->short_of_memory = source->scan.tdb_collect_error == ENOMEM;
+		return -1;
+	}
 	/* A run that dies without a word (a signal) then shows how far it got. */
 	fprintf(stderr, "source db=%u keys=%zu bytes=%"PRIu64" collected\n",
 		source->index + 1, source->scan.num_tdb_keys, source->stat.size);
 	multi->total_keys += source->scan.num_tdb_keys;
-	if (multi->total_keys > TC_MULTI_MAX_KEYS) { errno = E2BIG; return -1; }
 	qsort(source->scan.tdb_keys, source->scan.num_tdb_keys,
 		  sizeof(source->scan.tdb_keys[0]), tc_key_compare);
 	source->coverage = talloc_zero_array(multi->ctx, uint8_t, source->scan.num_tdb_keys + 1);
-	return source->coverage == NULL ? -1 : 0;
+	if (source->coverage == NULL) {
+		multi->short_of_memory = true;
+		errno = ENOMEM;
+		return -1;
+	}
+	return 0;
 }
 static int tc_number(const char *text, uint64_t *out, int base)
 {
@@ -2861,7 +2980,7 @@ static int tc_number(const char *text, uint64_t *out, int base)
 static int tc_multi_read(struct tc_multi *multi, FILE *input)
 {
 	char line[TC_MULTI_LINE_MAX], *words[16], *save, *word;
-	size_t line_number = 0, coverage_count = 0;
+	size_t line_number = 0;
 	bool opened = false;
 	while (fgets(line, sizeof(line), input)) {
 		size_t length = strlen(line), count = 0, i;
@@ -2937,8 +3056,9 @@ static int tc_multi_read(struct tc_multi *multi, FILE *input)
 				uint8_t bytes[16];
 				if (!multi->retire || count != 4 || tc_number(words[1], &number, 10) || number >= multi->count ||
 					(strcmp(words[2], "M") && strcmp(words[2], "O") && strcmp(words[2], "X")) ||
-				tc_hex_decode(words[3], bytes, 16) ||
-					++coverage_count > TC_MULTI_MAX_KEYS) goto invalid;
+				tc_hex_decode(words[3], bytes, 16)) goto invalid;
+				/* Each K names a key its source holds, at most once, so
+				 * the request holds no more lines than the sources' keys. */
 				s = &multi->sources[number]; key = tc_source_key(s, bytes);
 				if (!key || s->coverage[key-s->scan.tdb_keys]) goto invalid;
 				s->coverage[key-s->scan.tdb_keys] = !strcmp(words[2], "M") ? 1 :
@@ -3219,8 +3339,13 @@ static void tc_multi_report(struct tc_multi *multi, const struct tc_counts *coun
 	for (i = 0; i < multi->count; i++) {
 		struct tc_multi_source *s = &multi->sources[i];
 		bool comma = false;
-		printf("%s{\"index\":%u,\"total\":%zu,\"retired\":%u,\"deleted\":%zu,\"coverage\":[", i ? "," : "",
+		printf("%s{\"index\":%u,\"total\":%zu,\"retired\":%u,\"deleted\":%zu,", i ? "," : "",
 		       s->index, s->scan.num_tdb_keys, s->retired, s->deleted);
+		/* How close the keys came to the device's memory, for telemetry:
+		 * total keys need 21 bytes each. */
+		if (s->scan.memory_available == UINT64_MAX) printf("\"available_kib\":null,");
+		else printf("\"available_kib\":%"PRIu64",", s->scan.memory_available / 1024);
+		printf("\"coverage\":[");
 		for (k = 0; k < s->scan.num_tdb_keys; k++) {
 			if (!s->coverage[k]) continue;
 			printf("%s[\"%c\",\"", comma ? "," : "", "?MOX"[s->coverage[k]]);
@@ -3250,7 +3375,7 @@ static int tc_multi_main(const char *phase)
 		fprintf(stderr, "multi migration failed phase=%s error=%s path=%s\n", phase, strerror(errno), multi.error_path);
 	else fprintf(stderr, "multi migration failed phase=%s error=%s\n", phase, strerror(errno));
 	TALLOC_FREE(frame);
-	return result ? 4 : 0;
+	return result ? (multi.short_of_memory ? TC_MEMORY_EXIT : 4) : 0;
 }
 /* A power loss during a tc_multi_drop_verified commit leaves a TDB recovery
  * area, and TDB refuses every read-only open until a writer replays it, so the

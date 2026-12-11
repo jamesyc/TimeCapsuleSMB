@@ -64,7 +64,7 @@ NATIVE_METADATA_CASES = (
 )
 XATTR_MIGRATE_CASES = (
     "guard", "appledouble", "embedded_xattrs", "resource", "cleanup", "stream_cut", "tdb", "errors", "resume", "scan",
-    "orphans", "multi", "oversized", "long_names", "folder_forks", "drop_verified", "skips", "hfs",
+    "orphans", "multi", "oversized", "long_names", "folder_forks", "drop_verified", "skips", "memory", "hfs",
 )
 NATIVE_LINKS_CASES = ("apple_format", "format_limits", "parse_rejects", "convert_created", "convert_write_only",
                       "convert_refused", "sole_open", "commit_races", "commit_failures", "rollback_races",
@@ -252,9 +252,15 @@ def execution_cases(cross_exec: bool):
 
 
 def case_timeout(target: str, cross_exec: bool) -> int:
+    # The migrator's memory case builds a 263,144-row database (about 24 MB)
+    # and reads it back several times: about 100 s of NetBSD 4's 110 s "all"
+    # run on the data disk, 30 s of NetBSD 6's 33 s, seconds on a host with
+    # sanitizers.
+    if target == TARGETS[5]:
+        return 600 if cross_exec else 60
     # time_range creates 1.5 x kern.maxvnodes files on the device's HFS (about
     # 20,000 on NetBSD 6) to read times back from the catalog.
-    if cross_exec and target in {TARGETS[4], TARGETS[5], TARGETS[9]}:
+    if cross_exec and target in {TARGETS[4], TARGETS[9]}:
         return 180
     return 60 if cross_exec else 25
 

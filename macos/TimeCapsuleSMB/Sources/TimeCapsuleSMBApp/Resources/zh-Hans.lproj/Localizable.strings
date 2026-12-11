@@ -406,6 +406,8 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "闪存恢复写入已验证；已请求重启。";
 "backend.summary.flash_restore_write_validated_rebooted" = "闪存恢复写入已验证；设备已重启。";
 "backend.summary.flash_write_completed" = "闪存写入已完成。";
+"backend.summary.migration.not_converted_memory" = "设备没有足够的可用内存来完成旧版 Samba 数据库的迁移。该数据库保持原样，因此部分 Mac 元数据可能无法通过 SMB 查看，之后每次安装都会再试一次。";
+"backend.summary.migration.not_removed_memory" = "已连接磁盘上的 Mac 元数据已复制，但设备没有足够的可用内存来完成旧版 Samba 数据库的删除。旧数据库保留在原处，之后每次安装都会再试一次。";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "设备无法读取此文件夹：%@";
 "backend.summary.deploy.disk_space" = "“%1$@”有 %2$@ MB 可用空间，安装大约需要 %3$@ MB。";

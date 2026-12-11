@@ -86,8 +86,8 @@ class Remote:
                                         env.get("TC_SSH_OPTS", DEFAULTS["TC_SSH_OPTS"]))
         self.host = env["TC_HOST"].split("@", 1)[-1]
 
-    def sh(self, command: str, *, check: bool = True) -> str:
-        return run_ssh(self.connection, command, check=check, timeout=180).stdout
+    def sh(self, command: str, *, check: bool = True, timeout: int = 180) -> str:
+        return run_ssh(self.connection, command, check=check, timeout=timeout).stdout
 
     def sh_bytes(self, command: str) -> bytes:
         """Raw stdout, for binary files (sh() decodes text)."""

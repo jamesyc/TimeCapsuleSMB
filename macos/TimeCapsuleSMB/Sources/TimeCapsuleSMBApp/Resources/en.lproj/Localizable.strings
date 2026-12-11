@@ -445,6 +445,10 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "Flash restore write validated; reboot requested.";
 "backend.summary.flash_restore_write_validated_rebooted" = "Flash restore write validated; device rebooted.";
 "backend.summary.flash_write_completed" = "Flash write completed.";
+// backend.summary.migration.not_converted_memory: deploy stopped migrating, because the legacy database's records needed more memory than the device could spare. The install itself finished and the database was not changed. Metadata an earlier phase or disk already copied is visible; the rest is not, so the sentence says "may". The next install tries again.
+"backend.summary.migration.not_converted_memory" = "The device did not have enough free memory to finish migrating the legacy Samba database. The database was left as it was, so some Mac metadata may not be visible over SMB, and each later install tries again.";
+// backend.summary.migration.not_removed_memory: cleanup stopped, because the legacy database's records needed more memory than the device could spare. Copying had finished on every connected disk, so that metadata is visible over SMB; only the old database (and the ._ files Samba hides) stays. A disk that was not connected keeps its rows in the database. The install itself finished, and the next install tries again.
+"backend.summary.migration.not_removed_memory" = "The Mac metadata on the connected disks was copied, but the device did not have enough free memory to finish removing the legacy Samba database. The old database stays where it is, and each later install tries again.";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "The device could not read this folder: %@";
 "backend.summary.deploy.disk_space" = "“%1$@” has %2$@ MB free, and the install needs about %3$@ MB.";

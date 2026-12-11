@@ -26,15 +26,15 @@
     },
     "xattr-migrator": {
       "path": "bin/xattr-migrate/xattr-hfs-migrate",
-      "sha256": "da34544d5170b56c133a127048927f32fde863ad26dd7832f38421d7eaf00de7"
+      "sha256": "72bb23f44a7e87f5984d17d14425c85917124004d2b93d03ee42d4a4cc309b0d"
     },
     "xattr-migrator-netbsd4le": {
       "path": "bin/xattr-migrate-netbsd4le/xattr-hfs-migrate",
-      "sha256": "62e8cab9a0f9dfbc6a4723c0c3e097526e0aad2ba0ef9b9c8c974384528e4714"
+      "sha256": "d86d0e693bdbd82e5f6e6d255eaf419c3e5ebca27f575de255525cce2d3e9d9c"
     },
     "xattr-migrator-netbsd4be": {
       "path": "bin/xattr-migrate-netbsd4be/xattr-hfs-migrate",
-      "sha256": "4c45766c7a1d084a2946a05a2a44a6b92811a0c0dc5d1ae64ff065a7797700f6"
+      "sha256": "60b53132e579228e935360726aef0ea1b9ea857b52bf98167c67a8a4e1470540"
     },
     "service": {
       "path": "bin/service/service",

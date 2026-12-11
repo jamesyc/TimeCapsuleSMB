@@ -406,6 +406,8 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "Herstel naar flash geverifieerd; herstart aangevraagd.";
 "backend.summary.flash_restore_write_validated_rebooted" = "Herstel naar flash geverifieerd; apparaat herstart.";
 "backend.summary.flash_write_completed" = "Schrijven naar flash voltooid.";
+"backend.summary.migration.not_converted_memory" = "Het apparaat had niet genoeg vrij geheugen om de migratie van de oude Samba-database af te ronden. De database is ongewijzigd gebleven, dus sommige Mac-metadata zijn mogelijk niet zichtbaar via SMB, en elke volgende installatie probeert het opnieuw.";
+"backend.summary.migration.not_removed_memory" = "De Mac-metadata op de aangesloten schijven zijn gekopieerd, maar het apparaat had niet genoeg vrij geheugen om het verwijderen van de oude Samba-database af te ronden. De oude database blijft waar hij is, en elke volgende installatie probeert het opnieuw.";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "Het apparaat kon deze map niet lezen: %@";
 "backend.summary.deploy.disk_space" = "‘%1$@’ heeft %2$@ MB vrij, en de installatie heeft ongeveer %3$@ MB nodig.";

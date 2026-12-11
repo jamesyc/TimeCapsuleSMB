@@ -61,6 +61,8 @@ DRIVER_RAM_MOUNT = {"6": "/sbin/mount_tmpfs -s 12m tmpfs", "4": "/sbin/mount_mfs
 # point it at the drivers' RAM disk there, UFS like /tmp. NetBSD 6's /tmp has
 # room.
 DRIVER_ENV = {"6": "", "4": f"TC_MIGRATE_SCRATCH={DRIVER_RAM} "}
+# links_device.Remote's limit for one command.
+DEVICE_COMMAND_SECONDS = 180
 GROWTH_SYNC = ("write:maxfilesize", "write:past-volume", "allowed:hole", "allowed:sequential")
 
 
@@ -245,6 +247,7 @@ def run_drivers(tier: str, env: str, lane: str, binaries: Path, log: Path) -> bo
     """Each driver from the drivers' RAM disk, one at a time, its cases one at
     a time with the working directory and TMPDIR on the data disk."""
     from tests.samba.links_device import Remote
+    from tests.samba.run import case_timeout
     from timecapsulesmb.core.config import parse_env_file
 
     device = Remote(parse_env_file(ROOT / env))
@@ -267,8 +270,11 @@ def run_drivers(tier: str, env: str, lane: str, binaries: Path, log: Path) -> bo
                     device.sh(f"chmod 755 {path}")
                     for arguments in invocations:
                         name = " ".join((driver, *arguments))
+                        # At least the device's usual command limit, longer
+                        # where run.py says a driver needs it.
                         text = device.sh(f"cd {tmp} && TMPDIR={tmp} {DRIVER_ENV[lane[0]]}{path} "
-                                         f"{shlex.join(arguments)} 2>&1; echo rc=$?", check=False)
+                                         f"{shlex.join(arguments)} 2>&1; echo rc=$?", check=False,
+                                         timeout=max(DEVICE_COMMAND_SECONDS, case_timeout(driver, True)))
                         out.write(f"== {name}\n{text}")
                         if not text.rstrip().endswith("rc=0"):
                             failed.append(name)

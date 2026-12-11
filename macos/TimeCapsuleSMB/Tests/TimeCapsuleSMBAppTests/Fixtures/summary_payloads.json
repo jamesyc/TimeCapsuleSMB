@@ -6608,6 +6608,32 @@
   {
     "event": {
       "level": "info",
+      "message": "The device did not have enough free memory to finish migrating the legacy Samba database. The database was left as it was, so some Mac metadata may not be visible over SMB, and each later install tries again.",
+      "message_args": [],
+      "message_key": "migration.not_converted_memory",
+      "operation": "deploy",
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "log"
+    },
+    "name": "log_migration_not_converted_memory"
+  },
+  {
+    "event": {
+      "level": "info",
+      "message": "The Mac metadata on the connected disks was copied, but the device did not have enough free memory to finish removing the legacy Samba database. The old database stays where it is, and each later install tries again.",
+      "message_args": [],
+      "message_key": "migration.not_removed_memory",
+      "operation": "deploy",
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "log"
+    },
+    "name": "log_migration_not_removed_memory"
+  },
+  {
+    "event": {
+      "level": "info",
       "message": "The device could not read this folder: Data/MacBook Pro.incomplete/bands",
       "message_args": [
         "Data/MacBook Pro.incomplete/bands"

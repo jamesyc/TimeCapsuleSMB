@@ -125,6 +125,11 @@ SUMMARY_KEYS: dict[str, tuple[str, ...]] = {
     "migration.skipped_more": ("int",),
     # The folder the device could not list when that failed the migration.
     "migration.unreadable_folder": ("str",),
+    # Deploy installed without migrating: the legacy databases' records need
+    # more memory than the device could spare, and the migrator changed nothing.
+    "migration.not_converted_memory": (),
+    # The same during cleanup: the metadata was copied, the old database stays.
+    "migration.not_removed_memory": (),
     # The payload volume's name, its free space and what the install needs, in
     # whole MB as text (a size, not a count), when deploy refuses an install it
     # has no room for.

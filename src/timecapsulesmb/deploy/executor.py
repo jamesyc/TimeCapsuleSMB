@@ -17,7 +17,7 @@ from timecapsulesmb.transport.errors import SshCommandTimeout, SshError
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh, upload_file
 
 if TYPE_CHECKING:
-    from timecapsulesmb.deploy.migration import OversizedSummary, SkippedSummary
+    from timecapsulesmb.deploy.migration import MemoryFigures, OversizedSummary, SkippedSummary
     from timecapsulesmb.services.callbacks import OperationCallbacks
 
 
@@ -73,6 +73,8 @@ class XattrMigrationResult:
     backup: bool = False
     # Entries the walk left alone: names it could not open, unusable ._ files.
     skipped: SkippedSummary | None = None
+    # How close the phase came to the device's memory, for telemetry.
+    memory: MemoryFigures | None = None
 
 
 def migrate_xattr_tdb_to_hfs(
@@ -81,7 +83,8 @@ def migrate_xattr_tdb_to_hfs(
     from timecapsulesmb.deploy.migration import migrate_phase
     output = migrate_phase(connection, plan, inventory, phase, claims=claims)
     return XattrMigrationResult(output, inventory.volumes, tuple(inventory.unavailable), inventory.oversized.get(phase),
-                                inventory.dropped_rows, inventory.backup is not None, inventory.skipped.get(phase))
+                                inventory.dropped_rows, inventory.backup is not None, inventory.skipped.get(phase),
+                                inventory.memory.get(phase))
 
 
 def _resolve_transfer_source(source_resolver: Mapping[str, Path], transfer: FileTransfer) -> Path:

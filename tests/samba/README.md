@@ -193,6 +193,23 @@ copy behind; that `D` is refused with two sources, in a walk, after a `K` line
 or twice; and that `inspect` replays the recovery area a
 `tdb_transaction_prepare_commit` left behind, which makes read-only opens fail.
 
+The `memory` case covers deploy's key collection with no fixed record limit
+(issue 454). It builds a database of 263,144 rows, more than 2^18, on `TMPDIR`
+(about 24 MB, more than NetBSD 4's drivers' RAM disk; the case takes about 100
+s there, 30 s on NetBSD 6). Collection counts the rows, then holds their keys
+in one array of exactly that size: with the memory hook a byte short of 21
+bytes per row, it stops after counting with `ENOMEM` and the database
+unchanged; with exactly enough it reads every row, re-arms the stall guard
+once per 1,024 records in each pass, and reports the memory it had to deploy.
+Through the program's own entry, too little memory exits 5 (`TC_MEMORY_EXIT`,
+which deploy takes as "install without migrating") and a malformed key still
+exits 4. On NetBSD 4 a process of its own lowers its data limit below the
+keys' size: phkmalloc refuses the array, and the status is still 5. Only the
+little-endian device runs this; the big-endian lane builds the driver, but no
+big-endian device runs it. It checks the kernel's real answer (below
+`UINT64_MAX` and above the case's need on NetBSD, `UINT64_MAX` on other
+hosts), and with it a retire request naming every row sets the database aside.
+
 The `tdb` case also covers a legacy FinderInfo that is all zero (v3.1.1
 telemetry). Apple's kernels accept such a write, drop the attribute and then
 report it missing, and the syscall mock does the same, so verifying one failed

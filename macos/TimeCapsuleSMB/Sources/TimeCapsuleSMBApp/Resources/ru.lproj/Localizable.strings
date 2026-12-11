@@ -406,6 +406,8 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "Восстановление флеш-памяти проверено; перезагрузка запрошена.";
 "backend.summary.flash_restore_write_validated_rebooted" = "Восстановление флеш-памяти проверено; устройство перезагружено.";
 "backend.summary.flash_write_completed" = "Запись во флеш-память завершена.";
+"backend.summary.migration.not_converted_memory" = "Устройству не хватило свободной памяти, чтобы завершить перенос старой базы данных Samba. База данных осталась без изменений, поэтому часть метаданных Mac может быть не видна по SMB, а каждая следующая установка повторит попытку.";
+"backend.summary.migration.not_removed_memory" = "Метаданные Mac на подключенных дисках скопированы, но устройству не хватило свободной памяти, чтобы завершить удаление старой базы данных Samba. Старая база данных остается на месте, а каждая следующая установка повторит попытку.";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "Устройство не смогло прочитать эту папку: %@";
 "backend.summary.deploy.disk_space" = "На «%1$@» свободно %2$@ МБ, а установке нужно около %3$@ МБ.";

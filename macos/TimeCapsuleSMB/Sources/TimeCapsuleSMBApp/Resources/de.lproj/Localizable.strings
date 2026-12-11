@@ -406,6 +406,8 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "Wiederherstellung im Flash-Speicher geprüft; Neustart angefordert.";
 "backend.summary.flash_restore_write_validated_rebooted" = "Wiederherstellung im Flash-Speicher geprüft; Gerät neu gestartet.";
 "backend.summary.flash_write_completed" = "Schreiben in den Flash-Speicher abgeschlossen.";
+"backend.summary.migration.not_converted_memory" = "Das Gerät hatte nicht genug freien Arbeitsspeicher, um die Migration der alten Samba-Datenbank abzuschließen. Die Datenbank blieb unverändert, daher sind manche Mac-Metadaten über SMB möglicherweise nicht sichtbar, und jede spätere Installation versucht es erneut.";
+"backend.summary.migration.not_removed_memory" = "Die Mac-Metadaten auf den angeschlossenen Festplatten wurden kopiert, aber das Gerät hatte nicht genug freien Arbeitsspeicher, um das Entfernen der alten Samba-Datenbank abzuschließen. Die alte Datenbank bleibt, wo sie ist, und jede spätere Installation versucht es erneut.";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "Das Gerät konnte diesen Ordner nicht lesen: %@";
 "backend.summary.deploy.disk_space" = "„%1$@“ hat %2$@ MB frei, und die Installation braucht etwa %3$@ MB.";

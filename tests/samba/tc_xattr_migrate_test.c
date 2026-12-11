@@ -6,6 +6,7 @@
 #include "lib/util/sys_rw.h"
 #if defined(__NetBSD__)
 #include <sys/statvfs.h>
+#include <sys/resource.h>
 #endif
 
 /* Linux aliases ENOATTR to ENODATA; keep them distinct there so a missing
@@ -360,6 +361,15 @@ static ssize_t migration_test_pwrite_full(int fd, const void *buf, size_t count,
 #define TC_PROGRESS_CLOCK() migration_test_clock()
 /* Read the clock on every entry, so a few-file walk exercises the interval. */
 #define TC_PROGRESS_STRIDE 1
+/* The memory deploy may take for its keys (tc_collect_tdb_key): what a test
+ * sets, or the kernel's own answer while it is 0. */
+static uint64_t memory_available;
+static uint64_t tc_memory_available(void);
+static uint64_t migration_test_memory_available(void)
+{
+	return memory_available != 0 ? memory_available : tc_memory_available();
+}
+#define TC_MEMORY_AVAILABLE() migration_test_memory_available()
 /* Production refuses a resource fork on any directory. The resource fixtures
  * fake a file's fork with a directory, so here only the inode a test names
  * is a folder; the hfs case uses the production rule on the real kernel. */
@@ -384,6 +394,7 @@ static ino_t test_folder_inode;
 #undef dbwrap_transaction_commit
 #undef TC_MIGRATION_PROGRESS_HOOK
 #undef TC_PROGRESS_CLOCK
+#undef TC_MEMORY_AVAILABLE
 
 static int write_all(int fd, const void *value, size_t size)
 {
@@ -1220,7 +1231,8 @@ static void test_tdb_collection_failures(void)
 		(TDB_DATA){.dptr = value, .dsize = sizeof(value)}, DBWRAP_REPLACE)));
 	TALLOC_FREE(db);
 	argv[2] = allocation_path;
-	collection_allocations_before_failure = 1;
+	/* The keys' one allocation, sized by counting first. */
+	collection_allocations_before_failure = 0;
 	CHECK(tc_xattr_hfs_migrate_program_main(5, argv) == 3);
 	collection_allocations_before_failure = -1;
 	CHECK(access(allocation_path, F_OK) == 0);
@@ -3326,6 +3338,217 @@ static void test_skips(void)
 	TALLOC_FREE(frame);
 }
 
+/* Deploy counts a source's records, then holds their keys in one allocation of
+ * exactly that size when the device can spare it, with no fixed count of
+ * records (issue 454). Every source is read before anything is written, so a
+ * run that finds too little memory leaves the database as it was and exits
+ * TC_MEMORY_EXIT, which deploy takes as "install without migrating". More
+ * than 2^18 records, so a fixed limit of that size fails here. */
+#define MEMORY_TEST_KEYS (262144 + 1000)
+static void memory_key(uint8_t key[16], uint64_t devid, size_t index)
+{
+	struct file_id id = {.devid = devid, .inode = index + 1};
+	push_file_id_16(key, &id);
+}
+/* One source; a copy request walks root, a retire request names every key
+ * as a proven orphan. */
+static void memory_request(const char *request, const char *root, const char *tdb, bool retire)
+{
+	FILE *input = fopen(request, "w");
+	struct stat st;
+	size_t i;
+	CHECK(input != NULL && stat(root, &st) == 0);
+	fprintf(input, "TCMIGRATE1\n");
+	multi_source_line(input, 0, "11111111-1111-1111-1111-111111111111", ".samba4/private/keys.tdb", tdb);
+	if (retire) {
+		for (i = 0; i < MEMORY_TEST_KEYS; i++) {
+			uint8_t key[16];
+			memory_key(key, st.st_dev, i);
+			fprintf(input, "K 0 O ");
+			tc_hex_print(input, key, sizeof(key));
+			fprintf(input, "\n");
+		}
+	} else {
+		fprintf(input, "R 33333333-3333-3333-3333-333333333333 ");
+		tc_hex_print(input, (const uint8_t *)root, strlen(root));
+		fprintf(input, " %"PRIu64" %"PRIu64"\n", (uint64_t)st.st_dev, (uint64_t)st.st_ino);
+	}
+	fprintf(input, "E\n");
+	CHECK(fclose(input) == 0);
+}
+static int memory_read(TALLOC_CTX *ctx, struct tc_multi *multi, const char *request, bool retire)
+{
+	FILE *input = fopen(request, "r");
+	int result, error;
+	CHECK(input != NULL);
+	memset(multi, 0, sizeof(*multi));
+	multi->ctx = ctx;
+	multi->phase = retire ? TC_PHASE_CLEANUP : TC_PHASE_COPY;
+	multi->retire = retire;
+	result = tc_multi_read(multi, input);
+	error = errno;
+	fclose(input);
+	errno = error;
+	return result;
+}
+/* The program's status for a request on its stdin, as deploy runs it. */
+static int memory_main(const char *request, const char *phase)
+{
+	int result;
+	CHECK(freopen(request, "r", stdin) != NULL);
+	result = tc_multi_main(phase);
+	CHECK(freopen("/dev/null", "r", stdin) != NULL);
+	return result;
+}
+#if defined(__NetBSD__) && __NetBSD_Version__ < 500000000
+/* NetBSD 4's phkmalloc stops at the data limit (RLIMIT_DATA), which the
+ * kernel's free memory does not show. A process of its own, run by
+ * test_memory: a fresh heap holds no block an earlier case freed, which could
+ * take the keys without growing. */
+#define MEMORY_DATA_LIMIT_CASE "memory_data_limit"
+/* This program, for execvp: its absolute path when started by one (a case may
+ * change directory first), otherwise the name PATH found it by. */
+static char memory_program[PATH_MAX];
+extern char etext;
+static int memory_data_limit(const char *request)
+{
+	struct rlimit limit;
+	CHECK(getrlimit(RLIMIT_DATA, &limit) == 0);
+	/* 2 MiB past the data the process holds, counted from the end of its
+	 * text, which comes no later than the start of its data: room for all
+	 * but the keys' 5.3 MB. */
+	limit.rlim_cur = (rlim_t)((char *)sbrk(0) - &etext) + 2 * 1024 * 1024;
+	CHECK(setrlimit(RLIMIT_DATA, &limit) == 0);
+	return memory_main(request, "copy") == TC_MEMORY_EXIT ? 0 : 1;
+}
+#endif
+static void test_memory(void)
+{
+	TALLOC_CTX *frame = talloc_stackframe();
+	const char *tmpdir = getenv("TMPDIR");
+	char dir[PATH_MAX], tdb[PATH_MAX + 16], malformed[PATH_MAX + 32], request[PATH_MAX + 16],
+		quarantine[PATH_MAX + 32];
+	const uint8_t value[] = {'v', 'a', 'l', 'u', 'e'};
+	uint8_t key[16], wide_key[17] = {0};
+	struct db_context *db;
+	struct tc_source_stat before, after;
+	struct tc_multi multi;
+	struct stat st;
+	size_t i;
+	uint64_t need;
+
+	/* The TDB holds about 24 MB, more than NetBSD 4's drivers' RAM disk:
+	 * it goes on TMPDIR, the data disk on a device. */
+	CHECK((size_t)snprintf(dir, sizeof(dir), "%s/tc-memory.XXXXXX",
+			       tmpdir != NULL && *tmpdir != '\0' ? tmpdir : "/tmp") < sizeof(dir));
+	CHECK(mkdtemp(dir) != NULL && stat(dir, &st) == 0);
+	snprintf(tdb, sizeof(tdb), "%s/keys.tdb", dir);
+	snprintf(malformed, sizeof(malformed), "%s/malformed.tdb", dir);
+	snprintf(request, sizeof(request), "%s/request", dir);
+	snprintf(quarantine, sizeof(quarantine), "%s/keys.tdb.orphaned.1", dir);
+	/* A wide hash table keeps building 263,144 records quick. */
+	db = dbwrap_local_open(frame, tdb, 131071, TDB_DEFAULT, O_RDWR | O_CREAT, 0600,
+			       DBWRAP_LOCK_ORDER_2, DBWRAP_FLAG_NONE);
+	CHECK(db != NULL && dbwrap_transaction_start(db) == 0);
+	for (i = 0; i < MEMORY_TEST_KEYS; i++) {
+		memory_key(key, st.st_dev, i);
+		CHECK(NT_STATUS_IS_OK(dbwrap_store(db, (TDB_DATA){.dptr = key, .dsize = sizeof(key)},
+			(TDB_DATA){.dptr = (uint8_t *)value, .dsize = sizeof(value)}, DBWRAP_INSERT)));
+	}
+	CHECK(dbwrap_transaction_commit(db) == 0);
+	TALLOC_FREE(db);
+	CHECK(tc_source_stat_read(tdb, &before) == 0);
+	/* Each key and its coverage byte, nothing rounded up. */
+	need = (uint64_t)MEMORY_TEST_KEYS * (sizeof(struct tc_tdb_key) + 1);
+
+	/* A byte short: refused after counting, before holding any key. */
+	memory_request(request, dir, tdb, false);
+	memory_available = need - 1;
+	errno = 0;
+	CHECK(memory_read(frame, &multi, request, false) == -1 && errno == ENOMEM);
+	CHECK(multi.short_of_memory && multi.sources[0].scan.num_tdb_keys == 0 &&
+	      multi.sources[0].scan.tdb_keys == NULL);
+	CHECK(tc_source_stat_read(tdb, &after) == 0 && tc_source_stat_same(&before, &after));
+	/* TDB refuses a second open of a file this process holds. */
+	TALLOC_FREE(multi.sources[0].scan.db);
+	/* Exactly enough: every record, in an array of exactly their count. */
+	memory_available = need;
+	CHECK(memory_read(frame, &multi, request, false) == 0 && !multi.short_of_memory);
+	CHECK(multi.total_keys == MEMORY_TEST_KEYS && multi.sources[0].scan.num_tdb_keys == MEMORY_TEST_KEYS);
+	CHECK(multi.sources[0].scan.tdb_keys_capacity == MEMORY_TEST_KEYS && multi.sources[0].coverage != NULL);
+	CHECK(talloc_array_length(multi.sources[0].scan.tdb_keys) == MEMORY_TEST_KEYS);
+	/* The report gives deploy the memory the keys were held against. */
+	{
+		struct tc_counts counts = {0};
+		char expected[64];
+		report_multi = &multi; report_counts = &counts;
+		snprintf(expected, sizeof(expected), "\"available_kib\":%"PRIu64",", need / 1024);
+		CHECK(read_stdout_capture(print_multi_report, "", report_output, sizeof(report_output)) == 0);
+		CHECK(strstr(report_output, expected) != NULL);
+	}
+	TALLOC_FREE(multi.sources[0].scan.db);
+	/* Each pass re-arms the stall guard once per stride of records, not
+	 * once per record. */
+	{
+		struct tc_migration scan = {.mem_ctx = frame, .multi = &multi, .tdb_path = tdb};
+		scan.db = dbwrap_local_open(frame, tdb, 0, TDB_DEFAULT, O_RDONLY, 0,
+					    DBWRAP_LOCK_ORDER_2, DBWRAP_FLAG_NONE);
+		progress_resets = 0;
+		CHECK(scan.db != NULL && tc_collect_tdb_keys(&scan) == 0 && scan.num_tdb_keys == MEMORY_TEST_KEYS);
+		CHECK(progress_resets == 2 * ((MEMORY_TEST_KEYS + TC_COLLECT_PROGRESS_STRIDE - 1) /
+					     TC_COLLECT_PROGRESS_STRIDE));
+		TALLOC_FREE(scan.db);
+	}
+
+	/* What deploy sees: the memory status for too little memory, the
+	 * ordinary failure for anything else the collection refuses. */
+	memory_available = 1;
+	CHECK(memory_main(request, "copy") == TC_MEMORY_EXIT);
+	CHECK(tc_source_stat_read(tdb, &after) == 0 && tc_source_stat_same(&before, &after));
+#ifdef MEMORY_DATA_LIMIT_CASE
+	/* With the kernel's answer, which has room, but a data limit too low
+	 * for the keys: the allocation fails, and deploy sees the same status. */
+	{
+		pid_t child = fork();
+		int status;
+		CHECK(child >= 0);
+		if (child == 0) {
+			char *const args[] = {memory_program, discard_const_p(char, MEMORY_DATA_LIMIT_CASE),
+					      request, NULL};
+			execvp(memory_program, args);
+			_exit(127);
+		}
+		CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+#endif
+	db = dbwrap_local_open(frame, malformed, 0, TDB_DEFAULT, O_RDWR | O_CREAT, 0600,
+			       DBWRAP_LOCK_ORDER_2, DBWRAP_FLAG_NONE);
+	CHECK(db != NULL && NT_STATUS_IS_OK(dbwrap_store(db, (TDB_DATA){.dptr = wide_key, .dsize = sizeof(wide_key)},
+		(TDB_DATA){.dptr = (uint8_t *)value, .dsize = sizeof(value)}, DBWRAP_INSERT)));
+	TALLOC_FREE(db);
+	memory_request(request, dir, malformed, false);
+	memory_available = 0;
+	CHECK(memory_main(request, "copy") == 4);
+
+	/* The kernel's own answer: what a device can spare, and no limit
+	 * where the kernel does not say. */
+#if defined(__NetBSD__)
+	CHECK(tc_memory_available() > need && tc_memory_available() < UINT64_MAX);
+#else
+	CHECK(tc_memory_available() == UINT64_MAX);
+#endif
+	/* With it, a retire request naming every row sets the whole database
+	 * aside. */
+	memory_request(request, dir, tdb, true);
+	CHECK(memory_read(frame, &multi, request, true) == 0);
+	CHECK(tc_multi_retire(&multi) == 0 && multi.sources[0].retired == 2);
+	CHECK(access(tdb, F_OK) == -1 && errno == ENOENT && access(quarantine, F_OK) == 0);
+
+	CHECK(unlink(quarantine) == 0 && unlink(malformed) == 0 && unlink(request) == 0);
+	CHECK(rmdir(dir) == 0);
+	TALLOC_FREE(frame);
+}
+
 static void test_oversized(void)
 {
 	test_oversized_record();
@@ -3335,6 +3558,16 @@ static void test_oversized(void)
 
 int main(int argc, char **argv)
 {
+#ifdef MEMORY_DATA_LIMIT_CASE
+	if (argc == 3 && strcmp(argv[1], MEMORY_DATA_LIMIT_CASE) == 0) {
+		setup_logging(argv[0], DEBUG_STDERR);
+		return memory_data_limit(argv[2]);
+	}
+	if (strchr(argv[0], '/') == NULL || realpath(argv[0], memory_program) == NULL) {
+		CHECK((size_t)snprintf(memory_program, sizeof(memory_program), "%s", argv[0]) <
+		      sizeof(memory_program));
+	}
+#endif
 	CHECK(argc == 2);
 	setup_logging(argv[0], DEBUG_STDERR);
 	if (!strcmp(argv[1], "guard") || !strcmp(argv[1], "all")) test_guard();
@@ -3391,6 +3624,7 @@ int main(int argc, char **argv)
 		test_skip_on_open();
 		test_skips();
 	}
+	if (strcmp(argv[1], "memory") == 0 || strcmp(argv[1], "all") == 0) test_memory();
 	if (strcmp(argv[1], "hfs") == 0 || strcmp(argv[1], "all") == 0) {
 		test_hfs();
 	}
@@ -3410,6 +3644,7 @@ int main(int argc, char **argv)
 	    strcmp(argv[1], "drop_verified") != 0 &&
 	    strcmp(argv[1], "skips") != 0 &&
 	    strcmp(argv[1], "hfs") != 0 &&
+	    strcmp(argv[1], "memory") != 0 &&
 	    strcmp(argv[1], "resume") != 0 &&
 	    strcmp(argv[1], "orphans") != 0 &&
 	    strcmp(argv[1], "scan") != 0)

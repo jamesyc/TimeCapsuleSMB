@@ -74,7 +74,7 @@ def device(tmp_path, monkeypatch):
     state = SimpleNamespace(volumes=volumes, source=source, calls=[], mounted={UUID_A, UUID_B}, fail=None,
                             reads=[], native={UUID_A: "old", UUID_B: "old"},
                             kind={UUID_A: "M", UUID_B: "M"}, oversized={}, skipped={}, rows={}, absent=True,
-                            dropped=False, fail_save_after_drop=set(), moved=False, dev={})
+                            dropped=False, fail_save_after_drop=set(), moved=False, dev={}, available={})
     keys = {UUID_A: KEY_A, UUID_B: KEY_B, UUID_C: KEY_C}
     monkeypatch.setattr(m, "read_mast_volumes_conn", lambda _conn: state.volumes)
     monkeypatch.setattr(m, "ensure_volume_root_mounted_conn", lambda _c, root, *_a, **_k: any(v.volume_root == root and v.adisk_uuid in state.mounted for v in state.volumes))
@@ -154,12 +154,17 @@ def device(tmp_path, monkeypatch):
             state.native[key] = "migrated"
         return {"version": 1, "entries": 3, "oversized": state.oversized.get(key, NO_OVERSIZED),
                 "skipped": state.skipped.get(key, NO_SKIPPED), "sources": [
-            {"index": i, "total": 2, "retired": 0, "deleted": 0,
+            {"index": i, "total": 2, "retired": 0, "deleted": 0, "available_kib": state.available.get(key),
              "coverage": [[state.kind[key], keys[key]]] if phase == "cleanup" and key in rows[i] else []}
             for i in range(len(sources))]}
 
+    def ssh_text(conn, command, **kwargs):
+        # run_ssh returns text; run_ssh_input bytes.
+        done = ssh(conn, command, **kwargs)
+        return subprocess.CompletedProcess(done.args, done.returncode, done.stdout.decode(), done.stderr.decode())
+
     monkeypatch.setattr(m, "_read", read)
-    monkeypatch.setattr(m, "run_ssh", ssh)
+    monkeypatch.setattr(m, "run_ssh", ssh_text)
     monkeypatch.setattr(m, "run_ssh_input", ssh)
     monkeypatch.setattr(m, "_native", native)
     state.connection = SshConnection("test", "", "")
@@ -537,6 +542,117 @@ def test_native_command_still_passes_the_request_to_the_migrator(monkeypatch, tm
     assert m._native(SshConnection("test", "", ""), ["multi", "copy"], request=request) == json.loads(request)
 
 
+@pytest.mark.parametrize("status, error", [(5, m.MigrationMemoryError), (4, m.MigrationExitError)])
+def test_only_the_memory_status_says_the_migrator_changed_nothing(monkeypatch, status, error):
+    """5 is the migrator's TC_MEMORY_EXIT: the records did not fit in the
+    device's free memory, found before any write. Deploy installs without
+    migrating on that one status and fails on any other."""
+    monkeypatch.setattr(m, "run_ssh_input",
+                        lambda *_a, **_k: subprocess.CompletedProcess([], status, b"", b"not enough memory"))
+    monkeypatch.setattr(m, "run_ssh", lambda *_a, **_k: SimpleNamespace(stdout=""))
+    with pytest.raises(m.MigrationExitError) as caught:
+        m._native(SshConnection("test", "", ""), ["multi", "copy"], log="/disk/log")
+    assert type(caught.value) is error
+    assert (caught.value.status, caught.value.signal, caught.value.connection_lost) == (status, None, False)
+
+
+LOG_WITH_REFUSALS = (
+    "source db=1/2 uuid=11111111-1111-1111-1111-111111111111 path=/Volumes/dk2/a: b/xattr.tdb\n"
+    "memory records=300000 need_kib=6152 available_kib=150000\n"
+    "source db=2/2 uuid=22222222-2222-2222-2222-222222222222 path=/Volumes/dk3/xattr.tdb\n"
+    "memory records=7000000 need_kib=143554 available_kib=143000\n"
+    "not enough memory for the records of /Volumes/dk2/a: b/xattr.tdb: 7000000 records need 143554 KiB, "
+    "143000 KiB available\n"
+    "unable to enumerate TDB records: Cannot allocate memory\n"
+)
+
+
+@pytest.mark.parametrize("log, figures", [
+    # The deploy log holds the migrator's stderr; the last refusal counts.
+    (LOG_WITH_REFUSALS, (7_000_000, 143_554, 143_000)),
+    # NetBSD 4's allocator refused, past its data limit.
+    ("not enough memory for the records of /x.tdb: 3000000 records need 61523 KiB, 120000 KiB available, "
+     "and the allocation failed\n", (3_000_000, 61_523, 120_000)),
+    # A coverage allocation that failed has no refusal line.
+    ("multi migration failed phase=copy error=Cannot allocate memory\n", (None, None, None)),
+])
+def test_the_memory_error_carries_the_migrators_figures(monkeypatch, log, figures):
+    monkeypatch.setattr(m, "run_ssh_input", lambda *_a, **_k: subprocess.CompletedProcess([], 5, b"", b""))
+    monkeypatch.setattr(m, "run_ssh", lambda *_a, **_k: SimpleNamespace(stdout=log))
+    with pytest.raises(m.MigrationMemoryError) as caught:
+        m._native(SshConnection("test", "", ""), ["multi", "copy"], log="/disk/log")
+    assert (caught.value.records, caught.value.need_kib, caught.value.available_kib) == figures
+
+
+def test_a_receipt_is_read_whole_in_time_for_its_size(monkeypatch, tmp_path):
+    """A receipt lists a key per legacy row, so its size follows the rows the
+    migrator could hold, not a byte count: it is read whole, with a time limit
+    that grows with it. The other documents deploy reads stay bounded."""
+    timeouts: list[int] = []
+
+    def ssh(_conn, command, *, input_bytes=b"", check=True, timeout=120, **_kwargs):
+        timeouts.append(timeout)
+        return subprocess.run(["/bin/sh", "-c", command], input=input_bytes, capture_output=True, check=check)
+
+    monkeypatch.setattr(m, "run_ssh", lambda conn, command, **kwargs: subprocess.run(
+        ["/bin/sh", "-c", command], capture_output=True, text=True, check=kwargs.get("check", True)))
+    monkeypatch.setattr(m, "run_ssh_input", ssh)
+    connection = SshConnection("test", "", "")
+    small, large = tmp_path / "small.json", tmp_path / "large.json"
+    small.write_bytes(b"x" * 300_000)
+    with large.open("wb") as sparse:
+        sparse.truncate(8 * 1024 * 1024)
+    assert m._read_receipt(connection, str(small)) == small.read_bytes()
+    assert timeouts[-1] == 120
+    assert m._read_receipt(connection, str(large)) == large.read_bytes()
+    # 8 MiB at the half MiB a second the limit allows.
+    assert timeouts[-1] == 120 + 16
+    timeouts.clear()
+    assert m._read_receipt(connection, str(tmp_path / "missing")) == b""
+    assert timeouts == []
+    assert 65536 <= len(m._read(connection, str(small))) < 300_000
+
+
+def test_a_receipt_without_a_readable_size_is_logged_and_walked_again(device, monkeypatch):
+    """A receipt that is there but whose size ls does not give is read as no
+    receipt, so the volumes are walked again, and the deploy log says why."""
+    inv = device.inventory(); device.inspect(inv); device.phase(inv, "copy"); device.phase(inv, "cleanup")
+    assert set(inv.completed) == {UUID_A, UUID_B}
+    plain = m.run_ssh
+
+    def odd_ls(conn, command, **kwargs):
+        if "/bin/ls -ln" in command:
+            return subprocess.CompletedProcess(command, 0, "?\n", "")
+        return plain(conn, command, **kwargs)
+
+    monkeypatch.setattr(m, "run_ssh", odd_ls)
+    device.calls.clear()
+    later = device.inventory(); device.inspect(later)
+    receipt = str(device.source) + m.RECEIPT_SUFFIX
+    assert later.completed == {} and f"receipt_unreadable path={receipt}" in later.output
+
+
+def test_a_receipt_is_written_in_time_for_its_size(device, monkeypatch):
+    """Each copy of a receipt, beside every source path and alias, gets the
+    time its size needs: about 2 MiB/s reach the devices' disks."""
+    inv = device.inventory(); device.inspect(inv)
+    keys = [f"{index:032x}" for index in range(100_000)]
+    inv.completed[UUID_A] = {"coverage": {m.source_id(inv.sources[0]): [["M", key] for key in keys]},
+                             "completed_at": 1, "entries": len(keys)}
+    written: list[tuple[int, int]] = []
+    plain = m.run_ssh_input
+
+    def run(connection, command, *, input_bytes=b"", **kwargs):
+        if command.startswith("umask"):
+            written.append((len(input_bytes), kwargs["timeout"]))
+        return plain(connection, command, input_bytes=input_bytes, **kwargs)
+
+    monkeypatch.setattr(m, "run_ssh_input", run)
+    m.save_progress(device.connection, inv)
+    assert written and all(timeout == m.receipt_timeout(size) for size, timeout in written)
+    assert all(size > 4_000_000 and timeout > 120 for size, timeout in written)
+
+
 KEY_X = "04000000000000000100000000000000"
 
 
@@ -637,6 +753,35 @@ def test_native_report_validation_rejects_status_and_schema_mismatches(device, c
     else: raise AssertionError(change)
     with pytest.raises(RuntimeError, match="Invalid migration"):
         m.validate_native_report(report, inv)
+
+
+@pytest.mark.parametrize("available", [-1, "9000", True, 1.5])
+def test_a_reported_budget_must_be_a_count_of_kib(device, available):
+    inv = device.inventory(); device.inspect(inv)
+    report = {"version": 1, "entries": 1, "oversized": NO_OVERSIZED, "skipped": NO_SKIPPED,
+              "sources": [{"index": 0, "total": 1, "retired": 0, "deleted": 0, "coverage": []}]}
+    # Missing (an older migrator) or null (a kernel that does not say) is fine.
+    m.validate_native_report(copy.deepcopy(report), inv)
+    report["sources"][0]["available_kib"] = None
+    m.validate_native_report(copy.deepcopy(report), inv)
+    report["sources"][0]["available_kib"] = available
+    with pytest.raises(RuntimeError, match="Invalid migration"):
+        m.validate_native_report(report, inv)
+
+
+def test_a_phase_keeps_the_most_rows_and_the_least_memory_its_runs_saw(device):
+    """Each volume's run reports its sources' rows and the memory it could
+    take; deploy records the closest the phase came to the limit."""
+    device.available = {UUID_A: 9000, UUID_B: 7000}
+    inv = device.inventory(); device.inspect(inv); device.phase(inv, "copy")
+    figures = inv.memory["copy"]
+    rows = sum(2 for _source in inv.sources)
+    assert (figures.records, figures.available_kib) == (rows, 7000)
+    assert figures.need_kib == rows * 21 // 1024
+    # Without a figure from the kernel there is none to keep.
+    device.available = {}
+    later = device.inventory(); device.inspect(later); device.phase(later, "copy")
+    assert later.memory["copy"].available_kib is None and later.memory["copy"].records == rows
 
 
 def drop_report(deleted=1, retired=0, backup="/x.orphaned.1"):
@@ -847,6 +992,24 @@ def test_receipt_accepts_known_coverage_kinds_and_rescans_on_unknown_ones(device
         assert m.decode_receipt(json.dumps(bad).encode()) is None
 
 
+def test_a_receipt_past_the_old_key_limit_is_saved_trusted_and_retired(device):
+    """A disk whose database holds 274,872 rows, more than 2^18 (issue 454).
+    Its receipt (about 11 MB) is saved, read back whole by the next deploy,
+    trusted, and every row is named in that deploy's retirement request."""
+    count = 274_872
+    keys = [f"{index:032x}" for index in range(count)]
+    inv = device.inventory(); device.inspect(inv)
+    inv.completed[UUID_A] = {"coverage": {m.source_id(inv.sources[0]): [["M", key] for key in keys]},
+                             "completed_at": 1, "entries": count}
+    m.save_progress(device.connection, inv)
+    assert len(Path(str(device.source) + m.RECEIPT_SUFFIX).read_bytes()) > 10 * 1024 * 1024
+    later = device.inventory(); device.inspect(later)
+    assert set(later.completed) == {UUID_A}
+    assert m.covered_keys(later, later.sources[0]) == dict.fromkeys(keys, "M")
+    lines = m.request_bytes(later).decode().splitlines()
+    assert sum(line.startswith("K 0 M ") for line in lines) == count
+
+
 def test_aliases_are_deduplicated_and_each_receipt_keeps_the_original_decoder(device):
     other = Path(device.volumes[0].volume_root) / "tc-netbsd7/private/xattr.tdb"
     other.parent.mkdir(parents=True)
@@ -1036,6 +1199,46 @@ def test_after_a_drop_every_spelling_of_the_database_has_a_current_receipt(devic
     inv = device.inventory(); device.inspect(inv); device.phase(inv, "copy"); device.phase(inv, "cleanup")
     assert not device.scan_calls() and "K 0 M" not in retire_request(device).decode()
     assert inv.dropped_rows == 0
+
+
+def test_an_aliased_receipt_crosses_ssh_once_and_is_copied_on_the_device(device, monkeypatch):
+    """Every path of a source gets the receipt, but only the first gets it
+    over SSH: the device copies it to the others, each with the time its size
+    needs."""
+    alias = aliased_source(device)
+    inv = device.inventory(); device.inspect(inv)
+    keys = [f"{index:032x}" for index in range(50_000)]
+    inv.completed[UUID_A] = {"coverage": {m.source_id(inv.sources[0]): [["M", key] for key in keys]},
+                             "completed_at": 1, "entries": len(keys)}
+    sent: list[tuple[str, int, int]] = []
+    plain = m.run_ssh_input
+
+    def run(connection, command, *, input_bytes=b"", **kwargs):
+        if command.startswith("umask"):
+            sent.append((command, len(input_bytes), kwargs["timeout"]))
+        return plain(connection, command, input_bytes=input_bytes, **kwargs)
+
+    monkeypatch.setattr(m, "run_ssh_input", run)
+    m.save_progress(device.connection, inv)
+    canonical = Path(str(device.source) + m.RECEIPT_SUFFIX)
+    copied = Path(str(alias) + m.RECEIPT_SUFFIX)
+    assert [(size > 2_000_000, timeout) for _command, size, timeout in sent] == [
+        (True, m.receipt_timeout(len(canonical.read_bytes()))), (False, m.receipt_timeout(len(canonical.read_bytes())))]
+    assert sent[1][0] == f"umask 077; cat {shlex.quote(str(canonical))} > {shlex.quote(str(copied))} && /bin/sync"
+    assert copied.read_bytes() == canonical.read_bytes()
+    assert set(m.decode_receipt(copied.read_bytes())["completed"]) == {UUID_A}
+
+
+def test_a_receipt_is_checked_before_it_is_written(device, monkeypatch):
+    """An invalid document is refused before anything reaches the disk."""
+    inv = device.inventory(); device.inspect(inv)
+    canonical = Path(str(device.source) + m.RECEIPT_SUFFIX)
+    before = canonical.read_bytes()
+    inv.completed[UUID_A] = {"coverage": {m.source_id(inv.sources[0]): [["M", "not-a-key"]]},
+                             "completed_at": 1, "entries": 1}
+    with pytest.raises(RuntimeError, match="Invalid migration completion document"):
+        m.save_progress(device.connection, inv)
+    assert canonical.read_bytes() == before
 
 
 def test_a_stale_alias_receipt_after_a_drop_is_ignored_and_rewritten(device):

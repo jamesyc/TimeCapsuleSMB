@@ -200,6 +200,7 @@ Releases before native storage kept Mac metadata in `.samba4/private/xattr.tdb` 
 - An interrupted deploy can be rerun: the old files are only read until their values are verified. When databases disagree about an attribute, the newest file wins.
 - A disk that is not attached keeps its rows in the database. Attach it and deploy again to migrate them.
 - `xattr.tdb.migration-progress.json`, beside the database, lists the finished volumes so later deploys skip them. If it is lost, the next deploy scans those volumes again.
+- The migration keeps 21 bytes per database row in the device's memory. If the device cannot spare that much (its free memory, less an eighth of its RAM), deploy stops migrating, finishes the install and says so. The database stays as it was, and the next deploy tries again. If memory runs short while copying, metadata not copied yet is not visible over SMB. If it runs short during cleanup, everything was copied and only the old database is left.
 - Rows for files that are gone from a fully scanned disk are kept: the database is renamed `xattr.tdb.orphaned.N`. Only Uninstall and Wipe Internal Disk delete these files.
 - A value too large for HFS stays where it was, in a set-aside database or in its `._` file, which Samba hides. macOS sandbox containers carry such values (8-41 KB `com.apple.data-container-personality`). Deploy lists them when it finishes.
 - The logs are `.samba4/logs/xattr-migration-copy.log` and `xattr-migration-cleanup.log`. A damaged `._` file or database stops the deploy before anything is changed.

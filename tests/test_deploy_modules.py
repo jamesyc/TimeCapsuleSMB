@@ -52,7 +52,9 @@ from timecapsulesmb.deploy.executor import (
     upload_deployment_payload,
 )
 from timecapsulesmb.deploy.migration import (
+    MemoryFigures,
     MigrationExitError,
+    MigrationMemoryError,
     MigrationInventory,
     MigrationStalledError,
     OversizedSummary,
@@ -831,7 +833,8 @@ class DeployModuleTests(unittest.TestCase):
                 self.assertNotIn("legacy_metadata", migrate.call_args_list[0].kwargs)
 
     def _run_migration_reporting(self, summaries: dict[str, OversizedSummary | None], dropped: int = 0,
-                                 skipped: dict[str, SkippedSummary | None] | None = None):
+                                 skipped: dict[str, SkippedSummary | None] | None = None,
+                                 memory: dict[str, MemoryFigures | None] | None = None):
         messages: list[str] = []
         measurements: list[tuple[str, dict[str, object]]] = []
         root = self._mast_volume()
@@ -840,7 +843,7 @@ class DeployModuleTests(unittest.TestCase):
             # Only cleanup's retirement can drop verified rows.
             rows = dropped if phase == "cleanup" else 0
             return XattrMigrationResult(f"phase={phase}", (root,), (), summaries[phase], rows, bool(rows),
-                                        (skipped or {}).get(phase))
+                                        (skipped or {}).get(phase), (memory or {}).get(phase))
 
         upload_and_verify_deployment_payload(
             AppConfig.from_values({}),
@@ -1179,6 +1182,19 @@ class DeployModuleTests(unittest.TestCase):
                 self.assertEqual(shown, phase == "cleanup")
                 self.assertEqual("  /Volumes/dk2/Photos/._x.jpg" in messages, phase == "cleanup")
 
+    def test_a_migration_that_fit_records_how_close_it_came(self) -> None:
+        """A successful phase records the same figures as one that ran short:
+        the rows its runs held, what they needed and the least memory any
+        had. A phase with no rows, or no figures, records none."""
+        memory = {"copy": MemoryFigures(300_000, 120_000), "cleanup": MemoryFigures(300_000, None)}
+        _messages, migrations = self._run_migration_reporting({"copy": None, "cleanup": None}, memory=memory)
+        figures = [(f.get("records"), f.get("need_kib"), f.get("available_kib")) for f in migrations]
+        self.assertEqual(figures, [(300_000, 6152, 120_000), (300_000, 6152, None)])
+        for empty in ({"copy": None, "cleanup": None}, {"copy": MemoryFigures(), "cleanup": MemoryFigures()}):
+            with self.subTest(empty=empty):
+                _messages, migrations = self._run_migration_reporting({"copy": None, "cleanup": None}, memory=empty)
+                self.assertFalse(any("records" in fields for fields in migrations))
+
     def test_dropped_verified_rows_are_recorded_for_cleanup_without_the_copy_path(self) -> None:
         for dropped in (0, 3):
             with self.subTest(dropped=dropped):
@@ -1327,6 +1343,120 @@ class DeployModuleTests(unittest.TestCase):
                     verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
                 )
         return caught.exception, summaries, unreadable, prepared.plan.payload_dir
+
+    def _deploy_short_of_memory(self, failing: str, finished: SkippedSummary | None = None,
+                                kept: OversizedSummary | None = None):
+        """Run a deploy whose migrator finds too little free memory in the
+        failing phase, after the volumes before it left finished's skipped
+        entries. Returns the phases it ran, the summaries shown, the
+        measurements and the uploads."""
+        volume = self._mast_volume()
+        path = "/Volumes/dk2/.samba4/private/xattr.tdb"
+        inventory = MigrationInventory((volume,), [{"path": path}], [], [], "")
+        inventory.sources = [{"uuid": volume.adisk_uuid, "path": path, "aliases": []}]
+        phases: list[str] = []
+        summaries: list[Summary] = []
+        measurements: list[tuple[str, dict]] = []
+        uploads = mock.Mock()
+        prepared = self._prepared_deploy_plan()
+
+        def migrate(_connection, _plan, *, phase: str, inventory, claims):
+            phases.append(phase)
+            if phase == failing:
+                inventory.skipped[phase] = finished
+                if kept is not None:
+                    inventory.oversized[phase] = kept
+                raise MigrationMemoryError(
+                    "Native metadata migration failed with exit status 5.", 5,
+                    "not enough memory for the records of /Volumes/dk2/.samba4/private/xattr.tdb: "
+                    "6000000 records need 123046 KiB, 98304 KiB available")
+            return XattrMigrationResult(f"phase={phase}", (volume,), (), None, 0, False, None)
+
+        with mock.patch("timecapsulesmb.services.deploy.inventory_metadata", return_value=inventory), \
+                mock.patch("timecapsulesmb.services.deploy.inspect_sources"):
+            upload_and_verify_deployment_payload(
+                AppConfig.from_values({}), SshConnection("host", "pw", ""), prepared, DeployRuntimeConfig(),
+                callbacks=OperationCallbacks(
+                    log_summary=summaries.append,
+                    record_execution_measurement=lambda kind, **fields: measurements.append((kind, fields))),
+                run_remote_actions_func=mock.Mock(), upload_payload_func=uploads,
+                migrate_xattrs_func=migrate,
+                probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
+                read_volume_space_func=roomy_payload_disk,
+                flush_remote_writes=mock.Mock(),
+                verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
+            )
+        return phases, summaries, measurements, uploads, prepared.plan
+
+    def test_a_migration_short_of_memory_installs_without_migrating(self) -> None:
+        """The migrator reads every legacy database before it writes anything,
+        so a run that found too little free memory changed nothing: the
+        install finishes, the user hears what that leaves, and the next
+        deploy tries again. Short in copy, metadata may be missing; short in
+        cleanup, copy finished and only the old database stays."""
+        for failing, ran, notice in (("copy", ["copy"], "migration.not_converted_memory"),
+                                     ("cleanup", ["copy", "cleanup"], "migration.not_removed_memory")):
+            with self.subTest(failing=failing):
+                phases, summaries, measurements, uploads, plan = self._deploy_short_of_memory(failing)
+                # A copy short of memory skips cleanup and retirement too.
+                self.assertEqual(phases, ran)
+                self.assertEqual([s.key for s in summaries if s.key.startswith("migration.")], [notice])
+                skipped = [fields for kind, fields in measurements
+                           if kind == "xattr_migration" and fields["result"] == "skipped"]
+                self.assertEqual([(f["phase"], f["reason"]) for f in skipped], [(failing, "insufficient_memory")])
+                # How far past the device's memory it was, from the
+                # migrator's refusal.
+                self.assertEqual((skipped[0]["records"], skipped[0]["need_kib"], skipped[0]["available_kib"]),
+                                 (6_000_000, 123_046, 98_304))
+                # The install went on to its last writes: the config and rc.local.
+                written = [transfer.destination for call in uploads.call_args_list
+                           for transfer in call.args[0].uploads]
+                self.assertIn(plan.boot_upload.destination, written)
+                self.assertIn(plan.config_upload.destination, written)
+
+    def test_skips_of_volumes_finished_before_memory_ran_short_are_still_shown(self) -> None:
+        """A volume whose cleanup finished is saved as complete and never
+        walked again: a later volume, or the retirement, running short of
+        memory must not swallow its skipped entries. Copy's are not final
+        (every volume is walked again), so they are only counted."""
+        finished = SkippedSummary({**dict.fromkeys(SKIP_REASONS, 0), "malformed": 1},
+                                  [SkippedEntry("malformed", "/Volumes/dk2/Photos/._x.jpg")])
+        for failing, shown in (("copy", []), ("cleanup", ["migration.skipped_malformed", "migration.skipped_path"])):
+            with self.subTest(failing=failing):
+                _phases, summaries, measurements, _uploads, _plan = self._deploy_short_of_memory(failing, finished)
+                notice = "migration.not_converted_memory" if failing == "copy" else "migration.not_removed_memory"
+                self.assertEqual([s.key for s in summaries if s.key.startswith("migration.")], [*shown, notice])
+                self.assertEqual([s.args for s in summaries if s.key == "migration.skipped_path"],
+                                 [("/Volumes/dk2/Photos/._x.jpg",)] if shown else [])
+                skipped = [fields for kind, fields in measurements
+                           if kind == "xattr_migration" and fields["result"] == "skipped"]
+                self.assertEqual(skipped[0]["skipped_malformed"], 1)
+
+    def test_kept_values_of_volumes_finished_before_memory_ran_short_are_still_shown(self) -> None:
+        """A volume whose cleanup finished is never walked again, so its kept
+        values show now. Its database stays in place, and the sentence that
+        says everything else was migrated is left out: it is not true yet."""
+        kept = OversizedSummary(tdb=2, appledouble=0, values=[
+            OversizedValue("tdb", "/Volumes/dk2/Library/Containers/app", "com.apple.data-container-personality", 8192),
+            OversizedValue("tdb", "/Volumes/dk2/Photos", "com.apple.ResourceFork", 9000)])
+        for failing, shown in (("copy", []), ("cleanup", ["migration.kept_too_large", "migration.kept_in_database_in_place",
+                                                          "migration.kept_value", "migration.kept_value"])):
+            with self.subTest(failing=failing):
+                _phases, summaries, measurements, _uploads, _plan = self._deploy_short_of_memory(
+                    failing, kept=OversizedSummary(kept.tdb, kept.appledouble, list(kept.values)))
+                notice = "migration.not_converted_memory" if failing == "copy" else "migration.not_removed_memory"
+                self.assertEqual([s.key for s in summaries if s.key.startswith("migration.")], [*shown, notice])
+                skipped = [fields for kind, fields in measurements
+                           if kind == "xattr_migration" and fields["result"] == "skipped"]
+                self.assertEqual(skipped[0]["oversized_tdb"], 2)
+
+    def test_only_the_memory_status_installs_without_migrating(self) -> None:
+        """Any other exit status still fails the deploy: the run may have
+        written values, and the user needs its guidance."""
+        caught, summaries, _unreadable, _dir = self._fail_migration(
+            MigrationExitError("Native metadata migration failed with exit status 4.", 4))
+        self.assertEqual(caught.code, "xattr_migration_failed")
+        self.assertFalse(any(s.key == "migration.not_converted_memory" for s in summaries))
 
     def _assert_names_folder(self, summaries: list[Summary]) -> None:
         # The app's error line is fixed text, so its log names the folder.

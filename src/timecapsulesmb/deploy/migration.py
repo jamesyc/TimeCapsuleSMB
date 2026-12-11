@@ -23,9 +23,11 @@ from timecapsulesmb.transport.ssh import SshConnection, run_ssh, run_ssh_input
 VERSION = 1
 POLICY = "mtime-nsec-uuid-path/logical-value/v1"
 MAX_SOURCES = 32
-MAX_KEYS = 262144
-MAX_RECEIPT_BYTES = 32 * 1024 * 1024
 STALL_SECONDS = 300
+# The migrator's status when the source databases' records need more memory
+# than the device can spare (TC_MEMORY_EXIT). It reads every source before it
+# writes anything, so the run changed nothing.
+MEMORY_EXIT = 5
 # A progressing migration may legitimately run for hours. Direct exec preserves
 # its real status; if SSH disappears it may finish without the client, while the
 # process-local inactivity guard still bounds a stalled disk operation. It
@@ -38,6 +40,8 @@ RAM_HELPER = "/mnt/Memory/tc-xattr-hfs-migrate"
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 _KEY = re.compile(r"[0-9a-f]{32}\Z")
 _HASH = re.compile(r"[0-9a-f]{16}\Z")
+# tc_reserve_tdb_keys's refusal, on the migrator's stderr (its log).
+_MEMORY_REFUSAL = re.compile(r"not enough memory for the records of .*: (\d+) records need (\d+) KiB, (\d+) KiB available")
 _HEX = re.compile(r"(?:[0-9a-f]{2})+\Z")
 STAT_FIELDS = ("inode", "size", "mtime", "nsec", "hash")
 # M: verified value. O: proven orphan. X: verified, except values too large for
@@ -94,6 +98,20 @@ class MigrationExitError(RuntimeError):
         return self.status == 255
 
 
+class MigrationMemoryError(MigrationExitError):
+    """The records did not fit in the device's free memory (MEMORY_EXIT).
+    Nothing was written: deploy installs without converting them.
+
+    records, need_kib and available_kib are from the migrator's last
+    refusal line, None when its log did not hold one."""
+
+    def __init__(self, message: str, status: int, detail: str = "") -> None:
+        super().__init__(message, status)
+        found = _MEMORY_REFUSAL.findall(detail)
+        self.records, self.need_kib, self.available_kib = (
+            tuple(int(number) for number in found[-1]) if found else (None, None, None))
+
+
 def normalized_uuid(value: str) -> str:
     try:
         return str(uuid.UUID(value))
@@ -135,7 +153,6 @@ def validate_source(source: object) -> dict:
 def validate_coverage(value: object, allowed_sources: set[str]) -> dict[str, list[list[str]]]:
     if not isinstance(value, dict) or set(value) != allowed_sources:
         raise ValueError("incomplete source coverage")
-    total = 0
     for records in value.values():
         if not isinstance(records, list):
             raise ValueError("invalid key coverage")
@@ -145,17 +162,13 @@ def validate_coverage(value: object, allowed_sources: set[str]) -> dict[str, lis
                     or not isinstance(record[1], str) or not _KEY.fullmatch(record[1]) or record[1] in seen):
                 raise ValueError("invalid or duplicate covered key")
             seen.add(record[1])
-        total += len(records)
-    if total > MAX_KEYS:
-        raise ValueError("too many covered keys")
     return value
 
 
-def decode_receipt(raw: bytes) -> dict | None:
+def validate_receipt(doc: object) -> dict | None:
+    """A receipt's checks: on a document before it is written, and after one
+    is read. None if anything is wrong."""
     try:
-        if len(raw) > MAX_RECEIPT_BYTES:
-            return None
-        doc = json.loads(raw)
         if doc["version"] != VERSION or doc["policy"] != POLICY:
             return None
         sources = [validate_source(source) for source in doc["sources"]]
@@ -171,6 +184,14 @@ def decode_receipt(raw: bytes) -> dict | None:
         return {**doc, "sources": sources}
     except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
         return None
+
+
+def decode_receipt(raw: bytes) -> dict | None:
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return validate_receipt(doc)
 
 
 def compatible_receipts(sources: list[dict], receipts: list[dict], available_uuids: set[str] | None = None) -> tuple[list[dict], dict]:
@@ -311,6 +332,32 @@ def decode_skipped(report: dict) -> SkippedSummary:
     return SkippedSummary(counts, entries)
 
 
+# What the migrator holds per legacy row in the device's memory: its key
+# (struct tc_tdb_key) and its coverage byte (tc_reserve_tdb_keys).
+KEY_BYTES = 21
+
+
+@dataclass
+class MemoryFigures:
+    """How close a phase's runs came to the device's memory: the most rows
+    one run held, and the least memory any of them found it could take (None
+    where the kernel does not say)."""
+    records: int = 0
+    available_kib: int | None = None
+
+    @property
+    def need_kib(self) -> int:
+        return self.records * KEY_BYTES // 1024
+
+    def add(self, report: dict) -> None:
+        sources = report["sources"]
+        self.records = max(self.records, sum(source["total"] for source in sources))
+        for source in sources:
+            available = source.get("available_kib")
+            if available is not None and (self.available_kib is None or available < self.available_kib):
+                self.available_kib = available
+
+
 @dataclass
 class MigrationInventory:
     volumes: tuple[MaStVolume, ...]
@@ -326,6 +373,7 @@ class MigrationInventory:
     # Per phase, for deploy to show the user and record in telemetry.
     oversized: dict[str, OversizedSummary] = field(default_factory=dict)
     skipped: dict[str, SkippedSummary] = field(default_factory=dict)
+    memory: dict[str, MemoryFigures] = field(default_factory=dict)
     # Verified rows a lone retained source dropped, and the copy made first.
     dropped_rows: int = 0
     backup: str | None = None
@@ -336,6 +384,32 @@ def _read(connection: SshConnection, path: str, *, limit: int = 65536) -> bytes:
     # caller bounds documents before parsing and distinguishes unreadable files.
     command = f"if [ -f {shlex.quote(path)} ]; then dd if={shlex.quote(path)} bs=1024 count={(limit // 1024) + 1} 2>/dev/null; else exit 0; fi"
     return run_ssh_input(connection, command).stdout
+
+
+# A receipt holds about 41 bytes per legacy row, and only the device's memory
+# bounds the rows (the migrator's own check), so the largest database a device
+# can hold gives a receipt past 200 MB. Over the deploy's SSH both firmware
+# generations write about 2 MiB/s (with the sync) and read 3-5 MiB/s; the time
+# limit allows a quarter of the slower, on top of the usual 120 s.
+RECEIPT_BYTES_PER_SECOND = 512 * 1024
+
+
+def receipt_timeout(size: int) -> int:
+    return 120 + size // RECEIPT_BYTES_PER_SECOND
+
+
+def _read_receipt(connection: SshConnection, path: str) -> bytes | None:
+    """A receipt whole, with a time limit that follows its size: b"" when
+    there is none, None when one is there but ls gave no size for it."""
+    quoted = shlex.quote(path)
+    size = run_ssh(connection, f'if [ -f {quoted} ]; then set -- $(/bin/ls -ln {quoted}) && echo "$5"; '
+                               'else echo none; fi', check=False).stdout.strip()
+    if size == "none":
+        return b""
+    if not size.isdigit():
+        return None
+    return run_ssh_input(connection, f"if [ -f {quoted} ]; then cat {quoted}; fi",
+                         timeout=receipt_timeout(int(size))).stdout
 
 
 def inventory_metadata(connection: SshConnection, plan, *, claims: VolumeClaims) -> MigrationInventory:
@@ -484,14 +558,12 @@ def _native(connection: SshConnection, arguments: list[str], *, request: bytes =
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()
         tail = _saved_log_snapshot(connection, log)
-        raise MigrationExitError(
-            f"Native metadata migration failed with exit status {result.returncode}"
-            f"{f': {detail}' if detail else ''}.\n"
-            f"Saved migration log snapshot ({log}; may be incomplete):\n{tail}",
-            result.returncode,
-        )
-    if len(result.stdout) > MAX_RECEIPT_BYTES:
-        raise RuntimeError("Migration coverage exceeds the supported size")
+        message = (f"Native metadata migration failed with exit status {result.returncode}"
+                   f"{f': {detail}' if detail else ''}.\n"
+                   f"Saved migration log snapshot ({log}; may be incomplete):\n{tail}")
+        if result.returncode == MEMORY_EXIT:
+            raise MigrationMemoryError(message, result.returncode, f"{detail}\n{tail}")
+        raise MigrationExitError(message, result.returncode)
     try:
         return json.loads(result.stdout)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -522,7 +594,11 @@ def inspect_sources(connection: SshConnection, inventory: MigrationInventory) ->
         if source not in inventory.sources:
             inventory.sources.append(source)
         by_inode[identity] = source
-        doc = decode_receipt(_read(connection, candidate["path"] + RECEIPT_SUFFIX, limit=MAX_RECEIPT_BYTES))
+        raw = _read_receipt(connection, candidate["path"] + RECEIPT_SUFFIX)
+        if raw is None:
+            # Read as no receipt: this deploy walks every volume again.
+            inventory.output.append(f"receipt_unreadable path={candidate['path'] + RECEIPT_SUFFIX}")
+        doc = decode_receipt(raw or b"")
         if doc:
             receipts.append(doc)
     for source in inventory.sources:
@@ -603,17 +679,26 @@ def request_bytes(inventory: MigrationInventory, root: tuple[MaStVolume, dict] |
 def save_progress(connection: SshConnection, inventory: MigrationInventory) -> None:
     doc = {"version": VERSION, "policy": POLICY, "cohort": cohort_hash(inventory.cohort),
            "sources": inventory.cohort, "completed": inventory.completed}
-    data = (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode()
-    if len(data) > MAX_RECEIPT_BYTES or decode_receipt(data) is None:
+    # Checked before it is serialized: parsing the bytes back would hold a
+    # second copy of every covered key.
+    if validate_receipt(doc) is None:
         raise RuntimeError("Invalid migration completion document")
-    for source in inventory.sources:
-        # A truncated update cannot become a valid receipt, but losing a
-        # receipt is not free: the next deploy walks every volume again and
-        # rewrites native values from rows still in the source. Only a lone
-        # source drops its verified rows (drops_verified_rows); several keep
-        # them until retirement. Flush before recording success in the log.
-        for path in [source["path"], *source["aliases"]]:
-            run_ssh_input(connection, f"umask 077; cat > {shlex.quote(path + RECEIPT_SUFFIX)} && /bin/sync", input_bytes=data)
+    data = (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    timeout = receipt_timeout(len(data))
+    # Beside every source path and alias. A truncated update cannot become a
+    # valid receipt, but losing a receipt is not free: the next deploy walks
+    # every volume again and rewrites native values from rows still in the
+    # source. Only a lone source drops its verified rows (drops_verified_rows);
+    # several keep them until retirement. Flush before recording success in
+    # the log. SSH carries the receipt once; the device copies it to the other
+    # paths, faster than SSH would carry it again.
+    paths = [shlex.quote(path + RECEIPT_SUFFIX) for source in inventory.sources
+             for path in (source["path"], *source["aliases"])]
+    if not paths:
+        return
+    run_ssh_input(connection, f"umask 077; cat > {paths[0]} && /bin/sync", input_bytes=data, timeout=timeout)
+    for path in paths[1:]:
+        run_ssh_input(connection, f"umask 077; cat {paths[0]} > {path} && /bin/sync", timeout=timeout)
 
 
 def validate_native_report(report: object, inventory: MigrationInventory,
@@ -640,8 +725,10 @@ def validate_native_report(report: object, inventory: MigrationInventory,
         retired = result.get("retired")
         deleted = result.get("deleted")
         records = result.get("coverage")
+        available = result.get("available_kib")
         if (
-            type(total) is not int
+            (available is not None and (type(available) is not int or available < 0))
+            or type(total) is not int
             or total < 0
             or type(retired) is not int
             or retired not in {0, 1, 2}
@@ -706,6 +793,7 @@ def migrate_phase(
     log = f"{plan.payload_dir}/logs/xattr-migration-{phase}.log"
     oversized = inventory.oversized.setdefault(phase, OversizedSummary())
     skipped = inventory.skipped.setdefault(phase, SkippedSummary())
+    memory = inventory.memory.setdefault(phase, MemoryFigures())
     run_ssh(connection, f"mkdir -p {shlex.quote(str(PurePosixPath(log).parent))} && printf '%s\\n' {shlex.quote(f'phase={phase} sources={len(inventory.sources)} stall_seconds={STALL_SECONDS}')} > {shlex.quote(log)} && /bin/date -u '+started_at=%Y-%m-%dT%H:%M:%SZ' >> {shlex.quote(log)}")
     current = read_mast_volumes_conn(connection)
     available = {normalized_uuid(v.adisk_uuid): v for v in current}
@@ -730,6 +818,7 @@ def migrate_phase(
             continue
         report = _native(connection, ["multi", phase], request=request_bytes(inventory, (volume, stat)), log=log)
         coverage = validate_native_report(report, inventory)
+        memory.add(report)
         kept = decode_oversized(report)
         oversized.tdb += kept.tdb
         oversized.appledouble += kept.appledouble
@@ -761,6 +850,7 @@ def migrate_phase(
                         if drop else None)
             report = _native(connection, ["multi", "retire"], request=request_bytes(inventory, drop_verified=drop), log=log)
             validate_native_report(report, inventory, verified_rows=verified)
+            memory.add(report)
             if drop and report["sources"][0]["deleted"]:
                 forget_dropped_rows(connection, inventory, report["sources"][0]["deleted"],
                                     os.fsdecode(bytes.fromhex(report["backup_hex"])))

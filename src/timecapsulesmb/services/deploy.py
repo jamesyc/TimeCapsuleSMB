@@ -29,6 +29,8 @@ from timecapsulesmb.deploy.migration import (
     CRASH_SIGNALS,
     MigrationExitError,
     MigrationInventory,
+    MemoryFigures,
+    MigrationMemoryError,
     MigrationStalledError,
     NATIVE_TIMEOUT_SECONDS,
     NATIVE_XATTR_LIMIT,
@@ -241,6 +243,22 @@ WAITING_FOR_PREVIOUS_MIGRATION = Summary(
     "migration.waiting_for_previous",
     "Waiting for the metadata migration from an earlier installation to finish...",
 )
+# The migrator could not hold the legacy databases' records in the device's
+# free memory and changed nothing; the install went on without migrating.
+# Copy: what an earlier deploy or disk already copied is visible, the rest is
+# not, so "may". Cleanup: copy finished on every connected disk, so their
+# metadata is in place and only the old database and its ._ files remain; a
+# disk that was not connected keeps its rows until a later deploy.
+MIGRATION_NOT_CONVERTED_MEMORY = Summary(
+    "migration.not_converted_memory",
+    "The device did not have enough free memory to finish migrating the legacy Samba database. The database was "
+    "left as it was, so some Mac metadata may not be visible over SMB, and each later install tries again.",
+)
+MIGRATION_NOT_REMOVED_MEMORY = Summary(
+    "migration.not_removed_memory",
+    "The Mac metadata on the connected disks was copied, but the device did not have enough free memory to finish "
+    "removing the legacy Samba database. The old database stays where it is, and each later install tries again.",
+)
 OVERSIZED_MESSAGE_EXAMPLES = 10
 OVERSIZED_TELEMETRY_NAMES = 10
 
@@ -264,10 +282,13 @@ def _share_path(path: str, volumes: Sequence[MaStVolume], internal_root: bool) -
 
 
 def _oversized_summaries(oversized: OversizedSummary,
-                         display: Callable[[str], str] = lambda path: path) -> list[Summary]:
+                         display: Callable[[str], str] = lambda path: path,
+                         *, finished: bool = True) -> list[Summary]:
     """Shown after cleanup, when the kept values and their database's fate are
     final. Each line is one whole sentence the app translates by its key; the
-    sentences that do not apply are left out, not rephrased."""
+    sentences that do not apply are left out, not rephrased. finished is False
+    when cleanup ran short of memory: "everything else was migrated" is then
+    not true, so that sentence is left out."""
     total = oversized.total
     too_large = total - oversized.folder_forks
     limit = f"{NATIVE_XATTR_LIMIT:,}"
@@ -284,13 +305,14 @@ def _oversized_summaries(oversized: OversizedSummary,
             "%lld folder has a resource fork, which an HFS folder cannot hold.",
             "%lld folders have a resource fork, which an HFS folder cannot hold.",
         ), (oversized.folder_forks,)))
-    lines.append(Summary("migration.kept_not_visible", _counted(
-        total,
-        "Apple's firmware cannot store it either, so it stays in legacy storage and is not visible over SMB; "
-        "everything else was migrated.",
-        "Apple's firmware cannot store them either, so they stay in legacy storage and are not visible over SMB; "
-        "everything else was migrated.",
-    ), (total,)))
+    if finished:
+        lines.append(Summary("migration.kept_not_visible", _counted(
+            total,
+            "Apple's firmware cannot store it either, so it stays in legacy storage and is not visible over SMB; "
+            "everything else was migrated.",
+            "Apple's firmware cannot store them either, so they stay in legacy storage and are not visible over SMB; "
+            "everything else was migrated.",
+        ), (total,)))
     if oversized.tdb:
         quarantined = oversized.database_outcome == "quarantined"
         where = ("which was kept as xattr.tdb.orphaned.N instead of being deleted" if quarantined
@@ -376,6 +398,14 @@ def _skipped_measurement(skipped: SkippedSummary | None) -> dict[str, object]:
     if skipped is None:
         return {}
     return {f"skipped_{reason}": skipped.counts[reason] for reason in SKIP_REASONS}
+
+
+def _memory_measurement(memory: MemoryFigures | None) -> dict[str, object]:
+    """The most rows a run held and the least memory any run had, the same
+    fields a run that found too little memory records."""
+    if memory is None or not memory.records:
+        return {}
+    return {"records": memory.records, "need_kib": memory.need_kib, "available_kib": memory.available_kib}
 
 
 def _oversized_measurement(oversized: OversizedSummary | None) -> dict[str, object]:
@@ -1537,6 +1567,47 @@ def upload_and_verify_deployment_payload(
             f"Native HFS metadata migration ({phase}) failed.", code=ErrorCode.XATTR_MIGRATION_FAILED, detail=detail,
         ) from exc
 
+    # Set when a phase's migrator found too little free memory: the install
+    # finishes without the later phases, and the next deploy tries again.
+    migration_skipped = False
+
+    def skip_migration(phase: str, started: float, log: str, exc: MigrationMemoryError) -> None:
+        nonlocal migration_skipped
+        migration_skipped = True
+        # The volumes this phase finished before memory ran short.
+        skipped = inventory.skipped.get(phase)
+        oversized = inventory.oversized.get(phase)
+        callbacks.measurement(
+            "xattr_migration",
+            phase=phase,
+            duration_sec=round(time.monotonic() - started, 3),
+            stall_sec=STALL_SECONDS,
+            timeout_sec=NATIVE_TIMEOUT_SECONDS,
+            log_path=log,
+            result="skipped",
+            reason="insufficient_memory",
+            records=exc.records,
+            need_kib=exc.need_kib,
+            available_kib=exc.available_kib,
+            **_oversized_measurement(oversized),
+            **_skipped_measurement(skipped),
+        )
+        # As for a failure: a volume whose cleanup finished is saved as
+        # complete and never walked again, so its kept values and skipped
+        # entries show now. Its database stays in place until a later deploy
+        # finishes, whatever retirement would have decided.
+        if phase == "cleanup":
+            if oversized is not None and oversized.total:
+                if oversized.tdb:
+                    oversized.database_outcome = "in_place"
+                for line in _oversized_summaries(oversized, share_path, finished=False):
+                    callbacks.message(line)
+            if skipped is not None:
+                for line in _skipped_summaries(skipped, share_path):
+                    callbacks.message(line)
+        callbacks.debug(**{f"xattr_migration_{phase}_skipped": str(exc)})
+        callbacks.message(MIGRATION_NOT_CONVERTED_MEMORY if phase == "copy" else MIGRATION_NOT_REMOVED_MEMORY)
+
     def run_xattr_migration_phase(phase: str) -> None:
         callbacks.stage(f"migrate_xattrs_{phase}")
         callbacks.message(
@@ -1558,6 +1629,9 @@ def upload_and_verify_deployment_payload(
                     inventory=inventory,
                     claims=claims,
                 )
+        except MigrationMemoryError as exc:
+            skip_migration(phase, migration_started, migration_log, exc)
+            return
         except BaseException as exc:
             raise_migration_failure(phase, migration_started, migration_log, exc)
         oversized = migration_result.oversized
@@ -1576,6 +1650,7 @@ def upload_and_verify_deployment_payload(
             result="success",
             **_oversized_measurement(oversized),
             **_skipped_measurement(migration_result.skipped),
+            **_memory_measurement(migration_result.memory),
             **dropped,
         )
         # Copy and cleanup find the same values; tell the user once, after
@@ -1857,7 +1932,7 @@ def upload_and_verify_deployment_payload(
         if on_before_flush is not None:
             on_before_flush()
         flush_remote_writes(connection)
-        if inventory.candidates:
+        if inventory.candidates and not migration_skipped:
             run_xattr_migration_phase("cleanup")
 
         # The capacity check counted these files, but it estimates from df

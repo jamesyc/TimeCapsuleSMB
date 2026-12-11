@@ -200,9 +200,11 @@ class FakeDevice:
         self.mount_fails = mount_fails
         self.commands: list[str] = []
         self.uploads: list[tuple[str, int]] = []
+        self.timeouts: dict[str, int] = {}
 
-    def sh(self, command: str, *, check: bool = True) -> str:
+    def sh(self, command: str, *, check: bool = True, timeout: int = 180) -> str:
         self.commands.append(command)
+        self.timeouts[command] = timeout
         if command == "/sbin/mount":
             ram = f"tmpfs on {DRIVER_RAM} type tmpfs (local)\n" if self.mounted else ""
             return "/dev/md0a on / type ffs (local)\n" + ram
@@ -271,6 +273,17 @@ class RunDriversTest(unittest.TestCase):
                                                 f"rmdir {DRIVER_RAM}", f"rm -rf {TMP}"])
         self.assertFalse(device.mounted)
         self.assertTrue(self.log.read_text().endswith("0 failed: []\n"))
+
+    def test_each_driver_gets_at_least_the_device_command_limit(self) -> None:
+        """The migrator's memory case builds a 24 MB database on the data disk,
+        about 100 s on NetBSD 4: its driver gets run.py's longer budget, the
+        others keep the device's usual limit."""
+        device = FakeDevice()
+        self.assertTrue(self.drive(device, tier="full", lane="4le"))
+        budgets = {command.split(f"{DRIVER_RAM}/")[1].split()[0]: device.timeouts[command]
+                   for command in self.runs(device)}
+        self.assertEqual(budgets.pop("tc_xattr_migrate_test"), 600)
+        self.assertEqual(set(budgets.values()), {180})
 
     def test_netbsd4_mounts_mfs_and_gives_the_migrator_its_scratch(self) -> None:
         device = FakeDevice()
