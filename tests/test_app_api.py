@@ -90,7 +90,15 @@ from timecapsulesmb.device.storage import (
 )
 from timecapsulesmb.deploy.executor import XattrMigrationResult
 from timecapsulesmb.deploy.planner import GENERATED_FLASH_CONFIG_SOURCE
-from timecapsulesmb.discovery.bonjour import BonjourQueryDiagnostics, BonjourDiscoverySnapshot, BonjourResolvedService, BonjourServiceInstance
+from timecapsulesmb.discovery.bonjour import (
+    BonjourDiscoveryError,
+    BonjourDiscoverySnapshot,
+    BonjourPermissionDenied,
+    BonjourQueryDiagnostics,
+    BonjourResolvedService,
+    BonjourServiceInstance,
+)
+from timecapsulesmb.discovery.models import BonjourFamilyDiscoveryAttempt
 from timecapsulesmb.integrations.acp import DBUG_SSH_VALUE, ACPAuthError, ACPConnectionError, ACPError
 from timecapsulesmb.services.reboot import SSH_ENABLE_NO_RETURN_MESSAGE, SSH_ENABLE_TIMEOUT_MESSAGE
 from timecapsulesmb.services.activation import OLDEST_ACTIVATABLE_RELEASE_TAG
@@ -3198,6 +3206,257 @@ class AppApiTests(unittest.TestCase):
         self.assertIn("Device SSH target host must not be a link-local address", error["message"])
         self.assertFalse(config_path.exists())
 
+    def named_airport(self, name: str = "Fred's AirPort Time Capsule", *, mac: str = DEVICE_AIRPORT_MAC,
+                      ipv4: str = "10.0.0.80") -> BonjourResolvedService:
+        return BonjourResolvedService(
+            name=name, hostname=f"{name.replace(' ', '-')}.local", service_type="_airport._tcp.local.", port=5009,
+            ipv4=[ipv4], properties={"syAP": "119", "waMA": mac.upper().replace(":", "-")},
+            fullname=f"{name}._airport._tcp.local.",
+        )
+
+    def browsing(self, *records: BonjourResolvedService, side_effect: Exception | None = None):
+        """Bonjour's AirPort browse for a typed device name."""
+        diagnostics = BonjourQueryDiagnostics("dns-sd", ["_airport._tcp.local."], 6, 6, len(records), len(records))
+        return mock.patch(
+            "timecapsulesmb.discovery.bonjour.BonjourQuery.browse",
+            return_value=(BonjourDiscoverySnapshot([], list(records)), diagnostics),
+            side_effect=side_effect,
+        )
+
+    def name_lookup(self) -> dict[str, object]:
+        finished = self._telemetry_client.emit.call_args_list[-1].kwargs
+        (lookup,) = finished["execution"]["measurements"]["device_name_lookup"]
+        return {key: value for key, value in lookup.items() if key != "browse_sec"}
+
+    def test_configure_takes_a_typed_device_name_as_that_airport(self) -> None:
+        # The app sends text with spaces in it as typed: the name AirPort
+        # Utility shows, which Add Device's "Hostname or IP address" gets.
+        collector = CollectingSink()
+        probed_hosts: list[str] = []
+
+        def capture_probe(connection: SshConnection) -> ProbedDeviceState:
+            probed_hosts.append(connection.host)
+            return probed_state()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / ".env"
+            with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", side_effect=capture_probe), \
+                    self.browsing(self.named_airport()):
+                rc = service.run_api_request(
+                    {
+                        "operation": "configure",
+                        "params": {"config": str(config_path), "host": "Fred's AirPort Time Capsule", "password": "pw"},
+                    },
+                    collector.sink,
+                )
+            values = parse_env_file(config_path)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(probed_hosts, ["root@10.0.0.80"])
+        self.assertEqual(values["TC_HOST"], "root@10.0.0.80")
+        # The app saves the device at the address the name led to.
+        self.assertEqual(self.assert_single_terminal_event(collector, "result")["payload"]["host"], "root@10.0.0.80")
+        # Counted on success too, unlike the debug fields.
+        self.assertEqual(self.name_lookup(), {"result": "found", "airports_seen": 1})
+        # One timeline row each: the search, then finding the address that
+        # answers ACP, after the config is loaded.
+        stages = [event["stage"] for event in collector.events_of_type("stage")]
+        self.assertEqual(stages[:3], ["load_existing_config", "find_device_by_name", "select_target"])
+        self.assertEqual(stages.count("select_target"), 1)
+
+    def test_configure_takes_a_one_word_name_that_is_no_hostname(self) -> None:
+        collector = CollectingSink()
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / ".env"
+            with mock.patch("timecapsulesmb.services.configure_target.resolve_host_ips", return_value=()) as resolve, \
+                    mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=probed_state()), \
+                    self.browsing(self.named_airport("GLaDOS")):
+                rc = service.run_api_request(
+                    {"operation": "configure", "params": {"config": str(config_path), "host": "GLaDOS", "password": "pw"}},
+                    collector.sink,
+                )
+            values = parse_env_file(config_path)
+
+        self.assertEqual(rc, 0)
+        resolve.assert_called_once_with("GLaDOS")
+        self.assertEqual(values["TC_HOST"], "root@10.0.0.80")
+
+    def test_a_name_that_leads_to_a_saved_airport_tells_the_app_where(self) -> None:
+        # Add Device runs again as the saved device at this address, rather
+        # than by the name, which would search a second time.
+        collector = CollectingSink()
+        saved = AirportAcpReading(password_matches=True, airport_mac="02:aa:bb:cc:dd:ee")
+        with tempfile.TemporaryDirectory() as tmp:
+            params = {"config": str(Path(tmp) / ".env"), "host": "Office Capsule", "password": "pw",
+                      "saved_airport_macs": ["02:aa:bb:cc:dd:ee"]}
+            with mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=saved), \
+                    mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state") as probe, \
+                    self.browsing(self.named_airport("Office Capsule", mac="02:aa:bb:cc:dd:ee")):
+                rc = service.run_api_request({"operation": "configure", "params": params}, collector.sink)
+
+        self.assertEqual(rc, 1)
+        error = self.assert_single_terminal_event(collector, "error")
+        self.assertEqual(error["code"], "device_already_saved")
+        self.assertEqual(error["details"], {"airport_mac": "02:aa:bb:cc:dd:ee", "host": "root@10.0.0.80"})
+        probe.assert_not_called()
+
+    def test_configure_checks_the_named_airport_is_the_device_that_answers(self) -> None:
+        # The name led to an address where another AirPort now answers.
+        from dataclasses import replace
+        base = probed_state()
+        other = replace(base, probe_result=replace(base.probe_result, airport_mac="02:aa:bb:cc:dd:ff"))
+        collector = CollectingSink()
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / ".env"
+            with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=other), \
+                    self.browsing(self.named_airport(mac="02:aa:bb:cc:dd:ee")):
+                rc = service.run_api_request(
+                    {"operation": "configure", "params": {
+                        "config": str(config_path), "host": "Fred's AirPort Time Capsule", "password": "pw",
+                    }},
+                    collector.sink,
+                )
+
+            self.assertFalse(config_path.exists())
+        self.assertEqual(rc, 1)
+        error = self.assert_single_terminal_event(collector, "error")
+        self.assertEqual(error["code"], "device_identity_mismatch")
+        # Telemetry says what the name led to, as for a device chosen in discovery.
+        self.assertEqual(error["debug"]["selected_bonjour_record"]["name"], "Fred's AirPort Time Capsule")
+        self.assertEqual(error["debug"]["selected_bonjour_record"]["ipv4"], ["10.0.0.80"])
+
+    def test_the_device_editor_refuses_the_name_of_another_airport(self) -> None:
+        # The editor sends the profile's MAC: a name that leads to another
+        # AirPort must not turn SSH on there or reboot it.
+        collector = CollectingSink()
+        reading = AirportAcpReading(password_matches=True, airport_mac="02:aa:bb:cc:dd:ff")
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / ".env"
+            params = {
+                "config": str(config_path), "host": "Basement Capsule", "password": "pw",
+                "airport_mac": "02:aa:bb:cc:dd:ee", "address_source": "manual",
+            }
+            with self.browsing(self.named_airport("Basement Capsule", mac="02:aa:bb:cc:dd:ff")), \
+                    mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=reading) as read, \
+                    mock.patch("timecapsulesmb.services.runtime.locate_airport", return_value=LocateResult("not_found")), \
+                    mock.patch("timecapsulesmb.services.configure.enable_ssh_with_port_preflight") as enable, \
+                    mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state") as probe:
+                rc = service.run_api_request({"operation": "configure", "params": params}, collector.sink)
+            written = config_path.exists()
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.assert_single_terminal_event(collector, "error")["code"], "device_identity_mismatch")
+        read.assert_called_once_with("root@10.0.0.80", "pw", attempts=1)
+        enable.assert_not_called()
+        probe.assert_not_called()
+        self.assertFalse(written)
+
+    def test_configure_confirms_enabling_ssh_on_the_named_device(self) -> None:
+        # The confirmation names the device as typed, and the confirmed run
+        # finds it again by that name.
+        name = "Fred's AirPort Time Capsule"
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / ".env"
+            params = {"config": str(config_path), "host": name, "password": "secret"}
+            first = CollectingSink()
+            with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
+                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None), \
+                    self.browsing(self.named_airport(name)):
+                service.run_api_request({"operation": "configure", "params": params}, first.sink)
+            details = self.assert_confirmation(
+                first, "configure.enable_ssh_reboot", {"device_name": name, "requires_reboot": True},
+            )
+            self.assertEqual(details["context"]["host"], "root@10.0.0.80")
+
+            confirmed = CollectingSink()
+            with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state",
+                            side_effect=[unreachable_probed_state(), probed_state()]), \
+                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None), \
+                    mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable_ssh, \
+                    mock.patch("timecapsulesmb.services.reboot.reboot_device", return_value=None), \
+                    self.browsing(self.named_airport(name)):
+                rc = service.run_api_request(
+                    {"operation": "configure", "params": {**params, "confirmation_id": details["confirmation_id"]}},
+                    confirmed.sink,
+                )
+            values = parse_env_file(config_path)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(enable_ssh.call_args.args[:2], ("10.0.0.80", "secret"))
+        self.assertEqual(values["TC_HOST"], "root@10.0.0.80")
+
+    def test_configure_reports_a_typed_name_no_airport_has(self) -> None:
+        collector = CollectingSink()
+        other = self.named_airport("Basement Express", mac="34:12:98:05:0c:c7", ipv4="10.0.0.30")
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / ".env"
+            config_path.write_text("TC_HOST=root@10.0.0.2\n")
+            with mock.patch(
+                "timecapsulesmb.app.ops.configure.probe_connection_state",
+                side_effect=AssertionError("an unknown name must fail before probing"),
+            ), self.browsing(other):
+                rc = service.run_api_request(
+                    {
+                        "operation": "configure",
+                        "params": {"config": str(config_path), "host": "Lars Time Capsule", "password": "goodpw"},
+                    },
+                    collector.sink,
+                )
+            saved = config_path.read_text()
+
+        self.assertEqual(rc, 1)
+        error = self.assert_single_terminal_event(collector, "error")
+        self.assertEqual(error["code"], "device_name_not_found")
+        self.assertEqual(error["recovery"]["title"], "Device not found by name")
+        self.assertEqual(error["recovery"]["localization_key"], "device_name_not_found")
+        self.assertEqual(
+            error["message"],
+            "No AirPort on this network is named “Lars Time Capsule”.\nAirPorts found: “Basement Express”.",
+        )
+        # Finding nothing may be another network or a Local Network block:
+        # the card asks, and the app adds what it knows about the block.
+        self.assertEqual(error["recovery"]["local_network_block"], "possible")
+        self.assertEqual(error["debug"]["stage"], "find_device_by_name")
+        self.assertEqual(self.name_lookup(), {"result": "none", "airports_seen": 1})
+        # The device saved before is neither used nor overwritten.
+        self.assertEqual(saved, "TC_HOST=root@10.0.0.2\n")
+
+    def test_configure_reports_a_name_search_that_failed(self) -> None:
+        collector = CollectingSink()
+        failure = BonjourDiscoveryError([
+            BonjourFamilyDiscoveryAttempt(family="ipv6", error="RuntimeError: No interfaces to listen on"),
+        ])
+        with tempfile.TemporaryDirectory() as tmp, self.browsing(side_effect=failure):
+            rc = service.run_api_request(
+                {"operation": "configure", "params": {
+                    "config": str(Path(tmp) / ".env"), "host": "Office Capsule", "password": "pw",
+                }},
+                collector.sink,
+            )
+
+        self.assertEqual(rc, 1)
+        error = self.assert_single_terminal_event(collector, "error")
+        self.assertEqual(error["code"], "device_name_search_failed")
+        self.assertEqual(error["recovery"]["title"], "Search by name did not finish")
+        self.assertIn("No interfaces to listen on", error["message"])
+        self.assertEqual(self.name_lookup(), {"result": "search_failed", "airports_seen": 0})
+
+    def test_configure_shows_the_local_network_card_when_the_name_search_is_denied(self) -> None:
+        collector = CollectingSink()
+        with tempfile.TemporaryDirectory() as tmp, \
+                self.browsing(side_effect=BonjourPermissionDenied("Bonjour query error -65570")):
+            rc = service.run_api_request(
+                {"operation": "configure", "params": {
+                    "config": str(Path(tmp) / ".env"), "host": "Office Capsule", "password": "pw",
+                }},
+                collector.sink,
+            )
+
+        self.assertEqual(rc, 1)
+        error = self.assert_single_terminal_event(collector, "error")
+        self.assertEqual(error["code"], "local_network_permission_denied")
+        self.assertEqual(self.name_lookup(), {"result": "denied", "airports_seen": 0})
+
     def test_configure_link_local_only_record_reports_its_addresses(self) -> None:
         # v3.1.1 telemetry: 12 installs hit this rejection 99 times, and the
         # failure carried no addresses, so nobody could tell whether the device
@@ -3232,8 +3491,11 @@ class AppApiTests(unittest.TestCase):
 
         self.assertEqual(rc, 1)
         error = self.assert_single_terminal_event(collector, "error")
-        self.assertEqual(error["code"], "validation_failed")
+        # Its own card: no form field is wrong.
+        self.assertEqual(error["code"], "device_link_local_only")
+        self.assertEqual(error["recovery"]["title"], "Device has no address from your network")
         self.assertIn("only advertised link-local addresses", error["message"])
+        self.assertIn("Addresses: 169.254.44.113", error["message"])
         self.assertEqual(error["debug"]["stage"], "select_target")
         self.assertIn("169.254.44.113", json.dumps(error["debug"]["selected_bonjour_record"]))
         self.assertIn("fe80::bac7:5dff:fecf:d8ea%en0", json.dumps(error["debug"]["selected_bonjour_record"]))

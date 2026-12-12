@@ -36,7 +36,11 @@ from timecapsulesmb.core.paths import resolve_app_paths
 from timecapsulesmb.identity import ensure_install_id
 from timecapsulesmb.services import configure as configure_service
 from timecapsulesmb.services.configure import build_configure_env_values, write_configure_env_file
-from timecapsulesmb.services.configure_target import reachable_record_host, resolve_configure_target
+from timecapsulesmb.services.configure_target import (
+    ConfigureTargetError,
+    reachable_record_host,
+    resolve_configure_target,
+)
 from timecapsulesmb.device.compat import airport_syap_supported, unsupported_syap_message, unsupported_syaps
 from timecapsulesmb.device.probe import (
     ProbedDeviceState,
@@ -598,13 +602,18 @@ def main(argv: Optional[list[str]] = None) -> int:
             explicit_host = values["TC_HOST"]
             if discovered_record is not None and discovered_host is not None and explicit_host == discovered_host:
                 explicit_host = ""
-            command_context.set_stage("select_target")
-            target = resolve_configure_target(
-                explicit_host=explicit_host,
-                selected_record=discovered_record,
-                existing=existing,
-                ssh_opts=ssh_opts,
-            )
+            try:
+                target = resolve_configure_target(
+                    explicit_host=explicit_host,
+                    selected_record=discovered_record,
+                    existing=existing,
+                    ssh_opts=ssh_opts,
+                    callbacks=command_context.to_operation_callbacks(),
+                )
+            except ConfigureTargetError as exc:
+                # A one-word target that resolves as no hostname is looked up
+                # as a device name; the prompt refuses names with spaces.
+                return fail_configure(str(exc), code=exc.code, exc=exc)
             command_context.add_debug_fields(configure_target_source=target.source)
             try:
                 result = configure_service.run_configure_flow(

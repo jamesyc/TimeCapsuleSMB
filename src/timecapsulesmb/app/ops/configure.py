@@ -40,7 +40,7 @@ from timecapsulesmb.services.configure import (
     ConfigureFlowRequest,
     write_configure_env_file,
 )
-from timecapsulesmb.services.configure_target import resolve_configure_target
+from timecapsulesmb.services.configure_target import ConfigureTargetError, resolve_configure_target
 from timecapsulesmb.services.credentials import request_airport_mac, request_saved_airport_macs
 from timecapsulesmb.core.summaries import Summary
 
@@ -56,10 +56,13 @@ def selected_record_name(params: dict[str, object]) -> str:
     return name
 
 
-def require_enable_ssh_confirmation(params: dict[str, object], *, host: str, unanswered: bool = False) -> None:
+def require_enable_ssh_confirmation(
+    params: dict[str, object], *, host: str, unanswered: bool = False, device_name: str | None = None,
+) -> None:
     """Ask before ACP turns SSH on and reboots. `unanswered`: SSH's port did
-    not answer rather than refuse, so SSH may be on already."""
-    device_name = selected_record_name(params) or endpoint_host(host)
+    not answer rather than refuse, so SSH may be on already. `device_name`:
+    the name of the record the host came from, as a typed device name has."""
+    device_name = device_name or selected_record_name(params) or endpoint_host(host)
     if unanswered:
         message = (
             f"SSH on {device_name} did not answer. It may be turned off, or the device or the connection may be "
@@ -169,16 +172,16 @@ def configure_operation(params: dict[str, object], context: AppOperationContext)
     # telemetry) must still report which addresses the device advertised.
     if isinstance(selected_record, dict):
         context.add_debug_fields(selected_bonjour_record=selected_record)
-    # A selected record's addresses are probed here (2 s when its LAN one is
-    # off this Mac's network), so the time is not booked to loading the config.
-    context.stage("select_target")
     try:
         target = resolve_configure_target(
             explicit_host=string_param(params, "host"),
             selected_record=selected_record if isinstance(selected_record, dict) else None,
             existing=existing,
             ssh_opts=ssh_opts,
+            callbacks=context.to_operation_callbacks(),
         )
+    except ConfigureTargetError as exc:
+        raise AppOperationError(exc.message, code=exc.code, detail=exc.detail) from exc
     except ValueError as exc:
         raise AppOperationError(str(exc), code=ErrorCode.VALIDATION_FAILED) from exc
     host = target.host
@@ -199,7 +202,8 @@ def configure_operation(params: dict[str, object], context: AppOperationContext)
         # Name the address ACP answered at: the device may have moved.
         context.stage("confirm_enable_ssh")
         located = host if acp_host == endpoint_host(host) else canonical_ssh_target(acp_host)
-        require_enable_ssh_confirmation(params, host=located, unanswered=unanswered)
+        record_name = target.selected_record.name if target.selected_record is not None else None
+        require_enable_ssh_confirmation(params, host=located, unanswered=unanswered, device_name=record_name)
 
     def probe_for_context(connection):
         context.connection = connection
@@ -270,8 +274,11 @@ def configure_operation(params: dict[str, object], context: AppOperationContext)
             ),
         )
     except AirportAlreadySavedError as exc:
+        # A typed name led to the saved device's address: Add Device runs
+        # again there, not by the name, which would search for it again.
+        found = {"host": host} if target.source == "device_name" else {}
         raise AppOperationError(str(exc), code=exc.code, detail=exc.detail,
-                                details={"airport_mac": exc.airport_mac}) from exc
+                                details={"airport_mac": exc.airport_mac, **found}) from exc
     except ConfigureFlowError as exc:
         if exc.code == ErrorCode.AUTH_FAILED:
             raise AppOperationError(

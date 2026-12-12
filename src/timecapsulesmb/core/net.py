@@ -147,7 +147,8 @@ def resolve_host_ipv4s(host: str) -> tuple[str, ...]:
         return ()
     try:
         results = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
-    except OSError:
+    except (OSError, UnicodeError):
+        # A name the IDNA codec refuses (a label over 63 bytes) is no hostname either.
         return ()
     ordered: list[str] = []
     for result in results:
@@ -165,7 +166,8 @@ def resolve_host_ipv6s(host: str) -> tuple[str, ...]:
         return ()
     try:
         results = socket.getaddrinfo(host, None, socket.AF_INET6, socket.SOCK_STREAM)
-    except OSError:
+    except (OSError, UnicodeError):
+        # A name the IDNA codec refuses (a label over 63 bytes) is no hostname either.
         return ()
     ordered: list[str] = []
     for result in results:

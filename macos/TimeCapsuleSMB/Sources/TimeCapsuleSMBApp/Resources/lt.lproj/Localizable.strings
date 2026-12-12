@@ -1604,6 +1604,7 @@
 "timeline.stage.select_fsck_volume.title" = "Ieškoma tomų";
 "timeline.stage.select_payload_home.detail" = "Pasirenkamas įrašomas diegimo aplankas.";
 "timeline.stage.select_payload_home.title" = "Pasirinkti diegimo aplanką";
+"timeline.stage.find_device_by_name.title" = "Ieškoma įrenginio pagal pavadinimą";
 "timeline.stage.select_target.title" = "Tikrinamas AirPort ACP";
 "timeline.stage.ssh_probe.title" = "Tikrinamas SSH";
 "timeline.stage.ssh_probe_after_acp.title" = "Tikrinamas SSH";
@@ -1785,6 +1786,20 @@
 "backend.recovery.device_identity_mismatch.title" = "Nepavyko patvirtinti įrenginio tapatybės";
 "backend.recovery.device_identity_mismatch.message" = "Šiuo adresu esantis įrenginys neprisistatė kaip išsaugotas įrenginys.";
 "backend.recovery.device_identity_mismatch.action.1" = "Atnaujinkite paiešką ir iš naujo prijunkite išsaugotą įrenginį.";
+"backend.recovery.device_name_not_found.title" = "Įrenginys pagal pavadinimą nerastas";
+"backend.recovery.device_name_not_found.message" = "Jūsų įvestis nėra nei IP adresas, nei kompiuterio vardas, kurį šis Mac gali rasti, todėl TimeCapsuleSMB ieškojo AirPort tokiu pavadinimu. Šiame tinkle nė vienas AirPort neturi tokio pavadinimo arba jį turi keli.";
+"backend.recovery.device_name_not_found.action.1" = "Patikrinkite, ar pavadinimas tiksliai sutampa su rodomu AirPort Utility, įskaitant tarpus ir skyrybos ženklus.";
+"backend.recovery.device_name_not_found.action.2" = "Patvirtinkite, kad esate tame pačiame tinkle kaip įrenginys.";
+"backend.recovery.device_name_not_found.action.3" = "Arba įveskite įrenginio IP adresą: AirPort Utility jį rodo, kai spustelite įrenginį.";
+"backend.recovery.device_name_not_found.action.4" = "Jei AirPort Utility mato įrenginį, o TimeCapsuleSMB nemato, macOS blokuoja TimeCapsuleSMB: atidarykite sistemos nustatymus, eikite į Privacy & Security > Local Network ir išjunkite bei vėl įjunkite TimeCapsuleSMB.";
+"backend.recovery.device_name_search_failed.title" = "Paieška pagal pavadinimą nebaigta";
+"backend.recovery.device_name_search_failed.message" = "Jūsų įvestis nėra nei IP adresas, nei kompiuterio vardas, kurį šis Mac gali rasti, todėl TimeCapsuleSMB ieškojo AirPort tokiu pavadinimu. Paieška nebaigta: Bonjour pranešė apie klaidą arba AirPort laiku nepateikė savo adreso.";
+"backend.recovery.device_name_search_failed.action.1" = "Patvirtinkite, kad esate tame pačiame tinkle kaip įrenginys.";
+"backend.recovery.device_name_search_failed.action.2" = "Arba įveskite įrenginio IP adresą: AirPort Utility jį rodo, kai spustelite įrenginį.";
+"backend.recovery.device_link_local_only.title" = "Įrenginys neturi adreso iš jūsų tinklo";
+"backend.recovery.device_link_local_only.message" = "Įrenginys skelbė tik ryšio vietinius adresus, kuriuos įrenginys pasiskiria pats, kai joks maršrutizatorius nesuteikia jam adreso, ir nė vienas iš jų neatsakė šiam Mac.";
+"backend.recovery.device_link_local_only.action.1" = "Prijunkite įrenginį prie savo tinklo, kad maršrutizatorius suteiktų jam IP adresą, tada bandykite dar kartą.";
+"backend.recovery.device_link_local_only.action.2" = "Patvirtinkite, kad esate tame pačiame tinkle kaip įrenginys.";
 
 "discovery.identity_owned" = "Šis įrenginys jau išsaugotas kaip „%@“. Peržiūrėkite išsaugotus įrenginius ir pašalinkite pasikartojančius įrašus naudodami „Pamiršti“.";
 "discovery.open_saved_device" = "Atidaryti išsaugotą įrenginį „%@“";

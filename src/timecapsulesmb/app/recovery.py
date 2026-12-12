@@ -182,6 +182,50 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         ("Review the highlighted fields.", "Retry with valid values."),
         retryable=True,
     ),
+    # Adding a device, or changing its address in the device editor, took
+    # text that is no IP address or hostname as the device's name
+    # (services.configure_target). No single AirPort has that name; finding
+    # none at all may also be another network or a Local Network block, which
+    # nothing here can prove (checks.network.local_network_block):
+    ErrorCode.DEVICE_NAME_NOT_FOUND: RecoveryInfo(
+        "Device not found by name",
+        "What you entered is not an IP address or a hostname this Mac can find, so TimeCapsuleSMB searched for an "
+        "AirPort with that name. No AirPort on this network has that name, or more than one does.",
+        (
+            "Check that the name matches the one AirPort Utility shows, spaces and punctuation included.",
+            "Confirm you are on the same network as the device.",
+            "Or enter the device's IP address, which AirPort Utility shows when you click the device.",
+            # Last, as on every card: the app's Local Network steps follow it.
+            _BLOCKED_IF_AIRPORT_UTILITY_SEES_IT,
+        ),
+        retryable=True,
+    ),
+    # or the search did not finish: Bonjour reported an error, or the AirPort
+    # with the name gave no address in time (a Local Network denial has its
+    # own card).
+    ErrorCode.DEVICE_NAME_SEARCH_FAILED: RecoveryInfo(
+        "Search by name did not finish",
+        "What you entered is not an IP address or a hostname this Mac can find, so TimeCapsuleSMB searched for an "
+        "AirPort with that name. The search did not finish: Bonjour reported an error, or the AirPort did not give "
+        "its address in time.",
+        (
+            "Confirm you are on the same network as the device.",
+            "Or enter the device's IP address, which AirPort Utility shows when you click the device.",
+        ),
+        retryable=True,
+    ),
+    # The device chosen in discovery, or named, advertised only addresses it
+    # gave itself, and none answered (services.configure_target).
+    ErrorCode.DEVICE_LINK_LOCAL_ONLY: RecoveryInfo(
+        "Device has no address from your network",
+        "The device advertised only link-local addresses, which a device gives itself when no router gives it an "
+        "address, and none of them answered from this Mac.",
+        (
+            "Connect the device to your network so your router gives it an IP address, then try again.",
+            "Confirm you are on the same network as the device.",
+        ),
+        retryable=True,
+    ),
     ErrorCode.DEVICE_IDENTITY_MISMATCH: RecoveryInfo(
         "Device identity could not be confirmed",
         "The device at this address did not identify itself as the saved device.",

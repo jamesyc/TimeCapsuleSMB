@@ -863,11 +863,17 @@ func testDiscoverResponse(_ records: [JSONValue] = [], devices: [JSONValue]? = n
 
 /// Configure's answer for an AirPort the app has saved: it stopped before
 /// writing a config. With `pauseAfterEvents` its helper has not exited yet, as
-/// while it sends telemetry.
-func testSavedAirportStopResponse(airportMAC: String, pauseAfterEvents: Bool = false) -> StoreTestRunner.Response {
-    StoreTestRunner.Response(events: [
+/// while it sends telemetry. `foundHost`: where a typed device name led.
+func testSavedAirportStopResponse(
+    airportMAC: String, foundHost: String? = nil, pauseAfterEvents: Bool = false
+) -> StoreTestRunner.Response {
+    var details: [String: JSONValue] = ["airport_mac": .string(airportMAC)]
+    if let foundHost {
+        details["host"] = .string(foundHost)
+    }
+    return StoreTestRunner.Response(events: [
         BackendEvent(type: "error", operation: "configure", code: "device_already_saved",
-                     message: "This AirPort is already saved.", details: .object(["airport_mac": .string(airportMAC)]))
+                     message: "This AirPort is already saved.", details: .object(details))
     ], result: HelperRunResult(exitCode: 1, sawTerminalEvent: true, stderr: ""), pauseAfterEvents: pauseAfterEvents)
 }
 

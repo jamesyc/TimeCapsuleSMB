@@ -1604,6 +1604,7 @@
 "timeline.stage.select_fsck_volume.title" = "Volumes zoeken";
 "timeline.stage.select_payload_home.detail" = "Een schrijfbare installatiemap selecteren.";
 "timeline.stage.select_payload_home.title" = "Installatiemap selecteren";
+"timeline.stage.find_device_by_name.title" = "Apparaat op naam zoeken";
 "timeline.stage.select_target.title" = "AirPort ACP controleren";
 "timeline.stage.ssh_probe.title" = "SSH controleren";
 "timeline.stage.ssh_probe_after_acp.title" = "SSH controleren";
@@ -1785,6 +1786,20 @@
 "backend.recovery.device_identity_mismatch.title" = "Apparaatidentiteit kon niet worden bevestigd";
 "backend.recovery.device_identity_mismatch.message" = "Het apparaat op dit adres heeft zich niet als het opgeslagen apparaat geïdentificeerd.";
 "backend.recovery.device_identity_mismatch.action.1" = "Vernieuw de zoekopdracht en verbind het opgeslagen apparaat opnieuw.";
+"backend.recovery.device_name_not_found.title" = "Apparaat niet gevonden op naam";
+"backend.recovery.device_name_not_found.message" = "Uw invoer is geen IP-adres en geen hostnaam die deze Mac kan vinden, dus TimeCapsuleSMB heeft gezocht naar een AirPort met die naam. Geen AirPort op dit netwerk heeft die naam, of meer dan één.";
+"backend.recovery.device_name_not_found.action.1" = "Controleer of de naam precies overeenkomt met de naam die het AirPort-configuratieprogramma toont, inclusief spaties en leestekens.";
+"backend.recovery.device_name_not_found.action.2" = "Bevestig dat u zich op hetzelfde netwerk als het apparaat bevindt.";
+"backend.recovery.device_name_not_found.action.3" = "Of voer het IP-adres van het apparaat in; het AirPort-configuratieprogramma toont dat als u op het apparaat klikt.";
+"backend.recovery.device_name_not_found.action.4" = "Ziet het AirPort-configuratieprogramma het apparaat wel en TimeCapsuleSMB niet, dan blokkeert macOS TimeCapsuleSMB: open ‘Systeeminstellingen’ > ‘Privacy en beveiliging’ > ‘Lokaal netwerk’ en schakel TimeCapsuleSMB uit en weer in.";
+"backend.recovery.device_name_search_failed.title" = "Zoeken op naam niet voltooid";
+"backend.recovery.device_name_search_failed.message" = "Uw invoer is geen IP-adres en geen hostnaam die deze Mac kan vinden, dus TimeCapsuleSMB heeft gezocht naar een AirPort met die naam. Het zoeken is niet voltooid: Bonjour meldde een fout, of de AirPort gaf zijn adres niet op tijd door.";
+"backend.recovery.device_name_search_failed.action.1" = "Bevestig dat u zich op hetzelfde netwerk als het apparaat bevindt.";
+"backend.recovery.device_name_search_failed.action.2" = "Of voer het IP-adres van het apparaat in; het AirPort-configuratieprogramma toont dat als u op het apparaat klikt.";
+"backend.recovery.device_link_local_only.title" = "Apparaat heeft geen adres van uw netwerk";
+"backend.recovery.device_link_local_only.message" = "Het apparaat adverteerde alleen link-lokale adressen, die een apparaat zichzelf geeft als geen router het een adres geeft, en geen daarvan antwoordde deze Mac.";
+"backend.recovery.device_link_local_only.action.1" = "Verbind het apparaat met uw netwerk zodat uw router het een IP-adres geeft en probeer het daarna opnieuw.";
+"backend.recovery.device_link_local_only.action.2" = "Bevestig dat u zich op hetzelfde netwerk als het apparaat bevindt.";
 
 "discovery.identity_owned" = "Dit apparaat is al opgeslagen als ‘%@’. Controleer de opgeslagen apparaten en verwijder dubbele vermeldingen met ‘Vergeten’.";
 "discovery.open_saved_device" = "Opgeslagen apparaat ‘%@’ openen";

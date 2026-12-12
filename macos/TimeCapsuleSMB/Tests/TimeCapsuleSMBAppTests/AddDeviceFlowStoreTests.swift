@@ -1908,6 +1908,100 @@ final class AddDeviceFlowStoreTests: XCTestCase {
         withExtendedLifetime(subscription) {}
     }
 
+    func testADeviceNameThatLedToASavedAirPortRunsAgainAtTheAddressFound() async throws {
+        // The helper found the typed name at 10.0.0.9: the saved device's run
+        // goes there instead of searching for the name a second time.
+        let mac = "02:aa:bb:cc:dd:ee"
+        let fixture = try await makeStore(responses: [
+            testSavedAirportStopResponse(airportMAC: mac, foundHost: "root@10.0.0.9"),
+            testConfigureResponse(host: "root@10.0.0.9", airportMAC: mac)
+        ])
+        let saved = try await saveOfficeCapsule(in: fixture, airportMAC: mac)
+        fixture.store.startManualEntry()
+        fixture.store.manualHost = "Office Capsule"
+        fixture.store.password = "new password"
+
+        fixture.store.runConfigure()
+        try await waitUntilStoreState { fixture.store.savedProfile != nil && !fixture.store.isRunning }
+
+        let stopped = fixture.runner.calls[0], rerun = fixture.runner.calls[1]
+        XCTAssertEqual(fixture.runner.calls.count, 2)
+        XCTAssertEqual(stopped.params["host"], .string("Office Capsule"))
+        XCTAssertEqual(rerun.params["host"], .string("root@10.0.0.9"))
+        // The saved device's MAC still checks the device at that address.
+        XCTAssertEqual(rerun.context?.profileID, saved.id)
+        XCTAssertEqual(rerun.context?.airportMAC, mac)
+        XCTAssertEqual(fixture.registry.profile(id: saved.id)?.host, "root@10.0.0.9")
+    }
+
+    func testAnAddressFoundForADiscoveredDeviceDoesNotReplaceIt() async throws {
+        // Only a typed name is replaced: a device chosen in discovery runs
+        // again with its own record.
+        let mac = "02:aa:bb:cc:dd:ee"
+        let den = testDeviceRecord(name: "Den Capsule", ipv4: ["10.0.0.9"], fullname: "Den Capsule._airport._tcp.local.")
+        let fixture = try await makeStore(responses: [
+            testDiscoverResponse([den]),
+            testSavedAirportStopResponse(airportMAC: mac, foundHost: "root@10.0.0.77"),
+            testConfigureResponse(host: "root@10.0.0.9", airportMAC: mac)
+        ])
+        _ = try await saveOfficeCapsule(in: fixture, airportMAC: mac)
+        fixture.store.runDiscover()
+        try await waitUntilStoreState { fixture.store.state == .discoveryReady }
+        fixture.store.password = "new password"
+
+        fixture.store.runConfigure()
+        try await waitUntilStoreState { fixture.store.savedProfile != nil && !fixture.store.isRunning }
+
+        XCTAssertEqual(fixture.runner.calls.count, 3)
+        let rerun = fixture.runner.calls[2]
+        XCTAssertEqual(rerun.params["selected_record"], fixture.runner.calls[1].params["selected_record"])
+        XCTAssertNil(rerun.params["host"])
+    }
+
+    func testRetryingADiscoveredDeviceWithOnlyLinkLocalAddressesSearchesAgain() async throws {
+        // Adding it again would send the same record: the address its router
+        // gives it arrives only with a new search.
+        let fixture = try await makeStore(responses: [
+            Self.discoverSuccess(),
+            Self.linkLocalOnlyFailure(),
+            Self.discoverSuccess()
+        ])
+        try await failAnAdd(in: fixture)
+        XCTAssertEqual(fixture.store.error?.code, "device_link_local_only")
+
+        try XCTUnwrap(fixture.store.recoveryAction(.retry))()
+        try await waitUntilStoreState {
+            fixture.runner.calls.count == 3 && fixture.store.state == .discoveryReady
+                && !fixture.store.coordinator.appLane.isBusy
+        }
+
+        XCTAssertEqual(fixture.runner.calls.map(\.operation), ["discover", "configure", "discover"])
+        XCTAssertNil(fixture.store.error)
+        // The lone device is chosen again, with the password kept: Save Device adds it.
+        XCTAssertNotNil(fixture.store.selectedDevice)
+        XCTAssertEqual(fixture.store.password, "secret")
+        XCTAssertTrue(fixture.store.canConfigure)
+    }
+
+    func testRetryingADeviceNameWithOnlyLinkLocalAddressesAddsAgain() async throws {
+        // The add searches for a typed name itself, so Retry runs it again.
+        let fixture = try await makeStore(responses: [Self.linkLocalOnlyFailure(), Self.linkLocalOnlyFailure()])
+        fixture.store.startManualEntry()
+        fixture.store.manualHost = "Office Capsule"
+        fixture.store.password = "secret"
+        fixture.store.runConfigure()
+        try await waitUntilStoreState { fixture.store.state == .failed && !fixture.store.isRunning }
+
+        try XCTUnwrap(fixture.store.recoveryAction(.retry))()
+        try await waitUntilStoreState {
+            fixture.runner.calls.count == 2 && fixture.store.state == .failed && !fixture.store.isRunning
+        }
+
+        XCTAssertEqual(fixture.runner.calls.map(\.operation), ["configure", "configure"])
+        XCTAssertEqual(fixture.runner.calls[1].params["host"], .string("Office Capsule"))
+        XCTAssertEqual(fixture.store.entryMode, .manual)
+    }
+
     func testASavedAirPortThatIsBusyFailsTheAddNamingItAndSaveTriesAgain() async throws {
         let mac = "02:aa:bb:cc:dd:ee"
         let fixture = try await makeStore(responses: [
@@ -2208,6 +2302,13 @@ final class AddDeviceFlowStoreTests: XCTestCase {
             BackendEvent(type: "result", operation: "discover", ok: true,
                 payload: testDiscoverPayload(records: [testDeviceRecord(ipv4: ["10.0.0.5"])]))
         ])
+    }
+
+    private static func linkLocalOnlyFailure() -> StoreTestRunner.Response {
+        .init(events: [
+            BackendEvent(type: "error", operation: "configure", code: "device_link_local_only",
+                         message: "Selected device only advertised link-local addresses, and none answered from this computer.")
+        ], result: HelperRunResult(exitCode: 1, sawTerminalEvent: true, stderr: ""))
     }
 
     private static func configureFailure() -> StoreTestRunner.Response {

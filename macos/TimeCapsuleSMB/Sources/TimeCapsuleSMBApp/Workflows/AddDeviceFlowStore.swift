@@ -336,9 +336,17 @@ final class AddDeviceFlowStore: ObservableObject {
         }
     }
 
-    /// Reruns the step that failed: discovery, or adding the device.
+    /// Reruns the step that failed: discovery, or adding the device. A device
+    /// chosen in discovery that advertised only link-local addresses is
+    /// searched for again instead: adding it again would send the addresses of
+    /// the earlier search, and one its router gives it since arrives only with
+    /// a new search. A device typed by name is searched for by the add itself.
     func retry() {
-        if error?.operation == "discover" { runDiscover() } else { runConfigure() }
+        if error?.operation == "discover" || (error?.code == "device_link_local_only" && entryMode == .discover) {
+            runDiscover()
+        } else {
+            runConfigure()
+        }
     }
 
     /// What Add Device does for a recovery action, or nil where it can do

@@ -1604,6 +1604,7 @@
 "timeline.stage.select_fsck_volume.title" = "正在查找卷";
 "timeline.stage.select_payload_home.detail" = "正在选择可写入的安装文件目录。";
 "timeline.stage.select_payload_home.title" = "选择安装文件目录";
+"timeline.stage.find_device_by_name.title" = "正在按名称查找设备";
 "timeline.stage.select_target.title" = "正在检查 AirPort ACP";
 "timeline.stage.ssh_probe.title" = "正在检查 SSH";
 "timeline.stage.ssh_probe_after_acp.title" = "正在检查 SSH";
@@ -1785,6 +1786,20 @@
 "backend.recovery.device_identity_mismatch.title" = "无法确认设备身份";
 "backend.recovery.device_identity_mismatch.message" = "此地址上的设备未表明自己是已保存的设备。";
 "backend.recovery.device_identity_mismatch.action.1" = "请刷新搜索并重新连接已保存的设备。";
+"backend.recovery.device_name_not_found.title" = "未能按名称找到设备";
+"backend.recovery.device_name_not_found.message" = "你输入的内容不是 IP 地址，也不是此 Mac 能找到的主机名，因此 TimeCapsuleSMB 按这个名称搜索了 AirPort。此网络上没有 AirPort 使用这个名称，或有多个 AirPort 使用这个名称。";
+"backend.recovery.device_name_not_found.action.1" = "请检查名称是否与 AirPort 实用工具中显示的完全一致，包括空格和标点。";
+"backend.recovery.device_name_not_found.action.2" = "确认你连接在与设备相同的网络上。";
+"backend.recovery.device_name_not_found.action.3" = "或者输入设备的 IP 地址：在 AirPort 实用工具中点按设备即可看到。";
+"backend.recovery.device_name_not_found.action.4" = "如果 AirPort 实用工具能看到该设备而 TimeCapsuleSMB 不能，说明 macOS 正在阻止 TimeCapsuleSMB：打开“系统设置”>“隐私与安全”>“本地网络”，然后将 TimeCapsuleSMB 禁用后再重新启用。";
+"backend.recovery.device_name_search_failed.title" = "按名称搜索未完成";
+"backend.recovery.device_name_search_failed.message" = "你输入的内容不是 IP 地址，也不是此 Mac 能找到的主机名，因此 TimeCapsuleSMB 按这个名称搜索了 AirPort。搜索未完成：Bonjour 报告了错误，或该 AirPort 未及时提供地址。";
+"backend.recovery.device_name_search_failed.action.1" = "确认你连接在与设备相同的网络上。";
+"backend.recovery.device_name_search_failed.action.2" = "或者输入设备的 IP 地址：在 AirPort 实用工具中点按设备即可看到。";
+"backend.recovery.device_link_local_only.title" = "设备没有来自你的网络的地址";
+"backend.recovery.device_link_local_only.message" = "设备只通告了链路本地地址（没有路由器为设备分配地址时，设备会自行分配这种地址），而且这些地址都没有响应此 Mac。";
+"backend.recovery.device_link_local_only.action.1" = "将设备连接到你的网络，让路由器为它分配 IP 地址，然后重试。";
+"backend.recovery.device_link_local_only.action.2" = "确认你连接在与设备相同的网络上。";
 
 "discovery.identity_owned" = "此设备已保存为“%@”。请检查已保存的设备，并使用“忘记”移除重复条目。";
 "discovery.open_saved_device" = "打开已保存的设备“%@”";

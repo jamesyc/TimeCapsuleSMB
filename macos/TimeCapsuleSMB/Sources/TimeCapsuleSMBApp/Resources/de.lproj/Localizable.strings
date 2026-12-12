@@ -1604,6 +1604,7 @@
 "timeline.stage.select_fsck_volume.title" = "Volumes werden gesucht";
 "timeline.stage.select_payload_home.detail" = "Beschreibbares Installationsverzeichnis wird ausgewählt.";
 "timeline.stage.select_payload_home.title" = "Installationsordner auswählen";
+"timeline.stage.find_device_by_name.title" = "Gerät wird über den Namen gesucht";
 "timeline.stage.select_target.title" = "AirPort ACP wird geprüft";
 "timeline.stage.ssh_probe.title" = "SSH wird geprüft";
 "timeline.stage.ssh_probe_after_acp.title" = "SSH wird geprüft";
@@ -1785,6 +1786,20 @@
 "backend.recovery.device_identity_mismatch.title" = "Geräteidentität konnte nicht bestätigt werden";
 "backend.recovery.device_identity_mismatch.message" = "Das Gerät unter dieser Adresse hat sich nicht als das gespeicherte Gerät ausgewiesen.";
 "backend.recovery.device_identity_mismatch.action.1" = "Aktualisieren Sie die Suche und verbinden Sie das gespeicherte Gerät erneut.";
+"backend.recovery.device_name_not_found.title" = "Gerät nicht über den Namen gefunden";
+"backend.recovery.device_name_not_found.message" = "Ihre Eingabe ist weder eine IP-Adresse noch ein Hostname, den dieser Mac finden kann, daher hat TimeCapsuleSMB nach einem AirPort mit diesem Namen gesucht. Kein AirPort in diesem Netzwerk hat diesen Namen, oder mehrere haben ihn.";
+"backend.recovery.device_name_not_found.action.1" = "Prüfen Sie, ob der Name genau dem entspricht, den das AirPort-Dienstprogramm anzeigt, einschließlich Leerzeichen und Satzzeichen.";
+"backend.recovery.device_name_not_found.action.2" = "Bestätigen Sie, dass Sie im selben Netzwerk wie das Gerät sind.";
+"backend.recovery.device_name_not_found.action.3" = "Oder geben Sie die IP-Adresse des Geräts ein, die das AirPort-Dienstprogramm anzeigt, wenn Sie auf das Gerät klicken.";
+"backend.recovery.device_name_not_found.action.4" = "Wenn das AirPort-Dienstprogramm das Gerät sieht, TimeCapsuleSMB aber nicht, blockiert macOS TimeCapsuleSMB: Öffnen Sie „Systemeinstellungen“ > „Datenschutz & Sicherheit“ > „Lokales Netzwerk“ und deaktivieren und aktivieren Sie TimeCapsuleSMB dort erneut.";
+"backend.recovery.device_name_search_failed.title" = "Suche nach dem Namen nicht abgeschlossen";
+"backend.recovery.device_name_search_failed.message" = "Ihre Eingabe ist weder eine IP-Adresse noch ein Hostname, den dieser Mac finden kann, daher hat TimeCapsuleSMB nach einem AirPort mit diesem Namen gesucht. Die Suche wurde nicht abgeschlossen: Bonjour hat einen Fehler gemeldet, oder der AirPort hat seine Adresse nicht rechtzeitig angegeben.";
+"backend.recovery.device_name_search_failed.action.1" = "Bestätigen Sie, dass Sie im selben Netzwerk wie das Gerät sind.";
+"backend.recovery.device_name_search_failed.action.2" = "Oder geben Sie die IP-Adresse des Geräts ein, die das AirPort-Dienstprogramm anzeigt, wenn Sie auf das Gerät klicken.";
+"backend.recovery.device_link_local_only.title" = "Gerät hat keine Adresse aus Ihrem Netzwerk";
+"backend.recovery.device_link_local_only.message" = "Das Gerät hat nur link-lokale Adressen angekündigt, die sich ein Gerät selbst gibt, wenn kein Router ihm eine Adresse zuweist, und keine davon hat diesem Mac geantwortet.";
+"backend.recovery.device_link_local_only.action.1" = "Verbinden Sie das Gerät mit Ihrem Netzwerk, damit Ihr Router ihm eine IP-Adresse zuweist, und versuchen Sie es dann erneut.";
+"backend.recovery.device_link_local_only.action.2" = "Bestätigen Sie, dass Sie im selben Netzwerk wie das Gerät sind.";
 
 "discovery.identity_owned" = "Dieses Gerät ist bereits als „%@“ gespeichert. Die gespeicherten Geräte überprüfen und doppelte Einträge mit „Vergessen“ entfernen.";
 "discovery.open_saved_device" = "Gespeichertes Gerät „%@“ öffnen";

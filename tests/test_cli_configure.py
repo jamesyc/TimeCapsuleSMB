@@ -715,6 +715,52 @@ class CliConfigureTests(CliTestCase):
         self._configure_acp_probe_mock.assert_not_called()
         result.mocks.write_env_file.assert_not_called()
 
+    def configure_a_one_word_host(self, *records: BonjourResolvedService):
+        """configure --no-input --host root@GLaDOS, where GLaDOS resolves as no hostname."""
+        browse = mock.Mock(return_value=(
+            BonjourDiscoverySnapshot(instances=[], resolved=list(records)),
+            BonjourQueryDiagnostics(
+                provider="zeroconf", service_types=["_airport._tcp.local."], timeout_sec=6.0, elapsed_sec=6.0,
+                instance_count=len(records), resolved_count=len(records),
+            ),
+        ))
+        with mock.patch.dict(os.environ, {"TCAPSULE_TEST_PASSWORD": "pw"}):
+            result = self.run_configure_cli(
+                ["--no-input", "--host", "root@GLaDOS", "--password-env", "TCAPSULE_TEST_PASSWORD"],
+                probe_state=self.make_probe_state(self.make_probe_result_netbsd6()),
+                extra_patches={
+                    "timecapsulesmb.services.configure_target.resolve_host_ips": mock.Mock(return_value=()),
+                    "timecapsulesmb.discovery.bonjour.BonjourQuery.browse": browse,
+                },
+            )
+        return result, browse
+
+    def test_configure_finds_a_one_word_host_that_is_no_hostname_by_its_device_name(self) -> None:
+        record = BonjourResolvedService(
+            "GLaDOS", "GLaDOS.local.", "_airport._tcp.local.", port=5009, ipv4=["10.0.0.4"], properties={"syAP": "119"},
+        )
+
+        result, browse = self.configure_a_one_word_host(record)
+
+        self.assertEqual(result.rc, 0)
+        browse.assert_called_once()
+        self.assertEqual(result.values["TC_HOST"], "root@10.0.0.4")
+
+    def test_configure_reports_a_one_word_host_no_airport_has_with_its_next_steps(self) -> None:
+        other = BonjourResolvedService(
+            "Basement Express", "Basement-Express.local.", "_airport._tcp.local.", port=5009, ipv4=["10.0.0.5"],
+        )
+
+        result, _browse = self.configure_a_one_word_host(other)
+
+        self.assertEqual(result.rc, 1)
+        self.assertIn("No AirPort on this network is named “GLaDOS”.", result.text)
+        self.assertIn("AirPorts found: “Basement Express”.", result.text)
+        # The app's card, in the CLI's words.
+        self.assertIn("Check that the name matches the one AirPort Utility shows", result.text)
+        self.assertNotIn("Traceback", result.text)
+        result.mocks.write_env_file.assert_not_called()
+
     def test_configure_no_input_json_outputs_machine_readable_summary(self) -> None:
         password = "super-secret-configure-password"
         with mock.patch.dict(os.environ, {"TCAPSULE_TEST_PASSWORD": password}):

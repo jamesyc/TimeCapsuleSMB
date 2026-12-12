@@ -463,6 +463,9 @@ class AppRecoveryTests(unittest.TestCase):
                 elif recovery._BLOCKED_IF_AIRPORT_UTILITY_SEES_IT in info.actions:
                     # A block nothing proved: the app's steps only as a possibility.
                     self.assertEqual(payload.get("local_network_block"), "possible")
+                    # Last, so the steps the app adds about its other copies
+                    # follow the step they belong to.
+                    self.assertEqual(payload["actions"][-1], recovery._BLOCKED_IF_AIRPORT_UTILITY_SEES_IT)
                 else:
                     self.assertNotIn("local_network_block", payload)
         # A proven block on any operation reads the block's card.

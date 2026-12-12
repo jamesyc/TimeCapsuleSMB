@@ -1604,6 +1604,7 @@
 "timeline.stage.select_fsck_volume.title" = "Поиск томов";
 "timeline.stage.select_payload_home.detail" = "Выбор каталога установки с доступом на запись.";
 "timeline.stage.select_payload_home.title" = "Выбрать папку установки";
+"timeline.stage.find_device_by_name.title" = "Поиск устройства по имени";
 "timeline.stage.select_target.title" = "Проверка AirPort ACP";
 "timeline.stage.ssh_probe.title" = "Проверка SSH";
 "timeline.stage.ssh_probe_after_acp.title" = "Проверка SSH";
@@ -1785,6 +1786,20 @@
 "backend.recovery.device_identity_mismatch.title" = "Не удалось подтвердить идентичность устройства";
 "backend.recovery.device_identity_mismatch.message" = "Устройство по этому адресу не подтвердило, что оно является сохраненным устройством.";
 "backend.recovery.device_identity_mismatch.action.1" = "Обновите поиск и повторно подключите сохраненное устройство.";
+"backend.recovery.device_name_not_found.title" = "Устройство не найдено по имени";
+"backend.recovery.device_name_not_found.message" = "Введенный текст не является ни IP-адресом, ни именем хоста, которое этот Mac может найти, поэтому TimeCapsuleSMB искал AirPort с таким именем. Ни у одного AirPort в этой сети нет такого имени, или оно есть у нескольких.";
+"backend.recovery.device_name_not_found.action.1" = "Проверьте, что имя точно совпадает с тем, что показывает Утилита AirPort, включая пробелы и знаки препинания.";
+"backend.recovery.device_name_not_found.action.2" = "Убедитесь, что вы находитесь в той же сети, что и устройство.";
+"backend.recovery.device_name_not_found.action.3" = "Или введите IP-адрес устройства: Утилита AirPort показывает его, когда вы нажимаете на устройство.";
+"backend.recovery.device_name_not_found.action.4" = "Если Утилита AirPort видит устройство, а TimeCapsuleSMB нет, macOS блокирует TimeCapsuleSMB: откройте «Системные настройки» > «Конфиденциальность и безопасность» > «Локальная сеть», затем отключите и снова включите TimeCapsuleSMB.";
+"backend.recovery.device_name_search_failed.title" = "Поиск по имени не завершился";
+"backend.recovery.device_name_search_failed.message" = "Введенный текст не является ни IP-адресом, ни именем хоста, которое этот Mac может найти, поэтому TimeCapsuleSMB искал AirPort с таким именем. Поиск не завершился: Bonjour сообщил об ошибке, или AirPort не сообщил свой адрес вовремя.";
+"backend.recovery.device_name_search_failed.action.1" = "Убедитесь, что вы находитесь в той же сети, что и устройство.";
+"backend.recovery.device_name_search_failed.action.2" = "Или введите IP-адрес устройства: Утилита AirPort показывает его, когда вы нажимаете на устройство.";
+"backend.recovery.device_link_local_only.title" = "У устройства нет адреса из вашей сети";
+"backend.recovery.device_link_local_only.message" = "Устройство объявило только локальные для канала адреса, которые устройство назначает себе само, если ни один маршрутизатор не выдал ему адрес, и ни один из них не ответил этому Mac.";
+"backend.recovery.device_link_local_only.action.1" = "Подключите устройство к вашей сети, чтобы маршрутизатор выдал ему IP-адрес, затем повторите попытку.";
+"backend.recovery.device_link_local_only.action.2" = "Убедитесь, что вы находитесь в той же сети, что и устройство.";
 
 "discovery.identity_owned" = "Это устройство уже сохранено как «%@». Проверьте сохраненные устройства и удалите дубликаты с помощью команды «Забыть».";
 "discovery.open_saved_device" = "Открыть сохраненное устройство «%@»";

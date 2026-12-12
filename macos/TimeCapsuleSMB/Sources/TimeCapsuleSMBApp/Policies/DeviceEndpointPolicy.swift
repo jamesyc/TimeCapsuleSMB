@@ -4,6 +4,12 @@ import Foundation
 enum DeviceEndpointPolicy {
     static func rootSSHTarget(_ target: String) -> String {
         let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        // An SSH target never has a space in it, but a device's name, as
+        // AirPort Utility shows it, usually does: the helper looks that name
+        // up on Bonjour as typed, so it is not parsed as user@host:port.
+        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+            return trimmed
+        }
         guard !trimmed.isEmpty,
               let endpoint = parseEndpoint(trimmed),
               !endpoint.host.isEmpty else {

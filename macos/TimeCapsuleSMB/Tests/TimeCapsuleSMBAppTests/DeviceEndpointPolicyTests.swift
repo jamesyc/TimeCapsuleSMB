@@ -65,6 +65,21 @@ final class DeviceEndpointPolicyTests: XCTestCase {
         XCTAssertEqual(DeviceEndpointPolicy.rootSSHTarget("[fd00::2]:2222"), "root@[fd00::2]:2222")
     }
 
+    func testRootSSHTargetSendsADeviceNameAsTyped() {
+        // The helper looks a name with spaces up on Bonjour: parsing it as
+        // user@host:port would turn these into names no AirPort has.
+        for name in [
+            "Fred's AirPort Time Capsule", "Bob's TC @ home", "Kids/Office TC", "TC: Office", "[Old] Capsule",
+            "Bob@Home TC",
+        ] {
+            XCTAssertEqual(DeviceEndpointPolicy.rootSSHTarget(name), name)
+            XCTAssertEqual(DeviceEndpointPolicy.rootSSHTarget("  \(name)\n"), name)
+        }
+        // Addresses and hostnames are unchanged.
+        XCTAssertEqual(DeviceEndpointPolicy.rootSSHTarget(" 10.0.0.2 "), "root@10.0.0.2")
+        XCTAssertEqual(DeviceEndpointPolicy.rootSSHTarget("Office-Capsule.local"), "root@Office-Capsule.local")
+    }
+
     func testNormalizedHostKeyTreatsEquivalentTargetsAsEqual() {
         XCTAssertEqual(
             DeviceEndpointPolicy.normalizedHostKey("root@10.0.0.2"),

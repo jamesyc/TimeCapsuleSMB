@@ -53,6 +53,9 @@ final class DeviceSetupWorkflow: ObservableObject {
     private struct SavedAirportStop {
         let airportMAC: String
         let run: ConfigureRun
+        /// Where a device name typed in the add led: the run again goes there
+        /// rather than searching for the name again.
+        let foundHost: String?
     }
 
     init(
@@ -426,7 +429,11 @@ final class DeviceSetupWorkflow: ObservableObject {
            let airportMAC = DeviceNetworkIdentity.normalizedAirportMAC(reported) {
             // Configure stopped at a saved AirPort before writing a config. The
             // add stays in progress and runs again as that saved device.
-            stoppedAtSavedAirport = SavedAirportStop(airportMAC: airportMAC, run: run)
+            var foundHost: String?
+            if case .string(let host)? = details["host"] {
+                foundHost = host
+            }
+            stoppedAtSavedAirport = SavedAirportStop(airportMAC: airportMAC, run: run, foundHost: foundHost)
             currentStage = nil
             finishActiveOperation()
             return
@@ -582,8 +589,12 @@ final class DeviceSetupWorkflow: ObservableObject {
             rejectRun(L10n.format("add_device.error.saved_device_busy", saved.title))
             return
         }
+        var target = run.target
+        if let host = stop.foundHost, case .manual = target {
+            target = .manual(ManualDeviceTarget(host: host))
+        }
         begin(
-            target: run.target,
+            target: target,
             password: pendingPassword,
             existingProfile: saved,
             preferredID: run.preferredID,

@@ -120,6 +120,20 @@ class NetTests(unittest.TestCase):
         with mock.patch("timecapsulesmb.core.net.socket.getaddrinfo", side_effect=OSError("no dns")):
             self.assertEqual(resolve_host_ipv4s("capsule.local"), ())
 
+    def test_a_name_the_idna_codec_refuses_resolves_to_nothing(self) -> None:
+        # One word of 64 letters, a device name someone may type: Python's
+        # getaddrinfo refuses to encode it (labels end at 63 bytes) with a
+        # UnicodeError, before asking DNS.
+        refused = UnicodeError("encoding with 'idna' codec failed (UnicodeEncodeError: label too long)")
+        with mock.patch("timecapsulesmb.core.net.socket.getaddrinfo", side_effect=refused) as getaddrinfo:
+            self.assertEqual(resolve_host_ipv4s("a" * 64), ())
+            self.assertEqual(resolve_host_ipv6s("a" * 64), ())
+            self.assertEqual(resolve_host_ips("a" * 64), ())
+        self.assertEqual(getaddrinfo.call_count, 4)
+        # The codec's refusal, which the mock stands in for.
+        with self.assertRaises(UnicodeError):
+            ("a" * 64).encode("idna")
+
     def test_resolve_host_ipv6s_deduplicates_and_normalizes(self) -> None:
         addrinfo = [
             (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("FD00::2", 0, 0, 0)),

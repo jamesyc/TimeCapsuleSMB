@@ -50,6 +50,14 @@ class ErrorCode(str, Enum):
     DEVICE_SILENT = "device_silent"
     DEVICE_OFF_NETWORK = "device_off_network"
     DEVICE_IDENTITY_MISMATCH = "device_identity_mismatch"
+    # Text typed as an address that is none is taken as the device's name
+    # (services.configure_target): no single AirPort on this computer's
+    # networks has that name, or the search did not finish.
+    DEVICE_NAME_NOT_FOUND = "device_name_not_found"
+    DEVICE_NAME_SEARCH_FAILED = "device_name_search_failed"
+    # The device chosen or named advertised only link-local addresses, and
+    # none answered from this computer.
+    DEVICE_LINK_LOCAL_ONLY = "device_link_local_only"
     # Configure found an AirPort the app has saved and stopped before writing
     # a config for it: the app sets that saved device up instead.
     DEVICE_ALREADY_SAVED = "device_already_saved"

@@ -1728,6 +1728,7 @@
 "timeline.stage.select_fsck_volume.title" = "Finding Volumes";
 "timeline.stage.select_payload_home.detail" = "Selecting a writable payload directory.";
 "timeline.stage.select_payload_home.title" = "Select Payload Folder";
+"timeline.stage.find_device_by_name.title" = "Finding Device by Name";
 "timeline.stage.select_target.title" = "Checking AirPort ACP";
 "timeline.stage.ssh_probe.title" = "Checking SSH";
 "timeline.stage.ssh_probe_after_acp.title" = "Checking SSH";
@@ -1924,6 +1925,20 @@
 "backend.recovery.device_identity_mismatch.title" = "Device identity could not be confirmed";
 "backend.recovery.device_identity_mismatch.message" = "The device at this address did not identify itself as the saved device.";
 "backend.recovery.device_identity_mismatch.action.1" = "Refresh discovery and reconnect the saved device.";
+"backend.recovery.device_name_not_found.title" = "Device not found by name";
+"backend.recovery.device_name_not_found.message" = "What you entered is not an IP address or a hostname this Mac can find, so TimeCapsuleSMB searched for an AirPort with that name. No AirPort on this network has that name, or more than one does.";
+"backend.recovery.device_name_not_found.action.1" = "Check that the name matches the one AirPort Utility shows, spaces and punctuation included.";
+"backend.recovery.device_name_not_found.action.2" = "Confirm you are on the same network as the device.";
+"backend.recovery.device_name_not_found.action.3" = "Or enter the device's IP address, which AirPort Utility shows when you click the device.";
+"backend.recovery.device_name_not_found.action.4" = "If AirPort Utility can see the device but TimeCapsuleSMB cannot, macOS is blocking TimeCapsuleSMB: open “System Settings” > “Privacy & Security” > “Local Network”, then turn TimeCapsuleSMB off and on.";
+"backend.recovery.device_name_search_failed.title" = "Search by name did not finish";
+"backend.recovery.device_name_search_failed.message" = "What you entered is not an IP address or a hostname this Mac can find, so TimeCapsuleSMB searched for an AirPort with that name. The search did not finish: Bonjour reported an error, or the AirPort did not give its address in time.";
+"backend.recovery.device_name_search_failed.action.1" = "Confirm you are on the same network as the device.";
+"backend.recovery.device_name_search_failed.action.2" = "Or enter the device's IP address, which AirPort Utility shows when you click the device.";
+"backend.recovery.device_link_local_only.title" = "Device has no address from your network";
+"backend.recovery.device_link_local_only.message" = "The device advertised only link-local addresses, which a device gives itself when no router gives it an address, and none of them answered from this Mac.";
+"backend.recovery.device_link_local_only.action.1" = "Connect the device to your network so your router gives it an IP address, then try again.";
+"backend.recovery.device_link_local_only.action.2" = "Confirm you are on the same network as the device.";
 
 "discovery.identity_owned" = "This device is already saved as “%@”. Review the saved devices and use “Forget” to remove any duplicate entry.";
 "discovery.open_saved_device" = "Open saved device “%@”";
