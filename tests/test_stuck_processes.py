@@ -7,6 +7,8 @@ from timecapsulesmb.device.processes import (
     StuckProcess,
     disk_jobs_running,
     disk_io_stalls,
+    kernel_memory_waits,
+    preflight_stalls,
     manager_unnamed_stuck_count,
     stop_failure,
     stuck_processes,
@@ -162,6 +164,44 @@ class DiskIoStallTests(unittest.TestCase):
         for name, wchan in (("mount_hfs", "biolock"), ("diskd", "vnlock"), ("fsck_hfs", "tstile"), ("newfs_hfs", "vnlock")):
             with self.subTest(name=name):
                 self.assertEqual([p.name for p in disk_io_stalls(row(421, "D", "127", wchan, name))], [name])
+
+    def test_a_disk_program_waiting_for_kernel_memory_still_holds_up_the_disk(self) -> None:
+        # diskd answers MaSt and ACPd's calls, and cannot while it sleeps.
+        for name in ("diskd", "mount_hfs", "fsck_hfs", "newfs_hfs"):
+            with self.subTest(name=name):
+                stalls = disk_io_stalls(row(377, "D", "127", "vmmapva", name))
+                self.assertEqual([p.name for p in stalls], [name])
+                self.assertEqual(kernel_memory_waits(stalls), stalls)
+        titled = disk_io_stalls(manager_row("stuck=377:diskd:vmmapva:600"))
+        self.assertEqual(titled, [StuckProcess(377, "diskd", "vmmapva", 600)])
+
+    def test_another_process_waiting_for_kernel_memory_is_stuck_but_holds_up_no_disk(self) -> None:
+        listing = "\n".join([row(3166, "D", "127", "vmmapva", "smbd"), row(359, "D", "125", "tstile", "mDNSResponder")])
+        self.assertEqual([p.pid for p in kernel_memory_waits(stuck_processes(listing))], [3166])
+        self.assertEqual(disk_io_stalls(listing), [])
+
+    def test_a_preflight_refuses_the_disk_stalls_and_every_wait_for_kernel_memory(self) -> None:
+        # Any process waiting for kernel memory, disk program or not, beside
+        # the disk stalls; another wait that is neither stays out.
+        listing = "\n".join([
+            row(3166, "D", "127", "vmmapva", "smbd"),
+            row(359, "D", "125", "tstile", "mDNSResponder"),
+            row(421, "D", "127", "biolock", "mount_hfs"),
+            row(377, "D", "127", "vmmapva", "diskd"),
+        ])
+        self.assertEqual([p.pid for p in preflight_stalls(listing)], [3166, 421, 377])
+        self.assertEqual([p.pid for p in disk_io_stalls(listing)], [421, 377])
+
+    def test_a_preflight_leaves_out_a_memory_wait_under_the_stuck_threshold(self) -> None:
+        # The kernel's sleep count resets at every wake-up: one that has not
+        # lasted STUCK_SLEEP_SECONDS may still be served.
+        listing = "\n".join([row(3166, "D", "119", "vmmapva", "smbd"), row(3170, "S", "127", "vmmapva", "smbd")])
+        self.assertEqual(preflight_stalls(listing), [])
+
+    def test_a_preflight_refuses_a_memory_wait_the_manager_title_names(self) -> None:
+        listing = manager_row("stuck=3166:smbd:vmmapva:600")
+        self.assertEqual(preflight_stalls(listing), [StuckProcess(3166, "smbd", "vmmapva", 600)])
+        self.assertEqual(disk_io_stalls(listing), [])
 
     def test_a_disk_stall_the_manager_title_names_counts(self) -> None:
         listing = manager_row("stuck=3166:smbd:biowait:600")

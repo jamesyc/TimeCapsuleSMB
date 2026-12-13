@@ -13,6 +13,7 @@ from timecapsulesmb.cli.runtime import confirm_despite_failing_disk
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.disk_errors import (
     DISK_NOT_RESPONDING_MESSAGE,
+    KERNEL_MEMORY_LOW_MESSAGE,
     DiskNotRespondingError,
     DISK_FAILING_MESSAGE,
     KERNEL_DISK_MESSAGES_COMMAND,
@@ -23,6 +24,9 @@ from timecapsulesmb.device.disk_errors import (
     disk_failing_fields,
     disk_failing_message,
     disk_failing_warning,
+    disk_stall_code,
+    disk_stall_facts,
+    disk_stall_message,
     kernel_evidence,
     read_disk_errors_conn,
     read_disk_failing_evidence_conn,
@@ -668,6 +672,15 @@ class RuntimeFailureTests(unittest.TestCase):
                 self.assertEqual(error.message, DISK_NOT_RESPONDING_MESSAGE)
                 self.assertEqual(error.detail, "Waiting for the disk: mount_hfs (pid 421) waiting on biolock for 127+ s.")
 
+    def test_a_disk_process_waiting_for_kernel_memory_is_its_own_error_for_a_samba_that_did_not_start(self) -> None:
+        with self.assertRaises(DiskNotRespondingError) as raised:
+            self.verify(runtime(), mock.Mock(return_value=None), listing="  377 1 39 D 127 vmmapva 0:00.40 diskd")
+        error = raised.exception
+        self.assertEqual(error.code, ErrorCode.KERNEL_MEMORY_LOW)
+        self.assertTrue(error.samba_off)
+        self.assertEqual(error.message, KERNEL_MEMORY_LOW_MESSAGE)
+        self.assertEqual(error.detail, "Waiting for kernel memory: diskd (pid 377) waiting on vmmapva for 127+ s.")
+
     def test_kernel_disk_errors_outrank_a_stuck_disk_and_a_serving_samba_ignores_it(self) -> None:
         stalls = tuple(disk_io_stalls(self.STALLED))
         self.assertIsInstance(runtime_failure_error(runtime(), "x", disk_errors=self.ERRORS, disk_stalls=stalls),
@@ -829,6 +842,19 @@ class RuntimeFailureTests(unittest.TestCase):
         syut.assert_not_called()
         listing.assert_called_once()
 
+    def test_activate_refuses_diskd_waiting_for_kernel_memory_with_its_own_code(self) -> None:
+        # It holds up ACPd as a disk stall does, so the same refusal comes
+        # first, in words that leave the disk out.
+        stuck = "107 1 15 S 0 select 0:00.32 sshd\n  377 1 39 D 127 vmmapva 0:00.40 diskd\ntcapsule-ps: end\n"
+        error, debug, syut, listing = self.activate([stuck])
+        self.assertIsInstance(error, DiskNotRespondingError)
+        self.assertEqual(error.code, ErrorCode.KERNEL_MEMORY_LOW)
+        self.assertEqual(error.message, f"NetBSD 4 activation failed. {KERNEL_MEMORY_LOW_MESSAGE} Nothing was started.")
+        self.assertEqual(error.detail, "Waiting for kernel memory: diskd (pid 377) waiting on vmmapva for 127+ s.")
+        self.assertEqual(debug["disk_io_stalls"], ["diskd (pid 377) waiting on vmmapva for 127+ s"])
+        syut.assert_not_called()
+        listing.assert_called_once()
+
     def test_activate_refuses_while_a_disk_check_keeps_running(self) -> None:
         # Disk Repair stopped the managed processes: a manager started now
         # would ask diskd for the volume under repair.
@@ -883,6 +909,60 @@ class RuntimeFailureTests(unittest.TestCase):
         self.assertIn("Apple ACPd is broken", str(error))
         self.assertEqual(debug["acpd_problems"], ["syut_silent"])
         self.assertEqual(listing.call_count, 2)
+
+
+class DiskStallWordsTests(unittest.TestCase):
+    """The code, message and facts for stuck disk processes: kernel memory
+    when every one waits for it, the disk otherwise."""
+
+    MEMORY_DISKD = "  377 1 39 D 127 vmmapva 0:00.40 diskd"
+    MEMORY_FSCK = "  4211 4200 4200 D 127 vmmapva 1:12.04 fsck_hfs"
+    DISK_MOUNT = "  421 379 39 D 127 biolock 0:00.00 mount_hfs"
+    DISK_FSCK = "  4211 4200 4200 D 127 biowait 1:12.04 fsck_hfs"
+
+    def stalls(self, *rows: str):
+        stalls = tuple(disk_io_stalls("\n".join(rows)))
+        self.assertEqual(len(stalls), len(rows))
+        return stalls
+
+    def test_disk_processes_that_all_wait_for_kernel_memory_name_memory(self) -> None:
+        for rows in ((self.MEMORY_DISKD,), (self.MEMORY_FSCK,), (self.MEMORY_DISKD, self.MEMORY_FSCK)):
+            with self.subTest(rows=rows):
+                stalls = self.stalls(*rows)
+                # A checker waiting for memory gets no repair's extra minutes:
+                # nothing it waits for is the disk.
+                self.assertEqual(disk_stall_code(stalls), ErrorCode.KERNEL_MEMORY_LOW)
+                self.assertEqual(disk_stall_code(stalls, disk_check=False), ErrorCode.KERNEL_MEMORY_LOW)
+                self.assertEqual(disk_stall_message(stalls), KERNEL_MEMORY_LOW_MESSAGE)
+                self.assertTrue(disk_stall_facts(stalls).startswith("Waiting for kernel memory: "))
+
+    def test_one_process_waiting_on_the_disk_makes_it_the_disks_verdict(self) -> None:
+        stalls = self.stalls(self.MEMORY_DISKD, self.DISK_MOUNT)
+        self.assertEqual(disk_stall_code(stalls), ErrorCode.DISK_NOT_RESPONDING)
+        self.assertEqual(disk_stall_message(stalls), DISK_NOT_RESPONDING_MESSAGE)
+        self.assertEqual(
+            disk_stall_facts(stalls),
+            "Waiting for the disk: diskd (pid 377) waiting on vmmapva for 127+ s; "
+            "mount_hfs (pid 421) waiting on biolock for 127+ s.",
+        )
+
+    def test_a_checker_on_the_disk_keeps_its_own_code_only_where_disk_check_is_asked(self) -> None:
+        for rows in ((self.DISK_FSCK,), (self.MEMORY_DISKD, self.DISK_FSCK)):
+            with self.subTest(rows=rows):
+                stalls = self.stalls(*rows)
+                self.assertEqual(disk_stall_code(stalls), ErrorCode.DISK_CHECK_NOT_RESPONDING)
+                self.assertEqual(disk_stall_code(stalls, disk_check=False), ErrorCode.DISK_NOT_RESPONDING)
+                self.assertEqual(disk_stall_message(stalls), DISK_NOT_RESPONDING_MESSAGE)
+
+    def test_the_error_takes_its_code_and_words_from_its_stalls_unless_given_a_code(self) -> None:
+        memory = DiskNotRespondingError(self.stalls(self.MEMORY_DISKD), prefix="Install failed.", suffix="Done.")
+        self.assertEqual(memory.code, ErrorCode.KERNEL_MEMORY_LOW)
+        self.assertEqual(memory.message, f"Install failed. {KERNEL_MEMORY_LOW_MESSAGE} Done.")
+        # Raised after work began: no repair's extra minutes.
+        checker = DiskNotRespondingError(self.stalls(self.DISK_FSCK))
+        self.assertEqual(checker.code, ErrorCode.DISK_NOT_RESPONDING)
+        given = DiskNotRespondingError(self.stalls(self.DISK_FSCK), code=ErrorCode.DISK_CHECK_NOT_RESPONDING)
+        self.assertEqual(given.code, ErrorCode.DISK_CHECK_NOT_RESPONDING)
 
 
 class CommandLinePreflightTests(unittest.TestCase):

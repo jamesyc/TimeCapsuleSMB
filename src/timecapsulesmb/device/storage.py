@@ -13,7 +13,7 @@ from typing import Literal
 from timecapsulesmb.core.config import MANAGED_PAYLOAD_DIR_NAME
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device import acpd
-from timecapsulesmb.device.disk_errors import DISK_NOT_RESPONDING_MESSAGE, disk_stall_facts
+from timecapsulesmb.device.disk_errors import disk_stall_code, disk_stall_facts, disk_stall_message
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.device.processes import disk_io_stalls
 from timecapsulesmb.device.wipe import parse_payload_home_probe, payload_home_probe_command
@@ -570,7 +570,8 @@ def parse_mast_xml_inventory(output: str) -> tuple[MaStDiskSnapshot, ...]:
 def raise_if_acpd_silent(connection: SshConnection, *, after: SshCommandTimeout | None = None) -> None:
     """After an acp call failed or hung: raise disk_not_responding when a
     process has waited minutes for the disk (processes.disk_io_stalls), which
-    ACPd waits behind, whether or not it still answers syUT; else acpd_broken
+    ACPd waits behind, whether or not it still answers syUT, or
+    kernel_memory_low when every such process waits for kernel memory; else acpd_broken
     when ACPd itself does not answer syUT, or acpd_quit when it is not running
     at all (acpd.acpd_quit). `after` is the hang being explained: when SSH
     cannot run the syUT read either, that hang is re-raised, with the SSH
@@ -585,7 +586,8 @@ def raise_if_acpd_silent(connection: SshConnection, *, after: SshCommandTimeout 
     stalls = disk_io_stalls(listing)
     if stalls:
         raise StorageDeviceError(
-            DISK_NOT_RESPONDING_MESSAGE, code=ErrorCode.DISK_NOT_RESPONDING, detail=disk_stall_facts(stalls),
+            disk_stall_message(stalls), code=disk_stall_code(stalls, disk_check=False),
+            detail=disk_stall_facts(stalls),
         )
     if answers:
         return

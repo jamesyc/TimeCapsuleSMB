@@ -409,6 +409,7 @@
 "doctor.check.disk_errors_logged_usb" = "A USB disk on the device reported errors it could not recover from, so it may be failing. File sharing still works for now. Copy off the files you need.";
 "doctor.check.disk_not_responding" = "A disk on the device has stopped responding: a disk operation has waited for minutes without finishing, and Apple's AirPort service waits for the disk too. Unplug the device, wait 10 seconds and plug it back in. If the disk stops responding again, it may be failing: copy off the files you need, replace the disk, then erase the new disk in AirPort Utility and run “Install / Update Samba”.";
 "doctor.check.disk_check_not_responding" = "A disk check on the device, such as a disk repair, has waited for minutes on the disk without finishing. Apple's AirPort service waits for the disk too, so the device cannot be updated or restarted over the network. On a failing disk, a repair can wait that long on one read and still finish. If a disk repair is running, give it a few more minutes first: unplugging the device stops it. Unplug the device, wait 10 seconds and plug it back in. If the disk stops responding again, it may be failing: copy off the files you need, replace the disk, then erase the new disk in AirPort Utility and run “Install / Update Samba”.";
+"doctor.check.kernel_memory_low" = "The device has run short of memory: a process on it has waited for minutes for kernel memory and cannot be stopped while it waits. Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in.";
 "doctor.check.disk_check_running" = "A disk check (%@) is running on the device. The disk cannot be used until it finishes, and restarting or unplugging the device now would interrupt it.";
 "doctor.check.client_on_unshared_network" = "This Mac is on a network where the device does not share its disks, such as its internet (WAN) side or its guest network. Join the device's main network by Wi-Fi or one of its LAN ports, then run “Checkup” again.";
 "doctor.check.mac_smb3_disabled" = "%@ turns off SMB 3 (protocol_vers_map), and Time Machine needs SMB 3. Delete that line, then remove the disk in Time Machine settings and add it again.";
@@ -1437,6 +1438,14 @@
 "backend.recovery.disk_not_responding.action.3" = "If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter.";
 "backend.recovery.disk_not_responding.action.4" = "Replace the disk.";
 "backend.recovery.disk_not_responding.action.5" = "Erase the new disk in AirPort Utility, then run “Install / Update Samba”. Time Machine starts a new, full backup on it.";
+// kernel_memory_low: every stuck process holding up the work waits for kernel memory, not on the
+// disk; it can be any process, smbd as well as a disk one. Its steps are ssh_password_not_applied's,
+// word for word: AirPort Utility's restart first, as ACPd may still answer. It never says the disk
+// may be failing. doctor.check.kernel_memory_low is Checkup's line for it.
+"backend.recovery.kernel_memory_low.title" = "The device has run short of memory";
+"backend.recovery.kernel_memory_low.message" = "A process on the device has waited for minutes for kernel memory and cannot be stopped while it waits. Until the device restarts, work on it may not finish.";
+"backend.recovery.kernel_memory_low.action.1" = "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in.";
+"backend.recovery.kernel_memory_low.action.2" = "Wait 2 minutes for the device to start up, then try again.";
 // disk_check_not_responding: disk_not_responding's steps follow one that gives a running disk
 // repair a few more minutes, because unplugging stops it. Its title names the check, not the disk,
 // and Dutch says the disk is being checked (De schijf wordt gecontroleerd, maar reageert niet),
@@ -1527,6 +1536,15 @@
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.action.2" = "Unplug the device, wait 10 seconds and plug it back in.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.action.3" = "Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.action.4" = "If the disk stops responding again, it may be failing: replace the disk.";
+// wipe-disk.kernel_memory_low.erase_disk: the erase got no answer and the stuck disk process waits for
+// kernel memory, not on the disk. ACPd did not answer, so its steps are the stage's other cards'
+// (wipe-disk.acpd_broken.erase_disk), the unplug with no AirPort Utility restart, and it never says
+// the disk may be failing.
+"backend.recovery.wipe-disk.kernel_memory_low.erase_disk.title" = "The device ran short of memory during the wipe";
+"backend.recovery.wipe-disk.kernel_memory_low.erase_disk.message" = "The device ran short of memory after the disk's partition table was cleared: a process on it has waited for minutes for kernel memory. Apple's AirPort service waits for that process too, so the device cannot restart itself.";
+"backend.recovery.wipe-disk.kernel_memory_low.erase_disk.action.1" = "If the device is still formatting the disk, wait until it finishes.";
+"backend.recovery.wipe-disk.kernel_memory_low.erase_disk.action.2" = "Unplug the device, wait 10 seconds and plug it back in.";
+"backend.recovery.wipe-disk.kernel_memory_low.erase_disk.action.3" = "Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again.";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.title" = "The disk failed while it was being wiped";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.message" = "The disk failed a write or a read, or did not keep the zeros written to it, so it is probably failing. Its partition table may already be cleared, so its volumes may not show up anywhere. File sharing stays off until the device restarts.";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.action.1" = "Restart the device.";

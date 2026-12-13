@@ -37,15 +37,15 @@ import time
 
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.disk_errors import (
-    DISK_NOT_RESPONDING_MESSAGE,
     DiskFailingEvidence,
     disk_check_running_message,
     disk_stall_code,
     disk_stall_facts,
+    disk_stall_message,
     read_disk_failing_evidence_conn,
 )
 from timecapsulesmb.device.errors import DeviceError
-from timecapsulesmb.device.processes import disk_io_stalls, is_disk_check, stop_failure
+from timecapsulesmb.device.processes import is_disk_check, preflight_stalls, stop_failure
 from timecapsulesmb.device.storage import (
     MAST_ACP_COMMAND,
     MaStDiskSnapshot,
@@ -333,7 +333,8 @@ def require_no_disk_jobs(connection: SshConnection, callbacks: OperationCallback
 
     That check leaves out a process stuck on the disk for its caller to report
     as the disk, as the preflight does; after the CLI's prompts no preflight
-    runs, so this reports it."""
+    runs, so this reports it, and a process waiting for kernel memory with it
+    (processes.preflight_stalls)."""
     try:
         listing = require_no_disk_check(connection, callbacks, strict=True)
     except DiskCheckRunningError as exc:
@@ -346,10 +347,10 @@ def require_no_disk_jobs(connection: SshConnection, callbacks: OperationCallback
                                 reason="disk_check_running", detail=exc.detail) from None
         raise WipeDiskError(DISK_JOB_RUNNING_MESSAGE, code=ErrorCode.WIPE_DISK_JOB_RUNNING, reason="disk_job_running",
                             detail=exc.detail) from None
-    stalls = disk_io_stalls(listing)
+    stalls = preflight_stalls(listing)
     if stalls:
         callbacks.debug(disk_io_stalls=[stall.describe() for stall in stalls])
-        raise WipeDiskError(f"{DISK_NOT_RESPONDING_MESSAGE} Nothing was changed.", code=disk_stall_code(stalls),
+        raise WipeDiskError(f"{disk_stall_message(stalls)} Nothing was changed.", code=disk_stall_code(stalls),
                             reason="disk_stalled", detail=disk_stall_facts(stalls))
 
 
@@ -536,10 +537,11 @@ def _raise_if_acpd_silent_after_wipe(connection: SshConnection, exc: TransportEr
     except StorageDeviceError as silent:
         jobs = disk_jobs_conn(connection)
         detail = f" {ERASE_STILL_FORMATTING}" if jobs else ""
-        if silent.code == ErrorCode.DISK_NOT_RESPONDING:
-            # A process stuck on the disk, which ACPd waits behind: the disk
-            # is what to report, with the stuck processes as its detail.
-            raise WipeDiskError(f"{silent.message} {ERASE_TABLE_CLEARED}{detail}", code=ErrorCode.DISK_NOT_RESPONDING,
+        if silent.code in (ErrorCode.DISK_NOT_RESPONDING, ErrorCode.KERNEL_MEMORY_LOW):
+            # A process stuck on the disk, or holding it up while it waits
+            # for kernel memory, which ACPd waits behind: that is what to
+            # report, with the stuck processes as its detail.
+            raise WipeDiskError(f"{silent.message} {ERASE_TABLE_CLEARED}{detail}", code=silent.code,
                                 reason="disk_stalled", detail=silent.detail) from exc
         raise WipeDiskError(f"{silent} {ERASE_TABLE_CLEARED}{detail}", code=ErrorCode.ACPD_BROKEN,
                             reason="acpd_silent") from exc

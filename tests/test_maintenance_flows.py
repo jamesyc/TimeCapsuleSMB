@@ -164,6 +164,21 @@ class RunFsckTests(FsckHarness, unittest.TestCase):
                 self.assertNotIn("run_ssh", self.last_device.calls)
                 self.assertNotIn("request", self.last_device.calls)
 
+    def test_a_process_waiting_for_kernel_memory_refuses_before_file_sharing_is_stopped(self) -> None:
+        # No signal ends the wait: an smbd there would not stop, and a diskd
+        # there holds up the disk. Refused under its own code, with or
+        # without the restart.
+        for row in ("  8115 1 8115 D 127 vmmapva 0:04.00 smbd", "  377 1 39 D 127 vmmapva 0:00.40 diskd"):
+            for reboot in (False, True):
+                with self.subTest(row=row, reboot=reboot), self.stalled(row):
+                    with self.assertRaises(DeviceError) as raised:
+                        self.run_fsck("tcapsule-fsck: fsck_hfs exit status 0\n", reboot=reboot)
+                    self.assertEqual(raised.exception.code, ErrorCode.KERNEL_MEMORY_LOW)
+                    self.assertTrue(str(raised.exception).startswith("The device has run short of memory"))
+                    self.assertIn("Nothing was changed.", str(raised.exception))
+                    self.assertNotIn("run_ssh", self.last_device.calls)
+                    self.assertNotIn("request", self.last_device.calls)
+
     def test_a_stuck_disk_check_keeps_its_own_code(self) -> None:
         from timecapsulesmb.device.disk_errors import disk_stall_code
         from timecapsulesmb.device.processes import disk_io_stalls

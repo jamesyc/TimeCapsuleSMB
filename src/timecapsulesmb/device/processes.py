@@ -361,23 +361,45 @@ def _stuck_row(process: Process) -> StuckProcess | None:
 # (biolock), or the pages genfs is writing out (genput).
 DISK_IO_WCHANS = frozenset({"biowait", "biolock", "genput"})
 # The programs that only ever work on a disk: Apple's diskd, and the
-# mount_hfs, fsck_hfs and newfs_hfs it runs. One stuck in the kernel waits for
-# the disk, whatever its wait channel names.
+# mount_hfs, fsck_hfs and newfs_hfs it runs. One stuck in the kernel holds up
+# the disk, whatever its wait channel names: diskd answers MaSt and ACPd's
+# calls, and cannot while it sleeps there.
 DISK_PROGRAMS = frozenset({"diskd", "mount_hfs", "fsck_hfs", "newfs_hfs"})
+# The wait channel of a process waiting for kernel memory rather than for a
+# disk: free kernel address space for a new mapping (vmmapva). pager_map is
+# left out: paging I/O waiting on a slow disk can fill it.
+KERNEL_MEMORY_WCHANS = frozenset({"vmmapva"})
 
 
 def disk_io_stalls(ps_output: str) -> list[StuckProcess]:
     """The stuck processes (stuck_processes) that wait for the disk: on a
     disk I/O wait channel, or one of the programs that work only on a disk.
 
-    Any of them means the disk has stopped answering. Apple's ACPd waits on
-    diskd, which waits on the disk, so ACPd then stops answering MaSt and the
-    network too: the disk is the cause, not ACPd."""
+    Any of them means the disk cannot be used: one that waits on the disk
+    means it has stopped answering, and one that waits for kernel memory
+    (kernel_memory_waits) holds it up all the same. Apple's ACPd waits on
+    diskd, so ACPd then stops answering MaSt and the network too: the stall
+    is the cause, not ACPd."""
     return [p for p in stuck_processes(ps_output) if _waits_for_disk(p)]
 
 
 def _waits_for_disk(stuck: StuckProcess) -> bool:
     return stuck.wchan in DISK_IO_WCHANS or stuck.name in DISK_PROGRAMS
+
+
+def kernel_memory_waits(stuck: Iterable[StuckProcess]) -> list[StuckProcess]:
+    """The stuck processes that wait for kernel memory (KERNEL_MEMORY_WCHANS)."""
+    return [p for p in stuck if p.wchan in KERNEL_MEMORY_WCHANS]
+
+
+def preflight_stalls(ps_output: str) -> list[StuckProcess]:
+    """The stuck processes that refuse work before it starts: those of
+    disk_io_stalls, and any other that waits for kernel memory. No signal
+    stops a process while it waits there: the manager waits to reap an smbd
+    that does, so the stop of every command that stops Samba would run out
+    its budget after file sharing was already off. And a kernel short of
+    memory may hold up the work's own commands the same way."""
+    return [p for p in stuck_processes(ps_output) if _waits_for_disk(p) or p.wchan in KERNEL_MEMORY_WCHANS]
 
 
 # Apple's disk checkers: fsck_hfs, and fsck_msdos or fsck_exfat for a USB disk

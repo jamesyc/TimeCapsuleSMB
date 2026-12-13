@@ -867,7 +867,7 @@ def ps_listing(jobs: tuple[str, ...] | None, *, under: str = "diskd", first_pid:
         ps_row(780, "sh", ppid=777, stat="Ss"),
     ]
     parent = 339 if under == "diskd" else 780
-    state = {"stat": "D", "sl": 127, "wchan": "biowait"} if stuck else {}
+    state = {"stat": "D", "sl": 127, "wchan": stuck if isinstance(stuck, str) else "biowait"} if stuck else {}
     rows += [ps_row(first_pid + index, job, ppid=parent, **state) for index, job in enumerate(jobs)]
     return "\n".join((*rows, PS_LISTING_END))
 
@@ -1113,6 +1113,24 @@ class RunWipeTests(unittest.TestCase):
                 self.assertNotIn("wipe", device.calls)
                 self.assertNotIn("rpc eraseDisk method:i:9", device.calls)
 
+    def test_a_process_waiting_for_kernel_memory_after_the_prompts_stops_the_wipe_in_its_own_words(self) -> None:
+        # A format holds up the disk; an smbd holds up the stop of Samba,
+        # which no signal ends while it waits. Either stops the wipe before
+        # anything is written.
+        from timecapsulesmb.device.disk_errors import KERNEL_MEMORY_LOW_MESSAGE
+        for job in ("newfs_hfs", "smbd"):
+            with self.subTest(job=job):
+                device = FakeDevice()
+                device.jobs, device.jobs_stuck = [(job,)], "vmmapva"
+                with self.assertRaises(wipe_disk.WipeDiskError) as raised:
+                    device.run()
+                error = raised.exception
+                self.assertEqual((error.code, error.reason), (ErrorCode.KERNEL_MEMORY_LOW, "disk_stalled"))
+                self.assertEqual(error.message, f"{KERNEL_MEMORY_LOW_MESSAGE} Nothing was changed.")
+                self.assertEqual(error.detail, f"Waiting for kernel memory: {job} (pid 400) waiting on vmmapva for 127+ s.")
+                self.assertNotIn("wipe", device.calls)
+                self.assertNotIn("rpc eraseDisk method:i:9", device.calls)
+
     def test_a_probe_that_started_an_erase_is_reported_as_not_accepted(self) -> None:
         # A diskd that skipped the method check would answer 0; nothing of
         # ours has been stopped or written, and the guidance offers AirPort
@@ -1178,6 +1196,41 @@ class RunWipeTests(unittest.TestCase):
         self.assertEqual(recovery["actions"][0], "If the device is still formatting the disk, wait until it finishes.")
         # A disk wait is not proof of a failing disk: only "may".
         self.assertEqual(recovery["actions"][-1], "If the disk stops responding again, it may be failing: replace the disk.")
+
+    def test_an_unanswered_erase_behind_a_process_waiting_for_kernel_memory_keeps_that_code(self) -> None:
+        # Not "Apple ACPd is broken", and not the disk's card either, which
+        # would say the disk may be failing. Its card is the stage's: the
+        # table is cleared and ACPd did not answer, so the unplug, with no
+        # AirPort Utility restart, then the wipe again.
+        from timecapsulesmb.app.recovery import recovery_for
+        from timecapsulesmb.device.disk_errors import KERNEL_MEMORY_LOW_MESSAGE
+        from timecapsulesmb.device.storage import StorageDeviceError
+        facts = "Waiting for kernel memory: diskd (pid 339) waiting on vmmapva for 127+ s."
+        device = FakeDevice()
+        device.erase = SshCommandTimeout("acp rpc")
+        device.wait_jobs = [()]
+        stalled = StorageDeviceError(KERNEL_MEMORY_LOW_MESSAGE, code=ErrorCode.KERNEL_MEMORY_LOW, detail=facts)
+        with mock.patch.object(wipe_disk, "raise_if_acpd_silent", side_effect=stalled):
+            with self.assertRaises(wipe_disk.WipeDiskError) as raised:
+                device.run()
+        error = raised.exception
+        self.assertEqual((error.code, error.reason), (ErrorCode.KERNEL_MEMORY_LOW, "disk_stalled"))
+        self.assertTrue(error.message.startswith(KERNEL_MEMORY_LOW_MESSAGE))
+        self.assertIn("partition table was already cleared", error.message)
+        self.assertEqual(error.detail, facts)
+        self.assertFalse(any(call.startswith("reboot") for call in device.calls))
+        recovery = recovery_for("wipe-disk", ErrorCode.KERNEL_MEMORY_LOW, stage="erase_disk")
+        self.assertEqual(recovery["title"], "The device ran short of memory during the wipe")
+        self.assertIn("partition table was cleared", recovery["message"])
+        self.assertEqual(recovery["actions"], [
+            "If the device is still formatting the disk, wait until it finishes.",
+            "Unplug the device, wait 10 seconds and plug it back in.",
+            "Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again.",
+        ])
+        # The same code before the erase keeps the general card: ACPd was not
+        # read there, so AirPort Utility's restart may still work.
+        self.assertEqual(recovery_for("wipe-disk", ErrorCode.KERNEL_MEMORY_LOW)["title"],
+                         "The device has run short of memory")
 
     def test_an_unanswered_erase_with_acpd_answering_waits_for_diskd(self) -> None:
         device = FakeDevice()

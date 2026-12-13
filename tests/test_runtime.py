@@ -17,6 +17,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from timecapsulesmb.app.recovery import cli_steps
+from timecapsulesmb.device.disk_errors import KERNEL_MEMORY_LOW_MESSAGE
 from timecapsulesmb.cli.runtime import (
     DEVICE_PASSWORD_NONINTERACTIVE_MESSAGE,
     TERMINAL_INPUT_ATTEMPTS,
@@ -1001,6 +1002,75 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
         self.assertEqual(error.code, "acpd_broken")
         self.assertEqual(debug["acpd_problems"], ["syut_silent"])
         answer.assert_called_once_with(self.CONNECTION)
+
+    # diskd asleep waiting for kernel address space: it cannot answer MaSt or
+    # ACPd's calls, as on a disk stall, but nothing it waits for is the disk.
+    MEMORY_WAIT_LISTING = "  377 1 39 D 127 vmmapva 0:00.40 diskd"
+
+    def test_diskd_waiting_for_kernel_memory_refuses_the_command_in_its_own_words(self) -> None:
+        # Refused as a disk stall is, whether or not ACPd still answers: the
+        # MaSt read and the service stop after the preflight would wait on it.
+        for answers in (True, False):
+            with self.subTest(answers=answers):
+                error, debug, answer, processes = self.gate(listing=self.MEMORY_WAIT_LISTING, answers=answers)
+                self.assertEqual(error.code, "kernel_memory_low")
+                self.assertEqual(str(error).splitlines()[0], f"{KERNEL_MEMORY_LOW_MESSAGE} Nothing was changed.")
+                self.assertEqual(error.detail, "Waiting for kernel memory: diskd (pid 377) waiting on vmmapva for 127+ s.")
+                self.assertEqual(debug["disk_io_stalls"], ["diskd (pid 377) waiting on vmmapva for 127+ s"])
+                self.assertNotIn("acpd_problems", debug)
+                answer.assert_not_called()
+                processes.assert_called_once_with(self.CONNECTION)
+        # A restart, AirPort Utility's first as ACPd may still answer, and
+        # nothing about a failing disk.
+        self.assertEqual(list(cli_steps("deploy", "kernel_memory_low")), [
+            "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in.",
+            "Wait 2 minutes for the device to start up, then try again.",
+        ])
+
+    def test_a_process_waiting_on_the_disk_beside_one_waiting_for_memory_is_the_disk(self) -> None:
+        listing = "\n".join((self.MEMORY_WAIT_LISTING, "  421 379 39 D 127 biolock 0:00.00 mount_hfs"))
+        error, _debug, _answer, _processes = self.gate(listing=listing, answers=False)
+        self.assertEqual(error.code, "disk_not_responding")
+        self.assertTrue(str(error).startswith("A disk on the device has stopped responding"))
+
+    def test_any_process_waiting_for_kernel_memory_refuses_the_command(self) -> None:
+        # It holds up no disk, but no signal ends its wait: the manager waits
+        # to reap an smbd there, so the command's stop of Samba would run out
+        # after sharing was already off. Refused before ACPd is read, whether
+        # or not it answers; a stuck process waiting on something else beside
+        # it is left out of the verdict.
+        stuck_smbd = "  3166 457 457 D 127 vmmapva 0:00.00 smbd"
+        cases = {
+            "smbd": (stuck_smbd, "smbd (pid 3166) waiting on vmmapva for 127+ s"),
+            "mDNSResponder": ("  359 119 2 D 125 vmmapva 0:00.00 mDNSResponder",
+                              "mDNSResponder (pid 359) waiting on vmmapva for 125 s"),
+            "beside another wait": ("\n".join((stuck_smbd, "  359 119 2 D 125 tstile 0:00.00 mDNSResponder")),
+                                    "smbd (pid 3166) waiting on vmmapva for 127+ s"),
+        }
+        for name, (listing, stuck) in cases.items():
+            for answers in (True, False):
+                with self.subTest(name, answers=answers):
+                    error, debug, answer, processes = self.gate(listing=listing, answers=answers)
+                    self.assertEqual(error.code, "kernel_memory_low")
+                    self.assertEqual(str(error).splitlines()[0], f"{KERNEL_MEMORY_LOW_MESSAGE} Nothing was changed.")
+                    self.assertEqual(error.detail, f"Waiting for kernel memory: {stuck}.")
+                    self.assertEqual(debug["disk_io_stalls"], [stuck])
+                    answer.assert_not_called()
+                    processes.assert_called_once_with(self.CONNECTION)
+
+    def test_a_flash_command_is_refused_beside_a_process_waiting_for_kernel_memory(self) -> None:
+        # Flash work neither restarts the device nor uses its disk, but it
+        # writes through a kernel already short of memory.
+        debug: dict[str, object] = {}
+        callbacks = OperationCallbacks(add_debug_fields=debug.update)
+        with mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=True), \
+                mock.patch("timecapsulesmb.device.acpd.read_processes",
+                           return_value="  3166 457 457 D 127 vmmapva 0:00.00 smbd"), \
+                mock.patch("timecapsulesmb.device.acpd.restart_verdict", return_value=RestartVerdict("none")):
+            with self.assertRaises(service_runtime.DeviceAccessError) as raised:
+                service_runtime.require_acpd_ready(
+                    self.CONNECTION, callbacks, reading=acp_reading(True), restarts=False)
+        self.assertEqual(raised.exception.code, "kernel_memory_low")
 
     def test_a_rejected_password_is_refused_before_ssh_is_asked(self) -> None:
         error, _debug, answer, processes = self.gate(reading=acp_reading(False))
@@ -2060,6 +2130,23 @@ class ReadyWithoutRestartTests(unittest.TestCase):
             with self.subTest(disk_check=disk_check):
                 error, _port, _processes = self.run_preflight(self.listing(self.STUCK_SMBD_ROW), disk_check=disk_check)
                 self.assertEqual(error.code, ErrorCode.DISK_NOT_RESPONDING)
+
+    def test_a_process_waiting_for_kernel_memory_refuses_uninstall_and_disk_repair(self) -> None:
+        # Uninstall (disk_check) and Disk Repair both stop Samba first: a
+        # diskd there holds up the disk, an smbd the stop.
+        rows = {
+            "diskd": ("  377 1 39 D 127 vmmapva 0:00.40 diskd", "diskd (pid 377) waiting on vmmapva for 127+ s"),
+            "smbd": ("  700 1 700 D 127 vmmapva 0:10.00 smbd", "smbd (pid 700) waiting on vmmapva for 127+ s"),
+        }
+        for name, (row, stuck) in rows.items():
+            for disk_check in (True, False):
+                with self.subTest(name, disk_check=disk_check):
+                    error, _port, processes = self.run_preflight(self.listing(row), disk_check=disk_check)
+                    self.assertEqual(error.code, ErrorCode.KERNEL_MEMORY_LOW)
+                    self.assertTrue(str(error).startswith("The device has run short of memory"))
+                    self.assertIn("Nothing was changed.", str(error))
+                    self.assertEqual(error.detail, f"Waiting for kernel memory: {stuck}.")
+                    processes.assert_called_once()
 
     def test_a_running_checker_is_waited_for_unless_the_work_checks_for_its_own(self) -> None:
         running = self.listing(self.REPAIR_ROW)

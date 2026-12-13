@@ -369,6 +369,7 @@
 "doctor.check.disk_errors_logged_usb" = "Prie įrenginio prijungtas USB diskas pranešė apie klaidas, kurių nepavyko ištaisyti, todėl jis gali gesti. Failų bendrinimas kol kas dar veikia. Nukopijuokite reikalingus failus.";
 "doctor.check.disk_not_responding" = "Vienas iš įrenginio diskų nebeatsako: disko operacija jau kelias minutes laukia ir nesibaigia, o Apple AirPort tarnyba taip pat laukia disko. Atjunkite įrenginį, palaukite 10 sekundžių, tada vėl prijunkite. Jei diskas vėl nustos atsakyti, jis gali gesti: nukopijuokite reikalingus failus, pakeiskite diską, tada AirPort Utility ištrinkite naująjį diską ir paleiskite „Įdiegti / atnaujinti Samba“.";
 "doctor.check.disk_check_not_responding" = "Disko tikrinimas įrenginyje, pavyzdžiui, disko taisymas, jau kelias minutes laukia disko ir nesibaigia. Apple AirPort tarnyba taip pat laukia disko, todėl įrenginio negalima atnaujinti ar paleisti iš naujo per tinklą. Gendančiame diske taisymas gali tiek laukti vieno skaitymo ir vis tiek baigtis. Jei vykdomas disko taisymas, pirma palaukite dar kelias minutes: atjungus įrenginį nuo maitinimo, jis bus nutrauktas. Atjunkite įrenginį, palaukite 10 sekundžių, tada vėl prijunkite. Jei diskas vėl nustos atsakyti, jis gali gesti: nukopijuokite reikalingus failus, pakeiskite diską, tada AirPort Utility ištrinkite naująjį diską ir paleiskite „Įdiegti / atnaujinti Samba“.";
+"doctor.check.kernel_memory_low" = "Įrenginiui trūksta atminties: procesas įrenginyje jau kelias minutes laukia branduolio atminties, ir kol jis laukia, jo sustabdyti negalima. Pabandykite paleisti įrenginį iš naujo per AirPort Utility arba atjunkite jį nuo maitinimo 10 sekundžių ir vėl prijunkite.";
 "doctor.check.disk_check_running" = "Įrenginyje vykdomas disko tikrinimas (%@). Kol jis nesibaigs, diskas negali būti naudojamas, o paleidus įrenginį iš naujo ar atjungus nuo maitinimo dabar, jis būtų nutrauktas.";
 "doctor.check.client_on_unshared_network" = "Šis Mac yra tinkle, kuriame įrenginys nebendrina savo diskų, pavyzdžiui, įrenginio interneto (WAN) pusėje arba svečių tinkle. Prijunkite šį Mac prie pagrindinio įrenginio tinklo per Wi-Fi arba vieną iš jo LAN prievadų ir dar kartą paleiskite operaciją „Patikrinimas“.";
 "doctor.check.mac_smb3_disabled" = "%@ išjungia SMB 3 (protocol_vers_map), o Time Machine reikia SMB 3. Ištrinkite tą eilutę, tada Time Machine nustatymuose pašalinkite diską ir pridėkite jį iš naujo.";
@@ -1339,6 +1340,10 @@
 "backend.recovery.disk_not_responding.action.3" = "Jei diskas vėl nustos atsakyti, jis gali gesti: nukopijuokite reikalingus failus. USB diską įkiškite į Mac; jei failų bendrinimas sustabdytas, išimkite vidinį diską ir prijunkite jį prie Mac per SATA–USB adapterį.";
 "backend.recovery.disk_not_responding.action.4" = "Pakeiskite diską.";
 "backend.recovery.disk_not_responding.action.5" = "AirPort Utility ištrinkite naująjį diską, tada paleiskite „Įdiegti / atnaujinti Samba“. Time Machine jame pradės naują visą atsarginę kopiją.";
+"backend.recovery.kernel_memory_low.title" = "Įrenginiui trūksta atminties";
+"backend.recovery.kernel_memory_low.message" = "Procesas įrenginyje jau kelias minutes laukia branduolio atminties, ir kol jis laukia, jo sustabdyti negalima. Kol įrenginys nebus paleistas iš naujo, darbai su juo gali nepasibaigti.";
+"backend.recovery.kernel_memory_low.action.1" = "Pabandykite paleisti įrenginį iš naujo per AirPort Utility arba atjunkite jį nuo maitinimo 10 sekundžių ir vėl prijunkite.";
+"backend.recovery.kernel_memory_low.action.2" = "Palaukite 2 minutes, kol įrenginys pasileis, tada bandykite dar kartą.";
 "backend.recovery.disk_check_not_responding.title" = "Disko tikrinimas neatsako";
 "backend.recovery.disk_check_not_responding.message" = "Disko tikrinimas įrenginyje, pavyzdžiui, disko taisymas, jau kelias minutes laukia disko ir nesibaigia. Apple AirPort tarnyba taip pat laukia disko, todėl įrenginio negalima atnaujinti ar paleisti iš naujo per tinklą. Gendančiame diske taisymas gali tiek laukti vieno skaitymo ir vis tiek baigtis.";
 "backend.recovery.disk_check_not_responding.action.1" = "Jei vykdomas disko taisymas, pirma palaukite dar kelias minutes: atjungus įrenginį nuo maitinimo, jis bus nutrauktas.";
@@ -1403,6 +1408,11 @@
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.action.2" = "Atjunkite įrenginį, palaukite 10 sekundžių, tada vėl prijunkite.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.action.3" = "Palaukite 2 minutes, kol įrenginys pasileis, tada vėl paleiskite „Performatuoti vidinį diską“.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.action.4" = "Jei diskas vėl nustos atsakyti, jis gali gesti: pakeiskite diską.";
+"backend.recovery.wipe-disk.kernel_memory_low.erase_disk.title" = "Performatavimo metu įrenginiui pritrūko atminties";
+"backend.recovery.wipe-disk.kernel_memory_low.erase_disk.message" = "Įrenginiui pritrūko atminties po to, kai buvo išvalyta disko skaidinių lentelė: procesas įrenginyje jau kelias minutes laukia branduolio atminties. Apple AirPort tarnyba taip pat laukia šio proceso, todėl įrenginys negali pats pasileisti iš naujo.";
+"backend.recovery.wipe-disk.kernel_memory_low.erase_disk.action.1" = "Jei įrenginys dar formatuoja diską, palaukite, kol baigs.";
+"backend.recovery.wipe-disk.kernel_memory_low.erase_disk.action.2" = "Atjunkite įrenginį, palaukite 10 sekundžių, tada vėl prijunkite.";
+"backend.recovery.wipe-disk.kernel_memory_low.erase_disk.action.3" = "Palaukite 2 minutes, kol įrenginys pasileis, tada vėl paleiskite „Performatuoti vidinį diską“.";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.title" = "Diskas sugedo jį trinant";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.message" = "Įrašymas į diską arba skaitymas iš jo nepavyko, arba diskas neišlaikė į jį įrašytų nulių, todėl jis greičiausiai genda. Jo skaidinių lentelė jau gali būti išvalyta, todėl jo tomai gali niekur nebesimatyti. Failų bendrinimas liks išjungtas, kol įrenginys bus paleistas iš naujo.";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.action.1" = "Paleiskite įrenginį iš naujo.";

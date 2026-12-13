@@ -3816,6 +3816,40 @@ class CheckTests(unittest.TestCase):
         self.assertIn("smbd (pid 3166) waiting on needbuf for 600 s; and 5 more", stuck[0].message)
         self.assertEqual(stuck[0].details["stuck_processes_unnamed"], 5)
 
+    def test_a_process_waiting_for_kernel_memory_without_a_disk_wait_is_the_memory_verdict(self) -> None:
+        # smbd waiting for kernel memory holds up no disk, but no stop ends
+        # its wait, which every command's preflight refuses: Checkup names it
+        # with the same code and way out, beside any other stuck process too,
+        # and never as a disk.
+        from timecapsulesmb.device.disk_errors import KERNEL_MEMORY_LOW_MESSAGE, KERNEL_MEMORY_LOW_WAY_OUT
+        stuck_smbd = "  3166 457 457 D 127 vmmapva 0:00.00 smbd"
+        stuck_mdns = "  359 119 2 D 125 tstile 0:00.00 mDNSResponder"
+        cases = {
+            "alone": ((stuck_smbd,), "smbd (pid 3166) waiting on vmmapva for 127+ s"),
+            "beside another wait": (
+                (stuck_smbd, stuck_mdns),
+                "smbd (pid 3166) waiting on vmmapva for 127+ s; mDNSResponder (pid 359) waiting on tstile for 125 s",
+            ),
+        }
+        for name, (rows, listed) in cases.items():
+            with self.subTest(name):
+                run = self.run_doctor_with_process_snapshot("\n".join([self.HEALTHY_SMBD_ROW, *rows]))
+
+                self.assertEqual([r for r in run.results if r.details.get("code") == "disk_not_responding"], [])
+                self.assertFalse(any("blocked in the kernel" in result.message for result in run.results))
+                memory = [result for result in run.results if result.details.get("code") == "kernel_memory_low"]
+                self.assertEqual(len(memory), 1)
+                self.assertEqual(memory[0].status, "FAIL")
+                self.assertEqual(
+                    memory[0].message, f"{KERNEL_MEMORY_LOW_MESSAGE} Stuck: {listed}. {KERNEL_MEMORY_LOW_WAY_OUT}")
+                self.assertNotIn("kernel_memory", memory[0].details)
+                self.assertEqual(
+                    [p["wchan"] for p in memory[0].details["stuck_processes"]],
+                    ["vmmapva", "tstile"][:len(rows)],
+                )
+                # Samba still serves: the checks after it say how.
+                run.mocks.probe_managed_smbd_conn.assert_called()
+
     def test_run_doctor_checks_reports_stuck_non_smbd_process_but_still_checks_smb(self) -> None:
         stuck_mdns = "  359 119 2 D 125 tstile 0:00.00 mDNSResponder"
         run = self.run_doctor_with_process_snapshot(
@@ -3826,6 +3860,8 @@ class CheckTests(unittest.TestCase):
         stuck = [result for result in run.results if "blocked in the kernel" in result.message]
         self.assertEqual(len(stuck), 1)
         self.assertIn("mDNSResponder (pid 359) waiting on tstile for 125 s", stuck[0].message)
+        self.assertIn("A disk operation is not completing (a failing disk or a kernel I/O stall)", stuck[0].message)
+        self.assertNotIn("kernel memory", stuck[0].message)
         # Retried as usual, on the device and then over the LAN.
         self.assertEqual(run.mocks.check_authenticated_smb_listing.call_count, 6)
         self.assertEqual([call.args[0] for call in run.sleep.call_args_list], [10, 15, 10, 15])
@@ -4290,16 +4326,18 @@ class CheckTests(unittest.TestCase):
         # No smbd, or an smbd itself stuck: the disk is the whole verdict, and
         # doctor neither waits for a startup nor checks the services it stops.
         cases = {
-            "no smbd": self.finished_listing(self.STALLED_DISK_ROWS),
-            "smbd stuck beside it": self.finished_listing(self.STALLED_DISK_ROWS, self.STUCK_SMBD_ROW),
+            "no smbd": (self.finished_listing(self.STALLED_DISK_ROWS), "disk_not_responding"),
+            "smbd stuck beside it": (
+                self.finished_listing(self.STALLED_DISK_ROWS, self.STUCK_SMBD_ROW), "disk_not_responding"),
+            # It holds up the disk all the same, under its own code.
+            "diskd waiting for kernel memory": (self.finished_listing(self.MEMORY_DISKD_ROW), "kernel_memory_low"),
         }
-        for name, listing in cases.items():
+        for name, (listing, code) in cases.items():
             with self.subTest(name):
                 run = self.run_doctor_with_process_snapshot(listing)
 
                 self.assertTrue(run.fatal)
-                self.assertEqual(
-                    [r.details.get("code") for r in run.results if r.status == "FAIL"], ["disk_not_responding"])
+                self.assertEqual([r.details.get("code") for r in run.results if r.status == "FAIL"], [code])
                 run.mocks.probe_managed_smbd_conn.assert_not_called()
                 run.mocks.check_authenticated_smb_listing.assert_not_called()
                 # What the manager logged still reaches the diagnostics.
@@ -4312,6 +4350,34 @@ class CheckTests(unittest.TestCase):
 
         self.assertEqual(len([r for r in run.results if r.details.get("code") == "disk_not_responding"]), 1)
         run.mocks.probe_managed_smbd_conn.assert_called()
+
+    MEMORY_DISKD_ROW = "  377 1 39 D 127 vmmapva 0:00.40 diskd"
+
+    def test_diskd_waiting_for_kernel_memory_is_one_verdict_in_its_own_words(self) -> None:
+        # It holds up MaSt and ACPd as a disk stall does: one verdict, with no
+        # ACPd failure beside it, that names kernel memory and leaves out the
+        # failing-disk steps, under its own code, so nothing counts it as a
+        # disk.
+        from timecapsulesmb.device.disk_errors import KERNEL_MEMORY_LOW_MESSAGE, KERNEL_MEMORY_LOW_WAY_OUT
+        evidence = {"remote_kern_limits": "kern.maxfiles = 4096", "remote_kernel_table_full": []}
+        with mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=False), \
+                mock.patch("timecapsulesmb.device.acpd.network_silent_details", return_value=evidence):
+            run = self.run_doctor_with_process_snapshot(
+                self.finished_listing(self.MEMORY_DISKD_ROW, self.HEALTHY_SMBD_ROW))
+
+        self.assertEqual([r for r in run.results if r.details.get("code") == "disk_not_responding"], [])
+        disk = [result for result in run.results if result.details.get("code") == "kernel_memory_low"]
+        self.assertEqual(len(disk), 1)
+        self.assertNotIn("kernel_memory", disk[0].details)
+        self.assertNotIn("disk_check", disk[0].details)
+        self.assertEqual(
+            disk[0].message,
+            f"{KERNEL_MEMORY_LOW_MESSAGE} Stuck: diskd (pid 377) waiting on vmmapva for 127+ s. "
+            f"{KERNEL_MEMORY_LOW_WAY_OUT}",
+        )
+        self.assertEqual(self.apple_acpd_failures(run), [])
+        self.assertFalse(any("blocked in the kernel" in result.message for result in run.results))
+        self.assertEqual(run.debug_fields["acpd_problems"], ["syut_silent"])
 
     STUCK_REPAIR_ROW = "  4211 4200 4200 D 127 biowait 1:12.04 fsck_hfs"
     RUNNING_REPAIR_ROW = "  4211 4200 4200 R 0 - 1:12.04 fsck_hfs"
@@ -4967,27 +5033,33 @@ class CheckTests(unittest.TestCase):
         self.assertIn("stage=activate", debug_fields["remote_manager_log_tail"])
 
     def test_doctor_leaves_the_disk_that_does_not_mount_to_the_stuck_disk_verdict(self) -> None:
-        # mount_hfs stuck on the disk is why it does not mount: one verdict,
-        # the disk's, without "run Disk Repair", which would wait on it too.
-        stuck = "  421 379 39 D 127 biolock 0:00.00 mount_hfs"
-        run, smbd = self.run_doctor_with_manager(
-            ManagerStartupAgeProbeResult(14400.0, "manager started 14400s ago", unmounted_since=1260),
-            debug_fields={},
-            extra_patches={
-                "timecapsulesmb.checks.doctor_steps.read_process_snapshot_conn": mock.Mock(return_value=stuck),
-                "timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn":
-                    mock.Mock(return_value=self.mast_probe_diagnostics()),
-                "timecapsulesmb.checks.doctor_debug.read_remote_command_conn":
-                    self.disk_evidence(kernel=self.HUNG_DISK_KERNEL, threads=self.HUNG_DISK_THREADS),
-            },
-        )
+        # mount_hfs stuck on the disk, or waiting for kernel memory, is why it
+        # does not mount: one verdict, the stall's, without "run Disk Repair",
+        # which would refuse to start beside it.
+        cases = {
+            "on the disk": ("  421 379 39 D 127 biolock 0:00.00 mount_hfs", "disk_not_responding"),
+            "for kernel memory": ("  421 379 39 D 127 vmmapva 0:00.00 mount_hfs", "kernel_memory_low"),
+        }
+        for name, (stuck, code) in cases.items():
+            with self.subTest(name):
+                run, smbd = self.run_doctor_with_manager(
+                    ManagerStartupAgeProbeResult(14400.0, "manager started 14400s ago", unmounted_since=1260),
+                    debug_fields={},
+                    extra_patches={
+                        "timecapsulesmb.checks.doctor_steps.read_process_snapshot_conn": mock.Mock(return_value=stuck),
+                        "timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn":
+                            mock.Mock(return_value=self.mast_probe_diagnostics()),
+                        "timecapsulesmb.checks.doctor_debug.read_remote_command_conn":
+                            self.disk_evidence(kernel=self.HUNG_DISK_KERNEL, threads=self.HUNG_DISK_THREADS),
+                    },
+                )
 
-        failures = [result for result in run.results if result.status == "FAIL"]
-        self.assertEqual([result.details.get("code") for result in failures], ["disk_not_responding"])
-        self.assertNotIn(DISK_NOT_MOUNTING_MESSAGE, [result.message for result in run.results])
-        self.assertTrue(run.fatal)
-        # Still the whole verdict: nothing after it restates the disk.
-        smbd.assert_not_called()
+                failures = [result for result in run.results if result.status == "FAIL"]
+                self.assertEqual([result.details.get("code") for result in failures], [code])
+                self.assertNotIn(DISK_NOT_MOUNTING_MESSAGE, [result.message for result in run.results])
+                self.assertTrue(run.fatal)
+                # Still the whole verdict: nothing after it restates the disk.
+                smbd.assert_not_called()
 
     def test_doctor_keeps_the_verdict_and_the_kernel_lines_when_the_thread_listing_hangs(self) -> None:
         # ps can wait on a process that holds its map lock; the kernel's disk

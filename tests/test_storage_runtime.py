@@ -1655,6 +1655,25 @@ class AcpdDiskReadTests(unittest.TestCase):
                     self.assertEqual(
                         error.detail, "Waiting for the disk: mount_hfs (pid 421) waiting on biolock for 127+ s.")
 
+    def test_a_failed_mast_read_behind_diskd_waiting_for_kernel_memory_names_memory(self) -> None:
+        # diskd serves MaSt, so the read fails as on a disk stall; a fsck_hfs
+        # waiting on the disk keeps no checker's code here, since nothing
+        # waits for a repair at this point.
+        memory = self.RUNNING_LISTING.replace(
+            "tcapsule-ps: end", "  377 1 39 D 127 vmmapva 0:00.40 diskd\ntcapsule-ps: end")
+        for answers in (True, False):
+            with self.subTest(answers=answers):
+                with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=memory):
+                    error, _answer = self.read(self.FAILED_GET, answers=answers)
+                self.assertEqual(error.code, "kernel_memory_low")
+                self.assertTrue(str(error).startswith("The device has run short of memory"))
+                self.assertEqual(error.detail, "Waiting for kernel memory: diskd (pid 377) waiting on vmmapva for 127+ s.")
+        checker = self.RUNNING_LISTING.replace(
+            "tcapsule-ps: end", "  4211 4200 4200 D 127 biowait 1:12.04 fsck_hfs\ntcapsule-ps: end")
+        with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=checker):
+            error, _answer = self.read(self.FAILED_GET, answers=True)
+        self.assertEqual(error.code, "disk_not_responding")
+
     def test_a_short_disk_wait_still_leaves_the_verdict_to_acpd(self) -> None:
         # A disk read takes a moment; only one asleep for minutes is a stall.
         short = self.STALLED_LISTING.replace(" D 127 biolock", " D 3 biolock")

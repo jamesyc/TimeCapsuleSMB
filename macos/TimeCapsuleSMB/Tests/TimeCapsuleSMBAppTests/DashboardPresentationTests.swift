@@ -596,6 +596,30 @@ final class DashboardPresentationTests: XCTestCase {
         XCTAssertLessThan(waitFirst.lowerBound, unplug.lowerBound)
     }
 
+    func testCheckupPresentationNamesKernelMemoryForProcessesWaitingOnIt() throws {
+        let originalLanguage = L10n.currentLanguage
+        defer { L10n.apply(language: originalLanguage) }
+        L10n.apply(language: .english)
+
+        // Checkup's own code: the catalog's words leave the disk out, and
+        // nothing counts it as a disk that stopped responding.
+        let payload = try testDoctorPayload(checks: [
+            testDoctorCheck(
+                status: "FAIL",
+                message: "The device has run short of memory. Stuck: smbd (pid 377) waiting on vmmapva for 127+ s.",
+                domain: "device",
+                code: "kernel_memory_low"
+            )
+        ]).decode(DoctorPayload.self)
+        let summary = DoctorSummary(payload: payload)
+        XCTAssertTrue(summary.kernelMemoryLow)
+        XCTAssertFalse(summary.diskNotResponding)
+        XCTAssertFalse(summary.diskCheckNotResponding)
+
+        let row = try XCTUnwrap(CheckupPresentation(summary: summary, state: .failed).domains.first?.rows.first)
+        XCTAssertEqual(row.message, L10n.string("doctor.check.kernel_memory_low"))
+    }
+
     func testCheckupNamesSettingsChangedSinceTheLastInstallByTheirLabels() throws {
         let originalLanguage = L10n.currentLanguage
         defer { L10n.apply(language: originalLanguage) }
@@ -1532,6 +1556,21 @@ final class DashboardPresentationTests: XCTestCase {
         XCTAssertEqual(stalledCheckRow.status, .failed)
         XCTAssertEqual(stalledCheckRow.action, .viewCheckup)
         XCTAssertEqual(stalledCheckRow.detail, L10n.string("doctor.check.disk_check_not_responding"))
+        // Processes waiting for kernel memory: the same row, in words that
+        // leave the disk out.
+        stuckProfile.runtimeState?.errorCode = DoctorSummary.kernelMemoryLowResultCode
+        let memory = DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(
+            profile: stuckProfile,
+            passwordState: .available,
+            displayStatus: .failed,
+            primaryAction: .viewCheckup,
+            hostWarning: nil
+        ))
+        let memoryRow = try row(.runtime, in: memory)
+        XCTAssertEqual(memoryRow.id, "runtime-disk-not-responding")
+        XCTAssertEqual(memoryRow.status, .failed)
+        XCTAssertEqual(memoryRow.action, .viewCheckup)
+        XCTAssertEqual(memoryRow.detail, L10n.string("doctor.check.kernel_memory_low"))
         // Apple's ACPd is gone: say unplug, not only how many checks failed.
         stuckProfile.runtimeState?.errorCode = DoctorSummary.acpdBrokenResultCode
         let acpdGone = DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(

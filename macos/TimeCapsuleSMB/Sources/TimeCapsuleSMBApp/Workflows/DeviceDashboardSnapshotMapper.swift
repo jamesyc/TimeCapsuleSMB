@@ -100,9 +100,11 @@ enum DeviceDashboardSnapshotMapper {
                 // Installed but not running: on NetBSD4 that is what Activate
                 // fixes, unless ACPd is gone, which refuses Activate until the
                 // device is unplugged, or the disk is failing or stopped
-                // responding, which Activate cannot start Samba from.
+                // responding, which Activate cannot start Samba from, or a
+                // process waits for kernel memory, which refuses it too.
                 state: summary.runtimeNotStarted && profile.traits.isNetBSD4 && !summary.acpdGone
                     && !summary.diskFailing && !summary.diskSeagateFailed && !summary.diskNotResponding
+                    && !summary.kernelMemoryLow
                     ? .activationNeeded : .unhealthy,
                 source: .doctor,
                 stage: nil,
@@ -116,10 +118,14 @@ enum DeviceDashboardSnapshotMapper {
                 // to the Checkup, which lists them all. An ACPd that is gone
                 // takes diskd with it, so it explains a disk that will not mount,
                 // and a disk that stopped responding holds up diskd, so it does too.
+                // A process waiting for kernel memory comes after the disk's
+                // verdict, as the helper ranks them, and before the rest: only
+                // a restart ends its wait.
                 errorCode: summary.diskSeagateFailed ? DoctorSummary.diskSeagateFailedResultCode
                     : summary.diskFailing ? DoctorSummary.diskFailingResultCode
                     : summary.diskCheckNotResponding ? DoctorSummary.diskCheckNotRespondingResultCode
                     : summary.diskNotResponding ? DoctorSummary.diskNotRespondingResultCode
+                    : summary.kernelMemoryLow ? DoctorSummary.kernelMemoryLowResultCode
                     : summary.acpdGone ? DoctorSummary.acpdBrokenResultCode
                     : summary.diskNotMounting ? DoctorSummary.diskNotMountingResultCode
                     // Files saved now vanish at the next restart: before any

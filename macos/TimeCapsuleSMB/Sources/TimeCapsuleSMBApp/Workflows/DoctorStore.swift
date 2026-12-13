@@ -72,6 +72,10 @@ struct DoctorSummary: Equatable {
     /// reports as disk_not_responding with `disk_check`: a running repair gets
     /// a few more minutes before the unplug, which would stop it.
     static let diskCheckNotRespondingResultCode = "disk_check_not_responding"
+    /// Stuck processes that all wait for kernel memory, not on the disk: a
+    /// restart, and nothing about a failing disk. A disk process among them
+    /// holds up ACPd and the disk as diskNotRespondingResultCode does.
+    static let kernelMemoryLowResultCode = "kernel_memory_low"
     /// An AirPort Utility erase left a volume only in memory: the next
     /// restart takes it and everything saved on it.
     static let diskVolumesInMemoryResultCode = "disk_volumes_in_memory"
@@ -141,6 +145,8 @@ struct DoctorSummary: Equatable {
     let diskNotResponding: Bool
     /// What is stuck on the disk is a disk check (diskCheckNotRespondingResultCode).
     let diskCheckNotResponding: Bool
+    /// The stuck processes wait for kernel memory (kernelMemoryLowResultCode).
+    let kernelMemoryLow: Bool
     /// A volume exists only until the next restart (diskVolumesInMemoryResultCode).
     let diskVolumesInMemory: Bool
     /// Apple's ACPd is gone (an ACPd check's acpd_gone): it quit, or a restart
@@ -180,6 +186,7 @@ struct DoctorSummary: Equatable {
             guard case .object(let details) = check.details else { return false }
             return details["code"] == .string(Self.diskNotRespondingResultCode) && details["disk_check"] == .bool(true)
         }
+        self.kernelMemoryLow = Self.containsResultCode(Self.kernelMemoryLowResultCode, in: payload)
         self.diskVolumesInMemory = Self.containsResultCode(Self.diskVolumesInMemoryResultCode, in: payload)
         self.acpdGone = payload.results.contains { check in
             guard case .object(let details) = check.details else { return false }

@@ -110,11 +110,12 @@ from timecapsulesmb.device.disk_errors import (
     disk_errors_in,
     DISK_FAILING_WAY_OUT,
     DISK_CHECK_STALL_WAIT,
-    DISK_NOT_RESPONDING_MESSAGE,
     DISK_NOT_RESPONDING_WAY_OUT,
+    KERNEL_MEMORY_LOW_WAY_OUT,
     disk_check_running_message,
     disk_failing_message,
     disk_stall_code,
+    disk_stall_message,
     kernel_evidence,
     read_disk_errors_conn,
     read_disk_inventory_conn,
@@ -148,6 +149,7 @@ from timecapsulesmb.device.processes import (
     StuckProcess,
     disk_io_stalls,
     disk_jobs_running,
+    kernel_memory_waits,
     manager_unnamed_stuck_count,
     parse_ps_rows,
     read_lock_waits,
@@ -2630,10 +2632,14 @@ def _doctor_check_stuck_processes(target: DoctorTarget, remote: RemoteAccess, si
         if unnamed:
             details["stuck_processes_unnamed"] = unnamed
             more = f"; and {unnamed} more the device's manager counts but does not name"
-        if disk_stalls:
-            # One of them waits for the disk itself, which explains the rest
-            # and the ACPd check's silence too (_doctor_check_apple_acpd).
-            sink.add(_disk_not_responding_result(stuck, details, stalls=disk_stalls, more=more))
+        # One that waits for the disk itself explains the rest and the ACPd
+        # check's silence too (_doctor_check_apple_acpd). Without one, a wait
+        # for kernel memory says what is missing, as the preflight refuses it
+        # (processes.preflight_stalls); any other wait names no cause, and a
+        # disk is the likeliest.
+        stalls = disk_stalls or tuple(kernel_memory_waits(stuck))
+        if stalls:
+            sink.add(_stall_result(stuck, details, stalls=stalls, more=more))
         else:
             sink.add(CheckResult(
                 "FAIL",
@@ -2681,23 +2687,37 @@ def _stuck_list(stuck: Iterable[StuckProcess], more: str = "") -> str:
     return "; ".join(process.describe() for process in stuck) + more
 
 
-def _disk_not_responding_result(
+# The codes of _stall_result: a verdict whose restart comes before the
+# disk-not-mounting and diskd handoff verdicts.
+_STALL_RESULT_CODES = (ErrorCode.DISK_NOT_RESPONDING, ErrorCode.KERNEL_MEMORY_LOW)
+
+
+def _stall_result(
     stuck: Iterable[StuckProcess], details: dict[str, object], *, stalls: Iterable[StuckProcess] | None = None,
     more: str = "",
 ) -> CheckResult:
-    """The verdict for processes stuck on the disk (processes.disk_io_stalls,
-    `stalls`, all of `stuck` unless given). A stuck disk checker gives a
-    running repair a few more minutes before the unplug, by the preflight's
-    rule (disk_stall_code); the code stays, as the dashboard and the
-    disk-not-mounting step go by it, and `disk_check` says which way out the
-    app shows."""
+    """The verdict for the stuck processes that hold up work (`stalls`, all
+    of `stuck` unless given): processes.disk_io_stalls, or without one the
+    waits for kernel memory. Its words, way out and code follow the
+    preflight's rule (disk_stall_code). Stalls that all wait for kernel memory
+    are kernel_memory_low, as the commands' refusals are, so nothing counting
+    Checkup's codes counts them as a disk. A stuck disk checker keeps
+    disk_not_responding with `disk_check`, which gives a running repair a few
+    more minutes before the unplug in the app."""
     stuck = tuple(stuck)
-    disk_check = disk_stall_code(stuck if stalls is None else stalls) == ErrorCode.DISK_CHECK_NOT_RESPONDING
-    way_out = f"{DISK_CHECK_STALL_WAIT} {DISK_NOT_RESPONDING_WAY_OUT}" if disk_check else DISK_NOT_RESPONDING_WAY_OUT
+    stalls = stuck if stalls is None else tuple(stalls)
+    code = disk_stall_code(stalls)
+    if code == ErrorCode.KERNEL_MEMORY_LOW:
+        way_out, fields = KERNEL_MEMORY_LOW_WAY_OUT, {"code": ErrorCode.KERNEL_MEMORY_LOW}
+    elif code == ErrorCode.DISK_CHECK_NOT_RESPONDING:
+        way_out = f"{DISK_CHECK_STALL_WAIT} {DISK_NOT_RESPONDING_WAY_OUT}"
+        fields = {"code": ErrorCode.DISK_NOT_RESPONDING, "disk_check": True}
+    else:
+        way_out, fields = DISK_NOT_RESPONDING_WAY_OUT, {"code": ErrorCode.DISK_NOT_RESPONDING}
     return CheckResult(
         "FAIL",
-        f"{DISK_NOT_RESPONDING_MESSAGE} Stuck: {_stuck_list(stuck, more)}. {way_out}",
-        {**details, "code": ErrorCode.DISK_NOT_RESPONDING, **({"disk_check": True} if disk_check else {})},
+        f"{disk_stall_message(stalls)} Stuck: {_stuck_list(stuck, more)}. {way_out}",
+        {**details, **fields},
     )
 
 
@@ -2807,7 +2827,7 @@ def _doctor_check_apple_acpd(
         if disk_stalls:
             if sink.debug_fields is not None:
                 sink.debug_fields["remote_process_snapshot_after_acpd"] = limit_remote_log_tail(listing.rstrip())
-            sink.add(_disk_not_responding_result(disk_stalls, _stuck_details(disk_stalls)))
+            sink.add(_stall_result(disk_stalls, _stuck_details(disk_stalls)))
     if disk_stalls:
         problems = [problem for problem in problems if problem.code not in acpd.DISK_STALL_PROBLEMS]
     for problem in problems:
@@ -3125,7 +3145,7 @@ def _doctor_check_diskd_handoff(
         sink.debug_fields.update(handoff_log_fields(fresh.handoff_log, fresh.started_monotonic_s))
     verdict = handoff.verdict(fresh.now_monotonic_ms) if handoff is not None else None
     if verdict is None or any(
-            result.details.get("code") in (ErrorCode.DISK_NOT_RESPONDING, ErrorCode.DISK_FAILING,
+            result.details.get("code") in (*_STALL_RESULT_CODES, ErrorCode.DISK_FAILING,
                                            acpd.APPLE_ACPD_BROKEN_CODE, ErrorCode.DISKD_STUCK)
             for result in sink.results):
         return
@@ -3241,12 +3261,13 @@ def _doctor_check_disk_errors_while_serving(
 def _doctor_check_disk_mounting(manager: ManagerStartupAgeProbeResult | None, sink: DoctorSink) -> StepDecision:
     """A disk has not mounted for 10 minutes and no other holds the Samba
     files: file sharing is off until a restart, so this is the whole verdict;
-    what follows only restates it. A disk already reported as not responding
-    is why it does not mount, and that verdict's way out is the one to follow:
-    this one's Disk Repair would only wait on the same disk."""
+    what follows only restates it. A disk already reported as not responding,
+    or a process waiting for kernel memory (_stall_result), comes first: this
+    one's Disk Repair refuses to start beside either, and that verdict's
+    restart is the way out to follow."""
     if manager is None or manager.unmounted_since is None:
         return StepDecision()
-    if any(result.details.get("code") == ErrorCode.DISK_NOT_RESPONDING for result in sink.results):
+    if any(result.details.get("code") in _STALL_RESULT_CODES for result in sink.results):
         return StepDecision(stop=True)
     sink.add(CheckResult("FAIL", DISK_NOT_MOUNTING_MESSAGE, details={"code": DOCTOR_CODE_DISK_NOT_MOUNTING}))
     return StepDecision(stop=True)

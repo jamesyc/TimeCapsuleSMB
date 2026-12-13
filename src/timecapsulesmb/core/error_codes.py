@@ -125,6 +125,9 @@ class ErrorCode(str, Enum):
     # Apple's diskd asleep on netio for good (device.diskd.stuck_diskd).
     DISKD_STUCK = "diskd_stuck"
     DISK_CHECK_NOT_RESPONDING = "disk_check_not_responding"
+    # Every process holding up the disk waits for kernel memory, not on the
+    # disk (device.disk_errors.disk_stall_code).
+    KERNEL_MEMORY_LOW = "kernel_memory_low"
     DISK_WRITE_TEST_UNRESPONSIVE = "disk_write_test_unresponsive"
     FSCK_ALREADY_RUNNING = "fsck_already_running"
     FSCK_SESSION_DROPPED = "fsck_session_dropped"

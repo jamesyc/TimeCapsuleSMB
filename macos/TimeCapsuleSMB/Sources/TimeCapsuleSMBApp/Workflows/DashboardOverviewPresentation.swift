@@ -597,14 +597,18 @@ struct DeviceDashboardOverviewPresentation: Equatable {
             )
         case .unhealthy where replaceDiskCodes.contains(runtimeState.errorCode ?? ""):
             return replaceDiskRow(code: runtimeState.errorCode ?? "", action: .viewCheckup)
-        // A stuck disk check gives a running repair a few more minutes first.
+        // A stuck disk check gives a running repair a few more minutes first;
+        // processes waiting for kernel memory leave the disk out.
         case .unhealthy where runtimeState.errorCode == DoctorSummary.diskNotRespondingResultCode
-            || runtimeState.errorCode == DoctorSummary.diskCheckNotRespondingResultCode:
+            || runtimeState.errorCode == DoctorSummary.diskCheckNotRespondingResultCode
+            || runtimeState.errorCode == DoctorSummary.kernelMemoryLowResultCode:
             return DashboardHealthRow(
                 id: "runtime-disk-not-responding",
                 title: DashboardHealthDomain.runtime.title,
                 detail: L10n.string(runtimeState.errorCode == DoctorSummary.diskCheckNotRespondingResultCode
-                    ? "doctor.check.disk_check_not_responding" : "doctor.check.disk_not_responding"),
+                    ? "doctor.check.disk_check_not_responding"
+                    : runtimeState.errorCode == DoctorSummary.kernelMemoryLowResultCode
+                    ? "doctor.check.kernel_memory_low" : "doctor.check.disk_not_responding"),
                 status: .failed,
                 action: .viewCheckup
             )

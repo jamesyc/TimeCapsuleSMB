@@ -1172,6 +1172,15 @@ cite them by number. ([DETAIL.md](../../DETAIL.md) has the user-facing side.)
   stops MaSt, `syUT` and the TCP listener too. ACPd's reads take up to 45 s,
   long enough for a stalled `mount_hfs` to cross a 120 s threshold between two
   process listings.
+- **Kernel memory runs short.** `vmmapva` is a wait for free kernel address
+  space. Two TC6,109 units have had processes asleep there for minutes after
+  days of uptime: smbd and mDNSResponder on one, diskd on the other. A diskd
+  there holds up MaSt and ACPd like a disk stall. No signal ends the wait, and
+  the manager waits to reap an smbd there, so a stop of Samba runs out its
+  budget. Every preflight therefore refuses any process stuck there
+  (`processes.preflight_stalls`), as `kernel_memory_low`; the diskd case
+  deployed normally after a restart. Nothing on the device measures kernel
+  memory yet, so which map filled is unknown.
 
 ### Disks and HFS
 

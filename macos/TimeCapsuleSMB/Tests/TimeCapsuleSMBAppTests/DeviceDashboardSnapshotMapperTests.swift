@@ -173,6 +173,10 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
         let stalledCheck = testDoctorCheck(status: "FAIL", message: "The device's disk has stopped responding",
                                            domain: "device", code: DoctorSummary.diskNotRespondingResultCode,
                                            extraDetails: ["disk_check": .bool(true)])
+        // Processes waiting for kernel memory: Checkup's own code, which a
+        // disk's verdict beside it outranks, as the helper ranks them.
+        let memory = testDoctorCheck(status: "FAIL", message: "The device has run short of memory",
+                                     domain: "device", code: DoctorSummary.kernelMemoryLowResultCode)
         let cases: [([JSONValue], String)] = [
             ([stalled], DoctorSummary.diskNotRespondingResultCode),
             ([stalled, acpd, mounting], DoctorSummary.diskNotRespondingResultCode),
@@ -181,6 +185,11 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
             ([stalledCheck, failing], DoctorSummary.diskFailingResultCode),
             ([stalled, failing], DoctorSummary.diskFailingResultCode),
             ([mounting], DoctorSummary.diskNotMountingResultCode),
+            ([memory], DoctorSummary.kernelMemoryLowResultCode),
+            ([memory, acpd, mounting], DoctorSummary.kernelMemoryLowResultCode),
+            ([memory, failing], DoctorSummary.diskFailingResultCode),
+            ([memory, stalled], DoctorSummary.diskNotRespondingResultCode),
+            ([memory, stalledCheck], DoctorSummary.diskCheckNotRespondingResultCode),
         ]
         for (checks, code) in cases {
             let summary = try makeDoctorSummary(checks: checks)
@@ -188,6 +197,7 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
                 profile: profile, skipSSH: false, state: .failed, summary: summary)
             XCTAssertEqual(summary.diskNotResponding, checks.contains(stalled) || checks.contains(stalledCheck))
             XCTAssertEqual(summary.diskCheckNotResponding, checks.contains(stalledCheck))
+            XCTAssertEqual(summary.kernelMemoryLow, checks.contains(memory))
             XCTAssertEqual(state?.state, .unhealthy)
             XCTAssertEqual(state?.errorCode, code)
         }
@@ -267,12 +277,14 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
     }
 
     func testANetBSD4DiskThatIsFailingOrStoppedRespondingIsShownInsteadOfActivate() throws {
-        // Samba never started because the disk is failing or stuck: Activate
-        // cannot start it from that disk, so the dashboard names the disk.
+        // Samba never started because the disk is failing or stuck, or a
+        // process waits for kernel memory: Activate cannot start it, or
+        // refuses to, so the dashboard names the cause.
         let profile = try makeProfile(payloadFamily: "netbsd4le_samba4")
         let notStarted = testDoctorCheck(status: "FAIL", message: "the runtime is installed but not running",
                                          domain: "device", code: DoctorSummary.runtimeNotStartedResultCode)
-        for code in [DoctorSummary.diskNotRespondingResultCode, DoctorSummary.diskFailingResultCode] {
+        for code in [DoctorSummary.diskNotRespondingResultCode, DoctorSummary.diskFailingResultCode,
+                     DoctorSummary.kernelMemoryLowResultCode] {
             let disk = testDoctorCheck(status: "FAIL", message: "the disk", domain: "device", code: code)
             let state = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
                 profile: profile, skipSSH: false, state: .failed,

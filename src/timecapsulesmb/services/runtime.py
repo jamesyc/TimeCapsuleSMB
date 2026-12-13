@@ -38,15 +38,16 @@ from timecapsulesmb.device.probe import (
 from timecapsulesmb.device import probe as device_probe
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.disk_errors import (
-    DISK_NOT_RESPONDING_MESSAGE,
     PROCESS_LIST_UNREADABLE_MESSAGE,
     disk_check_facts,
     disk_check_running_message,
     disk_stall_code,
     disk_stall_facts,
+    disk_stall_message,
 )
 from timecapsulesmb.device.processes import (
-    Process, StuckProcess, disk_io_stalls, disk_jobs_running, is_disk_check, listing_complete, wifi_client,
+    Process, StuckProcess, disk_io_stalls, disk_jobs_running, is_disk_check, listing_complete, preflight_stalls,
+    wifi_client,
 )
 from timecapsulesmb.services.acp_ssh import client_networks_if_off_network, device_off_network
 from timecapsulesmb.services.callbacks import OperationCallbacks
@@ -160,10 +161,11 @@ def acpd_problems_and_disk_stalls(
     network_reading: device_probe.AirportAcpReading | None = None,
     disk_check: bool = True,
 ) -> tuple[list[acpd.AcpdProblem], list[StuckProcess]]:
-    """acpd.acpd_problems, with the processes stuck on the disk
-    (processes.disk_io_stalls), which callers report instead of the problems:
-    ACPd waits behind them, so the disk is what to report, and work would
-    hang on that disk anyway. A stall in the first listing returns before
+    """acpd.acpd_problems, with the processes stuck on the disk or waiting
+    for kernel memory (processes.preflight_stalls), which callers report
+    instead of the problems: ACPd waits behind a stuck disk process, so the
+    stall is what to report, and work would hang on it anyway. A stall in the
+    first listing returns before
     ACPd is read; the list is read again when a problem is one a stuck disk
     causes (acpd.disk_stall_could_explain), as ACPd's slow reads can let a
     disk process pass the stall threshold. With `disk_check`, a disk checker
@@ -174,7 +176,7 @@ def acpd_problems_and_disk_stalls(
     DeviceRestartingError, with the marker's fields recorded."""
 
     def stalls_in(ps_output: str) -> list[StuckProcess]:
-        stalls = disk_io_stalls(ps_output)
+        stalls = preflight_stalls(ps_output)
         if stalls:
             callbacks.debug(disk_io_stalls=[stall.describe() for stall in stalls])
         return stalls
@@ -391,11 +393,12 @@ def require_ssh_port(connection: SshConnection, *, router_mac: str | None = None
 
 
 def disk_stall_error(stalls: Iterable[StuckProcess]) -> DeviceAccessError:
-    """The refusal of work that would wait on a disk that stopped responding
-    (processes.disk_io_stalls), before anything changed."""
+    """The refusal of work that would wait on a disk that stopped responding,
+    or on a process waiting for kernel memory (processes.preflight_stalls),
+    before anything changed."""
     stalls = tuple(stalls)
     return DeviceAccessError(
-        f"{DISK_NOT_RESPONDING_MESSAGE} Nothing was changed.",
+        f"{disk_stall_message(stalls)} Nothing was changed.",
         code=disk_stall_code(stalls),
         detail=disk_stall_facts(stalls),
     )
@@ -403,9 +406,10 @@ def disk_stall_error(stalls: Iterable[StuckProcess]) -> DeviceAccessError:
 
 def require_no_disk_stall(listing: str, callbacks: OperationCallbacks) -> None:
     """Refuse, before anything changes, work that would wait on a disk that
-    stopped responding (processes.disk_io_stalls in this process listing):
-    disk_stall_error, a stuck disk checker with its own code."""
-    stalls = disk_io_stalls(listing)
+    stopped responding, or on a process waiting for kernel memory
+    (processes.preflight_stalls in this process listing): disk_stall_error,
+    a stuck disk checker with its own code."""
+    stalls = preflight_stalls(listing)
     if stalls:
         callbacks.debug(disk_io_stalls=[stall.describe() for stall in stalls])
         raise disk_stall_error(stalls)
@@ -457,10 +461,11 @@ def require_acpd_ready(
     password must be the one ACP takes, ACPd must answer the device's own acp
     and the network, the last restart requested must have happened, and no
     stuck fork of ACPd may be waiting to hang the next reboot. A process stuck
-    on the disk (processes.disk_io_stalls) refuses the work too, before ACPd is
-    read: ACPd waits behind it, so the disk is what to report, and the work
-    would hang on that disk anyway. A stuck disk checker gets its own code
-    (disk_errors.disk_stall_code). A disk checker that keeps running, such
+    on the disk or waiting for kernel memory (processes.preflight_stalls)
+    refuses the work too, before ACPd is read: ACPd waits behind a stuck disk
+    process, so the stall is what to report, and the work would hang on it
+    anyway. A stuck disk checker gets its own code, and processes that all
+    wait for kernel memory theirs (disk_errors.disk_stall_code). A disk checker that keeps running, such
     as a Disk Repair whose connection ended, refuses it before either
     (require_no_disk_check), unless `restarts` is False: a flash backup,
     plan or patch neither restarts the device nor uses its disk, so it

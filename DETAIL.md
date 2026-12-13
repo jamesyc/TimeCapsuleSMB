@@ -785,7 +785,7 @@ Run `doctor` after a deploy or a reboot. Its SMB checks create, change and remov
 
 ### `fsck`
 
-`tcapsule fsck` runs `fsck_hfs` on the device against one HFS volume. It mounts and wakes Apple's volumes, picks a volume or asks for one, stops TimeCapsuleSMB and Apple's file sharing (and gives up if anything will not stop, with `manager_stop_timeout` when the manager is still running or a process left running has waited minutes on the disk), unmounts the disk, runs `fsck_hfs`, and reboots. Unless `--no-reboot` is given, it refuses to start while a volume exists only in memory, because the reboot would take it (see [Volumes that exist only in memory](#volumes-that-exist-only-in-memory)). With or without `--no-reboot`, it refuses with `disk_not_responding` before stopping anything when a process has waited minutes on the disk, because that process would not stop and file sharing would be left half off. With `--no-reboot` there is no ACP step whose preflight looks at port 22, so fsck looks there first: an address on an interface this computer no longer has, SSH turned off, or a device that does not answer each gets its own error. A port that only times out while ACP answers may be a slow link, so fsck goes on.
+`tcapsule fsck` runs `fsck_hfs` on the device against one HFS volume. It mounts and wakes Apple's volumes, picks a volume or asks for one, stops TimeCapsuleSMB and Apple's file sharing (and gives up if anything will not stop, with `manager_stop_timeout` when the manager is still running or a process left running has waited minutes on the disk), unmounts the disk, runs `fsck_hfs`, and reboots. Unless `--no-reboot` is given, it refuses to start while a volume exists only in memory, because the reboot would take it (see [Volumes that exist only in memory](#volumes-that-exist-only-in-memory)). With or without `--no-reboot`, it refuses before stopping anything when a process has waited minutes on the disk (`disk_not_responding`), because that process would not stop and file sharing would be left half off. It refuses the same way, with `kernel_memory_low`, when a process has waited minutes for kernel memory (see [A disk can stop responding behind ACPd](#a-disk-can-stop-responding-behind-acpd)). With `--no-reboot` there is no ACP step whose preflight looks at port 22, so fsck looks there first: an address on an interface this computer no longer has, SSH turned off, or a device that does not answer each gets its own error. A port that only times out while ACP answers may be a slow link, so fsck goes on.
 
 - A repair can take an hour or more on a large disk, and then checks the volume again. Progress shows each `fsck_hfs` step as it starts.
 - If the SSH session drops, `fsck_hfs` keeps running on the device and file sharing stays off until it ends; the command reports `fsck_session_dropped`. A second repair is refused while one is running.
@@ -942,7 +942,7 @@ Where to start:
 - this boot's kernel disk errors, reported as the cause (`disk_failing`) when Samba is off
 - each disk's SMART status and volume sizes as AirPort Utility shows them; a failing SMART status is a warning
 - debug logging: a warning while it is on, because it slows the device down
-- processes stuck in the kernel, and a disk that has stopped responding (`disk_not_responding`)
+- processes stuck in the kernel, a disk that has stopped responding (`disk_not_responding`), and processes stuck waiting for kernel memory (`kernel_memory_low`)
 - Apple ACPd's health (see [Firmware problems](#firmware-problems))
 - volumes that exist only in memory (`disk_volumes_in_memory`)
 - `smbd`, the discovery role, Apple's `mDNSResponder`, the loopback `diskd` and its guards, NBNS, and rsync when it is on
@@ -976,7 +976,7 @@ Run it after setup, after a deploy, and after a reboot.
 - checks the binaries against the artifact manifest
 - checks the device is compatible, before uploading anything
 - refuses a device whose ACPd is unhealthy or whose disk is not responding (see [Firmware problems](#firmware-problems))
-- reads Apple's `MaSt` disk list from the device. When it lists no usable volume, deploy first reads the process list: Apple's disk service stuck on the disk lists nothing, or a disk with no partitions, and that gives `disk_not_responding` instead of a missing or unformatted disk
+- reads Apple's `MaSt` disk list from the device. When it lists no usable volume, deploy first reads the process list: Apple's disk service stuck on the disk lists nothing, or a disk with no partitions, and that gives `disk_not_responding` instead of a missing or unformatted disk. When the disk service waits for kernel memory instead, the code is `kernel_memory_low`
 - picks one writable HFS volume for the payload:
   - the first writable internal (`builtin=true`) HFS volume
   - else the first writable external HFS volume
@@ -1155,6 +1155,8 @@ Unplug the device and plug it back in, then run Checkup. On NetBSD 4, run Activa
 When a disk stops answering, the processes waiting for it hang in the kernel. ACPd waits on Apple's disk service, so it stops answering as well, and the failure looks like ACPd's. TimeCapsuleSMB checks for a stuck disk first and reports `disk_not_responding` ("A disk on the device has stopped responding").
 
 Unplug the device, wait 10 seconds, plug it back in, wait 2 minutes, and try again. If the problem comes back, the disk is failing. Copy its files off (a USB disk connects to a Mac as it is, an internal disk through a SATA-to-USB adapter) and replace it.
+
+A process can also hang waiting for kernel memory (wait channel `vmmapva`) instead of the disk, and no signal stops it while it waits. It can be any process: smbd, mDNSResponder and Apple's disk service have all done it. A stuck smbd keeps the install, uninstall, Disk Repair, Wipe Internal Disk and Activate from stopping Samba, and a stuck disk service holds up ACPd as well. While any process waits there, those commands, flash and `set-ssh` refuse to start, and Checkup fails, with `kernel_memory_low` ("The device has run short of memory"). Try restarting the device in AirPort Utility. If that does not work, unplug it for 10 seconds and plug it back in.
 
 ## Known risks and caveats
 

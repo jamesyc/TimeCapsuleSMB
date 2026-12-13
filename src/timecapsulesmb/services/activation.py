@@ -310,7 +310,8 @@ def require_acpd_for_start(
     that fails says nothing. A process stuck on the disk refuses the start
     first, as it refuses require_acpd_ready's work
     (services.runtime.acpd_problems_and_disk_stalls): the manager could
-    stage nothing from that disk. So does a disk checker that keeps running,
+    stage nothing from that disk. So does one waiting for kernel memory: the
+    start stops the runtime first, which waits for it. So does a disk checker that keeps running,
     such as a Disk Repair, before that: Disk Repair stops the managed
     processes so that nothing uses its disk until it ends, and a start would
     run them again. A restart under way refuses it too (code

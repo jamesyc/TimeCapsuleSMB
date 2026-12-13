@@ -5689,6 +5689,7 @@ class NoDiskErrorTests(unittest.TestCase):
             ("diskd on any wait channel", "  204 1 204 D 572 tstile 0:03.00 diskd", False, "disk_not_responding"),
             ("diskd on an Extreme", "  204 1 204 D 572 xscmd 0:03.00 diskd", True, "disk_not_responding"),
             ("a stuck disk checker", "  4211 4200 4200 D 127 biowait 1:12.04 fsck_hfs", False, "disk_check_not_responding"),
+            ("diskd waiting for kernel memory", "  377 1 39 D 127 vmmapva 0:00.40 diskd", False, "kernel_memory_low"),
             ("diskd waiting briefly", "  204 1 204 D 3 tstile 0:03.00 diskd", False, "deploy_no_disk_detected"),
             ("no process list", None, False, "deploy_no_disk_detected"),
         )
@@ -5701,6 +5702,8 @@ class NoDiskErrorTests(unittest.TestCase):
                 self.assertEqual(error.code, expected)
                 if code.endswith("not_responding"):
                     self.assertTrue(str(error).startswith("A disk on the device has stopped responding"))
+                if code == "kernel_memory_low":
+                    self.assertTrue(str(error).startswith("The device has run short of memory"))
 
     def test_a_stuck_diskd_is_read_before_any_verdict_that_could_offer_a_wipe(self) -> None:
         # Stuck partway, diskd can list the disk with no partitions: "no HFS
@@ -5717,11 +5720,16 @@ class NoDiskErrorTests(unittest.TestCase):
             [{"deviceName": "wd0", "name": "Internal", "builtin": True, "size": 3950, "partitions": [],
               "model": "ST2000DM001"}],
         ).decode()
-        with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=stuck), \
-                mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn") as gpt:
-            error = mast_no_volume_error(MaStDiscoveryResult((), 1, partitionless), connection=connection)
-            self.assertEqual(error.code, "disk_not_responding")
-            gpt.assert_not_called()
+        # diskd waiting for kernel memory cannot list the disk either.
+        memory = f"  377 1 39 D 127 vmmapva 0:00.40 diskd\n{PS_LISTING_END}"
+        for listing, code in ((stuck, "disk_not_responding"), (memory, "kernel_memory_low")):
+            with self.subTest(code=code), \
+                    mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing), \
+                    mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn") as gpt:
+                error = mast_no_volume_error(MaStDiscoveryResult((), 1, partitionless), connection=connection)
+                self.assertEqual(error.code, code)
+                gpt.assert_not_called()
+        with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=stuck):
             error = mast_no_volume_error(MaStDiscoveryResult((), 1, seagate), connection=connection)
             self.assertEqual(error.code, "disk_seagate_failed")
 
@@ -5740,6 +5748,14 @@ class NoDiskErrorTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "disk_not_responding")
         self.assertTrue(str(raised.exception).startswith(SYNC_STUCK_DISK_PREFIX))
         self.assertIs(raised.exception.__cause__, timeout)
+
+        # diskd waiting for kernel memory names that, after the same prefix.
+        memory = f"  377 1 39 D 127 vmmapva 0:00.40 diskd\n{PS_LISTING_END}"
+        with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=memory), \
+                self.assertRaises(DeviceError) as raised:
+            flushed(connection)
+        self.assertEqual(raised.exception.code, "kernel_memory_low")
+        self.assertTrue(str(raised.exception).startswith(f"{SYNC_STUCK_DISK_PREFIX} The device has run short of memory"))
 
         # No stuck process: the timeout stays, with its own slow-device card.
         with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=PS_LISTING_END), \

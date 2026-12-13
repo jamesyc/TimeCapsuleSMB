@@ -769,6 +769,22 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         _DISK_NOT_RESPONDING_STEPS,
         retryable=True,
     ),
+    # The stuck processes all wait for kernel memory, not on the disk
+    # (device.disk_errors.disk_stall_code), at a preflight
+    # (device.processes.preflight_stalls) or wherever disk_not_responding is
+    # raised. Only a restart ends the wait. Whether ACPd's restart goes
+    # through meanwhile is not known, so AirPort Utility's comes first, with
+    # the unplug beside it; nothing says the disk is failing, so no disk steps
+    # follow.
+    ErrorCode.KERNEL_MEMORY_LOW: RecoveryInfo(
+        "The device has run short of memory",
+        (
+            "A process on the device has waited for minutes for kernel memory and cannot be stopped while it "
+            "waits. Until the device restarts, work on it may not finish."
+        ),
+        (_RESTART_OR_UNPLUG_STEP, _START_UP_THEN_RETRY_STEP),
+        retryable=True,
+    ),
     # The stuck process is a disk checker, at the preflight of a command that
     # restarts the device or of Activate (device.disk_errors.disk_stall_code). A
     # repair on a failing disk can wait that long on one read and still finish,
@@ -1945,6 +1961,16 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
 }
 
 
+# An erase request that got no answer while ACPd waits behind something
+# (services.wipe_disk): the table is already cleared, and only unplugging
+# restarts the device.
+_ERASE_UNANSWERED_STEPS = (
+    "If the device is still formatting the disk, wait until it finishes.",
+    _UNPLUG_STEP,
+    "Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again.",
+)
+
+
 _STAGE_RECOVERY: dict[tuple[str, str, str], RecoveryInfo] = {
     # Apple's disk service lists no volume of a disk whose partition table is
     # Apple's own (services.deploy.mast_no_volume_error, read before any
@@ -1980,11 +2006,7 @@ _STAGE_RECOVERY: dict[tuple[str, str, str], RecoveryInfo] = {
         "Apple ACPd stopped during the wipe",
         "Apple's AirPort service (ACPd) on the device stopped answering after the disk's partition table was "
         "cleared, so the device cannot restart itself. This is a bug in Apple's firmware, not TimeCapsuleSMB.",
-        (
-            "If the device is still formatting the disk, wait until it finishes.",
-            "Unplug the device, wait 10 seconds and plug it back in.",
-            "Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again.",
-        ),
+        _ERASE_UNANSWERED_STEPS,
         retryable=True,
     ),
     # The erase request got no answer because a process is stuck on the disk,
@@ -1997,12 +2019,20 @@ _STAGE_RECOVERY: dict[tuple[str, str, str], RecoveryInfo] = {
             "The device's disk stopped responding after its partition table was cleared. Apple's AirPort service "
             "waits for the disk too, so the device cannot restart itself."
         ),
+        (*_ERASE_UNANSWERED_STEPS, "If the disk stops responding again, it may be failing: replace the disk."),
+        retryable=True,
+    ),
+    # The same, but the stuck disk process waits for kernel memory, not on the
+    # disk (device.disk_errors.disk_stall_code): ACPd did not answer, so no
+    # AirPort Utility restart, and nothing says the disk is failing.
+    ("wipe-disk", ErrorCode.KERNEL_MEMORY_LOW, "erase_disk"): RecoveryInfo(
+        "The device ran short of memory during the wipe",
         (
-            "If the device is still formatting the disk, wait until it finishes.",
-            "Unplug the device, wait 10 seconds and plug it back in.",
-            "Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again.",
-            "If the disk stops responding again, it may be failing: replace the disk.",
+            "The device ran short of memory after the disk's partition table was cleared: a process on it has "
+            "waited for minutes for kernel memory. Apple's AirPort service waits for that process too, so the "
+            "device cannot restart itself."
         ),
+        _ERASE_UNANSWERED_STEPS,
         retryable=True,
     ),
     ("configure", ErrorCode.REMOTE_ERROR, "acp_port_probe"): RecoveryInfo(
