@@ -25,7 +25,6 @@ from timecapsulesmb.device.storage import MaStDiskSnapshot, MaStPartitionSnapsho
 from timecapsulesmb.deploy.commands import (
     RunScriptAction,
     render_remote_action,
-    StopProcessAction,
     managed_stop_actions,
     render_remote_actions,
 )
@@ -108,7 +107,7 @@ class CliMaintenanceTests(CliTestCase):
         for action in managed_stop_actions(stop_afpserver=False):
             self.assertIn(render_remote_action(action), text)
         # Activation does not reboot, and ACPd never respawns afpserver.
-        self.assertNotIn(render_remote_action(StopProcessAction("afpserver")), text)
+        self.assertNotIn("'^afpserver$'", text)
         self.assertIn("/bin/sh /mnt/Flash/rc.local", text)
         self.assertIn("skip rc.local if the NetBSD 4 payload is already healthy", text)
         self.assertIn("managed runtime smb.conf is present", text)

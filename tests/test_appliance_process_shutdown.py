@@ -8,7 +8,7 @@ import pytest
 
 from tests.device_ps import FakePs, process, ps_row, run_stop, stop_stuck_line, stuck_stop_output
 from timecapsulesmb.core.error_codes import ErrorCode
-from timecapsulesmb.deploy.commands import StopProcessAction, render_remote_action
+from timecapsulesmb.deploy.commands import StopProcessesAction, render_remote_action
 from timecapsulesmb.device.migration_jobs import running_migrations
 from timecapsulesmb.device.processes import render_stop_idle_jobs, render_stop_service_runtime, render_wait_for_idle_jobs
 
@@ -92,12 +92,14 @@ else:
 
 IDLE_JOB_ROWS = [
     ('tc-xattr-hfs-mi', 'S', 1), ('xattr-hfs-migrate', 'S', 1),
-    ('debug', 'S', 1), ('telemetry', 'S', 1), ('heartbeat', 'S', 1),
+    # Not jobs: telemetry daemons, old or current, and the debug executable
+    # releases up to v3.9.0 could download, which no server sends any more.
+    ('debug', 'S', 0), ('telemetry', 'S', 0), ('heartbeat', 'S', 0),
     ('tc-xattr-hfs-mi', 'Z', 0), ('afpserver', 'S', 0),
     ('sh /bin/sh /mnt/Flash/migrate.sh', 'S', 1),
     ('sh /mnt/Flash/xattr-migrate-wrapper.sh', 'S', 1),
     ('sh sh -c /mnt/Flash/migrate.sh', 'S', 0),
-    ('service service: role=telemetry --daemon', 'S', 1),
+    ('service service: role=telemetry --daemon', 'S', 0),
     ('service service: role=job storage', 'S', 1),
     ('service service: role=discovery nbns=ready', 'S', 0),
 ]
@@ -113,8 +115,8 @@ def test_active_metadata_and_diagnostic_jobs_block_cleanup(tmp_path, comm, state
 @pytest.mark.parametrize('comm,state,expected', IDLE_JOB_ROWS)
 def test_python_and_shell_agree_on_which_rows_are_migrations(tmp_path, comm, state, expected):
     # device.migration_jobs finds the migrations the shell guard waits for or
-    # stops; the telemetry and debug jobs are the shell's alone. Both read
-    # the same device listing.
+    # stops; the manager's jobs are the shell's alone. Both read the same
+    # device listing.
     from timecapsulesmb.device.migration_jobs import JOBS_PS_COMMAND
 
     migrations = {'tc-xattr-hfs-mi', 'xattr-hfs-migrate', 'sh /bin/sh /mnt/Flash/migrate.sh',
@@ -213,7 +215,11 @@ state.write_text(json.dumps(d))
         assert result.returncode != 0 and 'did not stop' in result.stderr
         if scenario != 'stubborn_worker':
             assert '12' not in ids
-        assert not any(sig == '-9' and pid in ('12', '20') for sig, pid in signals)
+        else:
+            # A worker that outlives its TERMs gets SIGKILL.
+            assert [sig for sig, pid in signals if pid == '12'][-1] == '-9'
+        # The manager only ever gets TERM: it stops its own children.
+        assert not any(sig == '-9' and pid == '20' for sig, pid in signals)
     else:
         assert result.returncode == 0, result.stderr
         assert set(final['rows']) == {'90', '91', '92', '93', '94', '95'}
@@ -422,19 +428,32 @@ def test_a_manager_left_after_its_budget_is_stuck_whatever_its_child_waits_on(tm
     assert bool(failure.disk_waits) is disk_wait
 
 
-def test_a_worker_still_exiting_after_sigterm_is_a_busy_stop(tmp_path):
-    # Service processes get SIGTERM alone (one may be waiting for a debug
-    # child), so a worker still there when the attempts run out was exiting.
-    from timecapsulesmb.device.processes import stop_failure
-
+def test_a_worker_that_ignores_sigterm_gets_sigkill_and_the_stop_succeeds(tmp_path):
+    # A worker the manager left (a telemetry daemon whose acp child holds it,
+    # say) gets TERM on each pass, then SIGKILL on the last but one, with a
+    # pass after it to see it go.
     result, fake = _stop_with_fake_ps(tmp_path, [
         process('20 S service /mnt/Flash/service run'),
         process('33 S service service: role=telemetry --daemon', survives=('TERM',), wchan='wait', sl=4),
     ])
 
+    assert result.returncode == 0, result.stderr
+    assert [signal for signal, pid in fake.signals if pid == '33'][-1] == '-KILL'
+    assert '-KILL' not in {signal for signal, pid in fake.signals if pid == '20'}
+
+
+def test_a_worker_still_exiting_after_sigkill_is_a_busy_stop(tmp_path):
+    # Not asleep on the disk: it was exiting when the attempts ran out.
+    from timecapsulesmb.device.processes import stop_failure
+
+    result, fake = _stop_with_fake_ps(tmp_path, [
+        process('20 S service /mnt/Flash/service run'),
+        process('33 S service service: role=telemetry --daemon', survives=('TERM', 'KILL'), wchan='wait', sl=4),
+    ])
+
     assert result.returncode == 1
     assert 'process service did not stop; retry after its active work finishes' in result.stderr.splitlines()
-    assert {signal for signal, pid in fake.signals if pid == '33'} == {'-TERM'}
+    assert '-KILL' in {signal for signal, pid in fake.signals if pid == '33'}
     failure = stop_failure(result.stderr)
     assert failure.stuck is False
     assert failure.debug_fields() == {
@@ -585,8 +604,8 @@ def test_fsck_repairs_only_after_every_managed_process_stopped(tmp_path, stubbor
 
 
 # smbd asleep on the disk for minutes outlives SIGKILL. The manager left
-# after its budget is a stuck service too; a worker, which gets SIGTERM
-# alone, may still be exiting.
+# after its budget is a stuck service too; a worker left after its SIGKILL,
+# not asleep on the disk, may still be exiting.
 STUCK_SMBD = {'40': {'stat': 'D', 'sl': 127, 'wchan': 'biowait'}}
 
 
@@ -907,7 +926,7 @@ def _raised_by_stuck_stop_as(output):
 
 
 STOP_SCRIPTS = {
-    'pkill': lambda: render_remote_action(StopProcessAction('smbd')),
+    'pkill': lambda: render_remote_action(StopProcessesAction(('smbd',))),
     'service': lambda: render_stop_service_runtime(attempts=0, supervisor_seconds=0),
     'idle_jobs': lambda: render_stop_idle_jobs(attempts=0),
 }
@@ -919,10 +938,10 @@ STOP_SCRIPTS = {
     # The manager waits for its smbd, asleep on the disk.
     ('service', [process('30 S service service: role=manager', survives=('TERM',), wchan='wait'),
                  process('41 D smbd smbd -F', ppid='30', sl=127, wchan='biolock')], True),
-    ('service', [process('33 S service service: role=discovery nbns=ready', survives=('TERM',))], False),
+    ('service', [process('33 S service service: role=discovery nbns=ready', survives=('TERM', 'KILL'))], False),
     ('idle_jobs', [process('18 D tc-xattr-hfs-mi tc-xattr-hfs-migrate', survives=('TERM', 'KILL'),
                            sl=127, wchan='genput')], True),
-    ('idle_jobs', [process('18 S telemetry telemetry', survives=('TERM', 'KILL'))], False),
+    ('idle_jobs', [process('18 S service service: role=job storage', survives=('TERM', 'KILL'))], False),
 ])
 def test_every_stop_left_stuck_on_the_disk_is_a_stuck_service_and_any_other_keeps_its_error(
         tmp_path, script, rows, stuck):
@@ -967,7 +986,7 @@ def test_a_timed_out_stop_whose_error_quotes_the_script_is_not_a_stop_failure():
         assert 'tc-stop: stuck pid=' in message
         assert stop_failure(message) is None
     pkill = STOP_SCRIPTS['pkill']()
-    assert "echo 'process smbd did not stop'" in pkill
+    assert 'echo "process $1 did not stop"' in pkill
     raised, error, debug = _raised_by_stuck_stop_as(f"process smbd did not stop\n{pkill}")
     assert raised is error and debug == {}
     timeout = SshCommandTimeout('Timed out waiting for ssh command to finish: ' + ' '.join(pkill.split()))

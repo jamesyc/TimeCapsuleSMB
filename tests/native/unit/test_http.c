@@ -1,8 +1,7 @@
 /* Drives telemetry_http (http.c) and its DNS client (dns.c) against servers
  * the Python side runs:
- *   test_http post URL [LIMIT]   POST "{}"; prints "ok <body>" or "fail <outcome>",
- *                                the elapsed ms and the socket() failures counted
- *   test_http get URL [LIMIT]    GET, the same
+ *   test_http post URL           POST "{}"; prints "ok" or "fail <outcome>", the
+ *                                elapsed ms and the socket() failures counted
  *   test_http step URL           every wall clock (time, gettimeofday,
  *                                clock_gettime REALTIME) jumps an hour on every
  *                                read after the first: the deadline must not care
@@ -20,7 +19,7 @@
  *                                one to TC_DNS_MAX_SERVERS
  *   test_http script -           one command per stdin line, one reply line each:
  *                                "resolve NAME" (addresses or "fail", then
- *                                "resource=N"), "post URL" ("ok <body>" or
+ *                                "resource=N"), "post URL" ("ok" or
  *                                "fail <outcome>", then "elapsed_ms=N"),
  *                                "advance SECONDS" (moves the monotonic clock
  *                                on), "limit N" (descriptor limit; 0 restores
@@ -210,12 +209,10 @@ static void print_resolve(const char *name, long long deadline, int show_resourc
 /* One POST in the script's process, so it shares the DNS answer cache with
  * the script's other commands. */
 static void script_post(const char *url) {
-    static unsigned char body[TC_HTTP_BUFFER(64)];
-    size_t len;
     enum tc_outcome outcome;
     long long started = acp_monotonic_ms();
-    if (!telemetry_http(url, "{}", body, sizeof(body), &len, &outcome))
-        printf("ok %s", (char *)body);
+    if (!telemetry_http(url, "{}", &outcome))
+        fputs("ok", stdout);
     else
         printf("fail %s", outcome_names[outcome]);
     printf(" elapsed_ms=%lld\n", acp_monotonic_ms() - started);
@@ -280,8 +277,6 @@ static int fd_limit(void) {
 }
 
 int main(int argc, char **argv) {
-    static unsigned char body[TC_HTTP_BUFFER(4096)];
-    size_t len = 99, limit = argc > 3 ? (size_t)strtoul(argv[3], NULL, 10) : 64;
     long long started = acp_monotonic_ms();
     struct tc_failure_counts counts;
     enum tc_outcome outcome;
@@ -290,7 +285,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "judge")) return judge_table();
     if (argc == 2 && !strcmp(argv[1], "schedule")) return schedule();
     if (argc == 2 && !strcmp(argv[1], "fd_limit")) return fd_limit();
-    if (argc < 3 || limit > 4096) return 2;
+    if (argc != 3) return 2;
     signal(SIGTERM, stop);
     signal(SIGPIPE, SIG_IGN); /* as the telemetry daemon does */
     if (!strcmp(argv[1], "script")) return script();
@@ -302,7 +297,7 @@ int main(int argc, char **argv) {
     }
     stepping = !strcmp(argv[1], "step");
     if (!strcmp(argv[1], "twice")) {
-        if (telemetry_http(argv[2], "{}", body, TC_HTTP_BUFFER(limit), &len, &outcome)) {
+        if (telemetry_http(argv[2], "{}", &outcome)) {
             puts("fail first");
             return 0;
         }
@@ -316,14 +311,14 @@ int main(int argc, char **argv) {
         limit3.rlim_cur = 3;
         assert(!setrlimit(RLIMIT_NOFILE, &limit3));
     }
-    rc = telemetry_http(argv[2], strcmp(argv[1], "get") ? "{}" : NULL, body, TC_HTTP_BUFFER(limit), &len, &outcome);
+    rc = telemetry_http(argv[2], "{}", &outcome);
     if (!strcmp(argv[1], "nofile")) restore_files();
     tc_failure_counts(&counts);
     if (rc == 0) {
-        assert(outcome == TC_OUTCOME_DELIVERED && body[len] == 0);
-        printf("ok %s\n", (char *)body);
+        assert(outcome == TC_OUTCOME_DELIVERED);
+        puts("ok");
     } else {
-        assert(outcome != TC_OUTCOME_DELIVERED && len == 0);
+        assert(outcome != TC_OUTCOME_DELIVERED);
         printf("fail %s\n", outcome_names[outcome]);
     }
     printf("elapsed_ms %lld\nsocket_failures %u\nemfile %u\n", acp_monotonic_ms() - started,

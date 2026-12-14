@@ -3,7 +3,7 @@ import subprocess
 import pytest
 from tests.native.build import ROOT, compile_modules, header_define
 
-@pytest.mark.parametrize('module', ['response', 'planner', 'errclass'])
+@pytest.mark.parametrize('module', ['planner', 'errclass'])
 def test_unit_module(tmp_path, module):
     native = ROOT / 'build/native/telemetry'
     output = tmp_path / module
@@ -24,7 +24,7 @@ def test_line_channel(tmp_path):
 def run_entropy(tmp_path, mode):
     native = ROOT / 'build/native/telemetry'
     output = tmp_path / 'entropy'
-    compile_modules(output, ('native/telemetry/entropy.c', 'native/vendor/tweetnacl.c', 'native/vendor/random.c'),
+    compile_modules(output, ('native/telemetry/entropy.c', 'native/vendor/sha512.c'),
                     flags=('-I', str(native)), extra_sources=(Path(__file__).parent / 'unit/test_entropy.c',))
     return subprocess.run([str(output), *mode], capture_output=True, text=True, timeout=5)
 
@@ -50,13 +50,16 @@ def test_payload_device_boundary(tmp_path):
     compile_modules(output, ('native/telemetry/payload.c', 'native/telemetry/heartbeat_facts.c',
                              'native/telemetry/planner.c', 'native/telemetry/entropy.c',
                              'native/telemetry/errclass.c', 'native/telemetry/health.c', 'native/telemetry/health_json.c',
-                             'native/common/plan_names.c', 'native/vendor/tweetnacl.c', 'native/vendor/random.c'),
+                             'native/common/plan_names.c', 'native/vendor/sha512.c'),
                     flags=('-I', str(native / 'telemetry'), '-I', str(native / 'common')),
                     extra_sources=(Path(__file__).parent / 'unit/test_payload.c',))
     run = subprocess.run([str(output)], capture_output=True, text=True, timeout=5)
     assert run.returncode == 0, run.stderr
     fresh, cached, worst = (json.loads(line) for line in run.stdout.splitlines() if line)
-    assert fresh['schema_version'] == 2 and fresh['agent_version'] == '4'
+    assert fresh['schema_version'] == 2 and fresh['agent_version'] == '5'
+    # The lane tells the server a native agent sent it; nothing asks for a
+    # reply the agent would act on.
+    assert fresh['target_lane'] == '6' and 'debug_nonce' not in fresh
     assert fresh['router_id'] == 'serial123' and fresh['mac'] == '80:ea:96:e6:58:68'
     assert fresh['device_name'] == 'Name\n"quoted"' and fresh['router_mode'] == 'unknown'
     assert fresh['links'] == [] and 'plan_error' not in fresh

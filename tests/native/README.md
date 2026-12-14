@@ -21,7 +21,7 @@ The shell runtime tests moved with their behavior:
 | No boot/hotplug migration or dependence on TDB/checkpoint presence | Manager legacy-metadata case |
 | Buffer-cache stall recovery (kern/60584) | `test_bufstall.py` (decisions, fixture), `test_manager.py` buffer-stall cases |
 | One-time boot preparation | `tests/test_native_boot.py` (retained shell, executed directly) |
-| Legacy release shutdown and telemetry workspace cleanup | `tests/test_appliance_process_shutdown.py`, `tests/test_telemetry_cleanup.py` |
+| Legacy release shutdown | `tests/test_appliance_process_shutdown.py`, `tests/test_named_process_stop.py` |
 
 Tests of shell cadence arithmetic and copying a second full smbd image were
 retired deliberately. Absolute deadlines and event-driven recovery replace

@@ -58,7 +58,7 @@ from timecapsulesmb.deploy.executor import (
     stuck_stop_as,
     upload_deployment_payload,
 )
-from timecapsulesmb.deploy.commands import EnsureVolumeMountedAction, InstallPermissionsAction, RemoteAction, RemotePermission, RemovePathsAction, StopProcessAction
+from timecapsulesmb.deploy.commands import EnsureVolumeMountedAction, InstallPermissionsAction, RemoteAction, RemotePermission, RemovePathsAction, StopProcessesAction
 from timecapsulesmb.deploy.planner import (
     BINARY_SERVICE_SOURCE,
     BINARY_RSYNC_SOURCE,
@@ -1045,7 +1045,8 @@ def _upload_destination_kind(transfer: FileTransfer, plan: DeploymentPlan) -> st
 
 
 def pre_upload_action_message(action: RemoteAction) -> str | None:
-    if isinstance(action, StopProcessAction) and action.name == "discoveryd":
+    # Once, after the stop that ends older releases' executables.
+    if isinstance(action, StopProcessesAction) and "discoveryd" in action.names:
         return "Cleaning up previous deployment files..."
     return None
 

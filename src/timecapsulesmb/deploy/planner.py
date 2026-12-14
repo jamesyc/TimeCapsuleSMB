@@ -15,7 +15,6 @@ from timecapsulesmb.deploy.commands import (
     RunScriptAction,
     StopIdleJobsAction,
     WaitForIdleJobsAction,
-    StopTelemetryAction,
     managed_stop_actions,
 )
 from timecapsulesmb.device.storage import PayloadHome
@@ -338,7 +337,6 @@ def build_deployment_plan(
             # Deployment is an offline migration window that ends in a reboot,
             # which restores Apple's AFP server.
             *managed_stop_actions(stop_afpserver=True),
-            StopTelemetryAction(),
             WaitForIdleJobsAction(),
             RemovePathsAction((flash_targets["rc.local"], "/mnt/Memory/samba4")),
             ensure_payload_volume,
@@ -408,9 +406,6 @@ def build_uninstall_plan(
         *payload_dirs,
         *flash_targets.values(),
         "/mnt/Memory/samba4",
-        "/mnt/Memory/debug",
-        "/mnt/Memory/debug.sig",
-        "/mnt/Memory/tc-telemetry",
         "/root/tc-netbsd7",
         "/root/tc-netbsd4",
         "/root/tc-netbsd4le",
@@ -424,7 +419,6 @@ def build_uninstall_plan(
         verify_absent_targets=verify_absent_targets,
         remote_actions=[
             *managed_stop_actions(stop_afpserver=False),
-            StopTelemetryAction(cleanup=True),
             # A deployment whose app went away can leave its migrator writing
             # metadata inside a payload we are about to remove. Uninstall
             # removes everything, so it stops the migrator instead of waiting.

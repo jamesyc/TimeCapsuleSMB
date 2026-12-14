@@ -3,9 +3,7 @@ import json
 from hashlib import sha512
 import os
 from pathlib import Path
-import re
 import subprocess
-import sys
 import threading
 import time
 import signal
@@ -13,11 +11,9 @@ import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from Crypto.PublicKey import ECC
-from Crypto.Signature import eddsa
 from tests.loopback import accept_loop, held_refusing_ports
 from tests.native.build import ROOT, compile_program, compile_service, header_define
-from tests.processes import kill_acp_fixture_groups, kill_group
+from tests.processes import kill_acp_fixture_groups
 
 # Hang guards only. Under ASan on shared hosted macOS runners, process startup
 # alone can take seconds; tests with real deadlines assert elapsed time
@@ -50,14 +46,11 @@ def probe_ports():
 @pytest.fixture(scope='module')
 def rig(tmp_path_factory, probe_ports):
     root = tmp_path_factory.mktemp('telemetry-integration')
-    key = ECC.construct(curve='Ed25519', seed=bytes(range(32)))
-    signer = eddsa.new(key, 'rfc8032')
-    fixture = compile_program(root / 'debug', Path(__file__).with_name('debug_fixture.c'))
     # Its own file: test_acp_exec_failure_aborts_without_posting takes away its
     # execute permission.
     acp = compile_program(root / 'acp', Path(__file__).with_name('acp_fixture.c'), shared=False)
     first_exec(acp, '-q', 'syAP')
-    state = {'mode': 'false', 'calls': [], 'payloads': [], 'raw': [], 'hold': threading.Event(), 'signature_started': threading.Event()}
+    state = {'mode': 'false', 'calls': [], 'payloads': [], 'raw': []}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
         def answer(self, body, status=200):
@@ -78,67 +71,30 @@ def rig(tmp_path_factory, probe_ports):
             state['calls'].append(('POST', self.path))
             # A test's step to take while the device waits for this answer.
             if state.get('before_answer'): state['before_answer']()
-            if mode == 'http_error': return self.answer(b'{"DEBUG":true}', 500)
-            if mode in ('http_error_once', 'http_error_once_then_debug'):
+            if mode == 'http_error': return self.answer(b'{"ok":false}', 500)
+            if mode == 'http_error_once':
                 # The server's own switch: a daemon retrying within a second
                 # must not race the test thread.
-                state['mode'] = 'false' if mode == 'http_error_once' else 'true'
-                return self.answer(b'{"DEBUG":true}', 500)
+                state['mode'] = 'false'
+                return self.answer(b'{"ok":false}', 500)
             if mode == 'malformed': return self.answer(b'{"DEBUG":true}junk')
-            if mode == 'oversized': return self.answer(b' ' * 6000)
+            if mode == 'oversized': return self.answer(b' ' * 65536)
             if mode == 'legacy': return self.answer(b'{"ok":true,"accepted":1}')
-            response = {'DEBUG': mode != 'false'}
-            if response['DEBUG']:
-                signed_body = b'old request' if mode == 'replay' else raw
-                if mode == 'swapped_device':
-                    signed_body = json.dumps({**payload, 'router_id': 'other-router'}).encode()
-                message = f"tc-debug-v1\n{sha512(signed_body).hexdigest()}\n".encode()
-                response['DEBUG_SIGNATURE'] = signer.sign(message).hex()
-                if mode == 'tampered_authorization':
-                    signature = bytearray.fromhex(response['DEBUG_SIGNATURE'])
-                    signature[0] ^= 1
-                    response['DEBUG_SIGNATURE'] = signature.hex()
-                if mode == 'forged_authorization':
-                    attacker = ECC.construct(curve='Ed25519', seed=bytes(reversed(range(32))))
-                    response['DEBUG_SIGNATURE'] = eddsa.new(attacker, 'rfc8032').sign(message).hex()
-            if mode == 'unsigned': response.pop('DEBUG_SIGNATURE')
-            self.answer(json.dumps(response).encode())
+            # What an older server sent a router allowed to debug: a debug
+            # request and its signature, which nothing on the device reads.
+            if mode == 'debug': return self.answer(json.dumps({'DEBUG': True, 'DEBUG_SIGNATURE': 'ab' * 64}).encode())
+            self.answer(b'{"DEBUG":false}')
         def do_GET(self):
+            # Nothing on the device downloads anything.
             state['calls'].append(('GET', self.path))
-            binary = b'not an executable' if state['mode'] == 'bad_executable' else fixture.read_bytes()
-            mode = state['mode']
-            if mode in {'partial_binary', 'partial_signature'} and (self.path.endswith('.sig') == (mode == 'partial_signature')):
-                self.send_response(200)
-                self.send_header('Content-Length', '100')
-                self.end_headers()
-                self.wfile.write(b'truncated')
-                self.close_connection = True
-                return
-            if self.path.endswith('.sig'):
-                if mode == 'hold_signature':
-                    state['signature_started'].set()
-                    state['hold'].wait(timeout=HANG_TIMEOUT)
-
-                if mode == 'missing_signature': return self.answer(b'', 404)
-                signature = signer.sign(binary)
-                if mode == 'bad_signature': signature = b'\0' * 64
-                return self.answer(signature)
-            if mode == 'large_binary': return self.answer(b'x' * (1048576 + 50))
-            if mode == 'tamper': binary = binary[:-1] + bytes([binary[-1] ^ 1])
-            self.answer(binary)
+            self.answer(b'', 404)
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
     base = f'http://127.0.0.1:{server.server_port}'
-    public = key.public_key().export_key(format='raw')
-    (root / 'work').mkdir()
-    (root / 'work/keep.txt').write_text('unrelated runtime file')
     closed_ports = probe_ports
     config = root / 'test_config.h'
     config.write_text('\n'.join([
         f'#define HEARTBEAT_ENDPOINT "{base}/v1/router-heartbeats"',
-        f'#define TC_DEBUG_BASE_URL "{base}/downloads/bin/debug"',
-        '#define TC_DEBUG_QUERY ""',
-        '#define TC_CLEANUP_INTERVAL_SECONDS 1',
         '#define TC_HEARTBEAT_RETRY_SECONDS 1',
         '#define TC_HEALTH_SAMPLE_SECONDS 1',
         f'#define TC_EXTRA_SPACING_SECONDS {HEALTH_SPACING}',
@@ -152,10 +108,8 @@ def rig(tmp_path_factory, probe_ports):
         '#ifndef TC_HEALTH_SSH_PORT', f'#define TC_HEALTH_SSH_PORT {closed_ports[0]}', '#endif',
         '#ifndef TC_HEALTH_SMB_PORT', f'#define TC_HEALTH_SMB_PORT {closed_ports[1]}', '#endif',
         f'#define TC_ACP_PATH "{acp}"',
-        f'#define TC_TELEMETRY_WORK_ROOT "{root}/work"',
         f'#define HEARTBEAT_FLASH_CONFIG_PATH "{root}/config"',
         f'#define TC_FLASH_CONFIG_PATH "{root}/config"',
-        '#define TC_HEARTBEAT_PUBLIC_KEY_BYTES ' + ','.join(str(v) for v in public),
     ]))
     (root / 'config').write_text("TC_DEPLOY_RELEASE_TAG='test-release'\n")
     binary = compile_service(root / 'service', flags=['-include', str(config), '-I', str(ROOT / 'build/native')],
@@ -164,128 +118,59 @@ def rig(tmp_path_factory, probe_ports):
     server.shutdown(); server.server_close(); thread.join(timeout=HANG_TIMEOUT)
 
 @pytest.fixture
-def cycle(rig, tmp_path):
+def cycle(rig):
     root, binary, state = rig
     (root / 'config').write_text("TC_DEPLOY_RELEASE_TAG='test-release'\n")
     state['calls'].clear(); state['payloads'].clear(); state['raw'].clear(); state['mode'] = 'false'
-    state['hold'].clear(); state['signature_started'].clear()
-    env = {**os.environ, 'TC_TEST_MARKER': str(tmp_path / 'marker')}
+    state['before_answer'] = None
+    env = dict(os.environ)
     # Prevent user curl/proxy configuration from affecting the local test server.
     for name in list(env):
         if name.lower().endswith('_proxy'): env.pop(name)
     def run(mode, **changes):
         state['mode'] = mode
-        result = subprocess.run(telemetry_command(binary, '--once', 'manual'), env={**env, **changes}, capture_output=True, text=True, timeout=HANG_TIMEOUT)
-        outcome = f'exit {result.returncode}: {result.stderr}'
-        if mode == 'bad_executable' and sys.platform == 'darwin' and (root / 'work/debug').exists():
-            # macOS checks a new file at exec. When that exec fails, the child's
-            # descriptors, and so its workspace lock, can outlive the reap by a
-            # few milliseconds; the cycle then sees a busy workspace and leaves
-            # the files, as it would for a surviving worker. The device kernel
-            # has no such check. The next cleanup must still remove them.
-            def cleaned():
-                return subprocess.run(telemetry_command(binary, '--cleanup'), env=env, capture_output=True,
-                                      timeout=HANG_TIMEOUT).returncode == 0
-            wait_until(cleaned, seconds=5)
-        assert not (root / 'work/debug').exists(), outcome
-        assert not (root / 'work/debug.sig').exists(), outcome
-        assert (root / 'work/keep.txt').read_text() == 'unrelated runtime file'
-        return result
-    return run, state, tmp_path / 'marker', binary, env
+        return subprocess.run(telemetry_command(binary, '--once', 'manual'), env={**env, **changes},
+                              capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    return run, state, binary, env
 
-@pytest.mark.parametrize('mode', ['false', 'legacy'])
-def test_no_debug_means_post_only(cycle, mode):
-    run, state, marker, *_ = cycle
+@pytest.mark.parametrize('mode', ['false', 'legacy', 'debug', 'malformed', 'oversized'])
+def test_a_heartbeat_is_one_post_whatever_the_reply(cycle, mode):
+    # Any 2xx is delivery and its body is never read: an old server's debug
+    # request, a reply that is no JSON or one far past any buffer all end
+    # the heartbeat, with no download and no retry.
+    run, state, *_ = cycle
     result = run(mode)
     assert result.returncode == 0, result.stderr
     assert state['calls'] == [('POST', '/v1/router-heartbeats')], result.stderr
-    assert not marker.exists()
     payload = state['payloads'][0]
-    assert payload['target_lane'] == '6' and len(payload['debug_nonce']) == 32
+    assert payload['target_lane'] == '6' and 'debug_nonce' not in payload
+    assert payload['agent_version'] == '5'
     assert payload['deploy_release_tag'] == 'test-release'
     assert payload['reason'] == 'manual' and payload['router_id'] == 'C86TEST0SN01'
     assert payload['mac'] == '02:00:00:00:00:01'
 
-@pytest.mark.parametrize('mode', ['true', 'child_fail'])
-def test_verified_debug_executes_and_cleans(cycle, mode):
-    run, state, marker, *_ = cycle
-    result = run(mode, **({'TC_TEST_FAIL': '1'} if mode == 'child_fail' else {}))
-    assert result.returncode == (1 if mode == 'child_fail' else 0)
-    assert marker.read_text().startswith('executed\n')
-    assert state['calls'] == [('POST', '/v1/router-heartbeats'), ('GET', '/downloads/bin/debug6'), ('GET', '/downloads/bin/debug6.sig')]
 
-@pytest.mark.parametrize('mode', ['http_error', 'malformed', 'oversized', 'unsigned', 'replay', 'swapped_device',
-                                 'tampered_authorization', 'forged_authorization',
-                                 'tamper', 'missing_signature', 'bad_signature', 'large_binary', 'partial_binary', 'partial_signature', 'bad_executable'])
-def test_failure_never_executes(cycle, mode):
-    run, state, marker, *_ = cycle
-    assert run(mode).returncode != 0
-    assert not marker.exists()
-    if mode in {'http_error', 'malformed', 'oversized', 'unsigned', 'replay', 'swapped_device',
-                'tampered_authorization', 'forged_authorization'}:
-        assert len(state['calls']) == 1
+def test_a_heartbeat_the_server_refuses_fails(cycle):
+    run, state, *_ = cycle
+    result = run('http_error')
+    assert result.returncode == 1 and 'POST failed' in result.stderr
+    assert state['calls'] == [('POST', '/v1/router-heartbeats')]
 
 
-def test_running_debug_survives_stop_and_excludes_another_cycle(cycle, tmp_path):
-    _, state, marker, binary, env = cycle
-    state['mode'] = 'true'
-    finish = tmp_path / 'finish'
-    process = subprocess.Popen(telemetry_command(binary, '--once', 'manual'), env={**env, 'TC_TEST_FINISH': str(finish)},
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def test_once_beside_a_running_daemon_delivers_both(cycle):
+    # --once shares nothing with the daemon, so a manual heartbeat goes
+    # while one runs, and the daemon still answers the manager after it.
+    run, state, binary, env = cycle
+    process, manager = daemon_with_channel(binary, env)
     try:
-        wait_until(debug_started(marker))
-        process.terminate()
-        assert process.poll() is None
-        blocked = subprocess.run(telemetry_command(binary, '--once'), env=env, capture_output=True, timeout=HANG_TIMEOUT)
-        assert blocked.returncode == 75
-        finish.touch()
-        assert process.wait(timeout=HANG_TIMEOUT) == 0
-        assert len(state['calls']) == 3
-    finally:
-        finish.touch()
-        process.communicate(timeout=HANG_TIMEOUT)
-
-
-def test_a_daemon_beside_a_running_signed_job_leaves_it_and_its_files_alone(cycle, rig, tmp_path):
-    # A --once run's verified debug job is running: it holds the workspace
-    # lock and owns the files there. A daemon started meanwhile sends its
-    # boot heartbeat without the lock, cannot run housekeeping, and delivers
-    # a handed report, which never takes the lock; none of it touches the
-    # job, its executable or a file it owns, and no reply's debug request is
-    # acted on.
-    _, state, marker, binary, env = cycle
-    root, _, _ = rig
-    state['mode'] = 'true'
-    finish = tmp_path / 'finish'
-    job = subprocess.Popen(telemetry_command(binary, '--once'), env={**env, 'TC_TEST_FINISH': str(finish)},
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    process = manager = None
-    try:
-        wait_until(debug_started(marker))
-        before = marker.read_bytes()
-        debug = (root / 'work/debug').read_bytes()
-        # The job removed its signature before it ran: this one is its own
-        # file now, which no cleanup may take while the job holds the lock.
-        signature = root / 'work/debug.sig'
-        signature.write_bytes(b'owned by the running job')
-        process, manager = daemon_with_channel(binary, env)
-        wait_until(lambda: len(state['calls']) == 4)
+        wait_until(lambda: len(state['calls']) == 1)
+        assert run('false').returncode == 0
         hand(manager, TOKEN, 'diskd:inspect:relaunch_wait')
         assert answers(manager) == [f'delivered {TOKEN}']
-        stderr = stop_daemon(process, manager)
-        process = None
-        assert job.poll() is None and marker.read_bytes() == before
-        assert (root / 'work/debug').read_bytes() == debug
-        assert signature.read_bytes() == b'owned by the running job'
-        assert state['calls'] == [('POST', '/v1/router-heartbeats'), ('GET', '/downloads/bin/debug6'),
-                                  ('GET', '/downloads/bin/debug6.sig'), ('POST', '/v1/router-heartbeats'),
-                                  ('POST', '/v1/router-heartbeats')]
-        assert [p['reason'] for p in state['payloads']] == ['manual', 'boot', 'diskd:inspect:relaunch_wait']
-        assert stderr.count('workspace held elsewhere or not cleanable; sending heartbeats without the debug job') == 1
     finally:
-        if process: stop_daemon(process, manager)
-        finish.touch()
-        job.communicate(timeout=HANG_TIMEOUT)
+        stop_daemon(process, manager)
+    assert [p['reason'] for p in state['payloads']] == ['boot', 'manual', 'diskd:inspect:relaunch_wait']
+    assert len({p['heartbeat_id'] for p in state['payloads']}) == 3
 
 
 def daemon_with_channel(binary, env):
@@ -338,18 +223,17 @@ def stop_daemon(process, manager):
 TOKEN, OTHER = '0123456789abcdef', 'fedcba9876543210'
 
 
-def test_a_handed_report_goes_under_its_token_and_is_answered_without_the_debug_job(cycle):
+def test_a_handed_report_goes_under_its_token_and_is_answered(cycle):
     # After the boot heartbeat, a report the manager hands over is posted
     # under its own reason and the token's id, and answered once delivered.
-    # Its reply authorizes the debug job, which a report never runs.
-    _, state, marker, binary, env = cycle
+    _, state, binary, env = cycle
     process, manager = daemon_with_channel(binary, env)
     try:
         wait_until(lambda: len(state['calls']) == 1)
-        state['mode'] = 'true'
+        state['mode'] = 'debug'
         hand(manager, TOKEN, 'bufstall:resolved:5')
         assert answers(manager) == [f'delivered {TOKEN}']
-        assert state['calls'] == [('POST', '/v1/router-heartbeats')] * 2 and not marker.exists()
+        assert state['calls'] == [('POST', '/v1/router-heartbeats')] * 2
         boot, report = state['payloads']
         assert boot['reason'] == 'boot' and report['reason'] == 'bufstall:resolved:5'
         assert report['heartbeat_id'] == report_id(report['router_id'], TOKEN) != boot['heartbeat_id']
@@ -358,7 +242,7 @@ def test_a_handed_report_goes_under_its_token_and_is_answered_without_the_debug_
 
 
 def test_a_failed_report_is_retried_under_one_id_and_answered_only_once_delivered(cycle):
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     process, manager = daemon_with_channel(binary, env)
     try:
         wait_until(lambda: len(state['calls']) == 1)
@@ -377,7 +261,7 @@ def test_a_report_handed_to_the_next_daemon_keeps_its_id(cycle):
     # The manager hands a report again to the daemon that replaces one that
     # exited before answering: same token, same id, so the server replaces
     # the earlier try's row with this one (a higher uptime).
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     ids = []
     for _ in range(2):
         state['calls'].clear(); state['payloads'].clear()
@@ -395,7 +279,7 @@ def test_a_report_handed_to_the_next_daemon_keeps_its_id(cycle):
 def test_a_second_report_or_a_malformed_line_is_ignored_and_logged_once(cycle):
     # The manager hands one report at a time; anything else on the channel
     # is a bug, logged once and ignored, and the held report still goes.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     process, manager = daemon_with_channel(binary, env)
     try:
         wait_until(lambda: len(state['calls']) == 1)
@@ -427,7 +311,7 @@ def test_report_lines_that_arrive_during_an_acp_collection_are_kept(cycle, acp_c
     # reads for the next pass rather than discarding it. The line is handed
     # and read while the collection still waits, so only that read can
     # have taken it.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     hold, trace = tmp_path / 'hold', tmp_path / 'trace'
     hold.touch()
     process, manager = daemon_with_channel(binary, {**held_collection(acp_calls, hold, env),
@@ -452,7 +336,7 @@ def test_the_manager_gone_during_an_acp_collection_stops_it_and_the_daemon(cycle
     # acp keys were cut short, is not sent: it would read as a device whose
     # ACP fails. The daemon exits without waiting for the collection, which
     # would take the held key's whole timeout.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     hold = tmp_path / 'hold'
     hold.touch()
     process, manager = daemon_with_channel(binary, held_collection(acp_calls, hold, env))
@@ -473,7 +357,7 @@ def test_a_manager_gone_while_a_report_posts_gets_no_answer(cycle):
     # POST: the report is delivered, the daemon sees the closed channel
     # before it answers and does not write to it, then exits at its next
     # pass. A write would fail and be logged as a channel it cannot answer.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     process, manager = daemon_with_channel(binary, env)
 
     def manager_dies():
@@ -495,7 +379,7 @@ def test_a_daemon_that_cannot_answer_a_delivered_report_stops(cycle, tmp_path):
     # step, so the daemon stops; the report went once, under its token's id.
     # (The manager's side, handing it to the next daemon under the same
     # token, is in test_manager.py.)
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     short = tmp_path / 'short'
     short.touch()
     process, manager = daemon_with_channel(binary, {**env, 'TC_TEST_LINE_SHORT_WRITE': str(short)})
@@ -512,27 +396,20 @@ def test_a_daemon_that_cannot_answer_a_delivered_report_stops(cycle, tmp_path):
     assert 'telemetry: cannot answer the manager; stopping' in stderr
 
 
-def test_a_report_keeps_recent_facts_and_ignores_the_workspace_lock(cycle, rig, acp_calls):
+def test_a_report_keeps_recent_facts(cycle, acp_calls):
     # A report reads no acp while facts under 12 hours old are kept (the
-    # boot heartbeat's), and takes no workspace lock: one held elsewhere
-    # does not delay it or make it the busy kind of attempt.
-    import fcntl
-    _, state, _, binary, env = cycle
-    root, _, _ = rig
+    # boot heartbeat's).
+    _, state, binary, env = cycle
     process, manager = daemon_with_channel(binary, {**env, 'TC_TEST_ACP_CALLS': str(acp_calls)})
-    fd = os.open(root / 'work', os.O_RDONLY)
     try:
         wait_until(lambda: len(state['calls']) == 1)
         collected = recorded_collectors(acp_calls)
         assert collected
-        fcntl.flock(fd, fcntl.LOCK_EX)
         hand(manager, TOKEN, 'diskd:inspect:relaunch_wait')
         assert answers(manager) == [f'delivered {TOKEN}']
         assert recorded_collectors(acp_calls) == collected
     finally:
-        os.close(fd)
-        stderr = stop_daemon(process, manager)
-    assert 'workspace held elsewhere' not in stderr
+        stop_daemon(process, manager)
 
 
 def test_a_delivered_report_carries_pending_news_and_ends_the_pending_heartbeat_id(cycle, tmp_path):
@@ -540,7 +417,7 @@ def test_a_delivered_report_carries_pending_news_and_ends_the_pending_heartbeat_
     # next (it outranks resource_high) and carries the trigger the failed
     # one carried, and its delivery ends that heartbeat: the next
     # resource_high, for a crossing after it, has an id of its own.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     env, table = health_fixtures(tmp_path, env)
     table(40)
     process, manager = daemon_with_channel(binary, env)
@@ -574,7 +451,7 @@ def test_a_delivered_report_carries_pending_news_and_ends_the_pending_heartbeat_
 
 
 def test_the_daemon_exits_when_the_manager_closes_its_channel(cycle):
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     process, manager = daemon_with_channel(binary, env)
     try:
         wait_until(lambda: len(state['calls']) == 1)
@@ -584,20 +461,29 @@ def test_the_daemon_exits_when_the_manager_closes_its_channel(cycle):
         stop_daemon(process, manager)
 
 
-def test_the_debug_job_does_not_inherit_the_report_channel(cycle, tmp_path):
-    _, state, marker, binary, env = cycle
-    seen = tmp_path / 'stdin'
-    state['mode'] = 'true'
-    process, manager = daemon_with_channel(binary, {**env, 'TC_TEST_STDIN': str(seen)})
-    try:
-        wait_until(debug_started(marker))
-        assert seen.read_text() == 'other\n'
-    finally:
-        stop_daemon(process, manager)
+@pytest.mark.parametrize('setting', ["TC_DEPLOY_RELEASE_TAG='test-release'\n", 'TELEMETRY=false\n'])
+def test_cleanup_is_a_no_op_for_older_uninstalls(cycle, rig, setting):
+    # Uninstall in v3.9.0 and older apps runs `telemetry --cleanup` and
+    # stops on any status but 0 or 75: it succeeds, and does nothing.
+    _, state, binary, env = cycle
+    root, _, _ = rig
+    (root / 'config').write_text(setting)
+    result = subprocess.run(telemetry_command(binary, '--cleanup'), env=env, capture_output=True, text=True,
+                            timeout=HANG_TIMEOUT)
+    assert result.returncode == 0 and result.stdout == '' and result.stderr == ''
+    assert state['calls'] == []
+
+
+def test_an_unknown_argument_is_a_usage_error(cycle):
+    _, state, binary, env = cycle
+    result = subprocess.run(telemetry_command(binary, '--clean'), env=env, capture_output=True, text=True,
+                            timeout=HANG_TIMEOUT)
+    assert result.returncode == 2 and result.stderr.startswith('Usage: telemetry ')
+    assert state['calls'] == []
 
 
 def test_print_payload_has_no_network(cycle):
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     result = subprocess.run(telemetry_command(binary, '--print-payload', 'manual'), env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0
     assert json.loads(result.stdout)['reason'] == 'manual'
@@ -606,15 +492,13 @@ def test_print_payload_has_no_network(cycle):
 
 @pytest.mark.parametrize('args,expected', [(['--once'], 0), (['--daemon'], 0)])
 @pytest.mark.parametrize('setting', ['TELEMETRY=false\n', "TELEMETRY='false'\n", 'TELEMETRY="false"\n', '  TELEMETRY = false  \r\n'])
-def test_device_opt_out_exits_without_network_or_debug_files(cycle, rig, args, expected, setting):
-    _, state, marker, binary, env = cycle
+def test_device_opt_out_exits_without_network(cycle, rig, args, expected, setting):
+    _, state, binary, env = cycle
     root, _, _ = rig
     (root / 'config').write_text(setting)
-    state['mode'] = 'true'
     result = subprocess.run(telemetry_command(binary, *args), env=env, capture_output=True, timeout=HANG_TIMEOUT)
     assert result.returncode == expected, result.stderr
-    assert state['calls'] == [] and not marker.exists()
-    assert sorted(p.name for p in (root / 'work').iterdir()) == ['keep.txt']
+    assert state['calls'] == []
 
 
 @pytest.mark.parametrize('setting', [None, '', '# TELEMETRY=false\n', 'OTHER_TELEMETRY=false\n', 'TELEMETRY=falsehood\n', 'TELEMETRY=true\n'])
@@ -628,7 +512,7 @@ def test_reporting_remains_enabled_without_explicit_opt_out(cycle, rig, setting)
 
 
 def test_idle_daemon_exits_when_device_config_disables_telemetry(cycle, rig):
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     root, _, _ = rig
     process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
@@ -644,7 +528,7 @@ def test_idle_daemon_exits_when_device_config_disables_telemetry(cycle, rig):
 def test_an_opt_out_during_a_collection_sends_nothing(cycle, rig, acp_calls, tmp_path):
     # Telemetry is turned off while the attempt's acp collection runs: the
     # heartbeat is not sent, and the daemon exits 0 at its next check.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     root, _, _ = rig
     hold = tmp_path / 'hold'
     hold.touch()
@@ -670,39 +554,37 @@ def held_collector(rig):
     return collector_with(rig[0], 'service-held', '-DTC_BOOT_HOLD_SECONDS=1000000')
 
 
+def passes(trace):
+    # How many passes the daemon's loop has finished (main.c's trace).
+    return trace.read_text().count('pass\n') if trace.exists() else 0
+
+
 def test_a_held_boot_heartbeat_holds_a_handed_report_too(cycle, rig, held_collector, tmp_path):
     # The hold is the daemon's: it reads no acp and posts nothing, a report
     # the manager hands over included (it goes after the boot heartbeat), and
     # the daemon still leaves promptly on opt-out or SIGTERM.
-    _, state, _, binary, env = cycle
+    _, state, _, env = cycle
     root, _, _ = rig
-    held_calls = tmp_path / 'held-acp-calls'
-    held = {**env, 'TC_TEST_ACP_CALLS': str(held_calls)}
-    stale = root / 'work/debug'
-
-    def in_loop():
-        # Housekeeping runs through the hold; once it has removed a stale
-        # download the daemon is in its loop, signal handlers set.
-        return not stale.exists() and process.poll() is None
-
-    stale.write_bytes(b'stale')
+    held_calls, trace = tmp_path / 'held-acp-calls', tmp_path / 'trace'
+    held = {**env, 'TC_TEST_ACP_CALLS': str(held_calls), 'TC_TEST_TRACE': str(trace)}
     process, manager = daemon_with_channel(held_collector, held)
     try:
         hand(manager, TOKEN, 'bufstall:resolved:5')
-        wait_until(in_loop)
-        # A second housekeeping pass after it: the report line has been read.
-        stale.write_bytes(b'stale')
-        wait_until(in_loop)
+        # A pass reads the manager's lines first: two passes after the hand,
+        # the report line has been read.
+        wait_until(lambda: passes(trace) >= 2 or process.poll() is not None)
+        assert process.poll() is None
         assert state['calls'] == [] and not recorded_collectors(held_calls)
         (root / 'config').write_text('TELEMETRY=false\n')
         assert process.wait(timeout=HANG_TIMEOUT) == 0
     finally:
         stop_daemon(process, manager)
     (root / 'config').write_text("TC_DEPLOY_RELEASE_TAG='test-release'\n")
-    stale.write_bytes(b'stale')
+    trace.unlink()
     process, manager = daemon_with_channel(held_collector, held)
     try:
-        wait_until(in_loop)
+        # In its loop, signal handlers set.
+        wait_until(lambda: passes(trace) >= 1 or process.poll() is not None)
         process.terminate()
         # The loop sleeps a second at a time; SIGTERM ends the sleep.
         assert process.wait(timeout=5) == 0
@@ -744,23 +626,21 @@ def probe_listener(rig):
             stop()
 
 
-def test_the_first_probe_round_waits_for_the_boot_hold(cycle, rig, probe_listener, tmp_path):
+def test_the_first_probe_round_waits_for_the_boot_hold(cycle, probe_listener, tmp_path):
     # At daemon start smbd is often not listening yet, so the first round
-    # waits out the hold the boot heartbeat waits. The loop probes before
-    # it cleans up, so once housekeeping has run the daemon would already
-    # have probed had it probed at start.
-    _, state, _, _, env = cycle
-    root, _, _ = rig
+    # waits out the hold the boot heartbeat waits. A pass probes before it
+    # ends, so once one has ended the daemon would already have probed had
+    # it probed at start.
+    _, state, _, env = cycle
     held, short, arrivals = probe_listener
     env, table = health_fixtures(tmp_path, env)
     table(40)  # a roomy table, so a round may run
-    stale = root / 'work/debug'
-    stale.write_bytes(b'stale')
+    trace = tmp_path / 'trace'
     arrivals.clear()
-    process = subprocess.Popen(telemetry_command(held, '--daemon'), env=env, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE)
+    process = subprocess.Popen(telemetry_command(held, '--daemon'), env={**env, 'TC_TEST_TRACE': str(trace)},
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        wait_until(lambda: not stale.exists() or process.poll() is not None)
+        wait_until(lambda: passes(trace) >= 1 or process.poll() is not None)
         assert process.poll() is None and arrivals == [] and state['payloads'] == []
     finally:
         process.terminate()
@@ -782,150 +662,11 @@ def test_the_first_probe_round_waits_for_the_boot_hold(cycle, rig, probe_listene
         process.communicate(timeout=HANG_TIMEOUT)
 
 
-def test_opt_out_keeps_local_cleanup_available(cycle, rig):
-    _, state, _, binary, env = cycle
-    root, _, _ = rig
-    (root / 'config').write_text('TELEMETRY=false\n')
-    (root / 'work/debug').write_text('stale')
-    (root / 'work/debug.sig').write_text('stale')
-    result = subprocess.run(telemetry_command(binary, '--cleanup'), env=env, capture_output=True, timeout=HANG_TIMEOUT)
-    assert result.returncode == 0, result.stderr
-    assert sorted(p.name for p in (root / 'work').iterdir()) == ['keep.txt']
-    assert state['calls'] == []
-
-
-def debug_started(marker):
-    # The debug fixture creates its marker, then writes "executed\n<pid>\n";
-    # the file exists before that record is in it.
-    return lambda: marker.exists() and re.fullmatch(r'executed\n\d+\n', marker.read_text()) is not None
-
-
 def wait_until(predicate, seconds=HANG_TIMEOUT):
     deadline = time.monotonic() + seconds
     while not predicate() and time.monotonic() < deadline:
         time.sleep(.01)
     assert predicate()
-
-
-def test_cleanup_removes_stale_files_without_network(cycle, rig):
-    _, state, _, binary, env = cycle
-    root, _, _ = rig
-    for name in ('debug', 'debug.sig'):
-        (root / 'work' / name).write_bytes(b'interrupted download')
-    for _ in range(2):
-        result = subprocess.run(telemetry_command(binary, '--cleanup'), env=env, capture_output=True, timeout=HANG_TIMEOUT)
-        assert result.returncode == 0, result.stderr
-    assert sorted(p.name for p in (root / 'work').iterdir()) == ['keep.txt']
-    assert state['calls'] == []
-
-
-def test_cleanup_unlinks_symlinks_without_touching_targets(cycle, rig, tmp_path):
-    _, _, _, binary, env = cycle
-    root, _, _ = rig
-    target = tmp_path / 'precious'; target.write_text('preserved')
-    directory = tmp_path / 'directory'; directory.mkdir(); (directory / 'file').write_text('preserved')
-    (root / 'work/debug').symlink_to(target)
-    (root / 'work/debug.sig').symlink_to(directory)
-    result = subprocess.run(telemetry_command(binary, '--cleanup'), env=env, capture_output=True, timeout=HANG_TIMEOUT)
-    assert result.returncode == 0, result.stderr
-    assert target.read_text() == (directory / 'file').read_text() == 'preserved'
-    assert not (root / 'work/debug').is_symlink()
-    assert not (root / 'work/debug.sig').is_symlink()
-
-
-def test_directory_at_reserved_name_is_reported_and_blocks_download(cycle, rig):
-    _, state, marker, binary, env = cycle
-    root, _, _ = rig
-    directory = root / 'work/debug'; directory.mkdir()
-    (directory / 'file').write_text('preserve')
-    try:
-        for args in (['--cleanup'], ['--once']):
-            result = subprocess.run(telemetry_command(binary, *args), env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
-            assert result.returncode == 1
-            assert 'cannot remove' in result.stderr
-        assert (directory / 'file').read_text() == 'preserve'
-        assert not marker.exists() and state['calls'] == []
-    finally:
-        (directory / 'file').unlink(); directory.rmdir()
-
-
-def test_successful_child_cannot_hide_cleanup_error(cycle, rig):
-    _, state, _, binary, env = cycle
-    root, _, _ = rig
-    state['mode'] = 'true'
-    try:
-        result = subprocess.run(telemetry_command(binary, '--once'), env={**env, 'TC_TEST_LEAVE_SIG_DIR': '1'},
-                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
-        assert result.returncode == 1
-        assert 'cannot remove' in result.stderr and 'debug.sig' in result.stderr
-        assert not (root / 'work/debug').exists()
-    finally:
-        (root / 'work/debug.sig').rmdir()
-
-
-@pytest.mark.parametrize('kill', [False, True])
-def test_interrupted_signature_download_cleans_or_recovers_nonexecutable_binary(cycle, rig, kill):
-    _, state, marker, binary, env = cycle
-    root, _, _ = rig
-    state['mode'] = 'hold_signature'
-    process = subprocess.Popen(telemetry_command(binary, '--once'), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        assert state['signature_started'].wait(timeout=HANG_TIMEOUT)
-        assert (root / 'work/debug').exists()
-        assert (root / 'work/debug').stat().st_mode & 0o111 == 0
-        if kill: process.kill()
-        else: process.terminate()
-        assert process.wait(timeout=HANG_TIMEOUT) != 0
-        if kill:
-            assert (root / 'work/debug').exists()
-            cleanup = subprocess.run(telemetry_command(binary, '--cleanup'), env=env, capture_output=True, timeout=HANG_TIMEOUT)
-            assert cleanup.returncode == 0, cleanup.stderr
-        assert not marker.exists()
-        assert not (root / 'work/debug').exists()
-        assert not (root / 'work/debug.sig').exists()
-    finally:
-        state['hold'].set()
-        if process.poll() is None: process.kill()
-        process.communicate(timeout=HANG_TIMEOUT)
-
-
-@pytest.mark.parametrize('detach', [False, True])
-def test_inherited_owner_survives_parent_death_and_cleanup_waits(cycle, rig, tmp_path, detach):
-    _, state, marker, binary, env = cycle
-    root, _, _ = rig
-    state['mode'] = 'true'
-    finish = tmp_path / 'finish'
-    child_env = {**env, 'TC_TEST_FINISH': str(finish)}
-    if detach: child_env['TC_TEST_DETACH'] = '1'
-    process = subprocess.Popen(telemetry_command(binary, '--once'), env=child_env, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, start_new_session=True)
-    try:
-        wait_until(debug_started(marker))
-        if detach:
-            assert process.wait(timeout=HANG_TIMEOUT) == 0
-        else:
-            process.kill(); process.wait(timeout=HANG_TIMEOUT)
-        assert (root / 'work/debug').exists()
-        assert not (root / 'work/debug.sig').exists()
-        for args in (['--cleanup'], ['--once']):
-            blocked = subprocess.run(telemetry_command(binary, *args), env=env, capture_output=True, timeout=HANG_TIMEOUT)
-            assert blocked.returncode == 75
-        assert len(state['calls']) == 3
-        finish.touch()
-        def recovered():
-            return subprocess.run(telemetry_command(binary, '--cleanup'), env=env, capture_output=True, timeout=HANG_TIMEOUT).returncode == 0
-        wait_until(recovered)
-        assert sorted(p.name for p in (root / 'work').iterdir()) == ['keep.txt']
-    finally:
-        finish.touch()
-        kill_group(process.pid)
-        process.communicate(timeout=HANG_TIMEOUT)
-
-
-def test_debug_crash_is_reaped_and_cleaned(cycle):
-    run, _, marker, *_ = cycle
-    assert run('true', TC_TEST_CRASH='1').returncode == 1
-    assert marker.read_text().startswith('executed\n')
 
 
 def serial_reads(calls):
@@ -938,7 +679,7 @@ def test_daemon_retries_an_undelivered_boot_heartbeat(cycle, acp_calls):
     # retry soon, still labelled boot, and stop once one is delivered. acp
     # answered every key, so the retry sends the same facts without forking
     # acp again.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     state['mode'] = 'http_error_once'
     process = subprocess.Popen(telemetry_command(binary, '--daemon'), env={**env, 'TC_TEST_ACP_CALLS': str(acp_calls)},
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -957,7 +698,7 @@ def test_daemon_retries_an_undelivered_boot_heartbeat(cycle, acp_calls):
 def test_daemon_retry_reads_acp_again_after_an_incomplete_collection(cycle, acp_calls):
     # The boot collection loses waMA (output too long for acp to accept) and
     # the POST fails: the retry collects again, and carries the address.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     state['mode'] = 'http_error_once'
     process = subprocess.Popen(telemetry_command(binary, '--daemon'),
                                env={**env, 'TC_TEST_ACP_CALLS': str(acp_calls), 'TC_TEST_ACP_KEY': 'waMA',
@@ -990,7 +731,7 @@ def test_daemon_sends_one_extra_heartbeat_when_the_process_table_nears_full(cycl
     # The outage usually ends with an unplug that loses the daemon's peaks,
     # so the daemon reports the first crossing while it can, and only once
     # while the table stays high.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     env, table = health_fixtures(tmp_path, env)
     table(40)
     process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1027,7 +768,7 @@ def test_a_failed_extra_heartbeat_retries_with_its_triggers_and_id(cycle, tmp_pa
     # The server answered 500: nothing was stored, so the retry must carry
     # the same events (they are cleared only once one is delivered), under
     # the same id, with the failure on record.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     env, table = health_fixtures(tmp_path, env)
     table(40)
     process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1045,109 +786,12 @@ def test_a_failed_extra_heartbeat_retries_with_its_triggers_and_id(cycle, tmp_pa
         process.terminate(); process.communicate(timeout=HANG_TIMEOUT)
 
 
-def test_a_held_workspace_does_not_hold_back_a_heartbeat(cycle, rig, tmp_path):
-    # Another process holds the workspace lock (a debug worker still
-    # running, a manual --once): the daemon's retry of a failed heartbeat
-    # goes anyway, without the lock and so without the debug job its reply
-    # authorizes, as the same heartbeat: its id, events and record. A report
-    # handed after it shows the retry's cycle ended with no download: the
-    # daemon does one thing at a time, so a debug job would come first.
-    import fcntl
-    _, state, marker, binary, env = cycle
-    root, _, _ = rig
-    env, table = health_fixtures(tmp_path, env)
-    table(40)
-    held, fd = threading.Event(), os.open(root / 'work', os.O_RDONLY)
-
-    def hold_once_free():
-        # Blocks until the daemon's cycle lets go, then holds the lock, so
-        # the retry after the failed attempt finds it held.
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        held.set()
-
-    def start_holding():
-        state['before_answer'] = None
-        threading.Thread(target=hold_once_free, daemon=True).start()
-    process, manager = daemon_with_channel(binary, env)
-    try:
-        wait_until(lambda: len(state['calls']) == 1)
-        # The server starts the holder while it handles the failing POST,
-        # with the daemon's lock still held: no race with the retry. Its
-        # answer to the retry authorizes the debug job.
-        state['before_answer'] = start_holding
-        state['mode'] = 'http_error_once_then_debug'
-        table(85)
-        wait_until(lambda: len(state['calls']) == 3)
-        assert held.is_set()
-        first, retry = state['payloads'][1:3]
-        assert first['reason'] == retry['reason'] == 'resource_high'
-        assert first['heartbeat_id'] == retry['heartbeat_id'] != state['payloads'][0]['heartbeat_id']
-        assert first['health']['triggers'] == retry['health']['triggers'] == ['procs']
-        assert retry['delivery']['failed'] == 1 and retry['delivery']['classes']['server'] == 1
-        hand(manager, TOKEN, 'diskd:inspect:relaunch_wait')
-        assert answers(manager) == [f'delivered {TOKEN}']
-    finally:
-        if fd >= 0: os.close(fd)
-        stderr = stop_daemon(process, manager)
-    # No download: the debug job needs the lock.
-    assert [call[0] for call in state['calls']] == ['POST'] * 4 and not marker.exists()
-    assert stderr.count('workspace held elsewhere or not cleanable; sending heartbeats without the debug job') == 1
-
-
-def test_a_workspace_that_cannot_be_cleaned_does_not_silence_the_daemon(cycle, rig):
-    # A directory where the debug download goes: housekeeping cannot clean
-    # it, so no debug job can run, but heartbeats still go. The boot
-    # heartbeat's reply authorizes the debug job; a report handed after it
-    # shows that cycle ended without one.
-    _, state, marker, binary, env = cycle
-    root, _, _ = rig
-    state['mode'] = 'true'
-    directory = root / 'work/debug'
-    directory.mkdir()
-    (directory / 'file').write_text('preserve')
-    process, manager = daemon_with_channel(binary, env)
-    try:
-        wait_until(lambda: len(state['calls']) == 1)
-        hand(manager, TOKEN, 'diskd:inspect:relaunch_wait')
-        assert answers(manager) == [f'delivered {TOKEN}']
-    finally:
-        stderr = stop_daemon(process, manager)
-        (directory / 'file').unlink(); directory.rmdir()
-    assert state['calls'] == [('POST', '/v1/router-heartbeats')] * 2
-    assert [p['reason'] for p in state['payloads']] == ['boot', 'diskd:inspect:relaunch_wait']
-    assert 'cannot remove' in stderr and 'sending heartbeats without the debug job' in stderr
-    assert not marker.exists()
-
-
-def test_a_workspace_lock_short_of_descriptors_is_a_local_failure_that_sends_nothing(cycle):
-    # The lock cannot be opened for want of descriptors (EMFILE), twice: the
-    # device's own shortage, so those boot attempts fail as local_resource
-    # and post nothing, where a lock held elsewhere would send without it.
-    # The third has its lock: the boot heartbeat goes, carrying both
-    # failures, and runs the debug job its reply authorizes.
-    _, state, marker, binary, env = cycle
-    state['mode'] = 'true'
-    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env={**env, 'TC_TEST_EMFILE': 'lock:2'},
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        wait_until(debug_started(marker))
-    finally:
-        process.terminate()
-        _, stderr = process.communicate(timeout=HANG_TIMEOUT)
-    assert state['calls'] == [('POST', '/v1/router-heartbeats'), ('GET', '/downloads/bin/debug6'),
-                              ('GET', '/downloads/bin/debug6.sig')]
-    boot = state['payloads'][0]
-    assert boot['reason'] == 'boot'
-    assert boot['delivery']['failed'] == 2 and boot['delivery']['classes']['local_resource'] == 2
-    assert 'without the debug job' not in stderr
-
-
 def test_a_full_table_in_the_kernel_messages_alone_asks_for_a_heartbeat(cycle, tmp_path):
     # Every sample finds the process table roomy, but the kernel logged that
     # it filled between two samples (a burst shorter than one): that line
     # alone asks for an extra heartbeat. Lines already in the buffer at the
     # daemon's first read only mark at_start.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     env, table = health_fixtures(tmp_path, env)
     kmsg = tmp_path / 'kmsg'
 
@@ -1183,7 +827,7 @@ def test_extra_heartbeat_is_delivered_with_no_fork_once_the_table_is_full(cycle,
     # goes out over the native HTTP client, with the serial and network plan
     # this process read at boot, and it does not even try to fork an acp
     # child.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     env, table = health_fixtures(tmp_path, env)
     calls = tmp_path / 'acp-calls'
     fork_fail = tmp_path / 'fork-fail'
@@ -1216,7 +860,7 @@ def test_payload_survives_a_kernel_that_refuses_every_fork(cycle):
     # as kern.maxproc does on a device. No acp reading works, so the router
     # is named by its hardware address, and the failures are counted.
     import resource
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     # A sanitizer build's leak check forks at exit, which this limit refuses.
     env = {**env, 'ASAN_OPTIONS': 'detect_leaks=0'}
     result = subprocess.run(telemetry_command(binary, '--print-payload', 'probe'), env=env, capture_output=True,
@@ -1240,7 +884,7 @@ def test_no_probe_round_within_two_of_the_process_limit(cycle, rig, tmp_path):
     # plan_error says why, with the real settings and no age. At 85 both
     # run. Without a table the round is skipped, but acp is read: an
     # unreadable table says nothing about room.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     # Settings a zeroed plan would send as false.
     (rig[0] / 'config').write_text("TC_DEPLOY_RELEASE_TAG='test-release'\nSMBD_DEBUG_LOGGING=1\nMDNS_ADVERTISE_AFP=1\n")
     env, table = health_fixtures(tmp_path, env)
@@ -1278,7 +922,7 @@ def test_a_table_high_from_boot_is_reported_once_the_boot_heartbeat_is_in(cycle,
     # nothing counts before the boot heartbeat is delivered: with the server
     # failing it keeps retrying as "boot", and no extra heartbeat jumps ahead.
     # Once it is in, a table still high for two samples is reported.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     env, table = health_fixtures(tmp_path, env)
     table(85)
     state['mode'] = 'http_error'
@@ -1298,45 +942,6 @@ def test_a_table_high_from_boot_is_reported_once_the_boot_heartbeat_is_in(cycle,
         assert extra['health']['triggers'] == ['procs'] and 'procs' in extra['health']['news']
     finally:
         process.terminate(); process.communicate(timeout=HANG_TIMEOUT)
-
-
-def test_daemon_housekeeping_cleans_between_heartbeats(cycle, rig):
-    _, state, _, binary, env = cycle
-    root, _, _ = rig
-    state['mode'] = 'false'
-    process = subprocess.Popen(telemetry_command(binary, '--daemon'), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        wait_until(lambda: len(state['calls']) == 1)
-        # Simulate a crashed manual invocation while the scheduler is idle.
-        import fcntl
-        fd = os.open(root / 'work', os.O_RDONLY)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        (root / 'work/debug').write_bytes(b'partial')
-        (root / 'work/debug.sig').write_bytes(b'partial')
-        os.close(fd)
-        wait_until(lambda: not (root / 'work/debug').exists() and not (root / 'work/debug.sig').exists())
-        assert len(state['calls']) == 1
-    finally:
-        process.terminate(); process.communicate(timeout=HANG_TIMEOUT)
-
-
-def test_shared_ram_root_requires_sticky_permissions(cycle, rig):
-    _, state, _, binary, env = cycle
-    root, _, _ = rig
-    work = root / 'work'
-    original_mode = work.stat().st_mode & 0o7777
-    (work / 'debug').write_text('stale')
-    try:
-        work.chmod(0o777)
-        result = subprocess.run(telemetry_command(binary, '--cleanup'), env=env, capture_output=True, timeout=HANG_TIMEOUT)
-        assert result.returncode == 1 and (work / 'debug').exists()
-        work.chmod(0o1777)
-        result = subprocess.run(telemetry_command(binary, '--cleanup'), env=env, capture_output=True, timeout=HANG_TIMEOUT)
-        assert result.returncode == 0 and not (work / 'debug').exists()
-        assert state['calls'] == []
-    finally:
-        work.chmod(original_mode)
-        (work / 'debug').unlink(missing_ok=True)
 
 
 @pytest.fixture(scope='module')
@@ -1457,11 +1062,11 @@ def test_collector_cleanup_distinguishes_zombie_gone_and_live(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('mode', ['hang', 'line_hang', 'closed_hang', 'ignore_term', 'descendant', 'oversized', 'crash', 'drip', 'drip_after_line', 'nul'])
-def test_acp_failure_reaps_children_releases_lock_and_still_reports(cycle, short_collector, acp_calls, mode):
+def test_acp_failure_reaps_children_and_still_reports(cycle, short_collector, acp_calls, mode):
     # A broken or hung syAP read is stopped and reaped, and the heartbeat
     # still goes under the serial with the model number empty: the router ID
     # does not depend on it.
-    _, state, marker, binary, env = cycle
+    _, state, binary, env = cycle
     calls = acp_calls
     state['mode'] = 'false'
     started = time.monotonic()
@@ -1475,9 +1080,7 @@ def test_acp_failure_reaps_children_releases_lock_and_still_reports(cycle, short
     if mode in ('drip', 'drip_after_line'): assert 'timed out' in result.stderr
     # Only the deadline may stop the child before the fixture records itself.
     if not recorded_collectors(calls): assert 'acp: syAP timed out' in result.stderr
-    assert not marker.exists()
     assert_collectors_stopped(calls)
-    assert subprocess.run(telemetry_command(binary, '--cleanup'), env=env, capture_output=True, timeout=HANG_TIMEOUT).returncode == 0
     # A fresh invocation can collect/post after the owner exits.
     assert subprocess.run(telemetry_command(binary, '--once'), env=env, capture_output=True, timeout=HANG_TIMEOUT).returncode == 0
     assert len(state['calls']) == 2 and state['payloads'][1]['device_syap'] == '119'
@@ -1501,13 +1104,13 @@ def test_acp_preserves_complete_first_line_at_eof_and_buffer_boundary(cycle, val
 def test_acp_rejects_a_first_line_one_byte_beyond_the_buffer(cycle):
     # The oversized name is refused, never truncated into the payload; the
     # heartbeat still goes, with the name empty.
-    run, state, marker, *_ = cycle
+    run, state, *_ = cycle
     result = run('false', TC_TEST_ACP_MODE='value', TC_TEST_ACP_KEY='syNm', TC_TEST_ACP_VALUE='x' * 256)
     assert result.returncode == 0 and 'oversized output' in result.stderr
-    assert state['payloads'][0]['device_name'] == '' and not marker.exists()
+    assert state['payloads'][0]['device_name'] == ''
 
 
-def test_acp_exec_does_not_inherit_workspace_or_pipe_descriptors(cycle):
+def test_acp_exec_does_not_inherit_pipe_descriptors(cycle):
     run, state, *_ = cycle
     assert run('false', TC_TEST_ACP_MODE='inspect_fds').returncode == 0
     # A descriptor leak makes the fixture fail; missing optional ACP fields
@@ -1519,7 +1122,7 @@ def test_acp_exec_failure_reports_under_the_hardware_address(cycle, rig):
     # A broken acp binary is exactly what a heartbeat should report: with no
     # serial, the hardware address names the router, and every acp field is
     # empty.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     root, _, _ = rig
     acp = root / 'acp'
     permissions = acp.stat().st_mode & 0o777
@@ -1543,7 +1146,7 @@ def test_acp_timeout_stops_the_collection_and_posts_what_was_read(cycle, short_c
     # Nothing is asked after a timeout. A new process sends what it read:
     # the serial (or, if that hung, the hardware address), and empty fields
     # for the key that hung and every key after it.
-    _, state, _, _, env = cycle
+    _, state, _, env = cycle
     calls = acp_calls
     result = subprocess.run(telemetry_command(short_collector, '--once'), env={**env, 'TC_TEST_ACP_MODE': 'hang',
                             'TC_TEST_ACP_KEY': key, 'TC_TEST_ACP_CALLS': str(calls)},
@@ -1567,7 +1170,7 @@ def test_acp_timeout_stops_the_collection_and_posts_what_was_read(cycle, short_c
 @pytest.mark.parametrize('mode,stop_signal', [('ignore_term', signal.SIGTERM), ('descendant', signal.SIGTERM),
                                              ('closed_hang', signal.SIGINT)])
 def test_stop_during_acp_collection_is_prompt_even_with_long_timeout(cycle, production_collector, acp_calls, args, mode, stop_signal):
-    _, state, _, _, env = cycle
+    _, state, _, env = cycle
     calls = acp_calls
     process = subprocess.Popen(telemetry_command(production_collector, *args), env={**env,
         'TC_TEST_ACP_MODE': mode, 'TC_TEST_ACP_CALLS': str(calls)},
@@ -1604,7 +1207,7 @@ def test_production_telemetry_uses_the_default_acp_deadline(cycle, production_co
     # deadline, so a production build that took a shortened timeout fails
     # here. test_device.c pins the default at exactly 20 s on a moved clock;
     # the short_collector tests cover telemetry's handling of a timeout.
-    _, state, _, _, env = cycle
+    _, state, _, env = cycle
     result = subprocess.run(telemetry_command(production_collector, '--once'), env={**env, 'TC_TEST_ACP_MODE': 'slow'},
                             capture_output=True, text=True, timeout=25)
     assert result.returncode == 0, result.stderr
@@ -1612,7 +1215,7 @@ def test_production_telemetry_uses_the_default_acp_deadline(cycle, production_co
 
 
 def test_each_acp_command_gets_its_own_deadline(cycle, paced_collector, acp_calls):
-    _, state, _, _, env = cycle
+    _, state, _, env = cycle
     # The fake paces its replies, sleeping less when a start is slow: the 13
     # replies span 5.2 s, past paced_collector's 2 s per-key deadline, while
     # each lasts only 0.4 s or its own startup. test_device.c pins the exact
@@ -1683,7 +1286,7 @@ def test_daemon_without_a_serial_retries_until_wama_is_real(cycle, acp_calls, tm
     # No serial, and waMA and the table hold the placeholder: nothing names
     # the router, so the boot heartbeat fails acp_unavailable, and each retry
     # collects again, waMA included, until it answers the real address.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     iflist = tmp_path / 'mac'
     iflist.write_text(PLACEHOLDER + '\n')
     env = {**env, 'TC_TEST_ACP_CALLS': str(acp_calls), 'TC_TEST_ACP_NO_SERIAL': '1', 'TC_TEST_ACP_KEY': 'waMA',
@@ -1710,7 +1313,7 @@ def test_a_device_short_of_processes_with_no_identity_stays_on_the_local_schedul
     # want of processes (local_resource), never acp_unavailable on kept
     # facts, which would grow the network back-off. Once forks work, the
     # retry reads acp and goes out under waMA.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     iflist = tmp_path / 'mac'
     iflist.write_text(PLACEHOLDER + '\n')
     fork_fail = tmp_path / 'fork-fail'
@@ -1740,7 +1343,7 @@ def test_a_device_short_of_processes_with_no_identity_stays_on_the_local_schedul
 def test_daemon_without_a_serial_waits_for_a_real_table_address(cycle, acp_calls, tmp_path):
     # No serial and no waMA: the boot heartbeat retries while the table holds
     # the placeholder, and goes under the real address once boot sets it.
-    _, state, _, binary, env = cycle
+    _, state, binary, env = cycle
     iflist = tmp_path / 'mac'
     iflist.write_text(PLACEHOLDER + '\n')
     env = {**env, 'TC_TEST_ACP_CALLS': str(acp_calls), 'TC_TEST_ACP_NO_SERIAL': '1', 'TC_TEST_ACP_KEY': 'waMA',
@@ -1763,7 +1366,7 @@ def test_daemon_without_a_serial_waits_for_a_real_table_address(cycle, acp_calls
 
 def test_print_payload_uses_current_schema_without_posting(cycle):
     """The diagnostic command emits the shipped schema without sending HTTP."""
-    _run, state, _marker, binary, env = cycle
+    _run, state, binary, env = cycle
     result = subprocess.run(telemetry_command(binary, '--print-payload', 'manual'), env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)

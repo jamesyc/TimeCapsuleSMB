@@ -92,14 +92,20 @@ static void a_kill_not_sent_is_logged_when_it_is(void) {
     tc_stopper_sent(&s, &gone);
     assert(s.count == 2 && !s.entries[0].killed && s.entries[1].killed);
 }
-static void telemetry_is_never_killed(void) {
+static void foreign_telemetry_is_killed_after_its_grace(void) {
+    /* Another generation's telemetry daemon holds nothing worth draining:
+     * TERM, then SIGKILL at TC_STALE_KILL_MS, blocking ours until it is
+     * gone. */
     struct tc_stopper s = {0};
     const struct tc_process_info p[] = {proc(906, 1, 906, TC_PROC_TELEMETRY)};
     rows(p, 1);
-    for (long long now = 0; now < 10 * TC_STALE_KILL_MS; now += 1000) {
-        assert(tc_stopper_step(&s, &table, &OURS, now, out, &blocked) == 1);
-        assert(out[0].sig == SIGTERM && !out[0].first_kill && blocked == BLOCK_TELEMETRY);
-    }
+    assert(tc_stopper_step(&s, &table, &OURS, 0, out, &blocked) == 1);
+    assert(out[0].sig == SIGTERM && blocked == BLOCK_TELEMETRY);
+    assert(tc_stopper_step(&s, &table, &OURS, TC_STALE_KILL_MS - 1, out, &blocked) == 1 && out[0].sig == SIGTERM);
+    assert(tc_stopper_step(&s, &table, &OURS, TC_STALE_KILL_MS, out, &blocked) == 1);
+    assert(out[0].sig == SIGKILL && out[0].first_kill && blocked == BLOCK_TELEMETRY);
+    rows(p, 0);
+    assert(tc_stopper_step(&s, &table, &OURS, TC_STALE_KILL_MS + 1000, out, &blocked) == 0 && !blocked);
 }
 static void reused_pid_is_a_new_target(void) {
     struct tc_stopper s = {0};
@@ -129,7 +135,7 @@ int main(void) {
     each_role_blocks_its_own();
     term_then_kill_logged_once();
     a_kill_not_sent_is_logged_when_it_is();
-    telemetry_is_never_killed();
+    foreign_telemetry_is_killed_after_its_grace();
     reused_pid_is_a_new_target();
     several_at_once();
     return 0;

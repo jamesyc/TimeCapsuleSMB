@@ -34,10 +34,10 @@ from timecapsulesmb.deploy.commands import (
     RemotePermission,
     RemoteSymlink,
     RemovePathsAction,
+    StopProcessesAction,
+    remote_action_to_jsonable,
     RunScriptAction,
     StopServiceRuntimeAction,
-    StopProcessAction,
-    remote_action_to_jsonable,
     render_remote_action,
 )
 from timecapsulesmb.deploy.dry_run import format_deployment_plan
@@ -207,6 +207,22 @@ def readiness_result(ready: bool, detail: str, lines: tuple[str, ...]) -> Readin
 
 def removed_paths(actions) -> set[str]:
     return {path for action in actions if isinstance(action, RemovePathsAction) for path in action.paths}
+
+
+def stopped_names(actions) -> set[str]:
+    """The process names the stop actions end by name."""
+    return {name for action in actions if isinstance(action, StopProcessesAction) for name in action.names}
+
+
+def rendered_stop_names(text: str) -> list[str]:
+    """The names a rendered named-process stop loops over, as the device
+    reads them, in order."""
+    return [name for words in re.findall(r"for stop_name in ([^;\n]*); do", text) for name in words.split()]
+
+
+def stop_index(actions, name: str) -> int:
+    """Where the action that stops name by name is."""
+    return next(i for i, action in enumerate(actions) if isinstance(action, StopProcessesAction) and name in action.names)
 
 class DeployModuleTests(unittest.TestCase):
     def setUp(self):
@@ -1633,7 +1649,7 @@ class DeployModuleTests(unittest.TestCase):
 
         def run_actions(_connection, actions, **_kwargs):
             nonlocal afp_running
-            if StopProcessAction("afpserver") in actions:
+            if "afpserver" in stopped_names(actions):
                 afp_running = False
 
         def migrate(_connection, _plan, *, phase, inventory, claims):
@@ -1804,7 +1820,7 @@ class DeployModuleTests(unittest.TestCase):
         migrate = mock.Mock()
 
         def fail_afp_stop(_connection, actions, **_kwargs):
-            if StopProcessAction("afpserver") in actions:
+            if "afpserver" in stopped_names(actions):
                 raise SshError(stuck_stop_output("afpserver").strip())
 
         # Like any process the stop leaves asleep on the disk.
@@ -5178,7 +5194,7 @@ describe_managed_smbd_status "" ""
         self.assertIn(render_remote_action(plan.pre_upload_actions[0]), text)
         self.assertNotIn("/usr/bin/pkill -f '[m]anager.sh'", text)
         self.assertNotIn("/usr/bin/pkill -f '[w]atchdog.sh'", text)
-        self.assertIn("/usr/bin/pkill '^mdns$' >/dev/null 2>&1 || true", text)
+        self.assertIn("mdns", rendered_stop_names(text))
         self.assertIn("/usr/bin/acp rpc diskd.useVolume path:s:/Volumes/dk2", text)
         self.assertIn(f"mkdir -p {payload_dir} {payload_dir}/private {payload_dir}/cache /mnt/Flash", text)
         # Samba's logs go first, in a command of their own.
@@ -5194,7 +5210,7 @@ describe_managed_smbd_status "" ""
         self.assertIn("upload generated flash runtime config -> /mnt/Flash/tcapsulesmb.conf", text)
         self.assertIn(f"checked-in rsync ({BINARY_RSYNC_SOURCE}, timeout 180s or 12 KiB/s, whichever is longer) -> {payload_dir}/rsync", text)
         self.assertIn(f"generated rsync daemon config ({GENERATED_RSYNC_CONFIG_SOURCE}, timeout 120s or 12 KiB/s, whichever is longer) -> {payload_dir}/rsyncd.conf", text)
-        self.assertIn("/usr/bin/pkill '^rsync$' >/dev/null 2>&1 || true", text)
+        self.assertIn("rsync", rendered_stop_names(text))
         self.assertIn("ln -s /mnt/Memory/samba4 /root/tc-netbsd4", text)
         self.assertIn("ln -s /mnt/Memory/samba4 /root/tc-netbsd4le", text)
         self.assertIn("ln -s /mnt/Memory/samba4 /root/tc-netbsd4be", text)
@@ -5308,17 +5324,18 @@ describe_managed_smbd_status "" ""
     def test_build_uninstall_plan_stops_nbns_process(self) -> None:
         plan = build_uninstall_plan("root@10.0.0.2", ["/Volumes/dk2"], ["/Volumes/dk2/samba4"])
         rendered = [render_remote_action(action) for action in plan.remote_actions]
-        self.assertTrue(any(command.startswith("/usr/bin/pkill '^nbns$' >/dev/null 2>&1 || true;") for command in rendered))
-        self.assertTrue(any(command.startswith("/usr/bin/pkill '^rsync$' >/dev/null 2>&1 || true;") for command in rendered))
+        names = [name for command in rendered for name in rendered_stop_names(command)]
+        self.assertIn("nbns", names)
+        self.assertIn("rsync", names)
 
     def test_build_uninstall_plan_stops_supervisors_first(self) -> None:
         plan = build_uninstall_plan("root@10.0.0.2", ["/Volumes/dk2"], ["/Volumes/dk2/samba4"])
         self.assertEqual(plan.remote_actions[0], StopServiceRuntimeAction())
         first_remove = next(i for i, action in enumerate(plan.remote_actions) if isinstance(action, RemovePathsAction))
-        self.assertLess(plan.remote_actions.index(StopProcessAction("smbd")), first_remove)
-        self.assertLess(plan.remote_actions.index(StopProcessAction("rsync")), first_remove)
+        self.assertLess(stop_index(plan.remote_actions, "smbd"), first_remove)
+        self.assertLess(stop_index(plan.remote_actions, "rsync"), first_remove)
         for native in ("afpserver", "mDNSResponder"):
-            self.assertNotIn(StopProcessAction(native), plan.remote_actions)
+            self.assertNotIn(native, stopped_names(plan.remote_actions))
 
     def test_build_uninstall_plan_removes_flash_configuration(self) -> None:
         plan = build_uninstall_plan("root@10.0.0.2", ["/Volumes/dk2"], ["/Volumes/dk2/samba4"])
@@ -5397,8 +5414,8 @@ describe_managed_smbd_status "" ""
 
     def test_remote_action_json_preserves_dry_run_shape(self) -> None:
         self.assertEqual(
-            remote_action_to_jsonable(StopProcessAction("smbd")),
-            {"kind": "stop_process", "args": ["smbd"]},
+            remote_action_to_jsonable(StopProcessesAction(("smbd", "rsync"))),
+            {"kind": "stop_processes", "args": ["smbd", "rsync"]},
         )
         self.assertEqual(
             remote_action_to_jsonable(StopServiceRuntimeAction()),
@@ -5515,13 +5532,14 @@ describe_managed_smbd_status "" ""
                        if isinstance(action, PrepareDirsAction))
         self.assertEqual(plan.pre_upload_actions[prepare - 1], expected_guard)
         self.assertEqual(plan.post_upload_actions[0], expected_guard)
+        stopped = stopped_names(plan.pre_upload_actions)
         for protocol in ("mdns", "nbns"):
             self.assertIn(f"{plan.payload_dir}/{protocol}", removed_paths(plan.replace_software_actions))
-            self.assertIn(StopProcessAction(protocol), plan.pre_upload_actions)
-            self.assertIn(StopProcessAction(protocol + "-advertiser"), plan.pre_upload_actions)
+            self.assertIn(protocol, stopped)
+            self.assertIn(protocol + "-advertiser", stopped)
         self.assertIn(f"{plan.payload_dir}/discoveryd", removed_paths(plan.replace_software_actions))
-        self.assertIn(StopProcessAction("discoveryd"), plan.pre_upload_actions)
-        self.assertIn(StopProcessAction("wcifsnd"), plan.pre_upload_actions)
+        self.assertIn("discoveryd", stopped)
+        self.assertIn("wcifsnd", stopped)
         self.assertIn("/mnt/Flash/mdns", removed_paths(plan.replace_software_actions))
         self.assertIn("/mnt/Flash/mdns-advertiser", removed_paths(plan.replace_software_actions))
 
@@ -5589,7 +5607,7 @@ describe_managed_smbd_status "" ""
 
     def test_render_process_present_rejects_generic_full_substring_matches(self) -> None:
         with self.assertRaises(ValueError):
-            render_remote_action(StopProcessAction("smbd;rm"))
+            render_remote_action(StopProcessesAction(("smbd", "smbd;rm")))
 
     def test_render_stop_process_action_waits_for_exit(self) -> None:
         # TERM first, KILL only for a process that outlives it, and a failure
@@ -5605,7 +5623,7 @@ describe_managed_smbd_status "" ""
                     process("10 Z mdns (mdns)", survives=("TERM", "KILL")),
                     process("11 S mdnsx /x", survives=("TERM", "KILL")),
                 ])
-                command = fake.install(render_remote_action(StopProcessAction("mdns"))).replace("sleep 1", ":")
+                command = fake.install(render_remote_action(StopProcessesAction(("mdns",)))).replace("sleep 1", ":")
                 result = subprocess.run(["/bin/sh", "-c", command], check=False, text=True, capture_output=True)
                 self.assertEqual(result.returncode == 0, stopped, result.stderr)
                 self.assertEqual([signal for signal in fake.signals if signal[1] == "9"], signals)
@@ -5621,7 +5639,7 @@ describe_managed_smbd_status "" ""
             with self.subTest(list_fails=list_fails), tempfile.TemporaryDirectory() as tmp:
                 fake = FakePs(Path(tmp), [process("9 S smbd smbd -F")], list_fails=list_fails)
                 sleeps = Path(tmp) / "sleeps"
-                command = fake.install(render_remote_action(StopProcessAction("smbd")))
+                command = fake.install(render_remote_action(StopProcessesAction(("smbd",))))
                 command = command.replace("sleep 1", f"echo >> {shlex.quote(str(sleeps))}")
                 result = subprocess.run(["/bin/sh", "-c", command], check=False, text=True, capture_output=True)
                 self.assertEqual(result.returncode == 0, stopped, result.stderr)

@@ -17,9 +17,4 @@ int tc_test_enobufs(const char *call) {
     static unsigned long failed;
     return counted_failure("TC_TEST_ENOBUFS", call, ENOBUFS, &failed);
 }
-
-int tc_test_emfile(const char *call) {
-    static unsigned long failed;
-    return counted_failure("TC_TEST_EMFILE", call, EMFILE, &failed);
-}
 #endif

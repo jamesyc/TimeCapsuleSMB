@@ -305,16 +305,6 @@ static void failure_at_time_zero(void) {
     assert(p.delivery.failed == 1 && p.delivery.since == 1);
 }
 
-static void setup_failures(void) {
-    /* Out of descriptors or memory before the heartbeat is built is the
-     * device short of resources; anything else keeps its old meaning. */
-    assert(tc_setup_outcome(ENFILE) == TC_OUTCOME_LOCAL_RESOURCE);
-    assert(tc_setup_outcome(EMFILE) == TC_OUTCOME_LOCAL_RESOURCE);
-    assert(tc_setup_outcome(ENOMEM) == TC_OUTCOME_LOCAL_RESOURCE);
-    assert(tc_setup_outcome(EAGAIN) == TC_OUTCOME_SERVER);
-    assert(tc_setup_outcome(ENOENT) == TC_OUTCOME_SERVER);
-}
-
 static void one_attempt_per_slot(void) {
     /* After a failure, one stream of attempts: never two in one slot, even
      * with a scheduled heartbeat overdue and an extra one requested. */
@@ -456,7 +446,6 @@ int main(void) {
     reports();
     one_attempt_per_slot();
     chronic_requests_still_refresh();
-    setup_failures();
     failure_at_time_zero();
     boot_hold();
     reuse_after_network_failures();

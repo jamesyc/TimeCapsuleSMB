@@ -2,6 +2,7 @@
 #include "heartbeat_facts.h"
 #include "health.h"
 #include "entropy.h"
+#include "../vendor/sha512.h"
 #include "../common/plan.h"
 #include <sys/utsname.h>
 #if defined(__NetBSD__) || defined(__APPLE__) || defined(__FreeBSD__)
@@ -38,7 +39,7 @@ static void bytes_to_hex(char *out, size_t out_len, const unsigned char *bytes, 
 static void hash_text_hex(char *out, size_t out_len, const char *text) {
     unsigned char digest[64];
 
-    crypto_hash(digest, (const unsigned char *)text, (unsigned long long)strlen(text));
+    tc_sha512(digest, (const unsigned char *)text, (unsigned long long)strlen(text));
     bytes_to_hex(out, out_len, digest, 32);
 }
 
@@ -245,8 +246,8 @@ static int append_delivery(char *json, size_t cap, size_t used, const struct tc_
     return (int)(used + (size_t)n);
 }
 
-int telemetry_payload(char *json, size_t cap, const char *reason, const char *nonce,
-                      struct tc_payload_context *ctx, struct tc_payload_result *result) {
+int telemetry_payload(char *json, size_t cap, const char *reason, struct tc_payload_context *ctx,
+                      struct tc_payload_result *result) {
     struct tc_heartbeat_facts *f = ctx->facts;
     char syap[HEARTBEAT_MAX_FIELD] = "";
     struct utsname system_name;
@@ -317,7 +318,6 @@ int telemetry_payload(char *json, size_t cap, const char *reason, const char *no
                  "{"
                  "\"schema_version\":2,"
                  "\"target_lane\":\"" TC_TELEMETRY_LANE "\","
-                 "\"debug_nonce\":\"%s\","
                  "\"heartbeat_id\":\"%s\","
                  "\"router_id\":\"%s\","
                  "\"agent_version\":\"%s\","
@@ -330,7 +330,6 @@ int telemetry_payload(char *json, size_t cap, const char *reason, const char *no
                  "\"uptime_sec\":%s,"
                  "\"reason\":\"%s\""
                  "}\n",
-                 nonce,
                  esc_heartbeat_id,
                  esc_router_id,
                  HEARTBEAT_AGENT_VERSION,

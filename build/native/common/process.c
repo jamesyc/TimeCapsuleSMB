@@ -168,15 +168,14 @@ void tc_child_stop(struct tc_child *child, long long now, int allow_kill) {
     child->stopping = 1;
     child->allow_kill = allow_kill;
     child->deadline = now + TC_CHILD_GRACE_MS;
-    /* Signal the owner first so discovery withdraws registrations and
-     * telemetry drains its signed job. Only a bounded forced stop targets
-     * descendants, and that escalation is forbidden for telemetry. */
+    /* Signal the owner first so it can stop its own children (discovery
+     * withdraws its registrations). Only a bounded forced stop targets
+     * descendants: diskd's never (F19). */
     if (child->pid)
         kill(child->pid, SIGTERM);
     else if (allow_kill && !child->nested)
         /* A crashed owner cannot forward TERM to its remaining workers.
-         * Give those workers the same grace before escalation. Telemetry's
-         * surviving signed jobs are exempt and continue draining. */
+         * Give those workers the same grace before escalation. */
         kill(-child->group, SIGTERM);
     if (child->lifetime >= 0) {
         close(child->lifetime);

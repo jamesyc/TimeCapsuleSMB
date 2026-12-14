@@ -13,7 +13,7 @@ from timecapsulesmb.core.config import AppConfig
 from timecapsulesmb.deploy import executor
 from timecapsulesmb.deploy.commands import (
     EnsureVolumeMountedAction, RemovePathsAction,
-    StopProcessAction, StopServiceRuntimeAction, StopTelemetryAction,
+    StopProcessesAction, StopServiceRuntimeAction,
     WaitForIdleJobsAction, render_remote_action,
 )
 from timecapsulesmb.deploy.planner import build_deployment_plan
@@ -146,7 +146,7 @@ class Device:
     def actions(self, connection, actions, on_action_done=None):
         for i, action in enumerate(actions, 1):
             if isinstance(action, (StopServiceRuntimeAction,
-                                   StopProcessAction, StopTelemetryAction, WaitForIdleJobsAction)):
+                                   StopProcessesAction, WaitForIdleJobsAction)):
                 self.events.append('stop')
                 if self.failure == 'stop':
                     raise RuntimeError('process service runtime did not stop')

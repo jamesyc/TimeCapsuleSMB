@@ -144,6 +144,15 @@ if role=='diskd':
     (procs/f'.diskd-{os.getpid()}.new').write_text(
         f'live {os.getpid()} {os.getppid()} {os.getpgrp()} 3 0x80 0 0 select diskd {command}\\n')
     os.replace(procs/f'.diskd-{os.getpid()}.new',procs/f'diskd-{os.getpid()}')
+# telemetry-worker: a child in the daemon's group that ignores SIGTERM and,
+# as the daemon's acp children do, reads /dev/null rather than the report
+# channel, so the group outlives a crashed daemon until the SIGKILL.
+if role=='telemetry' and '--daemon' in sys.argv and (Path(os.environ['TC_TEST_ROOT'])/'telemetry-worker').exists() \
+        and os.fork()==0:
+    signal.signal(signal.SIGTERM,signal.SIG_IGN)
+    null=os.open(os.devnull,os.O_RDWR);os.dup2(null,0)
+    event('worker')
+    while True:time.sleep(1)
 if role=='telemetry' and '--daemon' in sys.argv:
     # The daemon's report channel, its stdin (linechan.h): each report the
     # manager hands over is recorded, then answered "delivered" (report-hold
@@ -2030,6 +2039,8 @@ def test_a_payload_verdict_is_reported_once_per_manager(manager,monkeypatch,faul
 def test_a_short_write_restarts_telemetry_and_the_report_goes_to_the_next_daemon(manager,monkeypatch):
     # Half a line reached the daemon: the stream is out of step, so the
     # manager restarts telemetry, and the next daemon gets the whole line.
+    # The manager names each daemon a line went to: one killed while it
+    # starts writes no event of its own.
     root,start,events,wait,_,_=manager
     deploy_checksum(root,rsync=True)
     (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
@@ -2041,7 +2052,10 @@ def test_a_short_write_restarts_telemetry_and_the_report_goes_to_the_next_daemon
     wait(lambda rows:verdict_outcomes(events)==[0],30)
     # The half line was never a report to the daemon that got it.
     assert verdict_reports(events)==['rsync:unreadable']
-    assert sum(e['role']=='telemetry' and e['kind']=='start' for e in events())>=2
+    short={int(l.split()[-1]) for l in traces(root) if l.startswith('report short pid ')}
+    handed=[int(l.split()[-1]) for l in traces(root) if l.startswith('report handed pid ')]
+    delivered=[e['pid'] for e in events() if e['role']=='telemetry' and e['kind']=='report']
+    assert short and handed==delivered and not short&set(handed)
 
 
 def test_a_report_with_an_invalid_reason_is_dropped_not_handed(manager,monkeypatch):
@@ -2544,18 +2558,22 @@ def test_telemetry_preference_does_not_reload_samba(manager):
     wait(lambda rows:any(e['role']=='telemetry' and e['kind']=='stop' for e in rows))
 
 
-def test_old_telemetry_draining_does_not_block_samba_start(manager):
+def test_an_old_telemetry_daemon_holds_back_only_telemetry_until_it_is_killed(manager):
+    # An earlier generation's daemon that ignores TERM: Samba starts and
+    # serves meanwhile, ours waits, and the old one gets SIGKILL after
+    # TC_STALE_KILL_MS like any other foreign role.
     root,start,events,wait,_,_=manager
-    child=subprocess.Popen([sys.executable,'-c','import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print("ready",flush=True); time.sleep(30)'],
-                            stdout=subprocess.PIPE,text=True,start_new_session=True)
-    assert child.stdout.readline().strip()=='ready'
+    foreign=sleeper(ignore_term=True)
     try:
-        external(root,f'{child.pid} 1 {child.pid} S telemetry /old/telemetry --daemon\n')
+        external(root,f'{foreign.pid} 1 {foreign.pid} S telemetry /old/telemetry --daemon\n')
         (root/'config').write_text('TELEMETRY=1\n')
         start();wait(started('smbd'))
-        assert child.poll() is None
         assert not any(e['role']=='telemetry' for e in events())
-    finally:child.kill();child.wait()
+        assert foreign.wait(timeout=15)==-signal.SIGKILL
+        wait(started('telemetry'),30)
+    finally:
+        if foreign.poll() is None:foreign.kill()
+        foreign.wait()
 
 
 def test_failed_name_read_keeps_last_identity_without_renaming_samba(manager):
@@ -3828,6 +3846,39 @@ def test_a_stop_with_a_report_handed_waits_only_for_the_daemon(manager):
     process.terminate();process.wait(timeout=30)
     assert any(e['role']=='telemetry' and e['kind']=='stop' for e in events())
     assert not any(e['kind']=='report-done' for e in events())
+
+
+def test_a_crashed_telemetry_daemon_whose_child_holds_its_group_is_killed_and_restarted(manager):
+    # The daemon dies holding a report while a child that ignores TERM keeps
+    # its group: the group gets TERM, then SIGKILL after TC_CHILD_GRACE_MS,
+    # and the next daemon gets the report again under the same token.
+    root,start,events,wait,_,_=manager
+    (root/'config').write_text('TELEMETRY=1\n')
+    (root/'telemetry-worker').touch()
+    (root/'report-hold').touch()
+    kernel(root)
+    start();wait(started('smbd'))
+    kernel(root,(4242,'getnewbuf'))
+    until(root,lambda:lowater_writes(root)==[RAISED_LOWATER])
+    kernel(root,lowater=RAISED_LOWATER)
+    wait(report_matches(events,'resolved'))
+    # The worker writes its event in its own time, after the daemon forks it.
+    rows=wait(lambda rows:any(e['role']=='telemetry' and e['kind']=='worker' for e in rows))
+    daemon=next(e['pid'] for e in rows if e['role']=='telemetry' and e['kind']=='start')
+    worker=next(e['pid'] for e in rows if e['role']=='telemetry' and e['kind']=='worker')
+    try:
+        (root/'telemetry-worker').unlink()
+        os.kill(daemon,signal.SIGKILL)
+        os.kill(worker,0) # the group outlives its leader for the grace
+        wait_log(root,'manager: telemetry exited; retry in ',30)
+        with pytest.raises(ProcessLookupError):os.kill(worker,0)
+        (root/'report-hold').unlink()
+        wait(lambda rows:sum(e['role']=='telemetry' and e['kind']=='start' for e in rows)>=2,30)
+        wait(lambda rows:any(e['kind']=='report-done' for e in rows),30)
+        tokens=report_tokens(events)
+        assert len(tokens)==2 and tokens[0]==tokens[1]
+    finally:
+        signal_if_ours([worker],root,signal.SIGKILL)
 
 
 @pytest.mark.parametrize('status', [0, 1])

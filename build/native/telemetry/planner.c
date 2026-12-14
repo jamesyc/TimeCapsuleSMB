@@ -74,11 +74,6 @@ struct tc_attempt planner_next(const struct tc_planner *p, long now, int request
     return a;
 }
 
-enum tc_outcome tc_setup_outcome(int error) {
-    if (error == EMFILE || error == ENFILE || error == ENOMEM) return TC_OUTCOME_LOCAL_RESOURCE;
-    return TC_OUTCOME_SERVER;
-}
-
 /* One more counted failure in the delivery record. since is 0 for none, so
  * a failure at monotonic 0 records 1. */
 static void count_failure(struct tc_delivery *d, enum tc_outcome outcome, long now) {

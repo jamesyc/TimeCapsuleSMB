@@ -5,13 +5,12 @@ from dataclasses import dataclass
 from typing import Union
 
 from timecapsulesmb.device.processes import (
-    render_pkill_wait_pkill9_by_ucomm,
+    render_stop_processes_by_ucomm,
     render_stop_service_runtime,
     render_stop_idle_jobs,
     render_wait_for_idle_jobs,
 )
 from timecapsulesmb.device.storage import render_ensure_volume_root_mounted_script
-from timecapsulesmb.deploy.boot_assets import load_boot_asset_text
 
 
 @dataclass(frozen=True)
@@ -48,8 +47,10 @@ class EnsureVolumeMountedAction:
 
 
 @dataclass(frozen=True)
-class StopProcessAction:
-    name: str
+class StopProcessesAction:
+    """Stop every process with each kernel name (ucomm), in order: TERM, then
+    SIGKILL, in one SSH command. Each command costs seconds on NetBSD 4."""
+    names: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -65,11 +66,6 @@ class WaitForIdleJobsAction:
 @dataclass(frozen=True)
 class StopIdleJobsAction:
     pass
-
-
-@dataclass(frozen=True)
-class StopTelemetryAction:
-    cleanup: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,17 +85,18 @@ RemoteAction = Union[
     EnsureVolumeMountedAction,
     PrepareDirsAction,
     InstallPermissionsAction,
-    StopProcessAction,
+    StopProcessesAction,
     StopServiceRuntimeAction,
     WaitForIdleJobsAction,
     StopIdleJobsAction,
-    StopTelemetryAction,
     RemovePathsAction,
     RunScriptAction,
 ]
 
 
 # Executables of older releases; v1's long name is truncated in kernel ucomm.
+# telemetry and heartbeat are the standalone telemetry daemons from before
+# v3.
 LEGACY_PROCESS_NAMES = (
     "discoveryd",
     "mdns-advertiser",
@@ -109,6 +106,8 @@ LEGACY_PROCESS_NAMES = (
     "mdns-smbd-advertiser",
     "mdns-smbd-adverti",
     "mdns-smbd-advert",
+    "telemetry",
+    "heartbeat",
 )
 
 
@@ -121,15 +120,18 @@ def managed_stop_actions(*, stop_afpserver: bool) -> list[RemoteAction]:
     return [
         # Supervisors first, so nothing restarts the daemons stopped below.
         StopServiceRuntimeAction(),
-        # ACPd does not respawn Apple's AFP server; only callers that reboot
-        # afterwards may stop it.
-        *([StopProcessAction("afpserver")] if stop_afpserver else []),
-        StopProcessAction("smbd"),
-        StopProcessAction("wcifsfs"),
-        # Discovery is already stopped, so any remaining wcifsnd is an orphan.
-        StopProcessAction("wcifsnd"),
-        StopProcessAction("rsync"),
-        *(StopProcessAction(name) for name in LEGACY_PROCESS_NAMES),
+        StopProcessesAction((
+            # ACPd does not respawn Apple's AFP server; only callers that
+            # reboot afterwards may stop it.
+            *(("afpserver",) if stop_afpserver else ()),
+            "smbd",
+            "wcifsfs",
+            # Discovery is already stopped, so any remaining wcifsnd is an
+            # orphan.
+            "wcifsnd",
+            "rsync",
+            *LEGACY_PROCESS_NAMES,
+        )),
     ]
 
 
@@ -177,12 +179,8 @@ def render_remote_action(action: RemoteAction) -> str:
             action.volume_root, action.device_path, action.wait_seconds, held=action.held,
         )
         return f"/bin/sh -c {shlex.quote(script)}"
-    if isinstance(action, StopProcessAction):
-        return render_pkill_wait_pkill9_by_ucomm(action.name, attempts=5)
-    if isinstance(action, StopTelemetryAction):
-        entrypoint = "tc_cleanup_telemetry_for_uninstall" if action.cleanup else "tc_prepare_telemetry_reset"
-        script = load_boot_asset_text("telemetry-cleanup.sh") + "\n" + entrypoint
-        return f"/bin/sh -c {shlex.quote(script)}"
+    if isinstance(action, StopProcessesAction):
+        return f"/bin/sh -c {shlex.quote(render_stop_processes_by_ucomm(action.names))}"
     if isinstance(action, PrepareDirsAction):
         return _render_prepare_dirs_action(action)
     if isinstance(action, InstallPermissionsAction):
@@ -213,10 +211,8 @@ def remote_action_to_jsonable(action: RemoteAction) -> dict[str, object]:
             "wait_seconds": action.wait_seconds,
             "held": action.held,
         }
-    if isinstance(action, StopProcessAction):
-        return {"kind": "stop_process", "args": [action.name]}
-    if isinstance(action, StopTelemetryAction):
-        return {"kind": "stop_telemetry", "cleanup": action.cleanup}
+    if isinstance(action, StopProcessesAction):
+        return {"kind": "stop_processes", "args": list(action.names)}
     if isinstance(action, PrepareDirsAction):
         return {
             "kind": "prepare_dirs",

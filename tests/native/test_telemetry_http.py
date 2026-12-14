@@ -105,12 +105,13 @@ def responder(state):
                 reply = {
                     "ok": b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
                     "slow_ok": b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
-                    "close_body": b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nstreamed",
                     "status404": b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno",
                     "status500": b"HTTP/1.1 500 Error\r\nContent-Length: 2\r\n\r\nno",
                     "redirect": b"HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n",
                     "big": b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + b"x" * 100,
                     "big_close": b"HTTP/1.0 200 OK\r\n\r\n" + b"x" * 100,
+                    # Far past the head buffer, sent whole before the close.
+                    "huge_body": b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n" + b"x" * 65536,
                     "short": b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nok",
                     # One small write, so the read that brings the second
                     # byte brings the rest with it.
@@ -470,8 +471,7 @@ def rig(tmp_path_factory):
         # dns_retrans_ms None keeps the device's value (dns.h).
         retrans = () if dns_retrans_ms is None else (f"-DTC_DNS_RETRANS_MS={dns_retrans_ms}",)
         compile_modules(path, ("native/telemetry/http.c", "native/telemetry/dns.c", "native/telemetry/errclass.c",
-                               "native/telemetry/entropy.c", "native/common/testhook.c", "native/vendor/tweetnacl.c",
-                               "native/vendor/random.c"),
+                               "native/telemetry/entropy.c", "native/common/testhook.c", "native/vendor/sha512.c"),
                         flags=("-I", str(native / "telemetry"), "-I", str(native / "common"), "-I", str(native),
                                f"-DTC_HTTP_DEADLINE_MS={deadline_ms}", f"-DTC_HTTP_CONNECT_MS={connect_ms}",
                                f"-DTC_HTTP_ADDRESS_MS={ADDRESS_MS}", *retrans, f"-DTC_DNS_PORT={dns4.port}",
@@ -522,7 +522,7 @@ def http(rig):
 def test_post_sends_the_heartbeat_request(http):
     rig, run = http
     outcome, _ = run("post", f"http://127.0.0.1:{rig['port']}/v1/router-heartbeats")
-    assert outcome == "ok ok"
+    assert outcome == "ok"
     request = rig["state"]["requests"][0]
     assert request["line"] == "POST /v1/router-heartbeats HTTP/1.0"
     assert request["headers"]["host"] == f"127.0.0.1:{rig['port']}"
@@ -534,40 +534,32 @@ def test_post_sends_the_heartbeat_request(http):
     assert request["body"] == b"{}"
 
 
-def test_get_sends_no_credentials_and_reads_to_the_close(http):
-    rig, run = http
-    rig["state"]["mode"] = "close_body"
-    outcome, _ = run("get", f"http://127.0.0.1:{rig['port']}/downloads/bin/debug6")
-    assert outcome == "ok streamed"
-    request = rig["state"]["requests"][0]
-    assert request["line"] == "GET /downloads/bin/debug6 HTTP/1.0"
-    assert "authorization" not in request["headers"] and request["body"] == b""
-
-
-@pytest.mark.parametrize("mode", ["status404", "status500", "redirect", "big", "big_close", "short",
-                                  "chunked", "garbage"])
-def test_anything_but_a_complete_2xx_response_within_the_limit_fails(http, mode):
-    # http.c's response table, the rows ending "SERVER, answered": other
-    # status (404, 500, redirect, garbage), length over limit (big), body
-    # past limit (big_close), close before n bytes (short), chunked.
+@pytest.mark.parametrize("mode", ["status404", "status500", "redirect", "garbage"])
+def test_a_complete_head_with_another_status_fails(http, mode):
+    # http.c's response table: blank line, any other status line (SERVER,
+    # answered). garbage is no status line at all.
     rig, run = http
     rig["state"]["mode"] = mode
     outcome, _ = run("post", f"http://127.0.0.1:{rig['port']}/v1/router-heartbeats")
     assert outcome == "fail server"
 
 
-@pytest.mark.parametrize("mode", ["long", "long_split"])
-def test_bytes_past_content_length_are_dropped_however_they_arrive(http, mode):
-    # Response table: BODY_LENGTH, n bytes, 2xx. The body is the first n
-    # bytes, whether the extra ones come in the n-th byte's read (long) or
-    # after it (long_split), as curl -fsS kept them.
+@pytest.mark.parametrize("mode", ["ok", "big", "big_close", "short", "chunked", "long", "long_split",
+                                  "cl_junk", "cl_conflict", "cl_overflow", "huge_body"])
+def test_a_2xx_head_is_delivery_whatever_the_body(http, mode):
+    # Response table: blank line, 2xx status. The server stores the
+    # heartbeat before it answers, so the body is never read: one longer
+    # than any buffer, cut short, chunked or after a Content-Length no
+    # parser would take cannot make a stored heartbeat look undelivered and
+    # send it again.
     rig, run = http
     rig["state"]["mode"] = mode
-    assert run("post", f"http://127.0.0.1:{rig['port']}/x")[0] == "ok ok"
+    assert run("post", f"http://127.0.0.1:{rig['port']}/x")[0] == "ok"
+    assert len(rig["state"]["requests"]) == 1
 
 
 def test_a_close_with_no_answer_at_all_is_a_network_failure(http):
-    # Response table: HEAD, close, no byte.
+    # Response table: close, no byte.
     rig, run = http
     rig["state"]["mode"] = "early_close"
     outcome, _ = run("post", f"http://127.0.0.1:{rig['port']}/v1/router-heartbeats")
@@ -579,14 +571,7 @@ def test_a_status_is_read_as_three_digits(http):
     # overflow the parse ("2000000000000" is 200).
     rig, run = http
     rig["state"]["mode"] = "status_long"
-    assert run("post", f"http://127.0.0.1:{rig['port']}/x")[0] == "ok ok"
-
-
-def test_a_body_exactly_at_the_limit_is_kept(http):
-    rig, run = http
-    rig["state"]["mode"] = "big"
-    assert run("post", f"http://127.0.0.1:{rig['port']}/x", "100")[0] == "ok " + "x" * 100
-    assert run("post", f"http://127.0.0.1:{rig['port']}/x", "99")[0] == "fail server"
+    assert run("post", f"http://127.0.0.1:{rig['port']}/x")[0] == "ok"
 
 
 def test_a_silent_server_fails_at_the_deadline(http):
@@ -602,7 +587,7 @@ def test_wall_clock_steps_do_not_touch_the_deadline(http):
     rig, run = http
     rig["state"]["mode"] = "slow_ok"
     outcome, _ = run("step", f"http://127.0.0.1:{rig['port']}/v1/router-heartbeats")
-    assert outcome == "ok ok"
+    assert outcome == "ok"
 
 
 @pytest.mark.parametrize("url", ["https://127.0.0.1/x", "http://127.0.0.1", "http://[::1/x", "http://h:0/x",
@@ -623,7 +608,7 @@ def test_a_refused_port_fails_promptly(http):
 def test_names_resolve_through_resolv_conf(http):
     rig, run = http
     outcome, _ = run("post", f"http://v4only.test:{rig['port']}/v1/router-heartbeats")
-    assert outcome == "ok ok"
+    assert outcome == "ok"
     assert rig["state"]["requests"][0]["headers"]["host"] == f"v4only.test:{rig['port']}"
     # One A and one AAAA question.
     types = sorted(struct.unpack(">H", q[-4:-2])[0] for q in rig["dns4"].queries)
@@ -632,8 +617,8 @@ def test_names_resolve_through_resolv_conf(http):
 
 def test_cname_chains_are_followed_and_other_names_ignored(http):
     rig, run = http
-    assert run("post", f"http://alias.test:{rig['port']}/x")[0] == "ok ok"
-    assert run("post", f"http://decoy.test:{rig['port']}/x")[0] == "ok ok"
+    assert run("post", f"http://alias.test:{rig['port']}/x")[0] == "ok"
+    assert run("post", f"http://decoy.test:{rig['port']}/x")[0] == "ok"
 
 
 def test_a_chain_of_ten_cnames_is_followed_and_a_loop_ends_with_no_address(http):
@@ -648,7 +633,7 @@ def test_a_chain_of_ten_cnames_is_followed_and_a_loop_ends_with_no_address(http)
 def test_a_reply_with_the_wrong_id_is_ignored(http):
     rig, run = http
     rig["dns4"].mode = "spoof"
-    assert run("post", f"http://v4only.test:{rig['port']}/x")[0] == "ok ok"
+    assert run("post", f"http://v4only.test:{rig['port']}/x")[0] == "ok"
 
 
 def test_nxdomain_fails_without_asking_the_next_server(http):
@@ -743,13 +728,13 @@ def test_an_ipv6_nameserver_answers_after_a_silent_ipv4_one(http):
     rig["dns4"].mode = "silent"
     rig["resolv"].write_text("nameserver 127.0.0.1\nnameserver ::1\n")
     outcome, elapsed = run("post", f"http://v4only.test:{rig['port']}/x", binary="wide_binary")
-    assert outcome == "ok ok" and elapsed >= DNS_RETRANS_MS - 100
+    assert outcome == "ok" and elapsed >= DNS_RETRANS_MS - 100
     assert rig["dns6"].queries
 
 
 def test_the_dns_answer_is_reused_within_its_ttl(http):
     rig, run = http
-    assert run("twice", f"http://v4only.test:{rig['port']}/x")[0] == "ok ok"
+    assert run("twice", f"http://v4only.test:{rig['port']}/x")[0] == "ok"
     assert len(rig["dns4"].queries) == 2  # A and AAAA once, for two requests
     assert len(rig["state"]["requests"]) == 2
 
@@ -757,9 +742,9 @@ def test_the_dns_answer_is_reused_within_its_ttl(http):
 @pytest.mark.skipif(not IPV6, reason="no IPv6 loopback")
 def test_ipv6_literals_and_aaaa_records_connect_over_ipv6(http):
     rig, run = http
-    assert run("post", f"http://[::1]:{rig['port']}/x")[0] == "ok ok"
+    assert run("post", f"http://[::1]:{rig['port']}/x")[0] == "ok"
     assert rig["state"]["requests"][0]["headers"]["host"] == f"[::1]:{rig['port']}"
-    assert run("post", f"http://v6only.test:{rig['port']}/x")[0] == "ok ok"
+    assert run("post", f"http://v6only.test:{rig['port']}/x")[0] == "ok"
 
 
 def test_a_refused_address_falls_through_to_the_next(http):
@@ -775,20 +760,10 @@ def test_a_refused_address_falls_through_to_the_next(http):
         finally:
             server.shutdown()
             server.server_close()
-    assert outcome == "ok ok"
+    assert outcome == "ok"
     # Refused at once, not at the connect limit.
     assert elapsed < PROMPT_CONNECT_MS
     assert len(rig["state"]["requests"]) == 1
-
-
-@pytest.mark.parametrize("mode,ok", [("cl_spaces", True), ("cl_same_twice", True), ("cl_plus", False),
-                                     ("cl_junk", False), ("cl_empty", False), ("cl_negative", False),
-                                     ("cl_overflow", False),
-                                     ("cl_conflict", False)])
-def test_content_length_is_digits_only(http, mode, ok):
-    rig, run = http
-    rig["state"]["mode"] = mode
-    assert run("post", f"http://127.0.0.1:{rig['port']}/x")[0] == ("ok ok" if ok else "fail server")
 
 
 def test_a_lost_query_is_sent_again(http):
@@ -811,7 +786,7 @@ def test_half_an_answer_serves_the_request_but_is_not_kept(http):
     # server is not stuck with it.
     rig, run = http
     rig["dns4"].mode = "aaaa_only"
-    assert run("twice", f"http://svc.test:{rig['port']}/x", binary="wide_binary")[0] == "ok ok"
+    assert run("twice", f"http://svc.test:{rig['port']}/x", binary="wide_binary")[0] == "ok"
     assert len(rig["state"]["requests"]) == 2
     a_queries = [q for q in rig["dns4"].queries if struct.unpack(">H", q[-4:-2])[0] == 1]
     # Two requests, each asking A in both rounds before using the half
@@ -961,19 +936,19 @@ def test_no_descriptor_for_a_socket_is_a_local_failure(http):
 def test_a_response_split_into_single_bytes_is_read_whole(http):
     rig, run = http
     rig["state"]["mode"] = "trickle"
-    assert run("post", f"http://127.0.0.1:{rig['port']}/x")[0] == "ok ok"
+    assert run("post", f"http://127.0.0.1:{rig['port']}/x")[0] == "ok"
 
 
-@pytest.mark.parametrize("mode,limit,expected", [("head_max", "64", "ok ok"), ("head_over", "64", "fail server"),
-                                                 ("head_max_big", "100", "ok " + "x" * 100),
-                                                 ("head_max_close", "100", "ok " + "x" * 100),
-                                                 ("head_max_close", "99", "fail server")])
-def test_a_head_longer_than_the_maximum_is_refused_even_in_one_read(http, mode, limit, expected):
-    # Response table: HEAD, head past TC_HTTP_HEADER_MAX. The whole response goes out in one write and fits the buffer, so one
-    # read can bring the blank line in past the maximum.
+@pytest.mark.parametrize("mode,expected", [("head_max", "ok"), ("head_over", "fail server"),
+                                          ("head_max_big", "ok"), ("head_max_close", "ok")])
+def test_a_head_longer_than_the_maximum_is_refused_even_in_one_read(http, mode, expected):
+    # Response table: no blank line by TC_HTTP_HEADER_MAX. The whole
+    # response goes out in one write, so one read can bring the blank line
+    # in past the maximum; a head exactly at it is read whole, whatever
+    # body follows.
     rig, run = http
     rig["state"]["mode"] = mode
-    assert run("post", f"http://127.0.0.1:{rig['port']}/x", limit)[0] == expected
+    assert run("post", f"http://127.0.0.1:{rig['port']}/x")[0] == expected
 
 
 # --- Name compression and replies the resolver must refuse
@@ -1553,9 +1528,6 @@ def serve(listener, behavior, log):
                         pass
                 elif behavior == "partial_head":
                     conn.sendall(b"HTTP/1.1 500")  # some of an answer, then the close
-                elif behavior == "head_reset":
-                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nok")
-                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                 elif behavior == "head_stall":
                     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nok")
                     while conn.recv(4096):
@@ -1608,7 +1580,7 @@ pytestmark_ipv6 = pytest.mark.skipif(not IPV6, reason="no IPv6 loopback")
 def test_an_unanswered_ipv6_connect_falls_back_to_ipv4(dual):
     setup, logs = dual
     outcome, elapsed = setup("blackhole", "ok")
-    assert outcome == "ok ok"
+    assert outcome == "ok"
     assert logs["v4"] == [("POST /v1/router-heartbeats HTTP/1.0", b"{}")]
     # The connect limit, not the per-address one.
     assert CONNECT_MS - 100 <= elapsed < ADDRESS_MS - 100
@@ -1620,7 +1592,7 @@ def test_an_ipv6_server_that_stalls_after_connecting_falls_back_to_ipv4(dual):
     # goes again over IPv4, with the rest of the request's time.
     setup, logs = dual
     outcome, elapsed = setup("stall", "ok")
-    assert outcome == "ok ok"
+    assert outcome == "ok"
     assert logs["v6"] == [("POST /v1/router-heartbeats HTTP/1.0", b"{}")]
     assert logs["v4"] == [("POST /v1/router-heartbeats HTTP/1.0", b"{}")]
     assert ADDRESS_MS - 100 <= elapsed < ADDRESS_MS + 1500
@@ -1631,7 +1603,7 @@ def test_an_ipv6_reset_mid_request_falls_back_to_ipv4(dual):
     setup, logs = dual
     outcome, elapsed = setup("reset", "ok")
     # At once, not at the end of the per-address limit.
-    assert outcome == "ok ok" and elapsed < ADDRESS_MS - 100
+    assert outcome == "ok" and elapsed < ADDRESS_MS - 100
     assert logs["v6"] and logs["v4"] == [("POST /v1/router-heartbeats HTTP/1.0", b"{}")]
 
 
@@ -1639,13 +1611,13 @@ def test_an_ipv6_reset_mid_request_falls_back_to_ipv4(dual):
 def test_an_ipv6_close_without_an_answer_falls_back_to_ipv4(dual):
     setup, logs = dual
     outcome, _ = setup("close", "ok")
-    assert outcome == "ok ok"
+    assert outcome == "ok"
     assert len(logs["v6"]) == 1 and len(logs["v4"]) == 1
 
 
 @pytestmark_ipv6
 def test_a_complete_error_answer_is_not_retried_on_ipv4(dual):
-    # Response table: BODY_LENGTH, n bytes, other status (answered).
+    # Response table: blank line, any other status line (answered).
     setup, logs = dual
     outcome, _ = setup("status500", "ok")
     assert outcome == "fail server"
@@ -1654,7 +1626,7 @@ def test_a_complete_error_answer_is_not_retried_on_ipv4(dual):
 
 @pytestmark_ipv6
 def test_a_server_that_was_reached_outranks_a_later_network_failure(dual):
-    # Response table: HEAD, close, some bytes (SERVER, next address).
+    # Response table: close before the blank line (SERVER, next address).
     # IPv6 sent part of an answer and closed; IPv4 refused.
     setup, logs = dual
     outcome, _ = setup("partial_head", "refused")
@@ -1664,7 +1636,7 @@ def test_a_server_that_was_reached_outranks_a_later_network_failure(dual):
 
 @pytestmark_ipv6
 def test_a_close_before_any_byte_is_the_network_not_the_server(dual):
-    # Response table: HEAD, close, no byte.
+    # Response table: close, no byte.
     # A middlebox that accepts and hangs up on IPv6 says nothing about the
     # server: with IPv4 refused, the request failed on the network.
     setup, logs = dual
@@ -1674,24 +1646,16 @@ def test_a_close_before_any_byte_is_the_network_not_the_server(dual):
 
 
 @pytestmark_ipv6
-@pytest.mark.parametrize("v6", ["head_reset", "head_stall", "body_stall"])
-def test_a_reset_or_stall_after_the_head_moves_on_to_the_next_address(dual, v6):
-    # Response table: any phase, reset or stall; BODY_LENGTH for head_reset
-    # and head_stall, BODY_TO_CLOSE for body_stall.
+@pytest.mark.parametrize("v6", ["head_stall", "body_stall", "short_body"])
+def test_a_2xx_head_ends_the_request_whatever_follows_it(dual, v6):
+    # Response table: blank line, 2xx status. Once the head is in, a body
+    # that stalls or is cut short is not read: IPv4 is never asked.
     setup, logs = dual
-    outcome, _ = setup(v6, "ok")
-    assert outcome == "ok ok"
-    assert len(logs["v6"]) == 1 and len(logs["v4"]) == 1
-
-
-@pytestmark_ipv6
-def test_a_close_that_cuts_the_body_short_is_the_servers_answer(dual):
-    # Response table: BODY_LENGTH, close before n bytes.
-    # The server ended its answer: another address would only repeat it.
-    setup, logs = dual
-    outcome, _ = setup("short_body", "ok")
-    assert outcome == "fail server"
+    outcome, elapsed = setup(v6, "ok")
+    assert outcome == "ok"
     assert len(logs["v6"]) == 1 and logs["v4"] == []
+    # At once, not at the end of the per-address limit.
+    assert elapsed < ADDRESS_MS - 100
 
 
 @pytestmark_ipv6
@@ -1708,12 +1672,12 @@ def test_a_stalled_ipv6_path_reaches_ipv4_through_the_kept_address(script):
         stack.callback(serve(held_listener(socket.AF_INET, port), "ok", logs["v4"]))
         url = f"http://v4only.test:{port}/v1/router-heartbeats"
         post = start("wide_binary")
-        assert post(f"post {url}").startswith("ok ok ")
+        assert post(f"post {url}").startswith("ok ")
         assert post("advance 301") == "ok"
         rig["dns4"].zone = with_aaaa("v4only.test")
         rig["dns4"].mode = "servfail_a"
         outcome, elapsed = post(f"post {url}").split(" elapsed_ms=")
-    assert outcome == "ok ok"
+    assert outcome == "ok"
     assert ADDRESS_MS - 100 <= int(elapsed) < ADDRESS_MS + 1500
     request = ("POST /v1/router-heartbeats HTTP/1.0", b"{}")
     assert logs["v6"] == [request] and logs["v4"] == [request, request]

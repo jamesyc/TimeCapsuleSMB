@@ -2,7 +2,7 @@
 #define TC_TELEMETRY_ENTROPY_H
 #include "../common/platform.h"
 
-/* Unpredictable bytes for the debug nonce and the DNS query ids, with no
+/* Unpredictable bytes for the DNS query ids, with no
  * descriptor per call: a heartbeat sent while the device is out of
  * descriptors still gets them. The first call reads a 32-byte seed from
  * /dev/urandom (each call retries until one read works); every 32 bytes

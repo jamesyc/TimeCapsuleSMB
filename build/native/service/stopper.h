@@ -4,8 +4,8 @@
 
 /* Foreign copies of the runtime's roles, and Apple's daemons that would take
  * its ports, as the audit (inspect.c) classifies them: each is sent TERM at
- * every audit, then SIGKILL from TC_STALE_KILL_MS after first seen, except
- * telemetry, whose signed jobs must drain. README "Stopping processes" sets
+ * every audit, then SIGKILL from TC_STALE_KILL_MS after first seen.
+ * README "Stopping processes" sets
  * this beside the other two stop policies: the manager's own children
  * (process.c) and Apple's stock diskd (diskd.c, TERM once when idle, never
  * KILL), which is never a target here. This machine does no I/O. */

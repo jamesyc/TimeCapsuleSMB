@@ -607,8 +607,10 @@ def render_stop_service_runtime(*, attempts: int = 5, supervisor_seconds: int = 
     # shutdown. Apple's daemons and unrelated `service` processes are not ours.
     # Supervisors get supervisor_seconds of one-second passes; workers and the
     # SIGKILL escalation of launcher shells keep the shorter attempts budget.
-    # Service processes only ever get SIGTERM, so a worker left at the end
-    # may still be exiting; stop_failure tells that from one stuck on the
+    # The manager only ever gets SIGTERM: it stops its own children, with
+    # SIGKILL after their grace. A worker still there on the last pass but
+    # one gets SIGKILL, with one more pass to see it go; one left after that
+    # may still be exiting. stop_failure tells that from one stuck on the
     # disk, and from the manager left after its budget (StopFailure.stuck).
     return (PS_ROWS_FUNCTION + STOP_STUCK_FUNCTION + r'''
 set -f
@@ -708,9 +710,9 @@ EOF_BUSY
                 :
             elif [ "$kind" = shell ] && [ "$attempt" -gt 0 ] && [ "$attempt" -ge __ATTEMPTS__ ]; then
                 /bin/kill -9 "$pid" 2>/dev/null || true
+            elif [ "$kind" = worker ] && [ "$attempt" -gt 0 ] && [ "$attempt" -ge $((__ATTEMPTS__ - 1)) ]; then
+                /bin/kill -9 "$pid" 2>/dev/null || true
             else
-                # Native service/telemetry owners may be draining a debug
-                # child. Preserve their graceful-only shutdown policy.
                 /bin/kill -TERM "$pid" 2>/dev/null || true
             fi
         done <<EOF_STOP
@@ -729,7 +731,7 @@ done
 
 # Metadata and diagnostic jobs that outlive the SSH session that started them:
 # the native migrator (ucomm truncated to 15 characters), shell migrations of
-# older releases, and telemetry/debug jobs. Prints "pid ucomm" for each, and
+# older releases, and the manager's jobs. Prints "pid ucomm" for each, and
 # "pid ucomm unreadable" for a shell or service process whose command line was
 # not read: it may be one, so it is waited for but never signalled.
 # device.migration_jobs matches the same migrators in Python; keep them in step.
@@ -747,12 +749,11 @@ idle_jobs() (
         esac
         busy=
         case "$comm" in
-            telemetry|debug|heartbeat|tc-xattr-hfs-mi*|xattr-hfs-migra*) busy=1 ;;
+            tc-xattr-hfs-mi*|xattr-hfs-migra*) busy=1 ;;
         esac
         if [ "$comm" = service ]; then
             case "$rest" in
-                'service: role=telemetry '*|'service: role=job '*|\
-                '/mnt/Flash/service telemetry '*|'/mnt/Flash/service --once '*) busy=1 ;;
+                'service: role=job '*|'/mnt/Flash/service --once '*) busy=1 ;;
             esac
         fi
         if [ "$comm" = sh ]; then
@@ -774,7 +775,7 @@ def render_wait_for_idle_jobs(*, attempts: int = 5) -> str:
     # An interrupted SSH session may leave a migration or diagnostic child.
     # Never unlink its executable or kill it halfway through a metadata write.
     # Deploy waits for a running migration before this (wait_for_previous_migration),
-    # so in practice this waits out short telemetry and diagnostic jobs.
+    # so in practice this waits out the manager's short jobs.
     return (IDLE_JOBS_FUNCTION + r'''
 attempt=0
 while :; do
@@ -849,17 +850,6 @@ def render_process_present(case_pattern: str, *, when_ps_fails: int = 0) -> str:
 def render_process_present_by_ucomm(name: str) -> str:
     """Exits 0 while a live process has ucomm NAME, and when ps fails."""
     return render_process_present(shlex.quote(name))
-
-
-def render_wait_for_process_absent(present_command: str, *, attempts: int) -> str:
-    return (
-        "attempt=0; "
-        f"while /bin/sh -c {shlex.quote(present_command)} >/dev/null 2>&1; do "
-        f'if [ "$attempt" -ge {attempts} ]; then break; fi; '
-        "attempt=$((attempt + 1)); "
-        "sleep 1; "
-        "done"
-    )
 
 
 # A whole line, so that the SSH error of a stop that timed out, which quotes
@@ -938,25 +928,57 @@ def stop_failure(output: str) -> StopFailure | None:
     return StopFailure(left, tuple(s for s in stuck if s is not None and _waits_for_disk(s)))
 
 
-def render_pkill_wait_pkill9_by_ucomm(name: str, *, attempts: int = 5) -> str:
+def render_stop_processes_by_ucomm(names: tuple[str, ...], *, attempts: int = 5) -> str:
+    """One script that stops every process with each kernel name (ucomm),
+    in order: TERM, up to `attempts` one-second waits, SIGKILL for one that
+    outlived it, the same waits again. The first name a process still holds
+    ends the script with status 1, a "process NAME did not stop" line and the
+    stuck report (STOP_STUCK_FUNCTION); later names are left alone. The
+    helpers are defined once, so the script stays small for any number of
+    names, and ps failing reads as a process still there."""
+    if not names:
+        raise ValueError("No process names to stop")
     # pkill matches ucomm only: with -f it would read every process's
-    # command line (see UNREADABLE_COMMAND).
-    pattern = shlex.quote(_ucomm_pkill_pattern(name))
-    present_command = render_process_present_by_ucomm(name)
-    wait_command = render_wait_for_process_absent(present_command, attempts=attempts)
-    process_present = f"/bin/sh -c {shlex.quote(present_command)} >/dev/null 2>&1"
-    failure_message = shlex.quote(f"process {name} did not stop")
-    report_script = STOP_STUCK_FUNCTION + 'report_stop_stuck "" "$1"'
-    report = f"/bin/sh -c {shlex.quote(report_script)} sh {shlex.quote(name)}"
-    # The exit status is the failure; the report only describes it.
-    return (
-        f"/usr/bin/pkill {pattern} >/dev/null 2>&1 || true; "
-        f"{wait_command}; "
-        f"if {process_present}; then "
-        f"/usr/bin/pkill -9 {pattern} >/dev/null 2>&1 || true; {wait_command}; "
-        "fi; "
-        f"if {process_present}; then echo {failure_message} >&2; {report}; exit 1; fi"
-    )
+    # command line (see UNREADABLE_COMMAND). The names are checked here, so
+    # the shell takes them as plain words.
+    words = " ".join(shlex.quote(_ucomm_pkill_pattern(name)[1:-1]) for name in names)
+    return (STOP_STUCK_FUNCTION + r'''
+stop_present() {
+    stop_present_ps=$(/bin/ps ax -o stat= -o ucomm= 2>/dev/null) || return 0
+    printf '%s\n' "$stop_present_ps" | {
+        while read -r stop_state stop_comm; do
+            case "$stop_state" in Z*) continue ;; esac
+            [ "$stop_comm" != "$1" ] || exit 0
+        done
+        exit 1
+    }
+}
+stop_wait() {
+    stop_attempt=0
+    while stop_present "$1"; do
+        [ "$stop_attempt" -lt __ATTEMPTS__ ] || return 0
+        stop_attempt=$((stop_attempt + 1))
+        sleep 1
+    done
+}
+stop_one() {
+    /usr/bin/pkill "^$1\$" >/dev/null 2>&1 || true
+    stop_wait "$1"
+    if stop_present "$1"; then
+        /usr/bin/pkill -9 "^$1\$" >/dev/null 2>&1 || true
+        stop_wait "$1"
+    fi
+    if stop_present "$1"; then
+        echo "process $1 did not stop" >&2
+        # The exit status is the failure; the report only describes it.
+        report_stop_stuck "" "$1"
+        return 1
+    fi
+}
+for stop_name in __NAMES__; do
+    stop_one "$stop_name" || exit 1
+done
+''').replace("__ATTEMPTS__", str(attempts)).replace("__NAMES__", words).strip()
 
 
 # Shell readers of capture_ps_out's rows (ps_rows' layout: pid ppid pgid stat

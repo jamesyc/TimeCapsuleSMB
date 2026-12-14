@@ -27,8 +27,8 @@ Focus on project-owned code and its integration with dependencies:
   `deploy/`, and `services/`.
 - `build/native/`: the unified `service` executable's manager, discovery,
   telemetry, and diagnostic roles; parsers for ACP/MaSt, routing messages,
-  configuration and HTTP/JSON; generated Samba configuration; storage/staging
-  logic; process ownership; signed debug authorization and execution.
+  configuration and the HTTP response head; generated Samba configuration;
+  storage/staging logic; process ownership.
 - `src/timecapsulesmb/assets/boot/samba4/`: root boot preparation and cleanup.
 - `build/patches/samba4x/series`, patches, and `overlay/`: project changes to
   Samba, especially native symlinks/reparse data, HFS xattrs/resource forks,
@@ -65,13 +65,12 @@ applicable code path and impact.
    at parser and shell boundaries. A malicious or compromised appliance already
    owns itself, but must not gain execution on the administrator's computer or
    cause unintended host file access through those inputs.
-4. **Telemetry network intermediary.** Device heartbeats and debug downloads use
-   HTTP. Responses and executable bytes are untrusted until checked. Debug runs
-   as appliance root: authorization must bind to the exact fresh heartbeat body
-   (including its nonce), and the downloaded binary must verify under the embedded
-   Ed25519 public key. Parser ambiguity, replay, signature bypass, substitution,
-   unsafe workspace paths, and cleanup races are high-value targets. A validly
-   authorized, signed debug executable is intentionally trusted root code.
+4. **Telemetry network intermediary.** Device heartbeats use plain HTTP. The
+   device reads a reply only up to its status line and head, never its body,
+   and downloads and runs nothing a server sends. The head parser, the DNS
+   client and the bounded buffers are what an intermediary can reach. Releases
+   up to v3.9.0 still run a signed debug executable on a server's request
+   until they are redeployed.
 5. **Local lower-privilege user or filesystem adversary.** Check permissions,
    symlinks and races where another user can actually control a file or directory.
    Do not assume access to the administrator's Keychain, home directory, shell

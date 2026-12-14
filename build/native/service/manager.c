@@ -507,6 +507,14 @@ static int launch_refused(const struct managed *role) {
     return role->unit && !role->child.overflow && WIFEXITED(role->child.status) &&
            WEXITSTATUS(role->child.status) == LAUNCH_EXIT_DAMAGED;
 }
+/* A role's child from start to reap (process.c), allow_kill set as diskd's
+ * is not:
+ *   running  -> leader exits, group alive -> TERM to the group
+ *            -> TC_CHILD_GRACE_MS -> SIGKILL to the group -> reaped
+ *   stopping -> TERM to the leader -> TC_CHILD_GRACE_MS -> SIGKILL to the
+ *               group -> reaped
+ * Reaped, a role that was not asked to stop is started again after its
+ * lifecycle's backoff (lifecycle.h). */
 static void poll_role(struct managed *role, const char *name, long long now, int allow_kill) {
     int reaped;
     if (!role->child.group)
@@ -1625,8 +1633,8 @@ static void report_returned(struct manager *m) {
  * later is lost; the next daemon then sends the report again under the same
  * id, and the server replaces the row (one more POST). At EOF the
  * descriptor is closed here (lifetime -1). EOF means the daemon exited: it
- * never closes its stdin, and every child it starts gets another (acp and
- * the debug job /dev/null), so no live daemon is left without a channel. */
+ * never closes its stdin, and every child it starts gets another (acp's
+ * /dev/null), so no live daemon is left without a channel. */
 static void pump_channel(struct manager *m, long long now) {
     struct tc_child *child = &m->telemetry.child;
     char line[TC_LINE_MAX], token[TC_REPORT_TOKEN_LEN + 1];
@@ -1653,6 +1661,18 @@ static void pump_channel(struct manager *m, long long now) {
         child->lifetime = -1;
     }
 }
+/* A test trace naming the daemon a report line went to (testhook.h):
+ * which one got only part of it, and which the whole. A daemon killed while
+ * it starts writes nothing a test can see. Nothing on a device. */
+#ifdef TC_NATIVE_TEST
+static void trace_report(const char *what, pid_t daemon) {
+    char line[64];
+    snprintf(line, sizeof(line), "report %s pid %ld", what, (long)daemon);
+    tc_test_trace(line);
+}
+#else
+#define trace_report(what, daemon) ((void)0)
+#endif
 static void pump_reports(struct manager *m, long long now) {
     struct tc_child *child = &m->telemetry.child;
     char reason[64], line[TC_LINE_MAX], *token;
@@ -1705,12 +1725,14 @@ static void pump_reports(struct manager *m, long long now) {
     }
     sent = tc_line_send(child->lifetime, line);
     if (sent < 0) {
+        trace_report("short", child->pid);
         timestamped_fprintf(stderr, "manager: telemetry report channel out of step; restarting telemetry\n");
-        stop_role(&m->telemetry, now, 0);
+        stop_role(&m->telemetry, now, 1);
         return;
     }
     if (!sent)
         return;
+    trace_report("handed", child->pid);
     m->handed_started = m->telemetry.life.started;
     if (bufstall_due) {
         m->handed = HANDED_BUFSTALL;
@@ -2271,9 +2293,9 @@ static void reconcile_roles(struct manager *m, long long now) {
         !(m->blocked & BLOCK_TELEMETRY)) {
         char *argv[] = {TC_SERVICE_BIN, "telemetry", "--daemon", NULL};
         if (!m->telemetry.child.group)
-            (void)start_role(&m->telemetry, argv, TC_RAM_ROOT "/var/telemetry.log", now, 0, NULL, 0);
+            (void)start_role(&m->telemetry, argv, TC_RAM_ROOT "/var/telemetry.log", now, 1, NULL, 0);
     } else
-        stop_role(&m->telemetry, now, 0);
+        stop_role(&m->telemetry, now, 1);
     reconcile_discovery(m, now);
 }
 static void stopping(struct manager *m, long long now) {
@@ -2283,7 +2305,7 @@ static void stopping(struct manager *m, long long now) {
         tc_child_stop(&m->units[i]->job, now, 1);
     }
     stop_role(&m->discovery, now, 1);
-    stop_role(&m->telemetry, now, 0);
+    stop_role(&m->telemetry, now, 1);
     tc_child_stop(&m->storage_job, now, 1);
     tc_child_stop(&m->settings_job, now, 1);
     tc_child_stop(&m->audit_job, now, 1);
@@ -2369,7 +2391,7 @@ int tc_manager_main(int argc, char **argv) {
         poll_role(&m->smb, "smbd", now, 1);
         poll_role(&m->rsync, "rsync", now, 1);
         poll_role(&m->discovery, "discovery", now, 1);
-        poll_role(&m->telemetry, "telemetry", now, 0);
+        poll_role(&m->telemetry, "telemetry", now, 1);
         pump_sample(m, now);
         if (m->stopping || acp_stop_requested) {
             if (!m->stopping)

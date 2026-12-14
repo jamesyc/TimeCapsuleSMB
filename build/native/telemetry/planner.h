@@ -39,8 +39,8 @@
  *   acp_unavailable  the facts it kept name no router, so keeping them
  *                    fails the same way, whatever the kind.
  *   1 h, complete    {TC_FACTS_REUSE_SECONDS, 1}: acp is not what failed
- *                    (the POST, the server's answer, the nonce or building
- *                    the payload did), so a complete collection under an
+ *                    (the POST, the server's answer or building the
+ *                    payload did), so a complete collection under an
  *                    hour old serves the retry instead of forking acp for
  *                    every retry of an outage; an outage that outlasts it
  *                    reads again on its next retry.
@@ -162,9 +162,4 @@ struct tc_attempt planner_next(const struct tc_planner *p, long now, int request
 long planner_due(const struct tc_planner *p, int requests, int report);
 void planner_finished(struct tc_planner *p, long now, const struct tc_attempt *a, enum tc_outcome outcome);
 int planner_armed(const struct tc_planner *p, long now);
-/* The outcome of a failure before the heartbeat is built: taking the
- * workspace lock or reading the nonce. Out of descriptors or memory is
- * local_resource; anything else is server (for the lock the daemon sends
- * without it instead, so only the nonce reaches that). */
-enum tc_outcome tc_setup_outcome(int error);
 #endif

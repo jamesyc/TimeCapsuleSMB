@@ -53,8 +53,8 @@ require-build-tree:
 		_rsync.sh \
 		native/common/platform.h \
 		native/service.sources \
-		native/vendor/tweetnacl.c \
-		native/vendor/tweetnacl.h \
+		native/vendor/sha512.c \
+		native/vendor/sha512.h \
 		samba4-cross-exec.sh \
 		patches/rsync/series \
 		patches/samba4x/series \

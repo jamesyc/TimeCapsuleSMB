@@ -3,8 +3,7 @@
 #include "../common/platform.h"
 #include <sys/stat.h>
 #include <limits.h>
-#include "../vendor/tweetnacl.h"
-#define HEARTBEAT_AGENT_VERSION "4"
+#define HEARTBEAT_AGENT_VERSION "5"
 #ifndef HEARTBEAT_ENDPOINT
 #define HEARTBEAT_ENDPOINT "http://timecapsulesmb.jamesyc.com/v1/router-heartbeats"
 #endif
@@ -31,33 +30,12 @@
 #ifndef TC_TELEMETRY_LANE
 #define TC_TELEMETRY_LANE "6"
 #endif
-#ifndef TC_DEBUG_BASE_URL
-#define TC_DEBUG_BASE_URL "http://timecapsulesmb.jamesyc.com/downloads/bin/heartbeat"
-#endif
-#ifndef TC_DEBUG_QUERY
-/* The server maps this additive query to debug artifacts while legacy
- * heartbeat downloads retain their original meaning and HTTP proxy route. */
-#define TC_DEBUG_QUERY "?debug=true"
-#endif
-#ifndef TC_TELEMETRY_WORK_ROOT
-#define TC_TELEMETRY_WORK_ROOT "/mnt/Memory"
-#endif
-#define TC_DEBUG_PATH TC_TELEMETRY_WORK_ROOT "/debug"
-#define TC_DEBUG_SIGNATURE_PATH TC_TELEMETRY_WORK_ROOT "/debug.sig"
-#define TC_RESPONSE_MAX 4096
-#define TC_DEBUG_MAX 1048576
-#define TC_SIGNATURE_MAX 512
 #define TC_INTERVAL_SECONDS 43200
 /* The first retry of an undelivered heartbeat (usually DNS not ready yet
  * right after boot); planner.h has how later ones back off and their caps. */
 #ifndef TC_HEARTBEAT_RETRY_SECONDS
 #define TC_HEARTBEAT_RETRY_SECONDS 60
 #endif
-#ifndef TC_CLEANUP_INTERVAL_SECONDS
-#define TC_CLEANUP_INTERVAL_SECONDS 30
-#endif
-#define TC_EXIT_BUSY 75
-struct telemetry_response { int debug; char signature[129]; };
 extern volatile sig_atomic_t telemetry_stop;
 int telemetry_enabled(void);
 /* How a heartbeat attempt ended, for the retry rules. One attempt that meets
@@ -123,43 +101,23 @@ struct tc_payload_context {
      * events among them (health.h), which the daemon marks reported once
      * the heartbeat is delivered. telemetry_payload clears it and fills it
      * in; the daemon clears it when it plans an attempt, so an attempt that
-     * never builds a payload (no descriptor for the lock, no nonce) carries
-     * nothing. */
+     * never builds a payload (cancelled first) carries nothing. */
     struct tc_payload_sent { int health; unsigned health_token; } sent;
 };
-int telemetry_payload(char *json, size_t cap, const char *reason, const char *nonce,
-                      struct tc_payload_context *ctx, struct tc_payload_result *result);
-int telemetry_response_parse(const char *json, size_t len, struct telemetry_response *out);
-int telemetry_verify(const unsigned char *data, size_t len, const unsigned char *signature, size_t sig_len);
-int telemetry_authorized(const struct telemetry_response *response, const char *payload);
+int telemetry_payload(char *json, size_t cap, const char *reason, struct tc_payload_context *ctx,
+                      struct tc_payload_result *result);
 /* The whole request, name lookup included (http.c). */
 #ifndef TC_HTTP_DEADLINE_MS
 #define TC_HTTP_DEADLINE_MS 70000
 #endif
-/* The status line and headers http.c reads before the body. */
+/* The longest response head (status line, headers and blank line) http.c
+ * reads; the body is never read. */
 #define TC_HTTP_HEADER_MAX 4096
-/* The buffer telemetry_http needs for a body of at most limit bytes: the
- * head, the body, one byte more (so a full buffer is always a body past
- * limit) and the NUL. */
-#define TC_HTTP_BUFFER(limit) (TC_HTTP_HEADER_MAX + (limit) + 2)
-/* GET (payload NULL) or POST url into buf (cap bytes: TC_HTTP_BUFFER of the
- * largest body accepted). 0 with the body at buf (NUL-terminated, *len
- * bytes), or -1; *outcome says which (http.c). */
-int telemetry_http(const char *url, const char *payload, unsigned char *buf, size_t cap, size_t *len,
-                   enum tc_outcome *outcome);
-/* A negative lock_fd sends a report only, without debug files or execution. */
-/* One heartbeat: payload, POST and, with a lock_fd, the debug job the reply
- * authorizes. *outcome says how the heartbeat itself ended (the debug job
- * comes after delivery and does not change it); the return value is the
- * exit status, which a failed debug job also sets. */
-int telemetry_cycle(const char *reason, int lock_fd, struct tc_payload_context *ctx, enum tc_outcome *outcome);
-int telemetry_debug_job(const char *reason, int lock_fd);
-int telemetry_nonce(char out[33]);
-int telemetry_lock(void);
-/* The caller must hold the workspace lock for these file mutations. */
-void telemetry_workspace_error(const char *operation, const char *path);
-int telemetry_remove_file(const char *path);
-int telemetry_cleanup_locked(void);
-int telemetry_recover(void);
+/* POST payload to url. 0 once the server answered with a 2xx head, or -1;
+ * *outcome says which (http.c). */
+int telemetry_http(const char *url, const char *payload, enum tc_outcome *outcome);
+/* One heartbeat: payload and POST. Returns 0 when delivered, else 1, with
+ * *outcome saying how it ended. */
+int telemetry_cycle(const char *reason, struct tc_payload_context *ctx, enum tc_outcome *outcome);
 
 #endif

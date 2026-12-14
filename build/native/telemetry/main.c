@@ -33,8 +33,7 @@ struct telemetry_daemon {
     struct tc_heartbeat_facts facts;
     struct tc_health health;
     struct tc_heartbeat_ident ident; /* the pending heartbeat's id (telemetry.h) */
-    time_t next_cleanup, next_sample, next_probe;
-    int unlocked; /* the last attempt went without the workspace lock (logged once per run) */
+    time_t next_sample, next_probe;
     struct tc_report_slot report;
     struct tc_linebuf parent;      /* the manager's lines not yet acted on */
     int parent_gone, line_logged;
@@ -105,72 +104,23 @@ static time_t monotonic_seconds(void) {
     return ms < 0 ? -1 : (time_t)(ms / 1000);
 }
 
-/* The workspace lock, or -1 with the exit status for the failure in *rc
- * (busy for another holder) and errno kept for tc_setup_outcome. */
-static int take_lock(int *rc) {
-    int lock = telemetry_lock(), error;
-    if (lock >= 0) return lock;
-    error = errno;
-    *rc = error == EAGAIN || error == EWOULDBLOCK ? TC_EXIT_BUSY : 1;
-    if (*rc != TC_EXIT_BUSY) telemetry_workspace_error("lock", TC_TELEMETRY_WORK_ROOT);
-    errno = error;
-    return -1;
-}
-
-/* One heartbeat for reason with the workspace lock held and cleaned, which
- * it releases: the reply may authorize the debug job. Returns the exit
- * status; *done says how the heartbeat ended. */
-static int cycle_with_lock(struct tc_payload_context *ctx, int lock, const char *reason, enum tc_outcome *done) {
-    int rc = telemetry_cycle(reason, lock, ctx, done);
-    /* Closing this reference preserves an inherited child's lock. Never
-     * LOCK_UN a lock shared with a running job. */
-    close(lock);
-    /* Busy means a surviving worker or another cycle owns the files now.
-     * Housekeeping retries without deleting them. */
-    if (telemetry_recover() == 1) rc = 1;
-    return rc;
-}
-
 /* --once: one heartbeat with its own reason, read afresh, after one sample
- * and probe round. It needs the workspace (a held lock exits 75, a
- * workspace it cannot clean 1): it is the manual way to run a debug job. */
+ * and probe round. It touches nothing a running daemon uses, so it can run
+ * beside one. */
 static int run_once(struct telemetry_daemon *d, struct tc_payload_context *ctx, const char *reason) {
     enum tc_outcome done;
-    int rc = 0, lock;
     if (!telemetry_enabled()) return 0;
-    lock = take_lock(&rc);
-    if (lock < 0) return rc;
     sample_once(d, monotonic_seconds());
     memset(&ctx->reuse, 0, sizeof(ctx->reuse));
-    rc = telemetry_cleanup_locked();
-    if (rc || telemetry_stop) {
-        close(lock);
-        return rc;
-    }
-    return cycle_with_lock(ctx, lock, reason, &done);
-}
-
-/* A daemon heartbeat that could not have the workspace: the lock is held
- * elsewhere (a debug worker still running, a manual --once) or the
- * workspace cannot be cleaned. The heartbeat goes anyway, without the debug
- * job its reply may authorize: authorization comes with every heartbeat of
- * an allowed router, so the next one that has the lock runs it. Nothing
- * else in a heartbeat touches the workspace. Logged once per run. */
-static int cycle_without_lock(struct telemetry_daemon *d, struct tc_payload_context *ctx, const char *reason,
-                              enum tc_outcome *done) {
-    if (!d->unlocked)
-        fputs("telemetry: workspace held elsewhere or not cleanable; sending heartbeats without the debug job "
-              "until it is usable\n", stderr);
-    d->unlocked = 1;
-    return telemetry_cycle(reason, -1, ctx, done);
+    if (telemetry_stop) return 0;
+    return telemetry_cycle(reason, ctx, &done);
 }
 
 /* A planned heartbeat attempt, from planner_next to here:
  *   planned   daemon_pass clears the attempt record (ctx->sent) and sets
  *             the facts it may keep (ctx->reuse);
- *   built     telemetry_payload fills the record in, with the workspace
- *             lock or without it; an attempt that is short of descriptors
- *             for the lock or gets no nonce never gets here and its record
+ *   built     telemetry_payload fills the record in; an attempt cancelled
+ *             before it builds a payload never gets here and its record
  *             stays empty;
  *   finished  here, once, whatever ended it.
  * Finishing is the only transition out: a delivered heartbeat's health
@@ -208,23 +158,24 @@ static void heartbeat_finished(struct telemetry_daemon *d, const struct tc_paylo
 
 /* One pass of the daemon at now, each step only when it is due: a sample
  * (a few sysctls, no fork), a probe round (at most
- * TC_HEALTH_PROBE_ROUND_MAX_MS), then the heartbeat the planner allows or,
- * with none, housekeeping. Sampling pauses while a heartbeat runs. The
- * first sample comes before any heartbeat and touches the static buffers,
- * so later reads need no new pages. Returns the exit status of the last
- * step (rc when this pass took none).
+ * TC_HEALTH_PROBE_ROUND_MAX_MS), then the heartbeat the planner allows.
+ * Sampling pauses while a heartbeat runs. The first sample comes before any
+ * heartbeat and touches the static buffers, so later reads need no new
+ * pages. Returns the exit status of the last heartbeat: 0 delivered, 1
+ * not (rc when this pass took none).
  *
- * A heartbeat takes the workspace lock and cleans the workspace first, so
- * its reply can start the debug job. Short of descriptors or memory for
- * the lock, the attempt is local_resource; held elsewhere or not cleanable,
- * it goes without the lock (cycle_without_lock). A manager report never
- * takes the lock and never runs the debug job; it is sent under its own
- * token's id (ident NULL), so the daemon's pending id stays for its own
- * heartbeat, and it leaves housekeeping's timer alone. */
+ *   pass     sample (due) -> probe round (due) -> planner_next
+ *   none     -> return
+ *   attempt  -> clear ctx->sent, set ctx->reuse
+ *            -> telemetry_stop ? CANCELLED : telemetry_cycle -> outcome
+ *            -> heartbeat_finished(outcome), exactly once per attempt
+ *
+ * A manager report is sent under its own token's id (ident NULL), so the
+ * daemon's pending id stays for its own heartbeat. */
 static int daemon_pass(struct telemetry_daemon *d, struct tc_payload_context *ctx, time_t now, int rc) {
     struct tc_attempt attempt;
     enum tc_outcome done = TC_OUTCOME_CANCELLED;
-    int lock, error;
+    int report;
     if (now >= d->next_sample) {
         struct tc_reading reading;
         tc_health_read_sample(&reading, (long)now);
@@ -236,43 +187,17 @@ static int daemon_pass(struct telemetry_daemon *d, struct tc_payload_context *ct
         d->next_probe = monotonic_seconds() + tc_health_next_probe_delay(&d->health);
     }
     attempt = planner_next(&d->planner, (long)now, tc_health_requests(&d->health), d->report.token[0] != '\0');
-    if (attempt.kind == TC_ATTEMPT_NONE && now < d->next_cleanup) return rc;
+    if (attempt.kind == TC_ATTEMPT_NONE) return rc;
+    report = attempt.kind == TC_ATTEMPT_REPORT;
     memset(&ctx->sent, 0, sizeof(ctx->sent));
     ctx->reuse = attempt.facts;
-    if (attempt.kind == TC_ATTEMPT_REPORT) {
-        ctx->ident = NULL;
-        ctx->report_token = d->report.token;
-        if (!telemetry_stop) (void)telemetry_cycle(d->report.reason, -1, ctx, &done);
-        ctx->ident = &d->ident;
-        ctx->report_token = NULL;
-        heartbeat_finished(d, ctx, &attempt, done);
-        return rc;
-    }
-    lock = take_lock(&rc);
-    error = errno;
-    if (lock >= 0 && telemetry_cleanup_locked()) {
-        /* Not cleanable: housekeeping reports it, and a heartbeat goes
-         * without the lock (no debug job could be downloaded anyway). */
-        close(lock);
-        lock = -1;
-        error = 0;
-        rc = 1;
-    }
-    if (attempt.kind == TC_ATTEMPT_NONE) {
-        if (lock >= 0) close(lock);
-    } else if (telemetry_stop) {
-        if (lock >= 0) close(lock);
-    } else if (lock >= 0) {
-        d->unlocked = 0;
-        rc = cycle_with_lock(ctx, lock, attempt.reason, &done);
-    } else if (tc_setup_outcome(error) == TC_OUTCOME_LOCAL_RESOURCE) {
-        done = TC_OUTCOME_LOCAL_RESOURCE;
-    } else {
-        rc = cycle_without_lock(d, ctx, attempt.reason, &done);
-    }
-    if (attempt.kind != TC_ATTEMPT_NONE) heartbeat_finished(d, ctx, &attempt, done);
-    d->next_cleanup = monotonic_seconds() + TC_CLEANUP_INTERVAL_SECONDS;
-    return rc;
+    ctx->ident = report ? NULL : &d->ident;
+    ctx->report_token = report ? d->report.token : NULL;
+    if (!telemetry_stop) (void)telemetry_cycle(report ? d->report.reason : attempt.reason, ctx, &done);
+    ctx->ident = &d->ident;
+    ctx->report_token = NULL;
+    heartbeat_finished(d, ctx, &attempt, done);
+    return done == TC_OUTCOME_DELIVERED ? 0 : 1;
 }
 
 /* --daemon: a pass every second until TERM, opt-out or the parent's exit.
@@ -296,11 +221,12 @@ static int run_daemon(struct telemetry_daemon *d, struct tc_payload_context *ctx
             return 1;
         }
         /* Recheck while idle so a running daemon observes a manual opt-out.
-         * An active cycle still finishes its normal child/cleanup handling. */
+         * An active cycle still finishes and reaps its acp children. */
         parent_read(d);
         parent_lines(d);
         if (!telemetry_enabled() || d->parent_gone) return 0;
         rc = daemon_pass(d, ctx, now, rc);
+        tc_test_trace("pass");
         /* An unreapable ACP child stops the shared reader; do not keep
          * scheduling collections a kernel cannot finish. */
         if (acp_stop_requested) telemetry_stop = 1;
@@ -310,7 +236,7 @@ static int run_daemon(struct telemetry_daemon *d, struct tc_payload_context *ctx
 }
 
 int tc_telemetry_main(int argc, char **argv) {
-    int rc, daemon = 0, cleanup_only = 0;
+    int daemon = 0;
     const char *reason = "manual";
     struct telemetry_daemon *d = &daemon_state;
     struct tc_payload_context ctx;
@@ -322,24 +248,21 @@ int tc_telemetry_main(int argc, char **argv) {
     ctx.health = &d->health;
     signal(SIGTERM, stop); signal(SIGINT, stop); signal(SIGPIPE, SIG_IGN);
     if (argc == 2 && !strcmp(argv[1], "--version")) { puts(HEARTBEAT_AGENT_VERSION); return 0; }
+    /* Uninstall in v3.9.0 and older apps runs this and stops on any status
+     * but 0 or 75. There is nothing left to clean. */
+    if (argc == 2 && !strcmp(argv[1], "--cleanup")) return 0;
     if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--print-payload")) {
         char json[HEARTBEAT_MAX_JSON];
         struct tc_payload_result built;
         sample_once(d, monotonic_seconds());
-        if (telemetry_payload(json, sizeof(json), argc == 3 ? argv[2] : reason, "", &ctx, &built)) return 1;
+        if (telemetry_payload(json, sizeof(json), argc == 3 ? argv[2] : reason, &ctx, &built)) return 1;
         fputs(json, stdout); return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "--daemon")) daemon = 1;
-    else if (argc == 2 && !strcmp(argv[1], "--cleanup")) cleanup_only = 1;
     else if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--once")) reason = argc == 3 ? argv[2] : reason;
     else {
-        fputs("Usage: telemetry --daemon | --once [reason] | --cleanup | --print-payload [reason] | --version\n", stderr);
+        fputs("Usage: telemetry --daemon | --once [reason] | --print-payload [reason] | --version\n", stderr);
         return 2;
-    }
-    if (cleanup_only) {
-        rc = telemetry_recover();
-        if (rc == TC_EXIT_BUSY) fputs("telemetry: cleanup deferred; workspace is in use\n", stderr);
-        return rc;
     }
     if (daemon) {
         parent_fd = tc_parent_pipe();

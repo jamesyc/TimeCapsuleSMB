@@ -114,7 +114,6 @@ The device can mount the internal HDD itself and read and write it freely. Apple
   - `/mnt/Flash/tcapsulesmb.conf`
 - on the RAM disk, rebuilt at each boot:
   - `/mnt/Memory/samba4`
-  - `/mnt/Memory/debug` and `/mnt/Memory/debug.sig`, for a signed debug program when one is sent
   - `/mnt/Locks`
 
 The disk holds the files, programs run from RAM, and flash holds only the small files that must always be mounted.

@@ -18,7 +18,6 @@ static unsigned policy(const struct tc_process_info *p, const struct tc_stop_our
     case TC_PROC_DISCOVERY:
         return p->pid != o->discovery ? BLOCK_DISCOVERY : 0;
     case TC_PROC_TELEMETRY:
-        *killable = 0;
         return p->pid != o->telemetry ? BLOCK_TELEMETRY : 0;
     default:
         return 0; /* the stock diskd is the handoff's */

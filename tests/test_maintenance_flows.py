@@ -1050,9 +1050,9 @@ class UninstallTests(unittest.TestCase):
         from timecapsulesmb.deploy.executor import UNINSTALL_STOP_TIMEOUT_MESSAGE
         from timecapsulesmb.transport.errors import SshError
 
-        # Each stop by its own command: pkill's, the service stop's and the
-        # migrator stop's.
-        stops = [(("pkill", name), name) for name in ("smbd", "mdns-advertiser")]
+        # Each stop by its own command: the named-process stop's (every name
+        # in one), the service stop's and the migrator stop's.
+        stops = [(("for stop_name in",), "smbd")]
         stops += [(("did not show its command line (pid $pid); retry",), "service"), (("job $comm",), "tc-xattr-hfs-mi")]
         for markers, comm in stops:
             for stuck in (True, False):

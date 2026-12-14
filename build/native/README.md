@@ -9,7 +9,7 @@ the same unified source list.
 | --- | --- |
 | `service manager` | Event-driven supervision, Apple volume activation, guarded RAM staging, Samba configuration and child lifetimes. |
 | `service discovery` | Bonjour registrations through Apple's mDNSResponder and one owned native wcifsnd child. |
-| `service telemetry --daemon` | Heartbeat collection/POST, scheduling and signed debug execution. |
+| `service telemetry --daemon` | Heartbeat collection, POST and scheduling. |
 | `service --print-*` | Existing identity, hashing, MaSt and network diagnostics. |
 
 Build the device image with `build/service.sh`, `build/serviceoldle.sh`, or
@@ -239,10 +239,9 @@ wcifsnd, and ACPd's wcifsfs, by PID within about a second of its per-second
 process-table read, without replacing a running discovery generation. See
 [runtime tests](../../tests/native/README.md).
 
-Telemetry creates only `/mnt/Memory/debug` and `/mnt/Memory/debug.sig`. It locks
-the existing `/mnt/Memory` directory to exclude concurrent cycles, including
-manual runs, without a lock file or job directory. That directory must be
-root-owned, with sticky permissions if writable by other users.
+Telemetry writes no files. It only reports: nothing a server answers is
+read past the response head, so nothing on the device is downloaded or run
+because of it.
 
 ## Program lifecycle
 
@@ -371,8 +370,8 @@ The manager stops processes three ways, each for a different kind of process:
 
 | What | Where | How |
 | --- | --- | --- |
-| Its own children (smbd, rsync, discovery, telemetry, jobs) | `common/process.c` `tc_child_stop` | SIGTERM to the child, then SIGKILL to it and its process group after `TC_CHILD_GRACE_MS` when killing is allowed. Telemetry is not killed: its signed jobs drain. Its loopback diskd is never stopped: stopping the manager leaves diskd and its claims alone. |
-| Foreign copies of its roles, and Apple's wcifsfs and wcifsnd | `service/stopper.c`, from each audit | TERM at every audit, SIGKILL from `TC_STALE_KILL_MS` (10 s) after first seen, logged once; never SIGKILL for a foreign telemetry. A target is its PID and kernel start time, so a reused PID starts over with TERM. While one runs, its block bit holds back what it would collide with (smbd, rsync, discovery, telemetry). |
+| Its own children (smbd, rsync, discovery, telemetry, jobs) | `common/process.c` `tc_child_stop` | SIGTERM to the child, then SIGKILL to it and its process group after `TC_CHILD_GRACE_MS` when killing is allowed. A child whose leader exits while its group lives on gets the same: TERM to the group, SIGKILL after the grace. Its loopback diskd is never stopped: stopping the manager leaves diskd and its claims alone. |
+| Foreign copies of its roles, and Apple's wcifsfs and wcifsnd | `service/stopper.c`, from each audit | TERM at every audit, SIGKILL from `TC_STALE_KILL_MS` (10 s) after first seen, logged once. A target is its PID and kernel start time, so a reused PID starts over with TERM. While one runs, its block bit holds back what it would collide with (smbd, rsync, discovery, telemetry). |
 | Apple's stock diskd | `service/diskd.c`, the handoff | TERM once, only while it idles in its event loop (F19); never SIGKILL. |
 
 What counts as foreign, by the audit's role (`inspect.c`, from the name and
@@ -385,7 +384,7 @@ command line):
 | smbd | not in our smbd's process group | yes | smbd |
 | rsync daemon | not in our rsync's process group | yes | rsync |
 | discovery | not our discovery | yes | discovery |
-| telemetry | not our telemetry | never | telemetry |
+| telemetry | not our telemetry | yes | telemetry |
 
 Apple's `mDNSResponder` and `afpserver` are never stopped, and neither are
 rsync clients or the `rsync --server` processes sshd starts for a user's
@@ -729,14 +728,14 @@ State machines in the telemetry process, each documented beside its code:
 - health events and peaks: `health.h`
 - probe phases: `probe_track`, `health.c`
 - nameserver verdicts: `judge()`, `dns.c`
-- reading an HTTP answer: `enum response_phase`, `http.c`
+- reading an HTTP answer: the table above `exchange()`, `http.c`
 
 Schema 2 reports `debug_logging` (Samba or mDNS) and `advertise_afp`, using
 null for unreadable settings. It omits `nbns_enabled`: native NBNS is always on,
 and the server treats that field as optional. `plan_error` contains a
 short critical-facts failure reason and is omitted on success.
 
-Agent version 4 names the router by its serial (ACP `sySN`) or, when ACP never
+Agent version 4 and later name the router by its serial (ACP `sySN`) or, when ACP never
 gave one, `mac-` and the device's hardware address; every heartbeat also carries
 `mac`, which joins the two. There is no hashed ID. The address is ACP's `waMA`,
 which every collection reads anyway. Early in boot it holds a placeholder that
@@ -752,7 +751,7 @@ the heartbeat fails `acp_unavailable`, and the planner's retries collect again.
 
 A heartbeat never needs to fork while the device is in trouble: HTTP/1.0 and DNS
 are native (`http.c`, `dns.c`; libc `getaddrinfo` would add about 250 KB), the
-response lands in a static buffer, and identity and network plan come from one
+response head lands in a static buffer, and identity and network plan come from one
 acp collection (`heartbeat_facts.c`): `sySN`, `syAP`, `syAM`, then the plan's ten
 keys (`syNm` among them), one child at a time under the 30 s budget, stopping at
 the first timeout, the first child that cannot start (a full process table stays
@@ -785,9 +784,10 @@ back to IPv4; every address but the last gets 25 s of the 70 s request limit. A
 close before any byte of an answer is a network failure (a middlebox can accept and
 hang up), and a connect or send that fails for want of buffers or memory is a local
 one, which gets the local retry rules. A
-complete answer, a non-2xx one included, is never retried elsewhere, and neither is
-a close after the headers that cuts the body short; a reset or stall after the
-headers is. A heartbeat keeps one id from its first attempt until it is delivered,
+complete head, a non-2xx one included, is never retried elsewhere. The server stores
+a heartbeat before it answers, so a 2xx head is delivery and the body is never read:
+a long, cut-short or stalled body cannot make a stored heartbeat look undelivered. A
+heartbeat keeps one id from its first attempt until it is delivered,
 retries by the planner included, and the server keeps one row per id: a later
 attempt (higher `uptime_sec`) replaces a row whose answer never reached the device,
 so what the device noted between the attempts is not lost. A new reason or router ID
@@ -848,13 +848,7 @@ The daemon keeps every decision in one `struct telemetry_daemon` (`main.c`):
   under an hour old; an extra one keeps any facts under 12 hours old, counted
   from the last collection, so a chronic health event still reads acp twice a
   day; a local failure keeps whatever it has; a missing identity always reads
-  again. Out of descriptors or memory while taking the workspace lock or the
-  nonce counts as local. A workspace whose lock is held elsewhere (a debug
-  worker still running, a manual `--once`) or that cannot be cleaned is no
-  failure: the heartbeat goes without the lock and so without the debug job,
-  logged once per run. Debug authorization comes with every heartbeat of an
-  allowed router, so the next heartbeat that has the lock runs it. Any
-  delivered heartbeat restarts the 12-hour schedule.
+  again. Any delivered heartbeat restarts the 12-hour schedule.
   The top of `planner.h` has the transition table and the facts table.
 - `health.c`, `health_read.c`, `health_json.c`: readers take a sample every 15 s
   (`sysctl` only: process table, files, memory, the kernel message buffer)
@@ -925,7 +919,7 @@ channels, largest resident sizes, most descriptors, smbd's children), files, mem
 streak of counted failures; counts per result; `errno` beside a `down` result; `first_fail_at` and
 `last_fail_at`, the first and latest counted failure of the current or last
 episode; `probed_at`, its latest real probe), `probe_rounds_skipped`, fork failures (one
-per acp collection or debug job) and socket failures, `acp_timeouts`,
+per acp collection) and socket failures, `acp_timeouts`,
 `acp_budget_exhausted`, `acp_empty` (collections where every identity key
 answered with nothing: an ACPd that cannot answer), `acp_skipped` (collections
 not run because the process table was near full), `triggers` and `news`. Times are monotonic seconds since
@@ -942,13 +936,10 @@ for every role, and a channel, `common/linechan.h`): the manager writes
 `delivered <token>` once the report's POST is delivered. The daemon sends the
 report as a heartbeat of its own, under the manager's reason and an id made
 from the token, so every daemon that sends one report sends one id and the
-server keeps one row; it takes no workspace lock and runs no debug job for
-it. It keeps the report through failed tries, on its planner's back-off.
-The daemon waits for a debug job it runs, so a report handed meanwhile, like
-its own heartbeats, goes once the job exits: a debug program with long work
-should leave it to a detached worker (`TC_DEBUG_LOCK_FD`, below). A daemon
-that exits while its job runs is not started again until the job's process
-group ends (telemetry's jobs are never killed), and the manager keeps its
+server keeps one row. It keeps the report through failed tries, on its
+planner's back-off. A daemon that exits while an acp child still holds its
+process group is started again once the manager has killed that group
+(TERM, then SIGKILL after `TC_CHILD_GRACE_MS`), and the manager keeps its
 reports until then. Neither side selects on the socket: the manager reads it
 first in each pass, before it reaps the daemon, so an answer written before an
 exit is read; the daemon reads it at the start of each pass and while an acp
@@ -965,87 +956,28 @@ report it delivers goes unanswered. A report's row carries the daemon's health
 and delivery record, and its delivery resets them, so the server reads both
 from every row, not only scheduled ones. The manager hands nothing while the
 buffer cache is stalled. A second report, or a line that is no report, is a
-bug: the daemon logs it once and ignores it. The debug job gets `/dev/null` on
-stdin, not the channel.
+bug: the daemon logs it once and ignores it. Its acp children get `/dev/null`
+on stdin, not the channel.
 
 `--once [reason]` performs one cycle; `--print-payload [reason]` only prints.
-Both take one sample and one probe round first. Opt-out is read again just
-before the POST, so turning telemetry off while an attempt collects sends
-nothing (the daemon then exits). The bounded HTTP response is discarded,
-including any debug request, except that `--once` and a daemon heartbeat
-with the workspace lock run the debug job it authorizes. `--cleanup` removes stale debug files without collecting
-or posting telemetry. An existing cycle or inherited debug lock causes `--once` and
-`--cleanup` to exit 75. Cleanup errors return 1 and prevent a `--once` cycle from
-starting; the daemon's heartbeats go on without the debug job.
+Both take one sample and one probe round first. `--once` shares nothing with a
+running daemon, so it can run beside one. Opt-out is read again just before the
+POST, so turning telemetry off while an attempt collects sends nothing (the
+daemon then exits).
 
 The POST to `/v1/router-heartbeats` uses schema version 2 and preserves the
-original device fields. It adds `target_lane` (`6`, `4le`, `4be`) and `debug_nonce` (16 random
-bytes as 32 lowercase hex characters). Empty or legacy successful responses
-without DEBUG end the cycle. New responses contain a top-level JSON boolean:
+original device fields. It adds `target_lane` (`6`, `4le`, `4be`), which tells the
+server a native agent sent it. A 2xx head ends the heartbeat; the body is never
+read, so a reply from an older server that asks for a debug job is delivery like
+any other.
 
-```json
-{"DEBUG": false}
-```
-
-For true, `DEBUG_SIGNATURE` must contain a hex Ed25519 signature of:
-
-```text
-tc-debug-v1\n<lowercase SHA-512 hex of the exact POST body bytes>\n
-```
-
-The line breaks above denote LF bytes. The body includes the fresh nonce and
-device identity, so an HTTP intermediary cannot replay a decision or substitute
-a different router ID. Use the same deployed public key as binary verification.
-Malformed/duplicate fields, wrong types, invalid authorization or transport
-failure never cause execution. Unknown JSON fields are validated and ignored.
-
-The client downloads `/downloads/bin/heartbeat<lane>?debug=true` and
-`/downloads/bin/heartbeat<lane>.sig?debug=true`. The server maps these to separate
-`debug<lane>` files; this preserves the existing NetBSD 4 HTTP proxy exception.
-Old requests without the query still download the old heartbeat. New direct
-`/downloads/bin/debug<lane>` routes are also supported by the application.
-
-Debug's detached Ed25519 signature covers the complete executable bytes. The
-executable is bounded to 1 MiB while receiving, verified before being written
-executable, and run with only the cycle reason as an argument. Response bodies
-are bounded to 4096 bytes and signatures to 512. Fixed endpoints are used
-without following redirects; only a complete 2xx response with a valid
-Content-Length (or one read to the close) succeeds. No server-provided shell
-command or arbitrary URL is executed.
-
-Downloads are written with exclusive creation and mode 0600. The signature file
-is deleted immediately after verification, including failed verification. Only
-a verified executable is made executable. Each completed or failed cycle
-removes its files with checked `unlink` calls; unexpected directories are
-reported to stderr and syslog and preserved, and symlinks are removed without
-following them.
-Telemetry never recursively deletes `/mnt/Memory`.
-
-TERM cancels preparation and stops future scheduling. An already-started debug
-process is allowed to finish and is reaped by telemetry. Debug inherits the
-kernel lock across exec, so even a killed telemetry parent does not make an
-active debug job look stale. `TC_DEBUG_LOCK_FD` identifies the descriptor: debug
-must keep it open, and pass it to any detached worker, until all work is done.
-
-After releasing its own reference, telemetry reacquires the lock before
-cleanup. If a surviving worker still owns it, cleanup is deferred. Recovery
-also runs before each cycle and every 30 seconds while the daemon is idle,
-without PID files or age-based guesses. A killed process cannot clean up
-immediately; the next unlocked recovery removes its leftovers. Power loss
-discards these RAM files.
-
-Reset and uninstall stop telemetry scheduling with TERM. Uninstall checks
-`--cleanup` before deleting the runtime and defers if debug remains active.
-Migration removes the old `/mnt/Memory/tc-telemetry` tree recursively only after
-legacy telemetry/debug/heartbeat processes have exited and no nested mounts
-remain. New telemetry never recreates that tree.
-
-Server rollout retains legacy heartbeat routes and responses. New capability
-fields select the DEBUG response. `TELEMETRY_ROUTER_DEBUG_IDS` is an explicit
-comma-separated list of router IDs, empty by default. Install matching debug
-executables in `TELEMETRY_ROUTER_DEBUG_DIR` (default `/data/router-debug`) and
-publish matching signatures when replacing them. While selected, a router may
-run debug on every cycle; this boolean contract does not claim exactly-once jobs.
+Agent version 4 and older (v3.9.0 and before) ran a signed debug executable
+when the server asked; version 5 removed that, along with its Ed25519 key and
+the `/mnt/Memory` workspace lock. `telemetry --cleanup` stays as a no-op that
+exits 0, for the uninstall of older apps, which runs it. No debug job has
+been sent for a long time, so nothing waits for one or removes its files.
+Every stop ends the standalone `telemetry` and `heartbeat` daemons from
+before v3 with the other processes it stops by name, in one SSH command.
 
 ## Builds and checks
 
@@ -1069,10 +1001,9 @@ make coverage-native
 ```
 
 The native suite includes checked-in packet and interface regression cases,
-pure parser and planner tests, a local HTTP server and DNS server, and a harmless signed
-test executable. Test-only builds use a separate key and local endpoints.
-Production endpoints/keys are not used by integration tests. Test children have
-deadlines and isolated workspaces. Coverage uses LLVM tools and retains its HTML
+pure parser and planner tests, and a local HTTP server and DNS server. Test-only
+builds use local endpoints; production endpoints are not used by integration
+tests. Test children have deadlines and isolated workspaces. Coverage uses LLVM tools and retains its HTML
 report under the temporary output directory printed at completion.
 
 ## Firmware facts

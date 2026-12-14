@@ -101,9 +101,6 @@ def _compiler_flags(flags, instrumentation):
 
 def _vendor_flags(source):
     flags = []
-    if source.name == 'tweetnacl.c':
-        # Unmodified TweetNaCl uses signed shifts in field normalization.
-        flags.append('-fno-sanitize=shift')
     if 'dnssd' in source.parts:
         # The vendored Apple stub is compiled unchanged.
         flags += ['-Wno-unused-but-set-variable', *stub_platform_flags()]

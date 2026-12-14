@@ -1,5 +1,7 @@
-/* entropy.c: one seed read, then no descriptor per call. */
+/* entropy.c: one seed read, then no descriptor per call; and sha512.c,
+ * which it, the heartbeat ids and the report tokens hash with. */
 #include "entropy.h"
+#include "../../../build/native/vendor/sha512.h"
 #include <assert.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -48,9 +50,33 @@ static void first_bytes(const unsigned char seed[32], unsigned char random[16], 
     memcpy(unique, both + 16, 16);
 }
 
+/* FIPS 180-2's SHA-512 examples: "abc" (one block), the two-block
+ * message (its padding needs a second block), and the empty message. */
+static void sha512_known_answers(void) {
+    static const struct { const char *in, *hex; } cases[] = {
+        {"abc", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+                "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"},
+        {"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrs"
+         "mnopqrstnopqrstu",
+         "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018"
+         "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"},
+        {"", "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce"
+             "47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"},
+    };
+    unsigned char digest[64];
+    char hex[129];
+    size_t i, j;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        assert(!tc_sha512(digest, (const unsigned char *)cases[i].in, strlen(cases[i].in)));
+        for (j = 0; j < sizeof(digest); j++) snprintf(hex + 2 * j, 3, "%02x", digest[j]);
+        assert(!strcmp(hex, cases[i].hex));
+    }
+}
+
 int main(int argc, char **argv) {
     unsigned char a[48], b[48], none[8];
     size_t same = 0, i;
+    sha512_known_answers();
     if (argc == 2 && !strcmp(argv[1], "repeated")) {
         /* Two processes whose urandom gives the same seed, as two boots
          * that read it before the kernel gathered anything new would: their

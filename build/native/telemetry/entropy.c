@@ -1,5 +1,5 @@
 #include "entropy.h"
-#include "../vendor/tweetnacl.h"
+#include "../vendor/sha512.h"
 
 static unsigned char seed[32];
 static int seeded;
@@ -28,7 +28,7 @@ int tc_random_bytes(unsigned char *out, size_t n) {
     if (!seeded && read_seed()) return -1;
     while (n) {
         size_t take = n < 32 ? n : 32;
-        crypto_hash(digest, seed, sizeof(seed));
+        tc_sha512(digest, seed, sizeof(seed));
         memcpy(out, digest, take);
         memcpy(seed, digest + 32, sizeof(seed));
         out += take;
@@ -47,7 +47,7 @@ void tc_unique_bytes(unsigned char *out, size_t n) {
                    (long)getpid(), made++);
     used = strlen((const char *)input);
     if (!tc_random_bytes(input + used, 32)) used += 32;
-    crypto_hash(digest, input, (unsigned long long)used);
+    tc_sha512(digest, input, (unsigned long long)used);
     memcpy(out, digest, n);
 }
 

@@ -23,7 +23,6 @@ BOOT_ASSET_NAMES = (
     "rc.local",
     "boot.sh",
     "dfree.sh",
-    "telemetry-cleanup.sh",
 )
 
 

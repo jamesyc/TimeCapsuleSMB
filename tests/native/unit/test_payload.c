@@ -220,7 +220,7 @@ static int build(struct tc_heartbeat_facts *f, struct tc_facts_reuse how, char *
     ctx.delivery = delivery;
     ctx.ident = build_ident;
     ctx.health = build_health;
-    rc = telemetry_payload(json, cap, build_reason, "0123456789abcdef0123456789abcdef", &ctx, r);
+    rc = telemetry_payload(json, cap, build_reason, &ctx, r);
     last_health_sent = ctx.sent.health;
     return rc;
 }
