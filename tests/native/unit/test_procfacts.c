@@ -1,5 +1,6 @@
 /* What the manager reads from one kernel process table (service/procfacts.c):
- * README "Disk owner handoff", Observation, and the unmounted clock. */
+ * README "Disk owner handoff", Observation, the unmounted clock, and the
+ * DHCPv6 clients Apple leaves behind (F24). */
 #include "service/procfacts.h"
 #include <assert.h>
 #include <stdio.h>
@@ -282,6 +283,116 @@ static void acpd_quiet_tracker(void) {
     acpd_at(&q, 190, 1900, 1001, TC_LSSLEEP, t - 1000);
     assert(tc_acpd_quiet_ms(&q, t - 1000) < TC_ACPD_QUIET_MS);
 }
+/* The PIDs tc_proc_leftover_dhcp6 lists, as "A B C". */
+static const char *leftover(void) {
+    static char text[1024];
+    static pid_t pids[TC_PROCESS_MAX];
+    size_t i, used = 0, count = tc_proc_leftover_dhcp6(&t, pids);
+    assert(count <= t.count);
+    text[0] = 0;
+    for (i = 0; i < count; i++)
+        used += (size_t)snprintf(text + used, sizeof(text) - used, "%s%ld", i ? " " : "", (long)pids[i]);
+    assert(used < sizeof(text));
+    return text;
+}
+static void leftover_dhcp6_by_process_tree(void) {
+    const struct tc_proc rows[] = {
+        row(1, 0, "init", "wait", 90),
+        row(190, 1, "ACPd", "kqueue", 9),
+        row(542, 190, "dhclient", "select", 90),  /* IPv4 */
+        row(600, 190, "rtsold", "wait", 90),
+        row(601, 600, "sh", "wait", 90),          /* a request under way, however long */
+        row(602, 601, "dhclient", "select", 4),
+        row(269, 1, "sh", "ttyraw", 90),          /* the console */
+        row(700, 1, "sh", "wait", 0),             /* left behind, however short */
+        row(701, 700, "dhclient", "select", 0),
+    };
+    set(rows, sizeof(rows) / sizeof(rows[0]));
+    assert(!strcmp(leftover(), "700 701"));
+    /* Another shell, an orphan running something else, or under another parent. */
+    snprintf(t.procs[8].comm, sizeof(t.procs[8].comm), "sleep");
+    assert(!strcmp(leftover(), ""));
+    t.procs[8] = row(701, 700, "dhclient", "select", 0);
+    snprintf(t.procs[7].comm, sizeof(t.procs[7].comm), "ksh");
+    assert(!strcmp(leftover(), ""));
+    t.procs[7] = row(700, 600, "sh", "wait", 90);
+    assert(!strcmp(leftover(), ""));
+    /* Exited, not reaped yet: nothing is left to stop. */
+    t.procs[7] = row(700, 1, "sh", "wait", 90);
+    t.procs[8].stat = TC_LSZOMB;
+    assert(!strcmp(leftover(), ""));
+    t.procs[8].stat = TC_LSSLEEP;
+    t.procs[7].stat = TC_LSZOMB;
+    assert(!strcmp(leftover(), ""));
+}
+static void leftover_dhcp6_keeps_the_newest_answered(void) {
+    /* Listed in any order; the newest is by start time, not PID. */
+    struct tc_proc rows[] = {
+        row(810, 1, "dhclient", "select", 90),
+        row(300, 1, "dhclient", "select", 0),
+        row(900, 1, "dhclient", "select", 90),
+        row(542, 190, "dhclient", "select", 90),
+        row(190, 1, "ACPd", "kqueue", 9),
+    };
+    rows[0].born = 100;
+    rows[1].born = 300; /* PIDs wrapped */
+    rows[2].born = 200;
+    rows[3].born = 999; /* ACPd's IPv4 client is not among them */
+    set(rows, 1);
+    assert(!strcmp(leftover(), ""));
+    set(rows, 5);
+    assert(!strcmp(leftover(), "810 900"));
+    /* One that exited neither counts as the newest nor is stopped. */
+    t.procs[1].stat = TC_LSZOMB;
+    assert(!strcmp(leftover(), "810"));
+}
+static void leftover_dhcp6_spares_the_ipv4_client_of_a_gone_acpd(void) {
+    /* ACPd quit, and init adopted its IPv4 client, which is still in ACPd's
+     * process group. The child of the restart hang, an ACPd too, may live on. */
+    struct tc_proc rows[] = {
+        row(703, 1, "dhclient", "select", 86),
+        row(810, 1, "dhclient", "select", 90),
+        row(900, 1, "dhclient", "select", 90),
+        row(950, 1, "ACPd", "nanoslee", 600),
+    };
+    size_t count;
+    rows[0].group = rows[3].group = 16;
+    for (count = 3; count <= 4; count++) {
+        /* The oldest, as it is from boot: not stopped. */
+        rows[0].born = 10;
+        set(rows, count);
+        assert(!strcmp(leftover(), "810"));
+        /* The youngest: not taken for the answered client to keep. */
+        rows[0].born = 99999;
+        set(rows, count);
+        assert(!strcmp(leftover(), "810"));
+    }
+}
+static void leftover_dhcp6_in_a_full_table(void) {
+    /* The reported device, and then some: every sh comes right before its own
+     * dhclient, wherever the table lists them, and nothing else is listed. */
+    static pid_t pids[TC_PROCESS_MAX];
+    size_t pairs = (TC_PROCESS_MAX - 2) / 2, i, count;
+    t.count = TC_PROCESS_MAX;
+    for (i = 0; i < pairs; i++) {
+        t.procs[i] = row((pid_t)(1000 + i), (pid_t)(2000 + i), "dhclient", "select", 0);
+        t.procs[TC_PROCESS_MAX - 1 - i] = row((pid_t)(2000 + i), 1, "sh", "wait", 3600);
+    }
+    t.procs[pairs] = row(190, 1, "ACPd", "kqueue", 0);
+    t.procs[pairs + 1] = row(191, 190, "dhclient", "select", 0);
+    count = tc_proc_leftover_dhcp6(&t, pids);
+    assert(count == 2 * pairs);
+    for (i = 0; i < count; i += 2)
+        assert(pids[i] >= 2000 && pids[i + 1] == pids[i] - 1000);
+    /* All of them answered: all but the newest. */
+    for (i = 1; i < TC_PROCESS_MAX; i++)
+        t.procs[i] = row((pid_t)(1000 + i), 1, "dhclient", "select", 0);
+    t.procs[0] = row(190, 1, "ACPd", "kqueue", 0);
+    count = tc_proc_leftover_dhcp6(&t, pids);
+    assert(count == TC_PROCESS_MAX - 2 && pids[count - 1] == 1000 + TC_PROCESS_MAX - 2);
+    t.count = 0;
+    assert(!strcmp(leftover(), ""));
+}
 int main(void) {
     owners_and_helpers();
     our_launch_child();
@@ -292,5 +403,9 @@ int main(void) {
     handoff_line_long_child_list();
     main_acpd_pick();
     acpd_quiet_tracker();
+    leftover_dhcp6_by_process_tree();
+    leftover_dhcp6_keeps_the_newest_answered();
+    leftover_dhcp6_spares_the_ipv4_client_of_a_gone_acpd();
+    leftover_dhcp6_in_a_full_table();
     return 0;
 }

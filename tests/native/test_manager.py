@@ -3411,6 +3411,91 @@ def test_discoverys_own_and_exited_wcifsnd_start_no_audit(manager):
             child.wait()
 
 
+class Dhcp6Script:
+    """Apple's rtsol-script waiting on its dhclient, with a third process in the same group, as
+    everything ACPd starts shares ACPd's. `after` appears if the script gets past its dhclient."""
+    def __init__(self,path):
+        self.after=path
+        self.sh=subprocess.Popen(['/bin/sh','-c',
+            'sleep 60 & client=$!; sleep 61 & echo $client $!; wait $client; : >"$0"',str(path)],
+            stdout=subprocess.PIPE,text=True,start_new_session=True)
+        self.dhclient,self.other=map(int,self.sh.stdout.readline().split())
+
+    def rows(self,parent):
+        # As the kernel lists them, newest first: dhclient before its sh.
+        return [f'live {self.dhclient} {self.sh.pid} 190 3 0x80 0 0 select dhclient dhclient -S bridge0',
+                f'live {self.sh.pid} {parent} 190 3 0x80 0 0 wait sh /bin/sh /sbin/rtsol-script']
+
+    def close(self):
+        try:os.killpg(self.sh.pid,signal.SIGKILL)
+        except ProcessLookupError:pass
+        self.sh.wait();self.sh.stdout.close()
+
+
+@pytest.fixture
+def dhcp6_script(tmp_path):
+    made=[]
+    def make():
+        made.append(Dhcp6Script(tmp_path/f'after-{len(made)}'))
+        return made[-1]
+    yield make
+    for script in made:script.close()
+
+
+def leftovers_stopped(root):return [int(l.split()[-1]) for l in traces(root) if l.startswith('leftover pid ')]
+
+
+def test_leftover_dhcpv6_clients_are_stopped_each_script_before_its_client(manager,dhcp6_script):
+    # Which processes are leftovers is test_procfacts.c's.
+    root,start,events,wait,_,_=manager
+    start();wait(started('smbd'))
+    left,active=dhcp6_script(),dhcp6_script()
+    write_rows(root,'dhcp6',['600 190 190 3 0x80 3600 0 wait rtsold /sbin/rtsold -f bridge0',
+                             *left.rows(1),*active.rows(600)])
+    assert left.sh.wait(timeout=15)==-signal.SIGKILL
+    wait(lambda rows:not alive(left.dhclient))
+    until(root,lambda:len(leftovers_stopped(root))>=2)
+    assert leftovers_stopped(root)[:2]==[left.sh.pid,left.dhclient]
+    wait_log(root,'left behind (processes 2, cleanup 1, next logged at 2)')
+    # The script ran nothing after its dhclient, and its process group, which
+    # is ACPd's on the device, was not signalled.
+    assert not left.after.exists() and alive(left.other)
+    time.sleep(4*TIMINGS['TC_BUFSTALL_SAMPLE_MS']/1000)
+    assert active.sh.poll() is None and alive(active.dhclient) and not active.after.exists()
+    assert len(smbd_starts(events()))==1
+
+
+def test_leftover_dhcpv6_clients_are_logged_as_the_cleanups_double(manager):
+    root,start,_,wait,_,_=manager
+    start();wait(started('smbd'))
+    # A process the kernel keeps after SIGKILL is found again by every pass:
+    # here one that exited and is ours to reap, so its PID stays taken, though
+    # its row says it sleeps.
+    held=sleeper();held.kill()
+    try:
+        until(root,lambda:not alive(held.pid))
+        write_rows(root,'dhcp6',[f'{held.pid} 1 {held.pid} 3 0x80 0 0 select dhclient born={born} dhclient' for born in (1,2)])
+        log=wait_log(root,'left behind (processes 1, cleanup 8, next logged at 16)')
+        assert re.findall(r"left behind \(processes 1, cleanup (\d+), next logged at (\d+)\)",log)[:4]==[
+            ('1','2'),('2','4'),('4','8'),('8','16')]
+    finally:
+        held.wait();held.stdout.close()
+
+
+def test_a_stopping_manager_leaves_dhcpv6_clients_alone(manager,dhcp6_script):
+    root,start,_,wait,_,_=manager
+    (root/'smbd-ignore-term').touch()
+    process=start();wait(lambda events:started('smbd')(events) and started('discovery')(events))
+    # smbd ignores SIGTERM, so the drain, which still reads the process table,
+    # lasts the grace period.
+    process.terminate()
+    wait(lambda events:any(e['kind']=='stop' and e['role']=='discovery' for e in events))
+    script=dhcp6_script()
+    write_rows(root,'dhcp6',script.rows(1))
+    process.wait(timeout=30)
+    assert script.sh.poll() is None and alive(script.dhclient)
+
+
 def test_healthy_rechecks_do_not_restat_or_restage_disk_software(manager):
     root,start,events,wait,_,_=manager
     process=start();wait(started('smbd'))

@@ -3,7 +3,8 @@
 #include "../common/platform.h"
 
 /* The device's process table, read once per manager pass and shared by
- * buffer-stall recovery, stuck-process detection and the audit.
+ * buffer-stall recovery, stuck-process detection, leftover DHCPv6 clients
+ * and the audit.
  *
  * tc_proctable_read() and tc_proctable_threads() read kernel process and
  * thread structures only (KERN_PROC2, KERN_LWP): they never touch another

@@ -61,6 +61,24 @@ int tc_proc_handoff_line(const struct tc_proctable *, struct tc_proc_identity ow
                          size_t size);
 /* A row named diskd. */
 int tc_proc_diskd(const struct tc_proc *);
+
+/* The DHCPv6 clients Apple's rtsol-script has left behind (README F24), as
+ * PIDs to stop, in that order; returns the count. By parents and process
+ * groups alone:
+ *
+ *   ACPd -> dhclient            the IPv4 client: not one
+ *   rtsold -> sh -> dhclient    a request under way: not one
+ *   init -> sh -> dhclient      rtsold is gone, so nothing needs the answer:
+ *                               both
+ *   init -> dhclient, leading   answered, and in the background: all but the
+ *     its own process group     one in use, which was answered last. Its start
+ *                               time is when it went to the background
+ *   init -> dhclient, in        the IPv4 client of an ACPd that quit: not one.
+ *     another group             It runs with -d, so it never leaves ACPd's
+ *
+ * Each sh comes before its dhclient. After a -S client, an sh that outlives it
+ * goes on to delete the DHCPv6 PID file, which can be the current client's. */
+size_t tc_proc_leftover_dhcp6(const struct tc_proctable *, pid_t out[TC_PROCESS_MAX]);
 /* The main ACPd: the first live row named ACPd, or its parent when that is
  * an ACPd too (the restart hang's child ACPd may come first). NULL: none. */
 const struct tc_proc *tc_proc_main_acpd(const struct tc_proctable *);

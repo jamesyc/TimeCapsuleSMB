@@ -310,6 +310,7 @@ The [manager](build/native/service/manager.c) handles everything that repeats:
 - It expects `smbd` to listen on TCP `445` for IPv4 and IPv6. One that gets only one of them keeps serving and stays advertised, and doctor says so. The manager restarts it to get the other: 2 minutes after it starts or loses a listener, then after longer waits up to an hour. While a client is connected, the restart waits until the client leaves, or 24 hours at most.
 - It starts `service discovery` and `service telemetry --daemon` from the Flash image, and restarts any child that exits, with backoff.
 - It stops Apple's SMB server (`wcifsfs`) and any `wcifsnd` that discovery did not start.
+- It stops DHCPv6 clients (`dhclient`, which asks for an IPv6 address or DNS servers) that Apple's firmware has abandoned. On some networks the firmware can leave one behind, with the shell that started it, whenever the WAN port's link comes up. After a few dozen the process table is full, and then neither SSH nor `smbd` can take a new connection. The client in use and the IPv4 one keep running.
 - It stops Samba and rsync when no valid payload is left.
 
 Internal shares point at `ShareRoot` unless the disk-root option is on; external shares point at the volume root.

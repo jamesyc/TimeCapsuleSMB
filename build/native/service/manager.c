@@ -300,10 +300,13 @@ struct manager {
      * the title's started=, from which doctor measures the startup age. */
     long long started_ms;
     /* The process table, read once per pass (proctable.h) for buffer-stall
-     * recovery, stuck-process detection and the next audit. */
+     * recovery, stuck-process detection, leftover DHCPv6 clients and the next
+     * audit. */
     struct tc_proctable procs;
     long long sample_at;
     int procs_valid, procs_unreadable;
+    /* Passes that stopped leftover DHCPv6 clients, counted for the log. */
+    unsigned dhcp6_cleanups;
     /* Buffer-cache stall recovery (bufstall.h); process-local by design. */
     struct tc_bufstall bufstall;
     long long report_at;
@@ -1661,17 +1664,17 @@ static void pump_channel(struct manager *m, long long now) {
         child->lifetime = -1;
     }
 }
-/* A test trace naming the daemon a report line went to (testhook.h):
- * which one got only part of it, and which the whole. A daemon killed while
- * it starts writes nothing a test can see. Nothing on a device. */
+/* A test trace naming a process (testhook.h): the daemon that got only part
+ * of a report line or the whole, as one killed while it starts writes nothing
+ * a test can see, and the leftovers stopped, in order. Nothing on a device. */
 #ifdef TC_NATIVE_TEST
-static void trace_report(const char *what, pid_t daemon) {
+static void trace_pid(const char *what, pid_t pid) {
     char line[64];
-    snprintf(line, sizeof(line), "report %s pid %ld", what, (long)daemon);
+    snprintf(line, sizeof(line), "%s pid %ld", what, (long)pid);
     tc_test_trace(line);
 }
 #else
-#define trace_report(what, daemon) ((void)0)
+#define trace_pid(what, pid) ((void)0)
 #endif
 static void pump_reports(struct manager *m, long long now) {
     struct tc_child *child = &m->telemetry.child;
@@ -1725,14 +1728,14 @@ static void pump_reports(struct manager *m, long long now) {
     }
     sent = tc_line_send(child->lifetime, line);
     if (sent < 0) {
-        trace_report("short", child->pid);
+        trace_pid("report short", child->pid);
         timestamped_fprintf(stderr, "manager: telemetry report channel out of step; restarting telemetry\n");
         stop_role(&m->telemetry, now, 1);
         return;
     }
     if (!sent)
         return;
-    trace_report("handed", child->pid);
+    trace_pid("report handed", child->pid);
     m->handed_started = m->telemetry.life.started;
     if (bufstall_due) {
         m->handed = HANDED_BUFSTALL;
@@ -1960,10 +1963,34 @@ static void sample_unmounted(struct manager *m, long long now, int repair) {
         report_once(m, internal ? "unmounted:internal" : "unmounted:usb");
     }
 }
+/* Stops the DHCPv6 clients Apple's rtsol-script has left behind
+ * (tc_proc_leftover_dhcp6, README F24), which fill the process table until
+ * sshd and smbd cannot fork. Decided from this pass's table alone, so one that
+ * outlives its signal is simply listed again. By PID and never by process
+ * group: rtsold and all it starts are in ACPd's. SIGKILL, so that the script
+ * runs nothing more. No fork, so it works with a full process table. Logged
+ * only as the number of cleanups doubles: a link that flaps leaves a hundred a
+ * day behind, which would push everything else out of runtime.log. */
+static void stop_leftover_dhcp6(struct manager *m) {
+    static pid_t pids[TC_PROCESS_MAX];
+    size_t i, count = tc_proc_leftover_dhcp6(&m->procs, pids);
+    if (!count)
+        return;
+    for (i = 0; i < count; i++) {
+        kill(pids[i], SIGKILL);
+        trace_pid("leftover", pids[i]);
+    }
+    m->dhcp6_cleanups++;
+    if (!(m->dhcp6_cleanups & (m->dhcp6_cleanups - 1)))
+        timestamped_fprintf(stderr, "manager: stopping DHCPv6 clients that Apple's rtsol-script left behind "
+                                    "(processes %lu, cleanup %u, next logged at %u)\n", (unsigned long)count,
+                            m->dhcp6_cleanups, 2 * m->dhcp6_cleanups);
+}
 /* One process-table read per pass (proctable.h), shared by buffer-stall
- * recovery, stuck-process detection and the next audit. Reading is system
- * calls in this process, no fork, so it works with a full process table; it
- * runs while stopping too, when stuck Samba workers hold up the drain. */
+ * recovery, stuck-process detection, leftover DHCPv6 clients and the next
+ * audit. Reading is system calls in this process, no fork, so it works with a
+ * full process table; it runs while stopping too, when stuck Samba workers
+ * hold up the drain. */
 static void pump_sample(struct manager *m, long long now) {
     pump_reports(m, now);
     if (now - m->sample_at < TC_BUFSTALL_SAMPLE_MS && m->sample_at)
@@ -1972,7 +1999,8 @@ static void pump_sample(struct manager *m, long long now) {
     if (tc_proctable_read(&m->procs)) {
         if (!m->procs_unreadable)
             timestamped_fprintf(stderr, "manager: cannot read the process table (%s); buffer-stall recovery, "
-                                        "stuck-process detection and audits wait until it can\n", strerror(errno));
+                                        "stuck-process detection, stopping leftover DHCPv6 clients and audits wait "
+                                        "until it can\n", strerror(errno));
         m->procs_unreadable = 1;
         m->procs_valid = 0;
         return;
@@ -1989,6 +2017,9 @@ static void pump_sample(struct manager *m, long long now) {
         sample_bufstall(m, now);
         sample_stuck(m, now);
         sample_unmounted(m, now, facts.disk_repair);
+        /* A stopping manager only drains its own, and leaves Apple's alone. */
+        if (!m->stopping)
+            stop_leftover_dhcp6(m);
         /* ACPd starts Apple's wcifsfs at boot and on address changes, and it
          * can take TCP 445 from Samba. A wcifsnd discovery did not start (an
          * orphan, or ACPd's where boot.sh could not guard /sbin/wcifsnd)

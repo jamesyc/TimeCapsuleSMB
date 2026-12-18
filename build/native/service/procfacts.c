@@ -53,6 +53,39 @@ void tc_proc_facts(const struct tc_proctable *t, const struct tc_proc_context *c
     if (out->owners == 1 && (p = tc_proctable_live(t, out->owner.pid)) && kevent_idle(p))
         out->owner_idle = !has_child(t, out->owner.pid);
 }
+static int dhclient_under(const struct tc_proc *p, pid_t parent) {
+    return p->parent == parent && !tc_proc_exited(p) && !strcmp(p->comm, "dhclient");
+}
+/* In the background: it made itself a session, so it leads its own group. */
+static int dhclient_answered(const struct tc_proc *p) {
+    return dhclient_under(p, 1) && p->group == p->pid;
+}
+size_t tc_proc_leftover_dhcp6(const struct tc_proctable *t, pid_t out[TC_PROCESS_MAX]) {
+    const struct tc_proc *newest = NULL, *p;
+    size_t i, j, count = 0;
+    for (i = 0; i < t->count; i++) {
+        p = &t->procs[i];
+        if (dhclient_answered(p) && (!newest || p->born > newest->born))
+            newest = p;
+    }
+    for (i = 0; i < t->count; i++) {
+        int listed = 0;
+        p = &t->procs[i];
+        if (dhclient_answered(p) && p != newest)
+            out[count++] = p->pid;
+        if (p->parent != 1 || tc_proc_exited(p) || strcmp(p->comm, "sh"))
+            continue;
+        for (j = 0; j < t->count; j++) {
+            if (!dhclient_under(&t->procs[j], p->pid))
+                continue;
+            if (!listed)
+                out[count++] = p->pid;
+            listed = 1;
+            out[count++] = t->procs[j].pid;
+        }
+    }
+    return count;
+}
 const struct tc_proc *tc_proc_main_acpd(const struct tc_proctable *t) {
     const struct tc_proc *acpd = NULL, *p;
     size_t i;
