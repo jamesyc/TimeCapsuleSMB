@@ -41,12 +41,14 @@ from timecapsulesmb.device.processes import (
 from timecapsulesmb.core.net import endpoint_host
 from timecapsulesmb.integrations import acp
 from timecapsulesmb.integrations.acp import DEVICE_ACP_PATH
-from timecapsulesmb.transport.local import mac_network_filters, tcp_connect_error
+from timecapsulesmb.transport.local import connect_error_kind, mac_network_filters, tcp_connect_error
 from timecapsulesmb.transport.errors import (
     SshAlgorithmNegotiationError,
     SshAuthenticationError,
+    SshConnectTimeout,
     SshLocalNetworkFilteredError,
     SshClientError,
+    SshNetworkError,
     TransportError,
 )
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, run_ssh
@@ -566,22 +568,31 @@ class RuntimeNamingIdentityProbeResult:
     system_dns_name: str | None = None
 
 
+def _closed_ssh_probe_result(port_error: str) -> ProbeResult:
+    return ProbeResult(
+        ssh_status=SshAccessStatus.CLOSED,
+        error="SSH is not reachable yet.",
+        os_name="",
+        os_release="",
+        arch="",
+        elf_endianness="unknown",
+        ssh_port_error=port_error,
+    )
+
+
 def probe_device_conn(connection: SshConnection) -> ProbeResult:
     probe_host = connection.host.split("@", 1)[1] if "@" in connection.host else connection.host
     port_error = tcp_connect_error(probe_host, 22)
-    if port_error is not None:
-        return ProbeResult(
-            ssh_status=SshAccessStatus.CLOSED,
-            error="SSH is not reachable yet.",
-            os_name="",
-            os_release="",
-            arch="",
-            elf_endianness="unknown",
-            ssh_port_error=port_error,
-        )
+    # macOS Sequoia Local Network privacy can refuse Python's own sockets with
+    # EHOSTUNREACH ([Errno 65] No route to host) while /usr/bin/ssh succeeds
+    # (issue #460). Let ssh try once in that case, matching doctor's SSH check.
+    if port_error is not None and connect_error_kind(port_error) != "no_route":
+        return _closed_ssh_probe_result(port_error)
 
+    ssh_connected = False
     try:
         os_name, os_release, arch, rc_local_autostart = _probe_remote_os_info_conn(connection)
+        ssh_connected = True
         elf_endianness_probe = _probe_remote_elf_endianness_result_conn(connection)
         airport_identity = probe_remote_airport_identity_conn(connection)
     except SshAuthenticationError as exc:
@@ -618,6 +629,8 @@ def probe_device_conn(connection: SshConnection) -> ProbeResult:
             error=str(exc), os_name="", os_release="", arch="", elf_endianness="unknown",
         )
     except TransportError as exc:
+        if port_error is not None and not ssh_connected and isinstance(exc, (SshNetworkError, SshConnectTimeout)):
+            return _closed_ssh_probe_result(port_error)
         return ProbeResult(
             ssh_status=SshAccessStatus.TRANSPORT_FAILED,
             error=str(exc) or "SSH transport failed.",

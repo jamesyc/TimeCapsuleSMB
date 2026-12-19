@@ -33,6 +33,7 @@ from timecapsulesmb.device.probe import (
 from timecapsulesmb.transport.errors import (
     SshAlgorithmNegotiationError,
     SshAuthenticationError,
+    SshConnectTimeout,
     SshLocalNetworkFilteredError,
     SshNetworkError,
 )
@@ -1109,6 +1110,69 @@ class ProbeTests(unittest.TestCase):
         # may be a slow device (services.configure looks again).
         self.assertEqual(result.ssh_port_error, "timed out")
         connect_mock.assert_called_once_with("10.0.0.2", 22)
+        run_ssh_mock.assert_not_called()
+
+    def test_probe_device_conn_tries_ssh_when_tcp_probe_gets_no_route(self) -> None:
+        # macOS Sequoia Local Network privacy can fail Python sockets with
+        # [Errno 65] No route to host while /usr/bin/ssh succeeds (issue #460).
+        connection = SshConnection("root@10.0.0.2", "pw", "-o StrictHostKeyChecking=no")
+        identity = probe.AirportIdentityProbeResult(model="AirPort Time Capsule", syap="113", detail="ok")
+
+        with mock.patch("timecapsulesmb.device.probe.tcp_connect_error", return_value="[Errno 65] No route to host") as connect_mock, \
+                mock.patch("timecapsulesmb.device.probe._probe_remote_os_info_conn", return_value=("NetBSD", "6.0", "evbarm", False)) as os_mock, \
+                mock.patch("timecapsulesmb.device.probe._probe_remote_elf_endianness_result_conn", return_value=probe.ElfEndiannessProbeResult("little")), \
+                mock.patch("timecapsulesmb.device.probe.probe_remote_airport_identity_conn", return_value=identity):
+            result = probe.probe_device_conn(connection)
+
+        connect_mock.assert_called_once_with("10.0.0.2", 22)
+        os_mock.assert_called_once_with(connection)
+        self.assertEqual(result.ssh_status, SshAccessStatus.OPEN_AUTHENTICATED)
+        self.assertTrue(result.ssh_port_reachable)
+        self.assertTrue(result.ssh_authenticated)
+        self.assertEqual(result.os_name, "NetBSD")
+        self.assertEqual(result.os_release, "6.0")
+        self.assertEqual(result.arch, "evbarm")
+        self.assertEqual(result.elf_endianness, "little")
+
+    def test_probe_device_conn_reports_closed_when_no_route_and_ssh_cannot_reach(self) -> None:
+        connection = SshConnection("root@10.0.0.2", "pw", "-o StrictHostKeyChecking=no")
+        no_route = "[Errno 65] No route to host"
+
+        for exc in (
+            SshNetworkError("ssh: connect to host 10.0.0.2 port 22: No route to host"),
+            SshConnectTimeout("Timed out connecting to the device over SSH: Connection timed out"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch("timecapsulesmb.device.probe.tcp_connect_error", return_value=no_route), \
+                        mock.patch("timecapsulesmb.device.probe._probe_remote_os_info_conn", side_effect=exc):
+                    result = probe.probe_device_conn(connection)
+
+                self.assertEqual(result.ssh_status, SshAccessStatus.CLOSED)
+                self.assertEqual(result.error, "SSH is not reachable yet.")
+                self.assertEqual(result.ssh_port_error, no_route)
+
+    def test_probe_device_conn_keeps_transport_failed_when_ssh_drops_after_no_route_login(self) -> None:
+        connection = SshConnection("root@10.0.0.2", "pw", "-o StrictHostKeyChecking=no")
+        dropped = SshNetworkError("Connection to 10.0.0.2 closed by remote host.")
+
+        with mock.patch("timecapsulesmb.device.probe.tcp_connect_error", return_value="[Errno 65] No route to host"), \
+                mock.patch("timecapsulesmb.device.probe._probe_remote_os_info_conn", return_value=("NetBSD", "6.0", "evbarm", False)), \
+                mock.patch("timecapsulesmb.device.probe._probe_remote_elf_endianness_result_conn", side_effect=dropped):
+            result = probe.probe_device_conn(connection)
+
+        self.assertEqual(result.ssh_status, SshAccessStatus.TRANSPORT_FAILED)
+        self.assertEqual(result.error, str(dropped))
+
+    def test_probe_device_conn_does_not_try_ssh_on_mixed_no_route_and_refused(self) -> None:
+        connection = SshConnection("root@10.0.0.2", "pw", "-o StrictHostKeyChecking=no")
+        mixed = "[Errno 65] No route to host; [Errno 61] Connection refused"
+
+        with mock.patch("timecapsulesmb.device.probe.tcp_connect_error", return_value=mixed), \
+                mock.patch("timecapsulesmb.device.probe.run_ssh") as run_ssh_mock:
+            result = probe.probe_device_conn(connection)
+
+        self.assertEqual(result.ssh_status, SshAccessStatus.CLOSED)
+        self.assertEqual(result.ssh_port_error, mixed)
         run_ssh_mock.assert_not_called()
 
     def test_probe_keeps_an_ssh_timeout_so_its_error_keeps_the_timeouts_guidance(self) -> None:
