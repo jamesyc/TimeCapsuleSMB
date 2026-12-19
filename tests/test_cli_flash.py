@@ -42,6 +42,7 @@ from timecapsulesmb.core.error_codes import ErrorCode
 from tests.reboot_support import FakeAcpDevice
 from timecapsulesmb.services.reboot import reboot_device
 from timecapsulesmb.device.acpd import RestartVerdict
+from tests.release_world import Release, ReleaseWorld
 from tests.flash_fixtures import (
     FakeAcpdWriter,
     acp_flash_write,
@@ -2288,6 +2289,27 @@ class CliFlashTests(CliTestCase):
                          ("failed", "pre_write_validation", False))
         flash_service.require_backup_fresh_for_plan(manifest)
         self.assertIn("flash_error_stage=pre_write_validation", command_context.finish.call_args.kwargs["error"])
+
+    def test_a_patch_is_verified_after_a_release_that_began_during_the_write(self) -> None:
+        output = io.StringIO()
+        primary = make_bank(release=b"NetBSD 4.0_STABLE #0: current")
+        secondary = make_bank(release=b"NetBSD 4.0_BETA2 #0: old")
+        command_context = FakeCommandContext(compatibility=self.make_supported_netbsd4_stable_compatibility())
+        world, writer = ReleaseWorld(Release(-100)), FakeAcpdWriter(primary)
+        writer.cks1 = world.acp_read(writer.cks1)
+        with tempfile.TemporaryDirectory() as tmp:
+            template_path = Path(tmp) / "7.8.1.basebinary"
+            template_path.write_bytes(firmware_template(primary, product_id=113))
+            with zopfli_available(), self.flash_cli(command_context), world.patched(), \
+                    mock.patch("timecapsulesmb.services.flash.read_flash_inputs", return_value=flash_inputs(primary, secondary)), \
+                    writer.patched(), redirect_stdout(output):
+                rc = cli_flash.main(["--patch", "--yes", "--firmware-template", str(template_path),
+                                     "--backup-dir", str(Path(tmp) / "backup")])
+            manifest = json.loads((Path(tmp) / "backup" / "manifest.json").read_text())
+
+        self.assertEqual((rc, writer.writes, world.stops), (0, 1, [277]))
+        self.assertEqual(manifest["write_outcome"]["status"], "validated")
+        self.assertIn("Stopped a stuck program of Apple's AirPort service.", output.getvalue())
 
     def test_flash_write_postwrite_acp_checksum_error_is_reported_without_traceback(self) -> None:
         output = io.StringIO()

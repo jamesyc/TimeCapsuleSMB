@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.cli_support import CliTestCase, FakeCommandContext
+from tests.release_world import Release, ReleaseWorld
 from tests.flash_fixtures import (
     FULL_BANK_OS_RELEASE,
     FakeFlashDevice,
@@ -681,6 +682,48 @@ class SecondaryRefreshServiceTests(unittest.TestCase):
 
         self.assertIsNone(error)
         self.assertEqual(events[:4], ["acp read", "write_secondary_bank", "write command", "post_write_validation"])
+
+    def write_beside_a_release(self, held: int, *, stubborn: bool = False):
+        """write_flash_plan on a device where a DHCPv6 release (README F25)
+        begins at the ACP read numbered `held`: cks1, then after the write cks2
+        and cks1 again."""
+        self.setUp()  # Each write uses up its backup.
+        bundle, plan = self.plan()
+        flash, world, asked = device(), ReleaseWorld(), []
+        answer = world.acp_read(flash.get_property)
+
+        def read(host: str, password: str, name: str) -> object:
+            asked.append(name)
+            if len(asked) == held:
+                world.releases.append(Release(world.now, stubborn=stubborn))
+            return answer(host, password, name)
+
+        flash.get_property = read  # type: ignore[method-assign]
+        error = None
+        with world.patched(), self.patched_device(flash):
+            try:
+                flash_service.write_flash_plan(target=self.target, bundle=bundle, plan=plan)
+            except FlashAnalysisError as exc:
+                error = exc
+        return error, world, flash_service.load_flash_manifest(self.backup_dir)["write_outcome"]
+
+    def test_a_good_write_is_verified_after_a_release_that_began_beside_it(self) -> None:
+        for held in (1, 2, 3):
+            with self.subTest(held=held):
+                error, world, outcome = self.write_beside_a_release(held)
+                self.assertIsNone(error)
+                self.assertEqual((world.stops, outcome["status"]), ([277], "validated"))
+
+    def test_a_release_that_outlives_the_wait_leaves_the_write_unverified(self) -> None:
+        for held, code, stage, modified in (
+            (1, ErrorCode.REMOTE_ERROR, "pre_write_validation", False),
+            (2, ErrorCode.FLASH_SECONDARY_WRITE_NOT_VERIFIED, "post_write_validation", True),
+        ):
+            with self.subTest(held=held):
+                error, _world, outcome = self.write_beside_a_release(held, stubborn=True)
+                self.assertEqual(error.code, code)
+                self.assertEqual((outcome["status"], outcome["stage"], outcome["write_may_have_modified_device"]),
+                                 ("failed", stage, modified))
 
     def test_a_failed_write_is_recorded_as_possibly_modifying_the_device(self) -> None:
         flash = device()

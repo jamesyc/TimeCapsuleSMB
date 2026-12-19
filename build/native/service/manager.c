@@ -307,6 +307,8 @@ struct manager {
     int procs_valid, procs_unreadable;
     /* Passes that stopped leftover DHCPv6 clients, counted for the log. */
     unsigned dhcp6_cleanups;
+    /* Stuck DHCPv6 releases stopped (README F25), counted for the log. */
+    unsigned releases_stopped;
     /* Buffer-cache stall recovery (bufstall.h); process-local by design. */
     struct tc_bufstall bufstall;
     long long report_at;
@@ -941,7 +943,7 @@ static void pump_storage(struct manager *m, long long now) {
 }
 static const char *role_name(enum tc_process_role role) {
     static const char *const names[] = {"process", "smbd", "discovery", "telemetry", "rsync",
-                                        "wcifsfs", "wcifsnd", "diskd", "diskd"};
+                                        "wcifsfs", "wcifsnd", "diskd", "diskd", "dhclient -6 -r"};
     return (size_t)role < sizeof(names) / sizeof(names[0]) ? names[role] : "process";
 }
 /* The listeners families lacks, for the log. */
@@ -1143,9 +1145,20 @@ static void apply_audit(struct manager *m, long long now) {
         /* SIGTERM is routine cleanup. A process that outlives it is rare and
          * worth one line; later audits resend SIGKILL quietly. */
         if (signals[i].first_kill)
-            timestamped_fprintf(stderr, "manager: foreign %s pid %d (group %d) ignored SIGTERM for %lld ms; sending SIGKILL\n",
-                                role_name(signals[i].role), (int)signals[i].pid, (int)signals[i].group,
-                                signals[i].waited_ms);
+            timestamped_fprintf(stderr, "manager: %s%s pid %d (group %d) ignored SIGTERM for %lld ms; sending SIGKILL\n",
+                                signals[i].role == TC_PROC_STUCK_RELEASE ? "" : "foreign ", role_name(signals[i].role),
+                                (int)signals[i].pid, (int)signals[i].group, signals[i].waited_ms);
+        /* This TERM is worth a line: an ACPd that waited for the release did
+         * not answer its network port. Only as the count doubles, like the
+         * leftover clients' line (stop_leftover_dhcp6): each link-up can bring
+         * another. */
+        if (signals[i].role == TC_PROC_STUCK_RELEASE && !signals[i].waited_ms) {
+            m->releases_stopped++;
+            if (!(m->releases_stopped & (m->releases_stopped - 1)))
+                timestamped_fprintf(stderr, "manager: stopping Apple's dhclient -6 -r pid %d, which would never exit "
+                                            "(count %u, next logged at %u)\n", (int)signals[i].pid,
+                                    m->releases_stopped, 2 * m->releases_stopped);
+        }
         kill(signals[i].pid, signals[i].sig);
         tc_stopper_sent(&m->stopper, &signals[i]);
     }

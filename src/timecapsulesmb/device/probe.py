@@ -682,6 +682,11 @@ class AirportAcpReading:
     `listed_by_bonjour`: a lookup by the saved MAC after this read failed
     found the device's record still listing this address
     (services.runtime.confirm_device_address).
+    `saved_mac`: for a read that failed there, the MAC of the device the
+    command is for, so a later read at this address can tell another one.
+    `release_held`: a DHCPv6 release of Apple's held ACPd's listener when the
+    wait for it was over, which is why this read went unanswered
+    (device.dhcp6_release.settled_reading).
     """
 
     password_matches: bool | None
@@ -690,6 +695,14 @@ class AirportAcpReading:
     airport_name: str | None = None
     airport_dns_name: str | None = None
     listed_by_bonjour: bool = False
+    saved_mac: str | None = None
+    release_held: bool = False
+
+    @property
+    def unanswered(self) -> bool:
+        """ACP was asked and did not answer. A read without a password has no
+        error: it never asked the device."""
+        return self.password_matches is None and bool(self.error)
 
 
 # Every read asks for the names that identify a device as well: one request,
@@ -748,7 +761,7 @@ def read_admin_password(connection: SshConnection) -> AirportAcpReading:
 def password_check_fields(reading: AirportAcpReading) -> dict[str, object]:
     """Debug fields for a password check; an unknown result says why."""
     fields: dict[str, object] = {"sypw_check": PASSWORD_CHECK_RESULTS[reading.password_matches]}
-    if reading.password_matches is None and reading.error:
+    if reading.unanswered:
         fields["acp_read_error"] = reading.error[:200]
     return fields
 

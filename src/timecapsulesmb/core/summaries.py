@@ -102,6 +102,11 @@ SUMMARY_KEYS: dict[str, tuple[str, ...]] = {
     "flash_restore_write_validated_manual_reboot": (),
     "flash_restore_secondary_write_validated": (),
     "flash_write_completed": (),
+    # Apple's AirPort service left its network port unanswered, and a command
+    # waits for it, or stopped Apple's stuck program behind it
+    # (device.dhcp6_release.settle_release).
+    "acpd.waiting_for_network": (),
+    "acpd.stopped_stuck_release": (),
     # Deploy found a migration an interrupted deploy left running.
     "migration.waiting_for_previous": (),
     # Metadata migration: values kept in legacy storage (issue 345), one

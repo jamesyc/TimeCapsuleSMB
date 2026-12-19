@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -816,6 +817,35 @@ class AcpdProblemsTests(unittest.TestCase):
         problems, _ps = self.problems(restart=HUNG, network_reading=READ_UNANSWERED, network_answers=False)
         self.assertEqual([problem.code for problem in problems], ["restart_never_happened"])
         self.network.assert_not_called()
+
+    def test_a_release_that_held_the_listener_is_the_problem_without_a_read_through_ssh(self) -> None:
+        held = replace(READ_UNANSWERED, release_held=True)
+        # Seen, so the listener is not read again: an answer by then would
+        # blame this computer's path, and a silence names three causes.
+        for network_answers in (True, False):
+            with self.subTest(network_answers=network_answers):
+                problems, _ps = self.problems(network_reading=held, network_answers=network_answers)
+                self.assertEqual([(problem.code, problem.error_code) for problem in problems],
+                                 [("release_held", ErrorCode.ACPD_RELEASE_HELD)])
+                self.assertNotIn("broken", acpd.problem_message(problems[0], note=problems[0].note))
+                self.assertFalse(problems[0].gone or problems[0].sharing_off)
+                self.network.assert_not_called()
+        # A stuck disk beside it is reported first.
+        self.assertTrue(acpd.disk_stall_could_explain(problems))
+
+    def test_what_breaks_acpd_itself_replaces_a_release_that_held_the_listener(self) -> None:
+        from tests.test_diskd_handoff import WEDGED_NETBSD4
+        held = replace(READ_UNANSWERED, release_held=True)
+        for name, device, codes in (
+            ("ACPd silent to its own acp", {"answers": False}, ["syut_silent"]),
+            ("diskd stuck on ACPd", {"listing": WEDGED_NETBSD4}, ["diskd_stuck"]),
+            ("a restart that hung", {"restart": HUNG}, ["restart_never_happened"]),
+            # Its own problem, not the silence's cause: both are true.
+            ("a stuck fork", {"listing": STUCK_BEFORE_REBOOT}, ["stuck_child", "release_held"]),
+        ):
+            with self.subTest(name):
+                problems, _ps = self.problems(network_reading=held, **device)
+                self.assertEqual([problem.code for problem in problems], codes)
 
     def test_a_stuck_diskd_replaces_the_silent_listener_it_causes(self) -> None:
         from tests.test_diskd_handoff import WEDGED_NETBSD4

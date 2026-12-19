@@ -363,6 +363,7 @@
 "doctor.check.process_listing_timed_out_wifi" = "Het weergeven van de processen van het apparaat duurde te lang, hoewel inloggen via SSH werkte. Het apparaat is via Wi-Fi in plaats van een Ethernet-kabel met zijn netwerk verbonden, en een trage verbinding kan de oorzaak zijn. SMB wordt niet opnieuw gecontroleerd en logboeken op de schijf van het apparaat worden niet gelezen.";
 "doctor.check.disk_volumes_in_memory" = "Een volume van het apparaat bestaat alleen tot de volgende herstart: ‘Wis schijf’ in AirPort-configuratieprogramma kon de partitietabel van de schijf niet vervangen. Alles wat sinds dat wissen erop is bewaard, ook Time Machine-reservekopieën, gaat bij de volgende herstart verloren. Kopieer alles wat u nodig hebt voordat het apparaat opnieuw opstart. Gebruik daarna voor de interne schijf ‘Interne schijf opnieuw formatteren’; verwijder een USB-schijf van het apparaat en wis hem, voordat u hem weer aansluit, op een Mac in Schijfhulpprogramma als ‘Mac OS uitgebreid (journaled)’.";
 "doctor.check.acpd_gone" = "De AirPort-dienst van Apple (ACPd) op het apparaat is gestopt. Koppel het apparaat los, wacht 10 seconden en sluit het vervolgens weer aan.";
+"doctor.check.acpd_release_held" = "De AirPort-service van Apple wacht op een van zijn eigen programma's, dat is vastgelopen, en reageert niet op het netwerk (een fout in de firmware van Apple). Bestandsdeling werkt misschien nog. Voer ‘Samba installeren / bijwerken’ uit: dat stopt dit programma en installeert een versie die dat zelf doet.";
 "doctor.check.disk_failing" = "De schijf van het apparaat meldde fouten die niet konden worden hersteld, dus de schijf is waarschijnlijk defect en bestandsdeling staat uit. Opnieuw installeren repareert de schijf niet, en het AirPort-configuratieprogramma kan de schijf nog steeds als in orde tonen. Kopieer de bestanden die u nodig hebt, vervang de schijf, wis daarna de nieuwe schijf in het AirPort-configuratieprogramma en voer ‘Samba installeren / bijwerken’ uit.";
 "doctor.check.disk_errors_logged" = "De schijf van het apparaat meldde fouten die niet konden worden hersteld, dus de schijf is mogelijk defect. Bestandsdeling werkt voorlopig nog. Kopieer de bestanden die u nodig hebt.";
 "doctor.check.disk_errors_logged_internal" = "De interne schijf meldde fouten die niet konden worden hersteld, dus de schijf is mogelijk defect. Bestandsdeling werkt voorlopig nog. Kopieer de bestanden die u nodig hebt.";
@@ -391,6 +392,8 @@
 "event.summary.result.failed" = "Mislukt";
 "event.summary.result.finished" = "Klaar";
 "event.summary.stage" = "%@: %@";
+"backend.summary.acpd.stopped_stuck_release" = "Een vastgelopen programma van de AirPort-service van Apple is gestopt. Dit wijzigt geen bestanden of instellingen.";
+"backend.summary.acpd.waiting_for_network" = "De AirPort-service van Apple reageert nog niet op het netwerk. Er wordt maximaal 2 minuten op gewacht...";
 "backend.summary.activation_already_active" = "De NetBSD 4-software was al actief.";
 "backend.summary.activation_completed" = "NetBSD 4-activering voltooid.";
 "backend.summary.configuration_saved" = "Configuratie opgeslagen en SSH-authenticatie gecontroleerd.";
@@ -1281,6 +1284,10 @@
 "backend.recovery.acpd_network_silent.message" = "Het apparaat reageerde niet op een AirPort ACP-aanvraag, niet vanaf deze Mac en niet via SSH. De verbinding met het apparaat is te traag, het apparaat heeft te veel bestanden geopend (meerdere Macs die tegelijk verbonden zijn kunnen dit veroorzaken), of de AirPort-service van Apple (ACPd) reageert niet meer op het netwerk (een fout in de firmware van Apple). Bestandsdeling werkt misschien nog. Er is niets gewijzigd.";
 "backend.recovery.acpd_network_silent.action.1" = "Als de verbinding met het apparaat traag kan zijn, zoals een zwakke Wi-Fi-verbinding, probeer het dan opnieuw via Ethernet.";
 "backend.recovery.acpd_network_silent.action.2" = "Probeer anders de stekker 10 seconden uit het apparaat te halen, hem er weer in te steken en 2 minuten te wachten.";
+"backend.recovery.acpd_release_held.title" = "Apple ACPd wacht op een vastgelopen programma";
+"backend.recovery.acpd_release_held.message" = "De AirPort-service van Apple wacht op een van zijn eigen programma's, dat is vastgelopen, en reageert niet op het netwerk (een fout in de firmware van Apple). TimeCapsuleSMB heeft 2 minuten gewacht zonder antwoord te krijgen. Bestandsdeling werkt misschien nog. Er is niets gewijzigd.";
+"backend.recovery.acpd_release_held.action.1" = "Wacht 2 minuten en probeer het daarna opnieuw.";
+"backend.recovery.acpd_release_held.action.2" = "Als dit opnieuw gebeurt, probeer dan de stekker 10 seconden uit het apparaat te halen, hem er weer in te steken en 2 minuten te wachten.";
 "backend.recovery.acpd_quit.title" = "Apple ACPd is gestopt";
 "backend.recovery.acpd_quit.message" = "De AirPort-dienst van Apple (ACPd) op het apparaat is gestopt en start pas weer nadat het apparaat opnieuw is opgestart. Zonder deze dienst kan bestandsdeling niet starten en kan het apparaat niet via het netwerk worden bijgewerkt of opnieuw worden opgestart. Dit is een fout in de firmware van Apple, niet in TimeCapsuleSMB.";
 "backend.recovery.acpd_quit.action.1" = "Koppel het apparaat los, wacht 10 seconden en sluit het vervolgens weer aan.";
@@ -1641,6 +1648,8 @@
 "timeline.stage.verify_runtime_activation.title" = "SMB-start controleren";
 "timeline.stage.verify_runtime_reboot.detail" = "Het apparaat is weer online. Wachten tot de beheerde services zijn opgestart.";
 "timeline.stage.verify_runtime_reboot.title" = "SMB-start controleren";
+"timeline.stage.wait_for_airport_service.detail" = "De AirPort-service van Apple reageert nog niet op het netwerk. Dit kan maximaal 2 minuten duren.";
+"timeline.stage.wait_for_airport_service.title" = "Wachten op de AirPort-service";
 "timeline.stage.wait_for_device_startup.title" = "Wachten tot het apparaat klaar is met opstarten";
 "timeline.stage.wait_for_previous_migration.detail" = "Wachten op een metadatamigratie die een onderbroken installatie op het apparaat heeft laten doorlopen.";
 "timeline.stage.wait_for_previous_migration.title" = "Wachten op eerdere migratie";

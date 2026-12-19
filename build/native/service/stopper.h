@@ -2,9 +2,10 @@
 #define TC_STOPPER_H
 #include "inspect.h"
 
-/* Foreign copies of the runtime's roles, and Apple's daemons that would take
- * its ports, as the audit (inspect.c) classifies them: each is sent TERM at
- * every audit, then SIGKILL from TC_STALE_KILL_MS after first seen.
+/* Foreign copies of the runtime's roles, Apple's daemons that would take its
+ * ports, and the DHCPv6 release that hangs ACPd, as the audit (inspect.c)
+ * classifies them: each is sent TERM at every audit, then SIGKILL from
+ * TC_STALE_KILL_MS after first seen.
  * README "Stopping processes" sets
  * this beside the other two stop policies: the manager's own children
  * (process.c) and Apple's stock diskd (diskd.c, TERM once when idle, never
@@ -13,7 +14,8 @@
 #define TC_STALE_KILL_MS 10000
 #endif
 
-/* What each kind of target holds back until it is gone. */
+/* What each kind of target holds back until it is gone; the stuck release,
+ * nothing. */
 enum { BLOCK_SMB = 1, BLOCK_RSYNC = 2, BLOCK_DISCOVERY = 4, BLOCK_TELEMETRY = 8 };
 
 /* Who the manager's own roles are, so their processes are never targets. */

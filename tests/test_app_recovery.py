@@ -845,6 +845,8 @@ class FieldSituationCardTests(unittest.TestCase):
         # Apple's services.
         ('Apple ACPd does not answer the network', 'deploy', 'acpd_network_silent', None,
          'acpd_network_silent', ['run_checkup'], True),
+        ("Apple ACPd held by its own stuck program", 'deploy', 'acpd_release_held', None,
+         'acpd_release_held', ['run_checkup'], True),
         ('Apple ACPd quit', 'deploy', 'acpd_quit', None,
          'acpd_quit', ['run_checkup'], False),
         ("Apple's disk service is still handing over", 'deploy', 'diskd_handoff_pending', None,

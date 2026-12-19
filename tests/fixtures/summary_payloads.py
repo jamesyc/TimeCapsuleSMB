@@ -48,6 +48,7 @@ from timecapsulesmb.services.flash import (
     save_acp_flash_payload,
     save_write_record,
 )
+from timecapsulesmb.device.dhcp6_release import STOPPED_STUCK_RELEASE, WAITING_FOR_AIRPORT_SERVICE
 from timecapsulesmb.services.maintenance import fsck_failure_message, fsck_plan_to_jsonable, FsckTarget
 from timecapsulesmb.services.reachability import ReachabilityCheck, ReachabilityResult, result_from_checks, run_reachability
 from timecapsulesmb.services.deploy import (
@@ -567,6 +568,8 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
         rows.append((name, result, "set-ssh", True, contracts.set_ssh_payload(ssh_result)))
     rows.extend(_kept_values_logs())
     rows.extend(_skipped_logs())
+    rows.append(("log_stopped_stuck_release", "log", "deploy", True, STOPPED_STUCK_RELEASE))
+    rows.append(("log_waiting_for_airport_service", "log", "deploy", True, WAITING_FOR_AIRPORT_SERVICE))
     rows.append(("log_waiting_for_previous_migration", "log", "deploy", True, WAITING_FOR_PREVIOUS_MIGRATION))
     rows.append(("log_migration_not_converted_memory", "log", "deploy", True, MIGRATION_NOT_CONVERTED_MEMORY))
     rows.append(("log_migration_not_removed_memory", "log", "deploy", True, MIGRATION_NOT_REMOVED_MEMORY))

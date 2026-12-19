@@ -173,7 +173,9 @@ from timecapsulesmb.transport.errors import (
     SshNetworkError,
 )
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, SshError, parse_ssh_client_diagnostics
+from timecapsulesmb.device import probe as device_probe
 from timecapsulesmb.device.acpd import RestartVerdict
+from tests.release_world import Release, ReleaseWorld
 
 
 DEFAULT_SMB_PORT_CHECK = object()
@@ -375,6 +377,10 @@ class CheckTests(unittest.TestCase):
         resolved_values = values or self.valid_doctor_values()
         mocks = SimpleNamespace()
         with ExitStack() as stack:
+            if device_reading is not None and device_reading.error and not isinstance(device_probe.read_airport_acp, mock.Mock):
+                # A device that left the first read unanswered leaves the next
+                # one too, unless the test says what it does.
+                stack.enter_context(mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=device_reading))
             # A startup window is waited out on this clock, never in real time.
             mocks.clock = clock or FakeClock(delegate_sleep=True)
             stack.enter_context(mock.patch("timecapsulesmb.checks.doctor_steps._clock", mocks.clock))
@@ -3479,9 +3485,11 @@ class CheckTests(unittest.TestCase):
         kern_limits: object = "",
         process_table: tuple[str, str] = ("", ""),
         device_reading=None,
+        on_stage=None,
     ):
         debug_fields: dict[str, object] = {}
-        snapshot_mock = mock.Mock(side_effect=snapshot) if isinstance(snapshot, Exception) else mock.Mock(return_value=snapshot)
+        raises_or_calls = isinstance(snapshot, Exception) or callable(snapshot)
+        snapshot_mock = mock.Mock(side_effect=snapshot) if raises_or_calls else mock.Mock(return_value=snapshot)
         order: list[str] = []
         def read_locks(connection, patterns):
             order.append("disk locks" if patterns == FILE_LOCKS_DISK_TDBS else "locks")
@@ -3502,6 +3510,7 @@ class CheckTests(unittest.TestCase):
         log_tail_mock = mock.Mock(return_value={})
         with mock.patch("timecapsulesmb.checks.doctor_steps.time.sleep") as sleep_mock:
             run = self.run_doctor_with_mocks(
+                on_stage=on_stage,
                 # The device's own SMB check is what a short process table
                 # must protect, so these cases run it.
                 real_device_smb=True,
@@ -4314,6 +4323,123 @@ class CheckTests(unittest.TestCase):
 
         self.assertEqual([result.details["acpd_problem"] for result in self.apple_acpd_failures(run)], ["syut_silent"])
         self.assertEqual([r for r in run.results if r.details.get("code") == "disk_not_responding"], [])
+
+    def run_doctor_while_a_release_holds_acpd(
+        self, *releases: Release, read_again: AirportAcpReading | None = None, saved_mac: bool = True,
+    ):
+        """Doctor on a device whose ACPd waits for these DHCPv6 releases
+        (README F25) when this computer first reads it."""
+        self.world = world = ReleaseWorld(*releases)
+        unanswered = AirportAcpReading(password_matches=None, error="ACP receive failed: timed out")
+        answer = read_again or AirportAcpReading(password_matches=True)
+        self.stages: list[tuple[str, str | None]] = []
+        self.listed_at: list[float] = []
+
+        def list_processes(_connection) -> str:
+            self.listed_at.append(world.now)
+            return self.HEALTHY_SMBD_ROW
+
+        with world.patched(), mock.patch(
+            "timecapsulesmb.device.probe.read_airport_acp", side_effect=lambda *_a, **_k: answer if world.read() else unanswered,
+        ) as self.reads:
+            return self.run_doctor_with_process_snapshot(
+                list_processes,
+                device_reading=unanswered if saved_mac else None,
+                on_stage=lambda *stage: self.stages.append(stage),
+            )
+
+    def password_results(self, run) -> list[tuple[str, str]]:
+        return [(r.status, r.domain) for r in run.results if "saved password" in r.message and r.domain == "computer"]
+
+    def test_run_doctor_checks_waits_for_a_release_that_holds_acpd(self) -> None:
+        for saved_mac in (True, False):
+            with self.subTest(saved_mac=saved_mac):
+                run = self.run_doctor_while_a_release_holds_acpd(Release(-20, 40), saved_mac=saved_mac)
+
+                self.assertEqual(self.apple_acpd_failures(run), [])
+                self.assertFalse(run.fatal)
+                # People watching see the wait, and that the checks go on.
+                self.assertEqual(self.stages, [
+                    ("wait_for_airport_service",
+                     "Apple's AirPort service does not answer over the network yet. Waiting up to 2 minutes for it..."),
+                    ("run_checks", None),
+                ])
+                # One line on the password, from the read after the wait, and
+                # a process list as fresh.
+                self.assertEqual(self.password_results(run), [("PASS", "computer")])
+                self.assertGreater(self.listed_at[0], 40)
+                self.assertEqual(run.debug_fields["sypw_check"], "match")
+                self.assertEqual((run.debug_fields["acpd_release"]["ended"], run.debug_fields["acpd_release"]["answered"]),
+                                 ("ended", True))
+
+    def test_run_doctor_checks_reports_a_password_rejected_after_the_wait(self) -> None:
+        run = self.run_doctor_while_a_release_holds_acpd(
+            Release(-20, 40), read_again=AirportAcpReading(password_matches=False))
+
+        self.assertEqual(self.password_results(run), [("WARN", "computer")])
+        # Samba takes its password from the whole one, so its login is not checked.
+        run.mocks.check_authenticated_smb_listing.assert_not_called()
+
+    def test_run_doctor_checks_never_stops_a_release_and_says_what_does(self) -> None:
+        for age in (5, 300):
+            with self.subTest(age=age):
+                run = self.run_doctor_while_a_release_holds_acpd(Release(-age))
+
+                self.assertEqual(self.world.stops, [])
+                held = [r for r in run.results if r.details.get("code") == "acpd_release_held"]
+                self.assertEqual([r.status for r in held], ["FAIL"])
+                self.assertIn('Run "Install / Update Samba" (tcapsule deploy)', held[0].message)
+                # Seen, so in place of the silence with three possible causes
+                # and its advice: no unplug, and no Ethernet cable, which can
+                # bring the next release.
+                self.assertEqual(self.apple_acpd_failures(run), [])
+                self.assertFalse(any("Unplug" in r.message or "slow" in r.message for r in held))
+                self.assertEqual(self.password_results(run), [("INFO", "computer")])
+                self.assertEqual(run.debug_fields["acpd_release"]["ended"], "held")
+        # One asleep as long as the wait is not waited for.
+        self.assertEqual(self.stages, [("run_checks", None)])
+
+    def test_run_doctor_checks_calls_no_release_stuck_that_ends_by_itself(self) -> None:
+        run = self.run_doctor_while_a_release_holds_acpd(Release(-5, 64), Release(66, 135, pid=278))
+
+        self.assertEqual([r for r in run.results if r.details.get("code") == "acpd_release_held"], [])
+        self.assertEqual(self.password_results(run), [("PASS", "computer")])
+
+    def test_run_doctor_checks_goes_on_when_ssh_fails_during_the_wait(self) -> None:
+        # Before a release was seen, the failure says nothing; after one, the
+        # wait goes on (tests/test_dhcp6_release.py).
+        with mock.patch("timecapsulesmb.device.dhcp6_release.find_release", side_effect=SshCommandTimeout("timed out")), \
+                mock.patch("timecapsulesmb.device.acpd.acpd_answers_network", return_value=False):
+            run = self.run_doctor_with_process_snapshot(
+                self.HEALTHY_SMBD_ROW,
+                device_reading=AirportAcpReading(password_matches=None, error="ACP receive failed: timed out"),
+            )
+
+        # The first reading stands, and the listener read through SSH judges it.
+        self.assertEqual(self.password_results(run), [("INFO", "computer")])
+        self.assertEqual(run.debug_fields["acpd_release"], {"ended": "none", "answered": False})
+        self.assertEqual([r.details["acpd_problem"] for r in self.apple_acpd_failures(run)], ["network_silent"])
+        run.mocks.probe_managed_smbd_conn.assert_called()
+
+    def test_run_doctor_checks_names_no_release_for_a_port_silent_without_one(self) -> None:
+        with mock.patch("timecapsulesmb.device.acpd.acpd_answers_network", return_value=False):
+            run = self.run_doctor_with_process_snapshot(
+                self.HEALTHY_SMBD_ROW,
+                device_reading=AirportAcpReading(password_matches=None, error="ACP receive failed: timed out"),
+            )
+
+        self.assertEqual([r.details["acpd_problem"] for r in self.apple_acpd_failures(run)], ["network_silent"])
+        self.assertEqual(run.debug_fields["acpd_release"], {"ended": "none", "answered": False})
+
+    def test_a_finished_doctor_run_reports_the_release_it_waited_for(self) -> None:
+        # On passing runs too: debug fields reach telemetry only with an error.
+        run = self.run_doctor_while_a_release_holds_acpd(Release(-20, 40))
+        fields = doctor_finished_fields(run.results, run.fatal, run.debug_fields)
+        self.assertFalse(fields["fatal"])
+        self.assertEqual((fields["acpd_release"]["ended"], fields["acpd_release"]["stopped"]), ("ended", 0))
+        # Nothing to report for a port that answered at once.
+        run = self.run_doctor_with_process_snapshot(self.HEALTHY_SMBD_ROW)
+        self.assertIsNone(doctor_finished_fields(run.results, run.fatal, run.debug_fields)["acpd_release"])
 
     SSHD_ROW = "  107 1 15 S 0 select 0:00.32 sshd"
     LISTING_END = "tcapsule-ps: end"

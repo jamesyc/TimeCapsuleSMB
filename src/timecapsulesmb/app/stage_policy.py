@@ -98,6 +98,7 @@ _POLICIES: dict[tuple[str, str], StagePolicy] = {
     ("doctor", "resolve_connection"): StagePolicy(REMOTE_READ, True, "Resolve the configured SSH connection."),
     ("doctor", "run_checks"): StagePolicy(REMOTE_READ, True, "Run local and remote diagnostic checks."),
     ("doctor", "wait_for_device_startup"): StagePolicy(REMOTE_READ, True, "Wait for device services that are still starting after a boot."),
+    ("doctor", "wait_for_airport_service"): StagePolicy(REMOTE_READ, True, "Wait for Apple's AirPort service to answer over the network again."),
     ("doctor", "finish_checks"): StagePolicy(REMOTE_READ, True, "Run the remaining checks after waiting for device startup."),
     ("activate", "load_config"): StagePolicy(LOCAL_READ, True, "Read activation configuration."),
     ("activate", "resolve_managed_target"): StagePolicy(REMOTE_READ, True, "Resolve and probe the NetBSD 4 target."),

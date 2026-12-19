@@ -415,7 +415,7 @@ class CliSetSshTests(CliTestCase):
                             rc = set_ssh.main(argv)
         return rc, output.getvalue(), disable_mock, input_mock
 
-    def test_set_ssh_disable_refuses_a_password_the_device_would_reject_before_asking(self) -> None:
+    def test_set_ssh_disable_refuses_a_password_the_device_would_reject_before_changing_anything(self) -> None:
         # Both the prompted (legacy) and the explicit --disable path: SSH is
         # not turned off and no reboot is requested with a password ACP rejects.
         for argv in ([], ["--disable"]):
@@ -431,8 +431,23 @@ class CliSetSshTests(CliTestCase):
                 self.assertNotIn("request", self.device.calls)
                 finished = self.telemetry_payload("set_ssh_finished")
                 self.assertEqual(finished["result"], "failure")
+                # The check's own stage, not the question's.
+                self.assertIn("stage=probe_ssh", finished["error"])
 
-    def test_set_ssh_disable_checks_the_password_before_the_prompt(self) -> None:
+    def test_set_ssh_answered_no_reads_nothing_from_the_device(self) -> None:
+        # The check can wait minutes for one of Apple's own programs, and stop it.
+        compare = acp_password_answer(True)
+        with mock.patch("timecapsulesmb.device.probe.read_airport_acp", compare), \
+                mock.patch("timecapsulesmb.cli.set_ssh.require_acpd_ready") as ready:
+            rc, text, disable_mock, _input = self.run_disable([], answer="n")
+
+        self.assertEqual(rc, 0)
+        self.assertIn("Leaving SSH enabled.", text)
+        ready.assert_not_called()
+        compare.assert_not_called()
+        disable_mock.assert_not_called()
+
+    def test_set_ssh_disable_checks_the_password_after_the_prompt(self) -> None:
         self.device.ssh_up_after_boot = None
         order: list[str] = []
         compare = mock.Mock(side_effect=lambda *_a, **_k: order.append("compare") or acp_reading(True))
@@ -441,7 +456,7 @@ class CliSetSshTests(CliTestCase):
                 rc, _text, disable_mock, _input = self.run_disable([])
 
         self.assertEqual(rc, 0)
-        self.assertEqual(order, ["compare", "prompt"])
+        self.assertEqual(order, ["prompt", "compare"])
         disable_mock.assert_called_once()
 
     def test_set_ssh_disable_fails_when_the_device_never_restarts(self) -> None:

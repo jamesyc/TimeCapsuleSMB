@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Union
@@ -29,11 +30,12 @@ from timecapsulesmb.checks.network import (
 from timecapsulesmb.core.error_codes import CodedError, ErrorCode
 from timecapsulesmb.core.install import this_computer
 from timecapsulesmb.core.net import endpoint_host
-from timecapsulesmb.device import acpd
+from timecapsulesmb.device import acpd, dhcp6_release
 from timecapsulesmb.device.probe import probe_ssh_command_conn
 from timecapsulesmb.discovery.models import normalize_airport_mac
 from timecapsulesmb.integrations import acp
 from timecapsulesmb.services import acp_diagnostics
+from timecapsulesmb.services.acpd_release import clear_release_before_restart, settle_release_before_restart
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.locate import LocateResult, locate_airport
 from timecapsulesmb.transport.errors import TransportError
@@ -81,7 +83,8 @@ FOLLOW_INTERVAL_SECONDS = 30
 # reboot, but the old kernel and its sshd keep running. The restart marker
 # written before the request tells (device.acpd.restart_verdict). The wait
 # looks only once the marker is old enough to judge, while ACP is down and
-# SSH answers: a real restart has closed SSH by then. A hang asks the user to
+# SSH answers: a real restart has closed SSH by then, or, if it started late,
+# by the next look, so it takes two to call it a hang. A hang asks the user to
 # unplug the device and the wait goes on, its limit (up_timeout_seconds)
 # counted again from that request: the power-on is a new boot like any other,
 # and a restart that was only slow ends the wait the same way.
@@ -331,6 +334,10 @@ def reboot_device(
     callbacks = callbacks or OperationCallbacks()
     host = endpoint_host(host)
     if not wait:
+        if ssh is not None:
+            # No uptime is read here that would show ACPd's listener held.
+            with suppress(TransportError):
+                clear_release_before_restart(ssh, callbacks)
         restart_marker = _mark(ssh)
         if restart_marker is not None:
             callbacks.debug(restart_marker=restart_marker)
@@ -343,6 +350,17 @@ def reboot_device(
     if u0 is None and not isinstance(error, acp.ACPAuthError):
         time.sleep(REBOOT_POLL_SECONDS)
         u0, airport_mac, error = _read_uptime(host, password)
+    if u0 is None and ssh is not None and not isinstance(error, acp.ACPAuthError):
+        # The work before this stopped the manager, which would end a DHCPv6
+        # release that holds ACPd's listener (README F25): end it from here,
+        # or the device stays up without file sharing.
+        def read_again() -> bool:
+            nonlocal u0, airport_mac, error
+            u0, airport_mac, error = _read_uptime(host, password)
+            return u0 is not None or isinstance(error, acp.ACPAuthError)
+
+        with suppress(TransportError):
+            settle_release_before_restart(ssh, read_again, callbacks)
     if u0 is None:
         if isinstance(error, acp.ACPAuthError):
             raise RebootFlowError(
@@ -664,7 +682,9 @@ def _request(host: str, password: str, callbacks: OperationCallbacks, *, raise_e
 #                 CLIENT_AWAY_HINT_AFTER_DOWN_SECONDS), and the networks it
 #                 joined (_client_away) when the wait watches it; refusals
 #                 are judged here
-#   Look          the restart marker's look over SSH, only when look_due
+#   Look          the restart marker's look over SSH, only when look_due; one
+#                 that finds the request never started a restart also stops a
+#                 DHCPv6 release stuck in ACPd's way, once a wait
 #   StuckCheck    this poll's place again, and the SSH port's answer when
 #                 stuck_candidate asked for it; the stuck hint is judged here
 #   Located       a look for the device by its MAC that did not find it on a
@@ -681,8 +701,11 @@ def _request(host: str, password: str, callbacks: OperationCallbacks, *, raise_e
 # by a later look.
 #
 #   phase   GOING_DOWN -Read-> DOWN -Answered-> GOING_DOWN
-#           The up limit counts from the first unanswered read since the last
-#           answer (down_since), or from a later request to unplug.
+#           The start limit counts from `started`, the request, and the up
+#           limit from the first unanswered read since the last answer
+#           (down_since), or from a later request to unplug. A look that freed
+#           ACPd (Look "freed") moves both to that moment: ACPd could take the
+#           request only then.
 #   client  HOME -(away)-> LEAVING -(CLIENT_AWAY_POLLS polls away, the device
 #           down CLIENT_AWAY_HINT_AFTER_DOWN_SECONDS)-> AWAY, which shows its
 #           hint; any poll back on the device's network -> HOME. Away: on
@@ -691,7 +714,8 @@ def _request(host: str, password: str, callbacks: OperationCallbacks, *, raise_e
 #           stays HOME.
 #   hang    NONE -(ACP refused RESTART_STUCK_AFTER_DOWN_SECONDS, all of it
 #           HOME)-> REFUSED -(silent: DeviceSilence.quiet)-> NONE;
-#           NONE -(Look "hung")-> MARKER, which stays. Both ask for an unplug.
+#           NONE -(Look "hung" twice in a row)-> MARKER, which stays. Both
+#           ask for an unplug.
 #   stuck   NONE -(silent, down RESTART_STUCK_AFTER_DOWN_SECONDS, place same
 #           or offline, HOME, no hang, no rejected password, then the SSH
 #           port silent too)-> SHOWN -(no longer silent)-> WITHDRAWN -(as from
@@ -703,7 +727,8 @@ def _request(host: str, password: str, callbacks: OperationCallbacks, *, raise_e
 # away, a hang as the hang, and the stuck ending needs the stuck hint SHOWN
 # (not offline), the device still silent and this Mac HOME.
 #
-# Beside them: the silence record, polls away, router readings in a row,
+# Beside them: whether a look freed ACPd (request_freed: it never stops a
+# second release), what the last look saw, the silence record, polls away, router readings in a row,
 # since when ACP has refused, when the first hang and the first stuck hint
 # asked for an unplug (the limit counts from those only, so a device that
 # keeps changing cannot hold the wait open), a rejected password, and the
@@ -758,7 +783,9 @@ class Surroundings:
 
 @dataclass(frozen=True)
 class Look:
-    """The restart marker's look over SSH (look_due): "hung" or what else it saw."""
+    """The restart marker's look over SSH (look_due): "hung"; "freed", when
+    the request had not started a restart and a DHCPv6 release that held ACPd
+    was stopped; or what else it saw."""
 
     look: str
 
@@ -788,6 +815,8 @@ Observation = Union[Answered, Read, Surroundings, Look, StuckCheck, Located]
 class WaitState:
     """Where the restart wait is (see the comment above Phase)."""
 
+    # When ACPd could take the request: when it was sent, or when a look freed
+    # ACPd.
     started: float
     silence: DeviceSilence
     phase: Phase = Phase.GOING_DOWN
@@ -811,6 +840,8 @@ class WaitState:
     # Since when every read has been refused while this Mac was HOME.
     refused_since: float | None = None
     next_hang_check: float = 0.0
+    last_look: str = ""
+    request_freed: bool = False
     stuck: Stuck = Stuck.NONE
     # When the stuck hint first showed, and whether its latest showing was
     # the one for this Mac without a network.
@@ -878,8 +909,19 @@ def step(state: WaitState, observation: Observation, now: float) -> WaitState:
     if isinstance(observation, Surroundings):
         return _judge_refusals(_follow_client(state, observation.place, observation.away, now), now)
     if isinstance(observation, Look):
-        state = replace(state, next_hang_check=now + HANG_CHECK_INTERVAL_SECONDS)
-        return _hang(state, Hang.MARKER, now) if observation.look == "hung" else state
+        # One look can fall into the teardown of a restart that started late,
+        # once the device's manager freed ACPd, beside a marker as old as a
+        # hang's. By the next look such a restart has closed SSH.
+        hung_twice = observation.look == state.last_look == "hung"
+        state = replace(state, next_hang_check=now + HANG_CHECK_INTERVAL_SECONDS, last_look=observation.look)
+        if hung_twice:
+            return _hang(state, Hang.MARKER, now)
+        if observation.look == "freed":
+            # ACPd acts on a request it had queued, or dropped it. Either way
+            # it answers for some seconds first, and a look in the teardown
+            # would take the old marker for a hang.
+            return replace(state, started=now, down_since=now, request_freed=True)
+        return state
     if isinstance(observation, StuckCheck):
         return _judge_stuck(state, observation, now)
     state = replace(state, next_follow=now + FOLLOW_INTERVAL_SECONDS)
@@ -1171,6 +1213,9 @@ def _wait(
             fields.setdefault("client_left_after_sec", round(now - started, 3))
         elif before.away_polls and not after.away_polls:
             fields["client_rejoined_after_sec"] = round(now - started, 3)
+        if after.request_freed and not before.request_freed:
+            fields["release_stopped_after_sec"] = round(now - started, 3)
+            callbacks.message(dhcp6_release.STOPPED_STUCK_RELEASE)
         view = replace(before, client=after.client, joined=after.joined)
         if (after.client is Client.AWAY) != (before.client is Client.AWAY):
             hints(view)
@@ -1264,6 +1309,11 @@ def _wait(
                     look = restart.state
                     # What the latest look saw, for a restart that outlives the grace.
                     fields.update(restart.details)
+                    # ACPd answers its own acp but never started the restart:
+                    # a DHCPv6 release that began beside the request may hold
+                    # it (README F25). The request is never sent again.
+                    if look == "not_taken" and not state.request_freed and dhcp6_release.stop_stuck_release(ssh):
+                        look = "freed"
             fields["restart_look_last"] = look
             advance(Look(look), now)
         # Judged on the regular place readings only, so the routers are read no

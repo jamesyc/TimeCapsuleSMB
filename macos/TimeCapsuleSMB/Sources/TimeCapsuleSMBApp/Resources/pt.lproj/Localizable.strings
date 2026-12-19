@@ -363,6 +363,7 @@
 "doctor.check.process_listing_timed_out_wifi" = "A listagem dos processos do dispositivo excedeu o tempo limite, embora o login SSH tenha funcionado. O dispositivo se conecta à rede dele por Wi-Fi em vez de um cabo Ethernet, e uma conexão lenta pode ser a causa. O SMB não é verificado de novo, e os registros no disco do dispositivo não são lidos.";
 "doctor.check.disk_volumes_in_memory" = "Um volume do dispositivo só existe até a próxima reinicialização: “Apagar Disco” no Utilitário AirPort não conseguiu substituir a tabela de partições do disco. Tudo o que foi salvo nele desde esse apagamento, incluindo backups do Time Machine, será perdido na próxima reinicialização. Copie tudo de que você precisa antes que o dispositivo reinicie. Depois, para o disco interno, use “Reformatar disco interno”; desconecte um disco USB do dispositivo e, antes de conectá-lo novamente, apague-o em um Mac no Utilitário de Disco como “Mac OS Expandido (Reg. Cronológico)”.";
 "doctor.check.acpd_gone" = "O serviço AirPort da Apple (ACPd) parou no dispositivo. Desconecte o dispositivo, aguarde 10 segundos e conecte-o novamente.";
+"doctor.check.acpd_release_held" = "O serviço AirPort da Apple está esperando um de seus próprios programas, que travou, e não responde à rede (um bug no firmware da Apple). O compartilhamento de arquivos pode ainda funcionar. Execute “Instalar/atualizar Samba”: isso interrompe esse programa e instala uma versão que faz isso sozinha.";
 "doctor.check.disk_failing" = "O disco do dispositivo relatou erros que não conseguiu corrigir, então provavelmente está falhando e o compartilhamento de arquivos está desativado. Reinstalar não vai consertar o disco, e o Utilitário AirPort ainda pode mostrá-lo como OK. Copie os arquivos de que você precisa, substitua o disco e depois apague o disco novo no Utilitário AirPort e execute “Instalar/atualizar Samba”.";
 "doctor.check.disk_errors_logged" = "O disco do dispositivo relatou erros que não conseguiu corrigir, então pode estar falhando. Por enquanto, o compartilhamento de arquivos ainda funciona. Copie os arquivos de que você precisa.";
 "doctor.check.disk_errors_logged_internal" = "O disco interno relatou erros que não conseguiu corrigir, então pode estar falhando. Por enquanto, o compartilhamento de arquivos ainda funciona. Copie os arquivos de que você precisa.";
@@ -391,6 +392,8 @@
 "event.summary.result.failed" = "Falha";
 "event.summary.result.finished" = "Concluído";
 "event.summary.stage" = "%@: %@";
+"backend.summary.acpd.stopped_stuck_release" = "Um programa travado do serviço AirPort da Apple foi interrompido. Isso não altera arquivos nem configurações.";
+"backend.summary.acpd.waiting_for_network" = "O serviço AirPort da Apple ainda não responde à rede. Aguardando a resposta por até 2 minutos...";
 "backend.summary.activation_already_active" = "O software NetBSD 4 já estava ativo.";
 "backend.summary.activation_completed" = "Ativação do NetBSD 4 concluída.";
 "backend.summary.configuration_saved" = "Configuração salva e autenticação SSH verificada.";
@@ -1281,6 +1284,10 @@
 "backend.recovery.acpd_network_silent.message" = "O dispositivo não respondeu a uma leitura do AirPort ACP, nem deste Mac nem pelo SSH. Ou a conexão com o dispositivo está lenta demais, ou o dispositivo está com arquivos abertos demais (vários Macs conectados ao mesmo tempo podem causar isso), ou o serviço AirPort da Apple (ACPd) não responde mais à rede (um bug no firmware da Apple). O compartilhamento de arquivos pode ainda funcionar. Nada foi alterado.";
 "backend.recovery.acpd_network_silent.action.1" = "Se a conexão com o dispositivo puder estar lenta, como uma conexão Wi-Fi fraca, tente novamente por Ethernet.";
 "backend.recovery.acpd_network_silent.action.2" = "Caso contrário, tente desconectar o dispositivo da tomada por 10 segundos, conectá-lo de novo e aguardar 2 minutos.";
+"backend.recovery.acpd_release_held.title" = "O Apple ACPd está esperando um programa travado";
+"backend.recovery.acpd_release_held.message" = "O serviço AirPort da Apple está esperando um de seus próprios programas, que travou, e não responde à rede (um bug no firmware da Apple). O TimeCapsuleSMB aguardou 2 minutos sem obter resposta. O compartilhamento de arquivos pode ainda funcionar. Nada foi alterado.";
+"backend.recovery.acpd_release_held.action.1" = "Aguarde 2 minutos e tente novamente.";
+"backend.recovery.acpd_release_held.action.2" = "Se isso acontecer de novo, tente desconectar o dispositivo da tomada por 10 segundos, conectá-lo de novo e aguardar 2 minutos.";
 "backend.recovery.acpd_quit.title" = "O Apple ACPd parou";
 "backend.recovery.acpd_quit.message" = "O serviço AirPort da Apple (ACPd) parou no dispositivo e só volta a iniciar quando o dispositivo reiniciar. Sem ele, o compartilhamento de arquivos não pode iniciar e o dispositivo não pode ser atualizado nem reiniciado pela rede. Este é um erro no firmware da Apple, não no TimeCapsuleSMB.";
 "backend.recovery.acpd_quit.action.1" = "Desconecte o dispositivo, aguarde 10 segundos e conecte-o novamente.";
@@ -1641,6 +1648,8 @@
 "timeline.stage.verify_runtime_activation.title" = "Verificar inicialização de SMB";
 "timeline.stage.verify_runtime_reboot.detail" = "O dispositivo está online novamente. Aguardando os serviços gerenciados terminarem de iniciar.";
 "timeline.stage.verify_runtime_reboot.title" = "Verificar inicialização de SMB";
+"timeline.stage.wait_for_airport_service.detail" = "O serviço AirPort da Apple ainda não responde à rede. Isso pode levar até 2 minutos.";
+"timeline.stage.wait_for_airport_service.title" = "Aguardando o serviço AirPort";
 "timeline.stage.wait_for_device_startup.title" = "Aguardando o dispositivo terminar de iniciar";
 "timeline.stage.wait_for_previous_migration.detail" = "Aguardando uma migração de metadados que uma instalação interrompida deixou em andamento no dispositivo.";
 "timeline.stage.wait_for_previous_migration.title" = "Aguardar a migração anterior";

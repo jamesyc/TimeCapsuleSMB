@@ -5,7 +5,7 @@ import ipaddress
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -47,6 +47,7 @@ from timecapsulesmb.checks.network import PORT_CHECK_TIMEOUT_SECONDS
 from timecapsulesmb.services.credentials import overlay_request_airport_mac, saved_airport_mac
 from timecapsulesmb.services.locate import LocateResult
 from timecapsulesmb.device.acpd import RestartVerdict
+from tests.release_world import Release, ReleaseWorld
 from tests.reboot_support import DEVICE_AIRPORT_MAC, RecordingCallbacks, acp_password_answer, acp_reading
 
 
@@ -860,20 +861,42 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
         reading=None,
         off_network=None,
         network_answers: bool = True,
+        world: ReleaseWorld | None = None,
+        read_again=None,
+        restarts: bool = True,
     ):
+        """`world`: the device's releases and how it answers, on its clock;
+        `read_again` is what a read from this computer gives once it answers."""
         debug: dict[str, object] = {}
-        callbacks = OperationCallbacks(add_debug_fields=debug.update)
+        self.messages: list[object] = []
+        self.updates: list[dict[str, object]] = []
+        self.measured: list[tuple[str, dict[str, object]]] = []
+        callbacks = OperationCallbacks(
+            add_debug_fields=debug.update, log_summary=self.messages.append, log=self.messages.append,
+            update_fields=lambda **fields: self.updates.append(fields),
+            record_execution_measurement=lambda kind, **fields: self.measured.append((kind, fields)),
+        )
+
+        def read(*_args, **_kwargs):
+            if world is None or not world.read():
+                return reading
+            return read_again
+
         with mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=answers) as answer, \
                 mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing) as processes, \
                 mock.patch("timecapsulesmb.device.acpd.restart_verdict", return_value=RestartVerdict("hung" if never_happened else "none")), \
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers_network", return_value=network_answers) as network, \
+                mock.patch("timecapsulesmb.device.probe.read_airport_acp", side_effect=read) as again, \
+                (world.patched() if world is not None else nullcontext()), \
                 mock.patch("timecapsulesmb.services.runtime.client_networks_if_off_network", return_value=off_network):
             try:
-                service_runtime.require_acpd_ready(self.CONNECTION, callbacks, reading=reading or acp_reading(True))
+                service_runtime.require_acpd_ready(
+                    self.CONNECTION, callbacks, reading=reading or acp_reading(True), restarts=restarts)
                 error = None
             except service_runtime.DeviceAccessError as exc:
                 error = exc
         self.network = network
+        self.again = again
         return error, debug, answer, processes
 
     def test_a_healthy_acpd_lets_the_command_go_on(self) -> None:
@@ -1093,6 +1116,158 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
         self.assertIn("10.0.0.2", str(error))
         self.assertIn("nothing was changed", str(error))
         self.network.assert_called_once_with(self.CONNECTION)
+        # Read once more first, with no release on either side of it.
+        self.again.assert_called_once_with("root@10.0.0.2", "pw", attempts=1)
+        self.assertEqual(self.measured, [("acpd_release_wait", {"step": "preflight", "ended": "none", "answered": False})])
+        self.assertEqual(self.messages, [])
+
+    UNANSWERED = AirportAcpReading(password_matches=None, error="ACP receive failed: timed out",
+                                   saved_mac=DEVICE_AIRPORT_MAC)
+    ANSWERED = AirportAcpReading(password_matches=True, airport_mac=DEVICE_AIRPORT_MAC)
+
+    def held(self, *releases: Release, **kwargs):
+        """The gate on a device whose ACPd waited for these releases (README
+        F25) when the command first read it."""
+        self.world = ReleaseWorld(*releases)
+        kwargs.setdefault("read_again", self.ANSWERED)
+        return self.gate(reading=self.UNANSWERED, world=self.world, **kwargs)
+
+    def test_a_release_that_ends_at_any_moment_never_blames_this_computer(self) -> None:
+        # Between any two of the command's steps, before its first look too.
+        for end in [tenth / 10 for tenth in range(0, 900, 13)]:
+            with self.subTest(end=end):
+                error, debug, _answer, _processes = self.held(Release(-20, end))
+                self.assertIsNone(error)
+                self.assertEqual(debug["sypw_check"], "match")
+                self.assertNotIn("acpd_problems", debug)
+
+    def test_a_release_followed_by_another_never_blames_this_computer(self) -> None:
+        # Two links that come up in turn. The second one can outlast what is
+        # left of the wait, or never end: the command goes on all the same.
+        for end in range(0, 121, 8):
+            for gap in (0.5, 2, 5):
+                for lasts in (20, 45, 57, 63, 69, None):
+                    with self.subTest(end=end, gap=gap, lasts=lasts):
+                        start = end + gap
+                        self.assertIsNone(self.held(
+                            Release(-20, end), Release(start, None if lasts is None else start + lasts, pid=278))[0])
+                        if lasts is not None:
+                            self.assertEqual(self.world.stops, [])
+
+    def test_a_release_that_never_ends_is_stopped_said_and_reported(self) -> None:
+        error, _debug, _answer, _processes = self.held(Release(-30))
+        self.assertIsNone(error)
+        self.assertEqual(self.world.stops, [277])
+        self.assertEqual([message.key for message in self.messages], ["acpd.waiting_for_network", "acpd.stopped_stuck_release"])
+        # On a run that goes well too.
+        self.assertEqual(self.measured, [("acpd_release_wait", {
+            "step": "preflight", "ended": "ended", "answered": True, "waited_sec": mock.ANY, "stopped": 1,
+            "last_seen": mock.ANY,
+        })])
+
+    def test_firmware_work_stops_a_stuck_release_too(self) -> None:
+        # The app makes a backup before it writes a patch, and the backup reads
+        # the same listener: one that only waited would keep the patch away.
+        # A disk check it cannot interrupt still does not hold it up.
+        checking = "  4211 300 4211 D 3 biowait 0:03.00 fsck_hfs"
+        for age in (5, 59, 300):
+            with self.subTest(age=age):
+                error, _debug, _answer, processes = self.held(Release(-age), restarts=False, listing=checking)
+                self.assertIsNone(error)
+                self.assertEqual(self.world.stops, [277])
+                self.assertEqual(self.messages[-1].key, "acpd.stopped_stuck_release")
+                processes.assert_called_once_with(self.CONNECTION)
+
+    def test_a_release_that_cannot_be_stopped_is_what_the_refusal_names(self) -> None:
+        for restarts in (True, False):
+            for age in (5, 300):
+                with self.subTest(restarts=restarts, age=age):
+                    error, debug, _answer, _processes = self.held(
+                        Release(-age, stubborn=True), restarts=restarts, network_answers=False)
+                    self.assertEqual(error.code, "acpd_release_held")
+                    self.assertEqual(
+                        str(error),
+                        "Apple's AirPort service is waiting for one of its own programs, which is stuck, and does not "
+                        "answer over the network (a bug in Apple's firmware). Sharing may work now, but the device "
+                        "cannot be updated or restarted over the network while this lasts. Nothing was changed.",
+                    )
+                    self.assertEqual(debug["acpd_problems"], ["release_held"])
+                    self.assertEqual((debug["acpd_release"]["ended"], debug["acpd_release"]["stopped"]), ("held", 1))
+                    # Said once, however often the device was asked to stop it.
+                    self.assertEqual([m.key for m in self.messages].count("acpd.stopped_stuck_release"), 1)
+                    # The next try comes before the unplug, and nothing sends
+                    # the user to a VPN, a cable or other Macs.
+                    steps = cli_steps("deploy", error.code)
+                    self.assertEqual(steps[0], "Wait 2 minutes, then try again.")
+                    self.assertIn("unplugging the device for 10 seconds", steps[1])
+                    self.assertFalse(any(word in " ".join((str(error), *steps)) for word in ("VPN", "Ethernet", "slow", "files open")))
+
+    def test_a_disk_stuck_since_the_wait_comes_before_a_release_that_held(self) -> None:
+        # ACPd's silence is then the disk's doing or beside the point: the
+        # work would hang on the disk anyway.
+        world = ReleaseWorld(Release(-300, stubborn=True))
+        young = self.STALLED_DISK_LISTING.replace(" D 127 biolock", " D 100 biolock")
+        debug: dict[str, object] = {}
+        with world.patched(), \
+                mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=self.UNANSWERED), \
+                mock.patch("timecapsulesmb.device.acpd.read_processes", side_effect=[young, self.STALLED_DISK_LISTING]):
+            with self.assertRaises(service_runtime.DeviceAccessError) as raised:
+                service_runtime.require_acpd_ready(
+                    self.CONNECTION, OperationCallbacks(add_debug_fields=debug.update), reading=self.UNANSWERED)
+        self.assertEqual(raised.exception.code, "disk_not_responding")
+        self.assertEqual(debug["acpd_problems"], ["release_held"])
+
+    def test_one_lucky_read_does_not_make_a_lossy_path_good(self) -> None:
+        for reads, code in (((True, False), "acp_unreachable"), ((True, True), None)):
+            with self.subTest(reads=reads):
+                world = ReleaseWorld()
+                with mock.patch.object(world, "read", side_effect=reads):
+                    error, _debug, _answer, _processes = self.gate(
+                        reading=self.UNANSWERED, world=world, read_again=self.ANSWERED)
+                self.assertEqual(error and error.code, code)
+
+    def test_the_device_is_looked_at_only_after_the_wait(self) -> None:
+        # The wait can take minutes: a disk check, a stall or another command's
+        # restart that starts in them must not be missed.
+        error, _debug, _answer, processes = self.held(Release(-30), listing="  900 286 286 D 127 biowait 0:03.00 smbd")
+        self.assertEqual(error.code, "disk_not_responding")
+        processes.assert_called_once_with(self.CONNECTION)
+        self.assertGreater(self.world.now, 30)
+
+    def test_the_later_read_reports_the_device_with_this_computers_router(self) -> None:
+        with mock.patch("timecapsulesmb.services.runtime.running_in_app", return_value=True), \
+                mock.patch("timecapsulesmb.services.runtime.router_mac_toward", return_value="aa:00:00:00:00:01"):
+            self.held(Release(-30, 10))
+        reported = [fields for fields in self.updates if "airport_mac" in fields]
+        self.assertEqual([(fields["airport_mac"], fields["lan_router_mac"]) for fields in reported],
+                         [(DEVICE_AIRPORT_MAC, "aa:00:00:00:00:01")])
+
+    def test_another_airport_answering_after_the_wait_is_refused(self) -> None:
+        other = AirportAcpReading(password_matches=True, airport_mac="aa:bb:cc:00:00:01")
+        error, _debug, _answer, processes = self.held(Release(-30, 10), read_again=other)
+        self.assertEqual(error.code, "device_identity_mismatch")
+        processes.assert_not_called()
+        # A MAC it could not read, or a profile without a saved one, has none to compare.
+        self.assertIsNone(self.held(Release(-30, 10), read_again=replace(other, airport_mac=None))[0])
+        error, _debug, _answer, _processes = self.gate(
+            reading=replace(self.UNANSWERED, saved_mac=None), world=ReleaseWorld(Release(-30, 10)), read_again=other)
+        self.assertIsNone(error)
+
+    def test_a_password_the_later_read_rejects_is_refused(self) -> None:
+        error, debug, _answer, processes = self.held(Release(-30, 10), read_again=acp_reading(False))
+        self.assertEqual(error.code, "auth_failed")
+        self.assertEqual(debug["sypw_check"], "mismatch")
+        processes.assert_not_called()
+
+    def test_an_app_that_went_away_ends_the_wait(self) -> None:
+        class Gone(Exception):
+            pass
+
+        world = ReleaseWorld(Release(-30))
+        callbacks = OperationCallbacks(checkpoint=mock.Mock(side_effect=Gone))
+        with world.patched(), self.assertRaises(Gone):
+            service_runtime.require_acpd_ready(self.CONNECTION, callbacks, reading=self.UNANSWERED)
+        self.assertEqual(world.stops, [])
 
     def test_an_unanswered_network_read_that_acpd_leaves_unanswered_through_ssh_is_acpd(self) -> None:
         # Its own acp answers over its Unix socket; its TCP listener does not.
@@ -1153,7 +1328,8 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers_network", return_value=False) as network:
             with self.assertRaises(service_runtime.DeviceAccessError) as raised:
                 service_runtime.require_acpd_ready(self.CONNECTION, OperationCallbacks(add_debug_fields=debug.update))
-        read.assert_called_once()
+        # The gate's own read, and one more with no release on either side of it.
+        self.assertEqual(read.call_args_list, [mock.call("root@10.0.0.2", "pw"), mock.call("root@10.0.0.2", "pw", attempts=1)])
         network.assert_called_once_with(self.CONNECTION)
         self.assertEqual(raised.exception.code, "acpd_network_silent")
         self.assertEqual(debug["acpd_problems"], ["network_silent"])
@@ -1178,7 +1354,7 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
         # A slow device or a dropped session is not Apple's fault: the SSH
         # error goes up, where the caller reports a slow or unreachable device.
         unanswered = AirportAcpReading(password_matches=None, error="ACP receive failed: timed out")
-        for read in ("acpd_answers", "restart_verdict", "acpd_answers_network"):
+        for read in ("acpd_answers", "restart_verdict", "find_release", "acpd_answers_network"):
             for failure in (SshCommandTimeout("Timed out waiting for ssh command to finish"), SshError("Connection reset")):
                 with self.subTest(read=read, failure=type(failure).__name__):
                     callbacks = OperationCallbacks()
@@ -1186,9 +1362,11 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
                         "acpd_answers": mock.Mock(return_value=True),
                         "restart_verdict": mock.Mock(return_value=RestartVerdict("none")),
                         "read_processes": mock.Mock(return_value=""),
-                        read: mock.Mock(side_effect=failure),
                     }
-                    with mock.patch.multiple("timecapsulesmb.device.acpd", **reads):
+                    module = "dhcp6_release" if read == "find_release" else "acpd"
+                    with mock.patch.multiple("timecapsulesmb.device.acpd", **reads), \
+                            mock.patch(f"timecapsulesmb.device.{module}.{read}", side_effect=failure), \
+                            mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=unanswered):
                         with self.assertRaises(type(failure)) as raised:
                             service_runtime.require_acpd_ready(self.CONNECTION, callbacks, reading=unanswered)
                     self.assertIs(raised.exception, failure)
@@ -1846,15 +2024,17 @@ class ConfirmDeviceAddressTests(unittest.TestCase):
         cases = {
             "there": (acp_reading(True), None, ("root@10.0.0.2", acp_reading(True))),
             "moved": (acp_reading(None), self.MOVED, ("root@10.0.0.9", acp_reading(True))),
-            "unanswered": (acp_reading(None), None, ("root@10.0.0.2", acp_reading(None))),
+            # An unanswered read carries the saved MAC, for a later read there.
+            "unanswered": (acp_reading(None), None, ("root@10.0.0.2", replace(acp_reading(None), saved_mac=DEVICE_AIRPORT_MAC))),
             # The record still listing this address shows the device is up there.
             "unanswered, listed": (
                 acp_reading(None), LocateResult("not_moved", listed=True),
-                ("root@10.0.0.2", replace(acp_reading(None), listed_by_bonjour=True)),
+                ("root@10.0.0.2", replace(acp_reading(None), listed_by_bonjour=True, saved_mac=DEVICE_AIRPORT_MAC)),
             ),
             # A saved hostname is taken as current without a browse: nothing listed it.
             "unanswered, hostname": (
-                acp_reading(None), LocateResult("not_moved", listed=False), ("root@10.0.0.2", acp_reading(None)),
+                acp_reading(None), LocateResult("not_moved", listed=False),
+                ("root@10.0.0.2", replace(acp_reading(None), saved_mac=DEVICE_AIRPORT_MAC)),
             ),
         }
         for case, (reading, located, expected) in cases.items():
@@ -2067,7 +2247,8 @@ class SavedHostnameTests(unittest.TestCase):
                 "root@Office-Capsule.local", "pw", DEVICE_AIRPORT_MAC, recorder.callbacks(),
             )
 
-        self.assertEqual((host, reading), ("root@Office-Capsule.local", acp_reading(None)))
+        self.assertEqual(host, "root@Office-Capsule.local")
+        self.assertEqual(reading, replace(acp_reading(None), saved_mac=DEVICE_AIRPORT_MAC))
         browse.assert_not_called()
         self.assertTrue(recorder.measurement("host_follow")["saved_hostname"])
 

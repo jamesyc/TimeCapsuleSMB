@@ -136,6 +136,7 @@ def _backup_operation(params: dict[str, object], context: AppOperationContext) -
             backup_dir=backup_dir,
             log=context.log,
             stage=context.stage,
+            callbacks=context.to_operation_callbacks(),
         )
     except FlashAnalysisError as exc:
         raise AppOperationError(str(exc), code=exc.code or ErrorCode.OPERATION_FAILED) from exc
@@ -360,6 +361,7 @@ def _write_operation(params: dict[str, object], context: AppOperationContext) ->
             plan=plan,
             log=context.log,
             stage=context.stage,
+            callbacks=context.to_operation_callbacks(),
         )
     except FlashAnalysisError as exc:
         raise AppOperationError(str(exc), code=exc.code or ErrorCode.OPERATION_FAILED) from exc

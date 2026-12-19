@@ -107,6 +107,16 @@ static void foreign_telemetry_is_killed_after_its_grace(void) {
     rows(p, 0);
     assert(tc_stopper_step(&s, &table, &OURS, TC_STALE_KILL_MS + 1000, out, &blocked) == 0 && !blocked);
 }
+static void a_stuck_release_is_stopped_and_blocks_nothing(void) {
+    /* Apple's, under its ACPd and in ACPd's group. */
+    struct tc_stopper s = {0};
+    const struct tc_process_info p[] = {proc(277, 181, 16, TC_PROC_STUCK_RELEASE)};
+    rows(p, 1);
+    assert(tc_stopper_step(&s, &table, &OURS, 0, out, &blocked) == 1 && blocked == 0);
+    assert(out[0].pid == 277 && out[0].sig == SIGTERM && out[0].waited_ms == 0);
+    assert(tc_stopper_step(&s, &table, &OURS, TC_STALE_KILL_MS, out, &blocked) == 1 && blocked == 0);
+    assert(out[0].sig == SIGKILL && out[0].first_kill);
+}
 static void reused_pid_is_a_new_target(void) {
     struct tc_stopper s = {0};
     struct tc_process_info p = proc(904, 1, 904, TC_PROC_RSYNC);
@@ -136,6 +146,7 @@ int main(void) {
     term_then_kill_logged_once();
     a_kill_not_sent_is_logged_when_it_is();
     foreign_telemetry_is_killed_after_its_grace();
+    a_stuck_release_is_stopped_and_blocks_nothing();
     reused_pid_is_a_new_target();
     several_at_once();
     return 0;

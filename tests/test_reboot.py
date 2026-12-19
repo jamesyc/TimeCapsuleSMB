@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import random
 import unittest
+from itertools import chain, repeat
 from unittest import mock
 
 from timecapsulesmb.core.keep_awake import keep_system_awake
-from timecapsulesmb.device import acpd
+from timecapsulesmb.device import acpd, dhcp6_release
+from timecapsulesmb.device.dhcp6_release import ReleaseLook
+from timecapsulesmb.device.processes import Process
 from timecapsulesmb.integrations.acp import ACPAuthError, ACPConnectionError
 from timecapsulesmb.services import reboot as reboot_service
 from timecapsulesmb.services.reboot import (
@@ -16,7 +19,7 @@ from timecapsulesmb.services.reboot import (
     restart_stuck_offline_hint,
     unplug_if_on_network_note,
 )
-from timecapsulesmb.transport.errors import SshError
+from timecapsulesmb.transport.errors import SshCommandTimeout, SshError
 from timecapsulesmb.transport.ssh import SshConnection
 from tests.reboot_support import NETWORK_CONTEXT, FakeAcpDevice, RecordingCallbacks
 
@@ -307,6 +310,101 @@ class RebootDeviceTests(unittest.TestCase):
                 error, _recorder = run(device, wait=False)
                 self.assertEqual(error.code, code)
                 self.assertEqual(device.calls, ["request"])
+
+    SSH_CONNECTION = SshConnection("root@10.0.0.2", "pw", "")
+
+    def run_held(self, *, age: float, lasts: float | None = None, stubborn: bool = False, **kwargs):
+        """reboot_device on a device whose ACPd has waited `age` seconds for a
+        DHCPv6 release (README F25): the manager that would stop it is off by
+        now. `lasts`: seconds it still runs by itself; None: for good."""
+        device = FakeAcpDevice()
+        start, end = device.now - age, [device.now + lasts if lasts is not None else float("inf")]
+        self.stops: list[float] = []
+        real_read = device.get_properties
+
+        def read(*args, **options):
+            if device.now < end[0] and device.requested_at is None:
+                device.calls.append("read")
+                device.now += 5
+                raise ACPConnectionError("ACP receive failed: timed out")
+            return real_read(*args, **options)
+
+        def look(_connection) -> ReleaseLook:
+            device.now += 1
+            if device.now >= end[0] or device.requested_at is not None:
+                return ReleaseLook(read=True)
+            slept = int(device.now - start) % 30 if lasts is not None else min(127, int(device.now - start))
+            return ReleaseLook(True, Process(277, 251, 16, "I", slept, "select", "0:00.00", "dhclient", dhcp6_release.RELEASE_ARGV))
+
+        def stop(_connection) -> set[int]:
+            self.stops.append(device.now - start)
+            if not stubborn:
+                end[0] = device.now
+            return {277}
+
+        kwargs.setdefault("ssh", self.SSH_CONNECTION)
+        with mock.patch.object(device, "get_properties", read), \
+                mock.patch("timecapsulesmb.device.dhcp6_release.find_release", side_effect=look), \
+                mock.patch("timecapsulesmb.device.dhcp6_release.stop_stuck_release", side_effect=stop), \
+                mock.patch("timecapsulesmb.device.acpd.pause", side_effect=lambda seconds: setattr(device, "now", device.now + seconds)), \
+                mock.patch("timecapsulesmb.device.dhcp6_release.time.monotonic", side_effect=lambda: device.now):
+            error, recorder = run(device, **kwargs)
+        return error, recorder, device
+
+    def test_a_release_at_the_restart_is_ended_and_the_restart_goes_on(self) -> None:
+        # Without this the device stays up with file sharing off, until unplugged.
+        for name, release, stops in (
+            ("one that never ends", {"age": 10}, 1),
+            ("one stuck for long", {"age": 300}, 1),
+            ("one with a lease", {"age": 10, "lasts": 50}, 0),
+            ("one that ends during the first reads", {"age": 60, "lasts": 12}, 0),
+        ):
+            for wait in (True, False):
+                with self.subTest(name, wait=wait):
+                    error, recorder, device = self.run_held(**release, wait=wait)
+                    self.assertIsNone(error)
+                    self.assertEqual(len(self.stops), stops)
+                    # One request, as ever, and only once ACPd can take it.
+                    self.assertEqual(device.calls.count("request"), 1)
+                    if stops:
+                        self.assertGreaterEqual(self.stops[0], dhcp6_release.RELEASE_STUCK_SECONDS)
+                        measured = recorder.measurement("acpd_release_wait")
+                        self.assertEqual((measured["step"], measured["stopped"]), ("restart", 1))
+
+    def test_a_release_that_outlives_the_wait_requests_nothing(self) -> None:
+        error, recorder, device = self.run_held(age=10, stubborn=True)
+        self.assertEqual(error.code, "reboot_not_requested")
+        self.assertNotIn("request", device.calls)
+        self.assertEqual(recorder.measurement("acpd_release_wait")["ended"], "held")
+
+    def test_an_app_that_went_away_does_not_stop_the_wait_at_the_restart(self) -> None:
+        # File sharing is off by then: only the restart brings it back.
+        gone = mock.Mock(side_effect=AssertionError("the wait was given up"))
+        for wait in (True, False):
+            with self.subTest(wait=wait), \
+                    mock.patch("timecapsulesmb.services.callbacks.OperationCallbacks.stop_if_disconnected", gone):
+                error, _recorder, device = self.run_held(age=10, wait=wait)
+                self.assertIsNone(error)
+                self.assertIn("request", device.calls)
+
+    def test_without_ssh_no_release_is_looked_for(self) -> None:
+        error, recorder, device = self.run_held(age=10, ssh=None)
+        self.assertEqual(error.code, "reboot_not_requested")
+        self.assertEqual((self.stops, recorder.measurements), ([], []))
+
+    def test_an_ssh_failure_looking_for_a_release_changes_no_outcome(self) -> None:
+        for wait, code in ((True, "reboot_not_requested"), (False, None)):
+            with self.subTest(wait=wait), \
+                    mock.patch("timecapsulesmb.device.dhcp6_release.find_release", side_effect=SshCommandTimeout("timed out")):
+                error, _recorder = run(unanswered_baseline_device() if wait else FakeAcpDevice(), wait=wait, ssh=self.SSH_CONNECTION)
+                self.assertEqual(error and error.code, code)
+
+    def test_a_password_rejected_after_the_release_is_said(self) -> None:
+        device = FakeAcpDevice()
+        answers = chain([ACPConnectionError("timed out")] * 2, repeat(ACPAuthError("wrong password")))
+        with mock.patch.object(device, "get_properties", side_effect=lambda *_a, **_k: (_ for _ in ()).throw(next(answers))):
+            error, _recorder = run(device, ssh=self.SSH_CONNECTION)
+        self.assertEqual(error.code, "auth_failed")
 
     def test_uptime_margin_boundaries(self) -> None:
         # u0 = 100. After 1 s of sleep and the request, a reading below
@@ -621,16 +719,16 @@ class AcpdHangTests(unittest.TestCase):
                 self.assertEqual((error.code, str(error)), ("acpd_broken", reboot_service.ACPD_STOPPED_MESSAGE))
                 cycle = recorder.measurement("reboot_cycle")
                 self.assertEqual(cycle["result"], "acpd_stopped_without_reboot")
-                # One look, once the marker is past the grace.
-                self.assertEqual((cycle["restart_looks"], cycle["restart_look_last"]), (1, "hung"))
+                # Two looks, the first once the marker is past the grace.
+                self.assertEqual((cycle["restart_looks"], cycle["restart_look_last"]), (2, "hung"))
                 self.assertGreaterEqual(cycle["restart_marker_age_sec"], acpd.RESTART_HANG_SECONDS)
-                self.assertEqual(device.ssh_reads, [("mark", False), ("marker", True)])
+                self.assertEqual(device.ssh_reads, [("mark", False), ("marker", True), ("marker", True)])
                 self.assertEqual(cycle["restart_marker"], "written")
                 # The user was asked to unplug it once the marker was past the
                 # grace, and the wait went on until its usual limit.
                 self.assertLess(
                     cycle["acpd_hang_seen_after_sec"],
-                    acpd.RESTART_HANG_SECONDS + reboot_service.HANG_CHECK_INTERVAL_SECONDS,
+                    acpd.RESTART_HANG_SECONDS + 2 * reboot_service.HANG_CHECK_INTERVAL_SECONDS,
                 )
                 self.assertEqual(recorder.stages[-1], "wait_for_reboot_up")
                 self.assertEqual([(stage, fields) for _at, stage, fields in recorder.progress],
@@ -663,7 +761,8 @@ class AcpdHangTests(unittest.TestCase):
         error, _recorder = run(device, ssh=self.SSH)
 
         self.assertEqual(error.code, "reboot_not_requested")
-        self.assertEqual(device.ssh_reads, [])
+        # Read once, before a release would be looked for; never written.
+        self.assertEqual(device.ssh_reads, [("marker", False)])
         self.assertIsNone(device.marked_at)
 
     def test_a_refused_request_to_an_acpd_that_stopped_is_the_hang(self) -> None:
@@ -708,8 +807,8 @@ class AcpdHangTests(unittest.TestCase):
         self.assertIsNone(error)
         cycle = recorder.measurement("reboot_cycle")
         self.assertEqual(cycle["result"], "success")
-        # One look: once the hang is seen, only the new boot is waited for.
-        self.assertEqual((cycle["restart_looks"], cycle["restart_look_last"]), (1, "hung"))
+        # Two looks: once the hang is seen, only the new boot is waited for.
+        self.assertEqual((cycle["restart_looks"], cycle["restart_look_last"]), (2, "hung"))
         self.assertLess(cycle["acpd_hang_seen_after_sec"], cycle["reset_seen_after_sec"])
         self.assertEqual(recorder.fields.get("device_came_back_after_reboot"), True)
         self.assertEqual([fields for _at, _stage, fields in recorder.progress], [hint_state(acpd_hung=True), hint_state()])
@@ -801,7 +900,7 @@ class AcpdHangTests(unittest.TestCase):
         self.assertEqual(cycle["restart_look_last"], "ssh_failed")
 
     def test_a_failed_read_is_looked_at_again(self) -> None:
-        # The read shows nothing either way; the next look finds the hang.
+        # The read shows nothing either way; the next two looks find the hang.
         device = FakeAcpDevice(acpd_hangs=True)
         read = device.restart_verdict
         answers: list[str] = []
@@ -817,9 +916,9 @@ class AcpdHangTests(unittest.TestCase):
         error, recorder = run(device, ssh=self.SSH)
 
         self.assertEqual(error.code, "acpd_broken")
-        self.assertEqual(answers, ["failed", "read"])
+        self.assertEqual(answers, ["failed", "read", "read"])
         cycle = recorder.measurement("reboot_cycle")
-        self.assertEqual((cycle["restart_looks"], cycle["restart_look_last"]), (2, "hung"))
+        self.assertEqual((cycle["restart_looks"], cycle["restart_look_last"]), (3, "hung"))
 
     def test_an_acpd_that_still_serves_the_device_is_never_reported_as_a_hang(self) -> None:
         # This computer's reads go unanswered, but ACPd's teardown never ran.
@@ -829,6 +928,133 @@ class AcpdHangTests(unittest.TestCase):
         self.assertEqual(error.code, "reboot_not_finished")
         cycle = recorder.measurement("reboot_cycle")
         self.assertEqual((cycle["result"], cycle["restart_look_last"]), ("did_not_come_back_up", "not_taken"))
+
+    def run_with_held_request(self, *, acts: bool, answers_for: float = 4, ends_at_look: int = 1, stubborn: bool = False):
+        """The wait on a device whose ACPd took the request but waits for a
+        DHCPv6 release (README F25) that began beside it. Once the release is
+        stopped, ACPd answers for `answers_for` seconds, then restarts
+        (`acts`) or has dropped the request. `ends_at_look`: the first look
+        that finds it stuck."""
+        device = FakeAcpDevice(acpd_hangs=True, teardown_runs=False, shutdown_after=0.0)
+        self.tries: list[float] = []
+
+        def stop(_connection) -> set[int]:
+            self.tries.append(device.now - device.requested_at)
+            if len(self.tries) < ends_at_look:
+                return set()
+            if not stubborn:
+                device.acpd_hangs = False
+                if acts:
+                    device.shutdown_after = self.tries[-1] + answers_for
+                    device.kernel_after = device.shutdown_after + 40
+                else:
+                    device.reboots = False
+            return {277}
+
+        with mock.patch("timecapsulesmb.device.dhcp6_release.stop_stuck_release", side_effect=stop):
+            error, recorder = run(device, ssh=self.SSH)
+        self.assertEqual(device.calls.count("request"), 1)
+        return error, recorder, recorder.measurement("reboot_cycle")
+
+    def test_a_release_in_the_requests_way_is_stopped_and_the_restart_goes_on(self) -> None:
+        # Without this the wait runs out its ten minutes with file sharing off.
+        for answers_for in (4, 12):
+            for look in (1, 3):
+                with self.subTest(answers_for=answers_for, look=look):
+                    error, recorder, cycle = self.run_with_held_request(acts=True, answers_for=answers_for, ends_at_look=look)
+                    self.assertIsNone(error)
+                    # Said once, at the look that stopped it, and nothing calls
+                    # the restart that follows a hang.
+                    self.assertEqual(recorder.messages.count(dhcp6_release.STOPPED_STUCK_RELEASE.text), 1)
+                    self.assertNotIn(reboot_service.UNPLUG_MESSAGE, recorder.messages)
+                    self.assertEqual(len(self.tries), look)
+                    self.assertAlmostEqual(cycle["release_stopped_after_sec"], self.tries[-1], delta=2)
+                    self.assertLess(cycle["total_wait_duration_sec"], self.tries[-1] + 90)
+
+    def test_a_request_dropped_behind_a_release_ends_as_not_started(self) -> None:
+        error, _recorder, cycle = self.run_with_held_request(acts=False)
+        self.assertEqual((error.code, cycle["result"]), ("reboot_not_started", "did_not_go_down"))
+        # The start limit counts from the stop, when ACPd could first act.
+        self.assertGreaterEqual(cycle["total_wait_duration_sec"],
+                                cycle["release_stopped_after_sec"] + reboot_service.REBOOT_START_TIMEOUT_SECONDS)
+        self.assertLess(cycle["total_wait_duration_sec"], 180)
+
+    def run_with_manager_freed_request(self, at: float, **device_fields: object):
+        """The wait when the device's own manager stops the release `at`
+        seconds after the request, unless a look did before it: one that began
+        with the request is stuck 60 s later. ACPd then restarts the device as
+        measured on NetBSD 4: it stops answering 4.3 s later, and the kernel
+        ends at 7.5 s."""
+        device = FakeAcpDevice(acpd_hangs=True, teardown_runs=False, shutdown_after=0.0)
+        read, look = device.get_properties, device.restart_verdict
+
+        def free(after: float) -> None:
+            device.teardown_runs, device.shutdown_after = True, after + 4.3
+            device.acpd_hangs, device.old_ssh_until, device.kernel_after = False, after + 7.5, after + 54
+            for name, value in device_fields.items():
+                setattr(device, name, value)
+
+        def freed_by_now() -> None:
+            if device.requested_at is not None and device.now - device.requested_at >= at and not device.teardown_runs:
+                free(at)
+
+        def stop(_connection) -> set[int]:
+            after = device.now - device.requested_at
+            if device.teardown_runs or after < dhcp6_release.RELEASE_STUCK_SECONDS:
+                return set()
+            free(after)
+            return {277}
+
+        def reads(*args, **kwargs):
+            freed_by_now()
+            return read(*args, **kwargs)
+
+        def looks(connection):
+            freed_by_now()
+            return look(connection)
+
+        device.restart_verdict = looks
+        with mock.patch.object(device, "get_properties", reads), \
+                mock.patch("timecapsulesmb.device.dhcp6_release.stop_stuck_release", side_effect=stop):
+            error, recorder = run(device, ssh=self.SSH)
+        return error, recorder, recorder.measurement("reboot_cycle")
+
+    def test_a_restart_the_manager_freed_is_never_taken_for_a_hang(self) -> None:
+        # A look can fall into ACPd's teardown, beside a marker over a minute old.
+        for tenths in range(500, 960, 5):
+            with self.subTest(at=tenths / 10):
+                error, recorder, cycle = self.run_with_manager_freed_request(tenths / 10)
+                self.assertIsNone(error)
+                self.assertNotIn(reboot_service.UNPLUG_MESSAGE, recorder.messages)
+                self.assertNotIn("acpd_hang_seen_after_sec", cycle)
+
+    def test_a_restart_that_hangs_after_it_was_freed_is_still_reported(self) -> None:
+        # ACPd tears itself down and the old kernel stays: the next look says so.
+        error, recorder, cycle = self.run_with_manager_freed_request(55, acpd_hangs=True, old_ssh_until=None)
+        self.assertEqual(error.code, "acpd_broken")
+        self.assertEqual(recorder.messages.count(reboot_service.UNPLUG_MESSAGE), 1)
+        self.assertLess(cycle["acpd_hang_seen_after_sec"],
+                        reboot_service.HANG_CHECK_AFTER_REQUEST_SECONDS + 2 * reboot_service.HANG_CHECK_INTERVAL_SECONDS)
+
+    def test_a_release_that_cannot_be_stopped_is_tried_once(self) -> None:
+        error, recorder, cycle = self.run_with_held_request(acts=True, stubborn=True)
+        self.assertEqual(error.code, "reboot_not_finished")
+        self.assertEqual(len(self.tries), 1)
+        self.assertEqual(recorder.messages.count(dhcp6_release.STOPPED_STUCK_RELEASE.text), 1)
+        self.assertGreater(cycle["restart_looks"], 1)
+        self.assertEqual(cycle["restart_look_last"], "not_taken")
+
+    def test_nothing_is_stopped_while_a_restart_runs_or_hangs(self) -> None:
+        for name, device in (
+            ("a restart that goes well", FakeAcpDevice()),
+            ("a slow teardown with SSH up", FakeAcpDevice(old_ssh_until=100.0, kernel_after=120.0)),
+            ("a hang", FakeAcpDevice(acpd_hangs=True)),
+            ("a request ignored by an ACPd that answers", FakeAcpDevice(reboots=False)),
+        ):
+            with self.subTest(name), \
+                    mock.patch("timecapsulesmb.device.dhcp6_release.stop_stuck_release", return_value={277}) as stop:
+                run(device, ssh=self.SSH)
+                stop.assert_not_called()
 
     def test_a_device_whose_ssh_is_down_is_not_asked(self) -> None:
         # A slow real reboot: the old sshd is gone and the new kernel is minutes away.
@@ -863,7 +1089,7 @@ class AcpdHangTests(unittest.TestCase):
         self.assertEqual((cycle["result"], cycle["restart_marker"]), ("success", "written"))
 
     def test_a_reboot_without_waiting_still_marks_it(self) -> None:
-        for ssh, reads, debug in ((self.SSH, [("mark", False)], {"restart_marker": "written"}), (None, [], {})):
+        for ssh, reads, debug in ((self.SSH, [("marker", False), ("mark", False)], {"restart_marker": "written"}), (None, [], {})):
             with self.subTest(ssh=ssh):
                 device = FakeAcpDevice()
                 error, recorder = run(device, wait=False, ssh=ssh)
@@ -2127,7 +2353,7 @@ class RestartWaitTranscriptTests(unittest.TestCase):
         self.assertTranscript(
             self.transcript(device, ssh=AcpdHangTests.SSH),
             end=("acpd_broken", "acpd_stopped_without_reboot", reboot_service.ACPD_STOPPED_MESSAGE),
-            took=663, hints=[(63, ("acpd_hung",))], lines=[reboot_service.UNPLUG_MESSAGE],
+            took=679, hints=[(79, ("acpd_hung",))], lines=[reboot_service.UNPLUG_MESSAGE],
         )
 
     def test_the_marker_hang_then_this_mac_leaves(self) -> None:
@@ -2136,7 +2362,7 @@ class RestartWaitTranscriptTests(unittest.TestCase):
         self.assertTranscript(
             self.transcript(device, ssh=AcpdHangTests.SSH),
             end=("client_left_network", "client_left_network", reboot_service.client_left_message(_hotspot())),
-            took=663, hints=[(63, ("acpd_hung",)), (208, ("client_away", "acpd_hung"))],
+            took=679, hints=[(79, ("acpd_hung",)), (209, ("client_away", "acpd_hung"))],
             lines=[reboot_service.UNPLUG_MESSAGE, reboot_service.client_away_message(_hotspot(), None)],
         )
 
@@ -2285,6 +2511,46 @@ class RestartWaitMachineTests(unittest.TestCase):
         state = self.feed(state, [(later + 20, Surroundings(moved, None)), (later + 35, Surroundings(moved, None))])
         self.assertEqual((state.client, state.away_polls, state.joined), (Client.LEAVING, 1, ()))
 
+    def test_a_look_that_freed_acpd_counts_the_start_again_from_then(self) -> None:
+        Look, freed_at = reboot_service.Look, self.T0 + 63
+        down = reboot_service.step(self.state(), reboot_service.Read("timeout", "timed out"), self.T0 + 5)
+        self.assertFalse(down.request_freed)
+        freed = reboot_service.step(down, Look("freed"), freed_at)
+        self.assertEqual((freed.started, freed.request_freed, freed.phase), (freed_at, True, down.phase))
+        # So do the up limit and the unplug hint: the device goes down now.
+        self.assertEqual(freed.limit_from, freed_at)
+        silent = self.feed(freed, [(freed_at + 5 * n, reboot_service.Read("timeout", "timed out")) for n in range(1, 4)])
+        place = self.place("same")
+        self.assertFalse(silent.stuck_candidate(place, freed_at + STUCK_AFTER - 1))
+        self.assertTrue(silent.stuck_candidate(place, freed_at + STUCK_AFTER))
+        self.assertIs(freed.hang, reboot_service.Hang.NONE)
+        # ACPd answers for some seconds before it goes down, and the marker is
+        # as old as the request: no look before a new restart had its time.
+        self.assertFalse(freed.look_due(freed_at + reboot_service.HANG_CHECK_AFTER_REQUEST_SECONDS - 1))
+        self.assertTrue(freed.look_due(freed_at + reboot_service.HANG_CHECK_AFTER_REQUEST_SECONDS))
+        answered = reboot_service.step(freed, reboot_service.Answered(), freed_at + 5)
+        self.assertIsNone(reboot_service.verdict(answered, freed_at + 89, self.terms()))
+        self.assertEqual(reboot_service.verdict(answered, freed_at + 90, self.terms()).result, "did_not_go_down")
+        # ACPd's own hang can still follow, and any other look changes neither.
+        hung = self.feed(freed, [(freed_at + 60, Look("hung")), (freed_at + 75, Look("hung"))])
+        self.assertIs(hung.hang, reboot_service.Hang.MARKER)
+        self.assertEqual(reboot_service.step(freed, Look("not_taken"), freed_at + 60).started, freed_at)
+
+    def test_a_hang_needs_two_looks_in_a_row(self) -> None:
+        Look, Hang = reboot_service.Look, reboot_service.Hang
+        t = self.T0
+        for looks, hang in (
+            (("hung",), Hang.NONE),
+            (("hung", "hung"), Hang.MARKER),
+            (("not_taken", "hung"), Hang.NONE),
+            (("hung", "ssh_closed"), Hang.NONE),
+            (("hung", "ssh_failed", "hung"), Hang.NONE),
+            (("freed", "hung", "hung"), Hang.MARKER),
+        ):
+            with self.subTest(looks=looks):
+                state = self.feed(self.state(down_since=t), [(t + 60 + 15 * n, Look(look)) for n, look in enumerate(looks)])
+                self.assertIs(state.hang, hang)
+
     def test_the_limit_counts_from_the_first_request_to_unplug_only(self) -> None:
         Hang = reboot_service.Hang
         state = self.state(phase=reboot_service.Phase.DOWN, down_since=self.T0, read_kind="refused",
@@ -2297,7 +2563,7 @@ class RestartWaitMachineTests(unittest.TestCase):
             state = reboot_service.step(state, reboot_service.Read("timeout", "timed out"), hang_at + 5 * index)
         state = reboot_service.step(state, reboot_service.Surroundings(None, None), hang_at + 15)
         self.assertIs(state.hang, Hang.NONE)
-        state = reboot_service.step(state, reboot_service.Look("hung"), hang_at + 100)
+        state = self.feed(state, [(hang_at + 85, reboot_service.Look("hung")), (hang_at + 100, reboot_service.Look("hung"))])
         self.assertEqual((state.hang, state.limit_from), (Hang.MARKER, hang_at))
         self.assertIsNone(reboot_service.verdict(state, hang_at + UP_LIMIT - 1, self.terms()))
         self.assertEqual(reboot_service.verdict(state, hang_at + UP_LIMIT, self.terms()).code, "acpd_broken")

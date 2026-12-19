@@ -316,6 +316,7 @@ class RequireAcpdReadyBlockTests(InTheApp):
                 mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=""), \
                 mock.patch("timecapsulesmb.device.acpd.restart_verdict", return_value=RestartVerdict("none")), \
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers_network", return_value=True), \
+                mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=reading), \
                 mock.patch("timecapsulesmb.services.runtime.client_networks_if_off_network", return_value=off_network), \
                 mock.patch("timecapsulesmb.checks.network.local_lan_networks", return_value=networks), \
                 mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=retry):

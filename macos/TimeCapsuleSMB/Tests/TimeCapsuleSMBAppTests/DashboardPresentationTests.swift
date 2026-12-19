@@ -273,6 +273,22 @@ final class DashboardPresentationTests: XCTestCase {
         }
     }
 
+    func testAReleaseThatHoldsTheAirPortServiceHasItsOwnCheckupLine() throws {
+        // Seen by the helper, so the line names what ends it, not an unplug.
+        let originalLanguage = L10n.currentLanguage
+        defer { L10n.apply(language: originalLanguage) }
+        for language in AppLanguage.allCases where language != .system {
+            L10n.apply(language: language)
+            let summary = DoctorSummary(payload: try testDoctorPayload(checks: [
+                testDoctorCheck(status: "FAIL", message: "the helper's English", domain: "device", code: "acpd_release_held"),
+            ]).decode(DoctorPayload.self))
+            let line = try XCTUnwrap(summary.checks.first?.localizedMessage())
+            XCTAssertEqual(line, L10n.string("doctor.check.acpd_release_held"))
+            XCTAssertNotEqual(line, "doctor.check.acpd_release_held")
+            XCTAssertTrue(line.contains(L10n.string("install.action.install_update")), "\(language): \(line)")
+        }
+    }
+
     func testAFailingDiskOutranksThePayloadRowAndNeverOffersInstall() throws {
         // The disk's errors and the damaged smbd they caused, in one Checkup:
         // the dashboard names the disk, with its Checkup line, and sends the

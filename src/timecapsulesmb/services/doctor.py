@@ -74,6 +74,10 @@ def doctor_finished_fields(
         # Which of Apple's ACPd problems the device shows (device.acpd.acpd_problems),
         # on passing runs too, so the share of devices with each is known.
         "acpd_problems": debug_fields.get("acpd_problems"),
+        # Whether a DHCPv6 release held ACPd's network port when this computer
+        # read it, and how the wait for it ended, on passing runs too; None
+        # when the port answered at once.
+        "acpd_release": debug_fields.get("acpd_release"),
         # Whether doctor waited for device services still starting, and how
         # that ended, on passing runs too.
         "startup_wait": debug_fields.get("startup_wait"),

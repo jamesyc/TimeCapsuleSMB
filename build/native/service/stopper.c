@@ -2,23 +2,30 @@
 #include <signal.h>
 #include <string.h>
 
-/* The block bits a process holds back while it runs, or 0 when it is ours or
- * no target. *killable: SIGKILL may follow. */
-static unsigned policy(const struct tc_process_info *p, const struct tc_stop_ours *o, int *killable) {
-    *killable = 1;
+/* Whether a process is a target; *block: what it holds back while it runs. */
+static int is_target(const struct tc_process_info *p, const struct tc_stop_ours *o, unsigned *block) {
     switch (p->role) {
     case TC_PROC_WCIFSFS:
-        return BLOCK_SMB | BLOCK_DISCOVERY; /* Apple's file server on TCP 445 */
+        *block = BLOCK_SMB | BLOCK_DISCOVERY; /* Apple's file server on TCP 445 */
+        return 1;
     case TC_PROC_WCIFSND:
-        return tc_proc_foreign_wcifsnd(p->parent, o->discovery) ? BLOCK_DISCOVERY : 0;
+        *block = BLOCK_DISCOVERY;
+        return tc_proc_foreign_wcifsnd(p->parent, o->discovery);
     case TC_PROC_SMBD:
-        return p->group != o->smb_group ? BLOCK_SMB : 0;
+        *block = BLOCK_SMB;
+        return p->group != o->smb_group;
     case TC_PROC_RSYNC:
-        return p->group != o->rsync_group ? BLOCK_RSYNC : 0;
+        *block = BLOCK_RSYNC;
+        return p->group != o->rsync_group;
     case TC_PROC_DISCOVERY:
-        return p->pid != o->discovery ? BLOCK_DISCOVERY : 0;
+        *block = BLOCK_DISCOVERY;
+        return p->pid != o->discovery;
     case TC_PROC_TELEMETRY:
-        return p->pid != o->telemetry ? BLOCK_TELEMETRY : 0;
+        *block = BLOCK_TELEMETRY;
+        return p->pid != o->telemetry;
+    case TC_PROC_STUCK_RELEASE:
+        *block = 0; /* it takes nothing of ours */
+        return 1;
     default:
         return 0; /* the stock diskd is the handoff's */
     }
@@ -31,15 +38,14 @@ size_t tc_stopper_step(struct tc_stopper *s, const struct tc_process_table *tabl
     for (i = 0; i < table->count; i++) {
         const struct tc_process_info *p = &table->processes[i];
         struct tc_stop_entry e = {{p->pid, p->born}, now, 0};
-        int killable;
-        unsigned block = policy(p, ours, &killable);
-        if (!block)
+        unsigned block;
+        if (!is_target(p, ours, &block))
             continue;
         for (j = 0; j < s->count; j++)
             if (s->entries[j].id.pid == p->pid && s->entries[j].id.born == p->born)
                 e = s->entries[j];
         out[count] = (struct tc_stop_signal){p->pid, p->group, p->role, SIGTERM, 0, now - e.since};
-        if (killable && now - e.since >= TC_STALE_KILL_MS) {
+        if (now - e.since >= TC_STALE_KILL_MS) {
             out[count].sig = SIGKILL;
             out[count].first_kill = !e.killed;
         }

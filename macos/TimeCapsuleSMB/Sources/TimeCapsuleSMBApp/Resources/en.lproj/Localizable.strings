@@ -395,6 +395,8 @@
 "doctor.check.process_listing_timed_out_wifi" = "Listing the device's processes timed out although SSH login worked. The device reaches its network over Wi-Fi rather than an Ethernet cable, and a slow link may be the cause. SMB is not checked again, and logs on the device's disk are not read.";
 "doctor.check.disk_volumes_in_memory" = "A volume on the device exists only until the next restart: AirPort Utility's “Erase Disk” could not replace its disk's partition table. Anything saved on it since that erase, Time Machine backups included, is lost at the next restart. Copy off anything you need before the device restarts. Then, for the internal disk, use “Wipe Internal Disk”; disconnect a USB disk from the device, and before connecting it again, erase it on a Mac in Disk Utility as “Mac OS Extended (Journaled)”.";
 "doctor.check.acpd_gone" = "Apple's AirPort service (ACPd) on the device has stopped. Unplug the device, wait 10 seconds and plug it back in.";
+// acpd_release_held: ACPd waits for `dhclient -6 -r`, which never exits (build/native/README.md, F25). Seen, not guessed, so no other cause is named. No unplug: the install ends it. No Ethernet cable either: plugging one in can bring the next one.
+"doctor.check.acpd_release_held" = "Apple's AirPort service is waiting for one of its own programs, which is stuck, and does not answer over the network (a bug in Apple's firmware). File sharing may still work. Run “Install / Update Samba”: it stops that program and installs a version that does so by itself.";
 "doctor.check.disk_failing" = "The device's disk reported errors it could not recover from, so it is probably failing and file sharing is off. Reinstalling will not fix the disk, and AirPort Utility may still show it as OK. Copy off the files you need, replace the disk, then erase the new disk in AirPort Utility and run “Install / Update Samba”.";
 // doctor.check.disk_errors_logged, .disk_errors_logged_internal and .disk_errors_logged_usb: Checkup's
 // warning when the kernel logged disk errors this boot that the disk could not recover from while Samba
@@ -431,6 +433,9 @@
 "event.summary.result.failed" = "Failed";
 "event.summary.result.finished" = "Finished";
 "event.summary.stage" = "%@: %@";
+// acpd.stopped_stuck_release: said in the middle of an install too, and before a refusal that says nothing was changed, so its second sentence stays.
+"backend.summary.acpd.stopped_stuck_release" = "Stopped a stuck program of Apple's AirPort service. Stopping it changes no files or settings.";
+"backend.summary.acpd.waiting_for_network" = "Apple's AirPort service does not answer over the network yet. Waiting up to 2 minutes for it...";
 "backend.summary.activation_already_active" = "NetBSD 4 payload was already active.";
 "backend.summary.activation_completed" = "NetBSD 4 activation completed.";
 "backend.summary.configuration_saved" = "Configuration saved and SSH authentication verified.";
@@ -1377,6 +1382,11 @@
 "backend.recovery.acpd_network_silent.message" = "The device did not answer an AirPort ACP read, either from this Mac or through SSH. Either the connection to the device is too slow, the device has too many files open (several Macs connected at once can cause this), or Apple's AirPort service (ACPd) no longer answers the network (a bug in Apple's firmware). File sharing may still work. Nothing was changed.";
 "backend.recovery.acpd_network_silent.action.1" = "If the connection to the device may be slow, such as a weak Wi-Fi link, try again over Ethernet.";
 "backend.recovery.acpd_network_silent.action.2" = "Otherwise, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes.";
+// acpd_release_held: the cause was seen (build/native/README.md, F25), so no slow link, VPN or open files, unlike acpd_network_silent. Its first sentence is doctor.check.acpd_release_held's and its last two are acpd_network_silent's; the next try stops the program again, so the unplug comes second.
+"backend.recovery.acpd_release_held.title" = "Apple ACPd is waiting for a stuck program";
+"backend.recovery.acpd_release_held.message" = "Apple's AirPort service is waiting for one of its own programs, which is stuck, and does not answer over the network (a bug in Apple's firmware). TimeCapsuleSMB waited 2 minutes without getting an answer. File sharing may still work. Nothing was changed.";
+"backend.recovery.acpd_release_held.action.1" = "Wait 2 minutes, then try again.";
+"backend.recovery.acpd_release_held.action.2" = "If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes.";
 "backend.recovery.acpd_quit.title" = "Apple ACPd quit";
 "backend.recovery.acpd_quit.message" = "Apple's AirPort service (ACPd) on the device quit and does not start again until the device restarts. Without it, file sharing cannot start and the device cannot be updated or restarted over the network. This is a bug in Apple's firmware, not TimeCapsuleSMB.";
 "backend.recovery.acpd_quit.action.1" = "Unplug the device, wait 10 seconds and plug it back in.";
@@ -1773,6 +1783,8 @@
 "timeline.stage.verify_runtime_activation.title" = "Verify SMB Startup";
 "timeline.stage.verify_runtime_reboot.detail" = "Device is back online. Waiting for managed runtime to finish starting.";
 "timeline.stage.verify_runtime_reboot.title" = "Verify SMB Startup";
+"timeline.stage.wait_for_airport_service.detail" = "Apple's AirPort service does not answer over the network yet. This can take up to 2 minutes.";
+"timeline.stage.wait_for_airport_service.title" = "Waiting for AirPort Service";
 "timeline.stage.wait_for_device_startup.title" = "Waiting for Device Startup";
 "timeline.stage.wait_for_previous_migration.detail" = "Waiting for a metadata migration that an interrupted installation left running on the device.";
 "timeline.stage.wait_for_previous_migration.title" = "Wait for earlier migration";

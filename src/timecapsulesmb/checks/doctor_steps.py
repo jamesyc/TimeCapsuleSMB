@@ -140,7 +140,7 @@ from timecapsulesmb.device.storage import (
     seagate_disk_failed,
 )
 from timecapsulesmb.device.migration_jobs import find_legacy_databases, probe_migration_activity
-from timecapsulesmb.device import acpd
+from timecapsulesmb.device import acpd, dhcp6_release
 from timecapsulesmb.device.diskd import handoff_log_fields
 from timecapsulesmb.device.errors import DeviceRestartingError
 from timecapsulesmb.device.processes import (
@@ -256,6 +256,7 @@ DOCTOR_STARTUP_POLL_SECONDS = 10
 DOCTOR_STAGE_RUN_CHECKS = "run_checks"
 DOCTOR_STAGE_WAIT_FOR_STARTUP = "wait_for_device_startup"
 DOCTOR_STAGE_FINISH_CHECKS = "finish_checks"
+DOCTOR_STAGE_WAIT_FOR_AIRPORT_SERVICE = "wait_for_airport_service"
 NATIVE_NBNS_STILL_STARTING = "discovery native NBNS is still starting"
 # What the device's own native NBNS check found, for the checks from this
 # computer: registered, not ready yet, or off: the device registers no name
@@ -2773,6 +2774,11 @@ def _doctor_list_file_locks(target: DoctorTarget, sink: DoctorSink, *, disk: boo
         sink.debug_fields[field] = limit_remote_log_tail(locks.rstrip() or "(empty)")
 
 
+# After acpd.RELEASE_HELD_SENTENCE. No unplug: the install stops the program.
+ACPD_RELEASE_HELD_ADVICE = (
+    "Sharing may work now. Run \"Install / Update Samba\" (tcapsule deploy): it stops that program and installs a "
+    "version that does so by itself"
+)
 # For an ACPd that is gone (AcpdProblem.gone): on NetBSD 4 without the boot
 # hook the restart that brings it back does not start file sharing.
 ACPD_GONE_ACTIVATE_NOTE = "On NetBSD 4 devices, run Activate if file sharing does not start."
@@ -2791,7 +2797,10 @@ def _doctor_check_apple_acpd(
     read it left unanswered that it does not answer through SSH either. None
     clears in the time a check takes. Read from the stuck-process step's
     listing; a device whose ps did not answer is asked nothing more.
-    `network_reading` is this computer's network ACP read at this address.
+    `network_reading` is this computer's network ACP read at this address
+    (_doctor_read_device). One that a DHCPv6 release held to the end
+    (release_held) gets its own code and advice, not the silence's with its
+    three possible causes: the cause was seen, and a command ends it.
     A process stuck on the disk explains ACPd's silence on both (ACPd waits
     on diskd, which waits for the disk), so that silence is not blamed on
     ACPd: the disk's verdict says it, from the stuck-process step, or from a
@@ -2837,6 +2846,12 @@ def _doctor_check_apple_acpd(
             sink.add(CheckResult(
                 "FAIL", f"{problem.sentence} {acpd.ACPD_FIX}, then check again. {ACPD_GONE_ACTIVATE_NOTE}",
                 {"code": ErrorCode.DISKD_STUCK, **problem.details},
+            ))
+            continue
+        if problem.error_code == ErrorCode.ACPD_RELEASE_HELD:
+            sink.add(CheckResult(
+                "FAIL", f"{problem.sentence} {ACPD_RELEASE_HELD_ADVICE}",
+                {"code": ErrorCode.ACPD_RELEASE_HELD, **problem.details},
             ))
             continue
         # A problem a slow link can also cause puts the unplug after the link.
@@ -3128,7 +3143,9 @@ def _doctor_check_diskd_handoff(
     it. So is Apple's diskd stuck on ACPd (diskd_stuck), which the ACPd check
     reports from the same listing. A title without a readable diskd= word (a
     manager before v3.8.5, or a word this release cannot read) has no handoff
-    to report."""
+    to report. A DHCPv6 release that holds ACPd's listener
+    (acpd_release_held) is no better explanation, so both are said, and their
+    advice agrees: the install that stops the release restarts the device."""
     if manager is None or manager.handoff is None or manager.handoff.ready or not remote.remote_checks_enabled:
         return
     try:
@@ -3553,7 +3570,37 @@ def _doctor_airport_mac(inputs: DoctorInputs, probed_mac: str | None) -> str | N
     return None
 
 
-def _doctor_check_admin_password(inputs: DoctorInputs, target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> bool | None:
+def _doctor_read_device(
+    reading: AirportAcpReading | None, target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink,
+) -> AirportAcpReading | None:
+    """This computer's network ACP read of the device, the one read that the
+    password and ACPd checks judge (`reading`: the one the command began
+    with, None without a saved MAC), taken again once no DHCPv6 release of
+    Apple's holds ACPd's listener (dhcp6_release.settled_reading). Doctor only
+    reads, so it stops none."""
+    connection = target.connection
+    if not remote.remote_checks_enabled or not connection.password:
+        return reading
+    reading = reading or read_admin_password(connection)
+    if not reading.unanswered:
+        return reading
+    wait = dhcp6_release.ReleaseWait(on_start=lambda: sink.stage(
+        DOCTOR_STAGE_WAIT_FOR_AIRPORT_SERVICE, dhcp6_release.WAITING_FOR_AIRPORT_SERVICE.text,
+    ))
+    try:
+        return dhcp6_release.settled_reading(connection, reading, wait)
+    except TransportError:
+        return reading  # The checks after this one say what SSH does.
+    finally:
+        if wait.seen:
+            sink.stage(DOCTOR_STAGE_RUN_CHECKS)
+        if sink.debug_fields is not None:
+            sink.debug_fields["acpd_release"] = wait.fields()
+
+
+def _doctor_check_admin_password(
+    reading: AirportAcpReading | None, target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink,
+) -> bool | None:
     """Compare the saved password with the AirPort admin password, read from
     this computer over the network (ACP); return whether they match (None:
     unknown or not checked).
@@ -3562,7 +3609,7 @@ def _doctor_check_admin_password(inputs: DoctorInputs, target: DoctorTarget, rem
     reject is this computer's setup, not something wrong with the device."""
     if not remote.remote_checks_enabled:
         return None
-    return _add_admin_password_result(target.connection, sink, inputs.device_reading)
+    return _add_admin_password_result(target.connection, sink, reading)
 
 
 def _add_admin_password_result(connection: SshConnection, sink: DoctorSink, reading: AirportAcpReading | None = None) -> bool | None:

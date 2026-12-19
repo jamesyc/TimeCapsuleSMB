@@ -6595,6 +6595,32 @@
   {
     "event": {
       "level": "info",
+      "message": "Stopped a stuck program of Apple's AirPort service. Stopping it changes no files or settings.",
+      "message_args": [],
+      "message_key": "acpd.stopped_stuck_release",
+      "operation": "deploy",
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "log"
+    },
+    "name": "log_stopped_stuck_release"
+  },
+  {
+    "event": {
+      "level": "info",
+      "message": "Apple's AirPort service does not answer over the network yet. Waiting up to 2 minutes for it...",
+      "message_args": [],
+      "message_key": "acpd.waiting_for_network",
+      "operation": "deploy",
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "log"
+    },
+    "name": "log_waiting_for_airport_service"
+  },
+  {
+    "event": {
+      "level": "info",
       "message": "Waiting for the metadata migration from an earlier installation to finish...",
       "message_args": [],
       "message_key": "migration.waiting_for_previous",

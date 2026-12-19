@@ -49,8 +49,53 @@ static int build(struct tc_process_table *table, const char *text) {
     return tc_process_table_build(table, &snapshot, fake_argv);
 }
 
+/* Every dhclient asleep in wmesg for slept seconds. */
+static void dhclients_sleep(const char *wmesg, unsigned slept) {
+    size_t i;
+    for (i = 0; i < snapshot.count; i++)
+        if (!strcmp(snapshot.procs[i].comm, "dhclient")) {
+            snprintf(snapshot.procs[i].wmesg, sizeof(snapshot.procs[i].wmesg), "%s", wmesg);
+            snapshot.procs[i].slept = slept;
+        }
+}
+/* Apple's `dhclient -6 -r` that will never exit (README F25), and no other
+ * dhclient: the IPv4 client gone, the device has no address. */
+static void only_a_stuck_release_is_listed(void) {
+    struct tc_process_table table;
+    const char *ps = "181 1 16 S ACPd /sbin/ACPd\n"
+                     "277 181 16 I dhclient /sbin/dhclient -6 -r\n"
+                     "703 181 16 I dhclient /sbin/dhclient -q -d\n"
+                     "704 181 16 I dhclient /sbin/dhclient -6 -x\n"
+                     "705 900 16 I dhclient /sbin/dhclient -6 -S bridge0\n"
+                     "706 900 16 I dhclient /sbin/dhclient -6 -rx\n"
+                     "707 900 16 I dhclient dhclient -q -d /sbin/dhclient -6 -r\n"
+                     "30 2 30 S smbd /mnt/Memory/samba4/sbin/smbd -F --no-process-group\n";
+    load(ps);
+    dhclients_sleep("select", TC_RELEASE_STUCK_SECONDS);
+    assert(!tc_process_table_build(&table, &snapshot, fake_argv) && table.count == 2);
+    assert(table.processes[0].pid == 277 && table.processes[0].role == TC_PROC_STUCK_RELEASE);
+    assert(table.processes[1].role == TC_PROC_SMBD);
+    /* A second less may be a release between two sends, and one in `wait`
+     * runs its script: neither is listed, nor its command line read. */
+    load(ps);
+    dhclients_sleep("select", TC_RELEASE_STUCK_SECONDS - 1);
+    assert(!tc_process_table_build(&table, &snapshot, fake_argv) && table.count == 1 && argv_reads == 0);
+    load(ps);
+    dhclients_sleep("wait", 127);
+    assert(!tc_process_table_build(&table, &snapshot, fake_argv) && table.count == 1 && argv_reads == 0);
+    /* One that cannot be read, or exited, is left out; the rest stay. */
+    for (argv_result = -1; argv_result <= 1; argv_result += 2) {
+        load(ps);
+        dhclients_sleep("select", 127);
+        argv_failing = 277;
+        assert(!tc_process_table_build(&table, &snapshot, fake_argv));
+        assert(table.count == 1 && table.processes[0].role == TC_PROC_SMBD);
+    }
+}
+
 int main(void) {
     struct tc_process_table table;
+    only_a_stuck_release_is_listed();
     const char *ps = "1 0 1 Ss init init\n"
                      "10 1 2 S mDNSResponder /sbin/mDNSResponder -d\n"
                      "11 1 2 S afpserver /sbin/afpserver -debug\n"

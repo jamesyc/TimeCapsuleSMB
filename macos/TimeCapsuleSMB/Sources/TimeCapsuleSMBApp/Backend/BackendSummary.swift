@@ -277,6 +277,10 @@ extension DoctorCheckPayload {
         // seconds, which the catalog leaves out.
         case "diskd_stuck":
             return L10n.string("doctor.check.diskd_stuck")
+        // ACPd waits for one of its own programs for good: the helper's line
+        // names the CLI's command too, which the catalog leaves out.
+        case "acpd_release_held":
+            return L10n.string("doctor.check.acpd_release_held")
         // A failed Seagate internal disk, whatever the other disks hold.
         case "disk_seagate_failed":
             return L10n.string("doctor.check.disk_seagate_failed")

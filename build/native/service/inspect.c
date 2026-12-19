@@ -51,6 +51,10 @@ static enum tc_process_role classify(const char *name, const char *command) {
         return TC_PROC_DISCOVERY;
     if (!strcmp(name, "telemetry") && argument(command, "--daemon"))
         return TC_PROC_TELEMETRY;
+    /* Never the IPv4 client, which ACPd runs as `dhclient -q -d`: without it
+     * the device loses its address. */
+    if (!strcmp(name, "dhclient"))
+        return starts_with_arguments(command, "/sbin/dhclient -6 -r") ? TC_PROC_STUCK_RELEASE : TC_PROC_OTHER;
     if (!strcmp(name, "service")) {
         if (starts_with_arguments(command, "service: role=discovery") ||
             (starts_with_arguments(command, TC_SERVICE_BIN " discovery") &&
@@ -64,10 +68,15 @@ static enum tc_process_role classify(const char *name, const char *command) {
      * AFP preference controls only discovery; killing either breaks OEM work. */
     return TC_PROC_OTHER;
 }
+/* A dhclient asleep in its event loop for so long that, if it is a release, it
+ * is stuck. One in `wait` is running its script, however long that takes. */
+static int dhclient_idle(const struct tc_proc *p) {
+    return !strcmp(p->comm, "dhclient") && !strcmp(p->wmesg, "select") && p->slept >= TC_RELEASE_STUCK_SECONDS;
+}
 /* The roles classify() decides from the command line, not the name alone. */
-static int needs_command(const char *name) {
-    return !strcmp(name, "rsync") || !strcmp(name, "diskd") || !strcmp(name, "discoveryd") ||
-           !strcmp(name, "telemetry") || !strcmp(name, "service");
+static int needs_command(const struct tc_proc *p) {
+    return !strcmp(p->comm, "rsync") || !strcmp(p->comm, "diskd") || !strcmp(p->comm, "discoveryd") ||
+           !strcmp(p->comm, "telemetry") || !strcmp(p->comm, "service") || dhclient_idle(p);
 }
 int tc_process_table_build(struct tc_process_table *table, const struct tc_proctable *snapshot, tc_argv_fn argv) {
     size_t i;
@@ -80,9 +89,9 @@ int tc_process_table_build(struct tc_process_table *table, const struct tc_proct
         enum tc_process_role role;
         if (p->pid <= 1 || tc_proc_exited(p))
             continue;
-        if (needs_command(p->comm)) {
+        if (needs_command(p)) {
             int read = argv(p->pid, command, sizeof(command));
-            if (read > 0)
+            if (read > 0 || (read < 0 && dhclient_idle(p)))
                 continue;
             /* An empty diskd argv would read as stock and draw a TERM. */
             if (read < 0 || (!strcmp(p->comm, "diskd") && !command[0]))

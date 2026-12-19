@@ -575,6 +575,23 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         suggested_operation="doctor",
         action_ids=("run_checkup",),
     ),
+    # One of Apple's own programs held ACPd's network listener through the wait
+    # for it and could not be stopped (device.dhcp6_release). The cause was
+    # seen, so no slow link, VPN or open files. The next try waits and stops
+    # it again, which costs less than the unplug.
+    ErrorCode.ACPD_RELEASE_HELD: RecoveryInfo(
+        "Apple ACPd is waiting for a stuck program",
+        "Apple's AirPort service is waiting for one of its own programs, which is stuck, and does not answer over the "
+        "network (a bug in Apple's firmware). TimeCapsuleSMB waited 2 minutes without getting an answer. File sharing "
+        "may still work. Nothing was changed.",
+        (
+            "Wait 2 minutes, then try again.",
+            "If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes.",
+        ),
+        retryable=True,
+        suggested_operation="doctor",
+        action_ids=("run_checkup",),
+    ),
     # ACPd quit: the wait for the runtime ended once ACPd was gone, Activate
     # refused before starting it (services.activation.require_acpd_for_start),
     # or a command refused before changing anything (services.runtime.

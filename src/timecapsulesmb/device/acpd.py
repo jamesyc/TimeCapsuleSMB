@@ -114,7 +114,7 @@ class AcpdProblem:
     note: str = ""
     # The whole sentence, in place of acpd_broken_message's, for a problem
     # that does not prove ACPd broken (network_silent: a slow link looks the
-    # same).
+    # same) or whose cause was seen (release_held).
     sentence: str = ""
     details: dict[str, object] = field(default_factory=dict)
     # The error code a command that refuses for it reports.
@@ -136,9 +136,11 @@ APPLE_ACPD_BROKEN_CODE = "apple_acpd_broken"
 
 # The problems a process stuck on the disk causes (processes.disk_io_stalls):
 # ACPd, waiting on diskd, which waits for the disk, answers neither its own acp
-# nor the network, and a diskd that called ACPd meanwhile waits on it. A quit,
-# a restart that never happened or a stuck fork of ACPd is ACPd's own.
-DISK_STALL_PROBLEMS = frozenset({"syut_silent", "network_silent", "diskd_stuck"})
+# nor the network, and a diskd that called ACPd meanwhile waits on it. The disk
+# does not cause a release that held the network listener (release_held), but
+# a stuck disk beside one is still what to report first. A quit, a restart that
+# never happened or a stuck fork of ACPd is ACPd's own.
+DISK_STALL_PROBLEMS = frozenset({"syut_silent", "network_silent", "release_held", "diskd_stuck"})
 
 
 def disk_stall_could_explain(problems: list[AcpdProblem]) -> bool:
@@ -173,6 +175,12 @@ NETWORK_SILENT_SENTENCE = (
     "No answer from Apple ACPd over the network: either the connection to the device is too slow, the device has "
     "too many files open (several Macs connected at once can cause this), or the AirPort service no longer answers "
     "the network (a bug in Apple's firmware)."
+)
+# A DHCPv6 release still held the listener when the wait for it was over
+# (dhcp6_release.settled_reading): seen, so no other cause is named.
+RELEASE_HELD_SENTENCE = (
+    "Apple's AirPort service is waiting for one of its own programs, which is stuck, and does not answer over the "
+    "network (a bug in Apple's firmware)."
 )
 
 
@@ -488,9 +496,12 @@ def acpd_problems(
     `ps_output` is a PROCESS_SNAPSHOT_COMMAND listing already read; it is read
     here when None. `network_reading` is this computer's network ACP read of
     the device at this connection's address: when ACPd left it unanswered,
-    ACPd's listener is read through SSH as well. The marker, syUT and
-    forwarded reads raise TransportError: an SSH failure is the device's or
-    the network's, not ACPd's.
+    ACPd's listener is read through SSH as well, unless a DHCPv6 release was
+    seen to hold it (AirportAcpReading.release_held): that is then the
+    problem. A caller takes that read through dhcp6_release.settled_reading,
+    which waits for a release. The marker, syUT and forwarded reads raise
+    TransportError: an SSH failure is the device's or the network's, not
+    ACPd's.
     """
     # The marker first: an SSH failure reading it is raised before a listing,
     # which says nothing when SSH fails, waits out its own timeout.
@@ -536,13 +547,23 @@ def acpd_problems(
             note="Sharing may work now, but the next restart will leave the device offline until it is unplugged. ",
             details={"acpd_stuck_children": stuck},
         ))
-    # A read without a password has no error: it never asked the device.
-    unanswered = bool(network_reading and network_reading.password_matches is None and network_reading.error)
-    if wedged is None and answers and unanswered and not acpd_answers_network(connection):
+    unanswered = network_reading is not None and network_reading.unanswered
+    if wedged is not None or not answers or not unanswered:
+        return problems
+    note = "Sharing may work now, but the device cannot be updated or restarted over the network while this lasts. "
+    if network_reading.release_held:
+        problems.append(AcpdProblem(
+            "release_held",
+            "the AirPort service is waiting for one of its own programs",
+            note=note,
+            sentence=RELEASE_HELD_SENTENCE,
+            error_code=ErrorCode.ACPD_RELEASE_HELD,
+        ))
+    elif not acpd_answers_network(connection):
         problems.append(AcpdProblem(
             "network_silent",
             "the AirPort service stopped answering the network",
-            note="Sharing may work now, but the device cannot be updated or restarted over the network while this lasts. ",
+            note=note,
             sentence=NETWORK_SILENT_SENTENCE,
             error_code=ErrorCode.ACPD_NETWORK_SILENT,
             details=network_silent_details(connection),

@@ -17,6 +17,7 @@ sl, wchan, time, etime, and
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import shlex
 import sys
@@ -162,6 +163,14 @@ class FakePs:
 
 
 def main(argv: list[str]) -> int:
+    # A script's pipeline runs two of these at once, one of them kill: each
+    # reads and rewrites the state as one step.
+    with Path(argv[0]).with_suffix(".lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _run(argv)
+
+
+def _run(argv: list[str]) -> int:
     state = Path(argv[0])
     tool, args = argv[1], argv[2:]
     data = json.loads(state.read_text())

@@ -613,6 +613,16 @@ class DoctorHandoffTests(unittest.TestCase):
                     self.assertEqual(results, [])
                     self.assertEqual(debug["diskd_handoff"], stuck.detail)
 
+    def test_a_release_that_holds_acpd_does_not_hide_the_handoff(self) -> None:
+        # It explains ACPd's silence, not the disks.
+        held = CheckResult("FAIL", "Apple's AirPort service is waiting", {"code": ErrorCode.ACPD_RELEASE_HELD})
+        stuck = DiskdHandoff("stopping", 0, "none")
+        for now_ms, code in ((10**4, ErrorCode.DISKD_HANDOFF_PENDING),
+                             (RESTART_AFTER_SECONDS * 1000, ErrorCode.DISKD_RESTART_NEEDED)):
+            with self.subTest(code=code):
+                results, _, _ = self.check(stuck, stuck, now_ms=now_ms, earlier=(held,))
+                self.assertEqual([r.details["code"] for r in results], [code])
+
     def test_other_failures_leave_the_handoff_to_report(self) -> None:
         # A healthy ACPd adds no result; an unrelated FAIL explains nothing.
         other = CheckResult("FAIL", "managed smbd parent process is not running", {"code": "smbd_not_running"})

@@ -70,6 +70,9 @@ class ErrorCode(str, Enum):
     # Neither this computer's ACP read nor one through SSH answered: a slow
     # link or ACPd's network listener (device.acpd's network_silent).
     ACPD_NETWORK_SILENT = "acpd_network_silent"
+    # ACPd's network listener waited for a DHCPv6 release that neither ended
+    # nor could be stopped (device.acpd's release_held).
+    ACPD_RELEASE_HELD = "acpd_release_held"
     LOCAL_NETWORK_FILTERED = "local_network_filtered"
     LOCAL_NETWORK_PERMISSION_DENIED = "local_network_permission_denied"
     DISCOVERY_TIMEOUT_TOO_SHORT = "discovery_timeout_too_short"

@@ -30,6 +30,7 @@ from timecapsulesmb.checks.doctor_steps import (
     _doctor_device_blocks,
     _doctor_check_device_smb,
     _doctor_check_local_network_permission,
+    _doctor_read_device,
     _doctor_report_device_not_checked,
     _doctor_airport_mac,
     _doctor_check_device_compatibility,
@@ -114,7 +115,9 @@ def run_doctor_checks(
             return sink.results, sink.fatal()
         target = _build_doctor_target(inputs)
         remote = _doctor_check_ssh_login(target, options, sink, inputs.device_reading)
-        password_match = _doctor_check_admin_password(inputs, target, remote, sink)
+        # Before anything else is read from the device: it can wait minutes.
+        network_reading = _doctor_read_device(inputs.device_reading, target, remote, sink)
+        password_match = _doctor_check_admin_password(network_reading, target, remote, sink)
     # The device, measured on the device over SSH: its verdict does not depend
     # on the network between this computer and the device.
     _doctor_report_device_not_checked(remote, sink)
@@ -122,7 +125,7 @@ def run_doctor_checks(
         # Every later read would only wait on a device going down.
         return sink.results, sink.fatal()
     processes = _doctor_check_stuck_processes(target, remote, sink)
-    acpd_decision = _doctor_check_apple_acpd(target, remote, processes, sink, inputs.device_reading)
+    acpd_decision = _doctor_check_apple_acpd(target, remote, processes, sink, network_reading)
     if acpd_decision.restarting:
         # Every later read would only wait on a device going down.
         return sink.results, sink.fatal()

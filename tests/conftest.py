@@ -230,15 +230,17 @@ def apple_acpd_healthy(monkeypatch: pytest.MonkeyPatch):
     # answers syUT, has no stuck fork and ran the last restart requested, and
     # a reboot marks the restart on the device first (timecapsulesmb.device.acpd).
     # Tests answer "healthy", "no restart marked" and "marked", and a silent
-    # listener's evidence read finds nothing; a test that needs another answer
-    # patches that function.
-    from timecapsulesmb.device import acpd
+    # listener's evidence read finds nothing and no DHCPv6 release; a test
+    # that needs another answer patches that function.
+    from timecapsulesmb.device import acpd, dhcp6_release
 
     monkeypatch.setattr(acpd, "acpd_answers", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(acpd, "read_processes", lambda *_args, **_kwargs: "")
     monkeypatch.setattr(acpd, "restart_verdict", lambda *_args, **_kwargs: acpd.RestartVerdict("none"))
     monkeypatch.setattr(acpd, "mark_restart", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(acpd, "network_silent_details", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(dhcp6_release, "find_release", lambda *_args, **_kwargs: dhcp6_release.ReleaseLook(read=True))
+    monkeypatch.setattr(dhcp6_release, "stop_stuck_release", lambda *_args, **_kwargs: set())
     # A listing without ACPd is read again after a pause; tests do not wait.
     monkeypatch.setattr(acpd, "pause", lambda *_args, **_kwargs: None)
     yield

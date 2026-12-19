@@ -363,6 +363,7 @@
 "doctor.check.process_listing_timed_out_wifi" = "Das Auflisten der Prozesse des Geräts hat zu lange gedauert, obwohl die SSH-Anmeldung funktioniert hat. Das Gerät ist über Wi-Fi statt über ein Ethernet-Kabel mit seinem Netzwerk verbunden, und eine langsame Verbindung kann die Ursache sein. SMB wird nicht erneut geprüft, und Protokolle auf der Festplatte des Geräts werden nicht gelesen.";
 "doctor.check.disk_volumes_in_memory" = "Ein Datenträger des Geräts besteht nur bis zum nächsten Neustart: „Festplatte löschen“ im AirPort-Dienstprogramm konnte die Partitionstabelle seiner Festplatte nicht ersetzen. Alles, was seit diesem Löschen darauf gesichert wurde, auch Time Machine-Backups, geht beim nächsten Neustart verloren. Kopieren Sie alles, was Sie brauchen, bevor das Gerät neu startet. Verwenden Sie danach bei der internen Festplatte „Interne Festplatte neu formatieren“; eine USB-Festplatte trennen Sie vom Gerät und löschen sie, bevor Sie sie wieder anschließen, an einem Mac im Festplattendienstprogramm als „Mac OS Extended (Journaled)“.";
 "doctor.check.acpd_gone" = "Der AirPort-Dienst von Apple (ACPd) auf dem Gerät wurde beendet. Trennen Sie das Gerät, warten Sie 10 Sekunden und schließen Sie es dann wieder an.";
+"doctor.check.acpd_release_held" = "Apples AirPort-Dienst wartet auf eines seiner eigenen Programme, das hängt, und antwortet nicht im Netzwerk (ein Fehler in Apples Firmware). Die Dateifreigabe funktioniert möglicherweise noch. Führen Sie „Samba installieren / aktualisieren“ aus: Das stoppt dieses Programm und installiert eine Version, die das selbst erledigt.";
 "doctor.check.disk_failing" = "Die Festplatte des Geräts hat Fehler gemeldet, die sie nicht beheben konnte; sie fällt wahrscheinlich aus, und die Dateifreigabe ist aus. Eine Neuinstallation repariert die Festplatte nicht, und das AirPort-Dienstprogramm zeigt sie möglicherweise trotzdem als in Ordnung an. Kopieren Sie die Dateien, die Sie brauchen, ersetzen Sie die Festplatte, löschen Sie dann die neue Festplatte im AirPort-Dienstprogramm und führen Sie „Samba installieren / aktualisieren“ aus.";
 "doctor.check.disk_errors_logged" = "Die Festplatte des Geräts hat Fehler gemeldet, die sie nicht beheben konnte; sie fällt möglicherweise aus. Die Dateifreigabe funktioniert vorerst noch. Kopieren Sie die Dateien, die Sie brauchen.";
 "doctor.check.disk_errors_logged_internal" = "Die interne Festplatte hat Fehler gemeldet, die sie nicht beheben konnte; sie fällt möglicherweise aus. Die Dateifreigabe funktioniert vorerst noch. Kopieren Sie die Dateien, die Sie brauchen.";
@@ -391,6 +392,8 @@
 "event.summary.result.failed" = "Fehlgeschlagen";
 "event.summary.result.finished" = "Fertig";
 "event.summary.stage" = "%@: %@";
+"backend.summary.acpd.stopped_stuck_release" = "Ein hängendes Programm von Apples AirPort-Dienst wurde gestoppt. Das ändert keine Dateien oder Einstellungen.";
+"backend.summary.acpd.waiting_for_network" = "Apples AirPort-Dienst antwortet noch nicht im Netzwerk. Es wird bis zu 2 Minuten auf ihn gewartet...";
 "backend.summary.activation_already_active" = "Die NetBSD-4-Software war bereits aktiv.";
 "backend.summary.activation_completed" = "NetBSD-4-Aktivierung abgeschlossen.";
 "backend.summary.configuration_saved" = "Konfiguration gespeichert und SSH-Authentifizierung geprüft.";
@@ -1281,6 +1284,10 @@
 "backend.recovery.acpd_network_silent.message" = "Das Gerät hat auf eine AirPort-ACP-Abfrage nicht geantwortet, weder von diesem Mac noch über SSH. Entweder ist die Verbindung zum Gerät zu langsam, das Gerät hat zu viele Dateien geöffnet (mehrere gleichzeitig verbundene Macs können das verursachen), oder Apples AirPort-Dienst (ACPd) antwortet nicht mehr im Netzwerk (ein Fehler in Apples Firmware). Die Dateifreigabe funktioniert möglicherweise noch. Es wurde nichts geändert.";
 "backend.recovery.acpd_network_silent.action.1" = "Wenn die Verbindung zum Gerät langsam sein könnte, etwa eine schwache Wi-Fi-Verbindung, versuchen Sie es über Ethernet erneut.";
 "backend.recovery.acpd_network_silent.action.2" = "Andernfalls versuchen Sie, das Gerät 10 Sekunden lang vom Strom zu trennen, es wieder anzuschließen und 2 Minuten zu warten.";
+"backend.recovery.acpd_release_held.title" = "Apple ACPd wartet auf ein hängendes Programm";
+"backend.recovery.acpd_release_held.message" = "Apples AirPort-Dienst wartet auf eines seiner eigenen Programme, das hängt, und antwortet nicht im Netzwerk (ein Fehler in Apples Firmware). TimeCapsuleSMB hat 2 Minuten gewartet, ohne eine Antwort zu erhalten. Die Dateifreigabe funktioniert möglicherweise noch. Es wurde nichts geändert.";
+"backend.recovery.acpd_release_held.action.1" = "Warten Sie 2 Minuten und versuchen Sie es dann erneut.";
+"backend.recovery.acpd_release_held.action.2" = "Wenn das erneut passiert, versuchen Sie, das Gerät 10 Sekunden lang vom Strom zu trennen, es wieder anzuschließen und 2 Minuten zu warten.";
 "backend.recovery.acpd_quit.title" = "Apple ACPd wurde beendet";
 "backend.recovery.acpd_quit.message" = "Der AirPort-Dienst von Apple (ACPd) auf dem Gerät wurde beendet und startet erst nach einem Neustart des Geräts wieder. Ohne ihn kann die Dateifreigabe nicht starten, und das Gerät kann nicht über das Netzwerk aktualisiert oder neu gestartet werden. Das ist ein Fehler in der Firmware von Apple, nicht in TimeCapsuleSMB.";
 "backend.recovery.acpd_quit.action.1" = "Trennen Sie das Gerät, warten Sie 10 Sekunden und schließen Sie es dann wieder an.";
@@ -1641,6 +1648,8 @@
 "timeline.stage.verify_runtime_activation.title" = "SMB-Start prüfen";
 "timeline.stage.verify_runtime_reboot.detail" = "Das Gerät ist wieder online. Warten, bis die verwalteten Dienste vollständig gestartet sind.";
 "timeline.stage.verify_runtime_reboot.title" = "SMB-Start prüfen";
+"timeline.stage.wait_for_airport_service.detail" = "Apples AirPort-Dienst antwortet noch nicht im Netzwerk. Das kann bis zu 2 Minuten dauern.";
+"timeline.stage.wait_for_airport_service.title" = "Warten auf den AirPort-Dienst";
 "timeline.stage.wait_for_device_startup.title" = "Warten, bis das Gerät fertig gestartet ist";
 "timeline.stage.wait_for_previous_migration.detail" = "Es wird auf eine Metadaten-Migration gewartet, die eine unterbrochene Installation auf dem Gerät weiterlaufen ließ.";
 "timeline.stage.wait_for_previous_migration.title" = "Auf frühere Migration warten";

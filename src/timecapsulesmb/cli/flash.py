@@ -408,6 +408,7 @@ def _read_flash(
             acp_host=target.acp_host,
             password=target.connection.password,
             log=log,
+            callbacks=command_context.to_operation_callbacks(),
         )
     except FlashAnalysisError as exc:
         message = str(exc)
@@ -588,7 +589,8 @@ def _write_flash(
         # have changed, and write_flash_plan has recorded it in the manifest.
         with _interrupts_ignored():
             write_result = write_flash_plan(target=target, bundle=bundle, plan=plan, log=log,
-                                            stage=command_context.set_stage)
+                                            stage=command_context.set_stage,
+                                            callbacks=command_context.to_operation_callbacks())
     except FlashAnalysisError as exc:
         message = str(exc)
         # The stage it failed in, as write_flash_plan recorded it: the reads

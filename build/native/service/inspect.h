@@ -14,8 +14,15 @@ enum tc_process_role {
     TC_PROC_WCIFSFS,
     TC_PROC_WCIFSND,
     TC_PROC_DISKD,
-    TC_PROC_DISKD_LOOPBACK
+    TC_PROC_DISKD_LOOPBACK,
+    TC_PROC_STUCK_RELEASE /* Apple's `dhclient -6 -r` that will never exit */
 };
+/* ACPd's main thread runs `dhclient -6 -r` and waits for it with no timeout,
+ * and accepts no connection on TCP 5009 meanwhile (README F25). With no lease
+ * to release it has nothing scheduled and sleeps in select() for good. With
+ * one it wakes to send again, at most about 35 s apart, so one sleep of this
+ * many seconds tells the two apart. */
+#define TC_RELEASE_STUCK_SECONDS 60
 struct tc_process_info {
     pid_t pid, parent, group;
     unsigned long long born;
@@ -31,7 +38,9 @@ typedef int (*tc_argv_fn)(pid_t, char *out, size_t size);
 /* The managed-role processes in snapshot. Only roles that depend on the
  * command line read it; one that exited since the snapshot is left out, and
  * any other failure to read one fails the whole table (-1): an empty command
- * line would make the loopback diskd look foreign. */
+ * line would make the loopback diskd look foreign. A dhclient that cannot be
+ * read is only left out: it may be the IPv4 client, and it holds up nothing
+ * of ours. */
 int tc_process_table_build(struct tc_process_table *, const struct tc_proctable *snapshot, tc_argv_fn argv);
 /* A wcifsnd with this parent is not our discovery's own (none runs when
  * discovery is 0): the process table's drain check and the stopper agree. */

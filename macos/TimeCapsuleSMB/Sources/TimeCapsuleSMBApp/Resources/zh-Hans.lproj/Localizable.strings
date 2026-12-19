@@ -363,6 +363,7 @@
 "doctor.check.process_listing_timed_out_wifi" = "虽然 SSH 登录成功，但列出设备进程超时了。设备通过 Wi-Fi 而不是以太网线接入网络，连接缓慢可能是原因。不会再次检查 SMB，也不会读取设备磁盘上的日志。";
 "doctor.check.disk_volumes_in_memory" = "设备上的一个卷只会存在到下次重启：AirPort 实用工具中的“抹掉磁盘”无法替换其磁盘的分区表。自那次抹掉以来保存在上面的所有内容（包括时间机器备份）都会在下次重启时丢失。请在设备重启前拷贝出你需要的所有内容。然后，如果是内部磁盘，请使用“重新格式化内部磁盘”；如果是 USB 磁盘，请从设备断开，并在再次连接前，在 Mac 上用磁盘工具将其抹掉为“Mac OS 扩展（日志式）”。";
 "doctor.check.acpd_gone" = "设备上的苹果 AirPort 服务（ACPd）已停止运行。拔掉设备电源，等待 10 秒，然后重新插上。";
+"doctor.check.acpd_release_held" = "苹果的 AirPort 服务正在等待它自己的一个程序，而该程序已卡住，因此服务不响应网络（苹果固件的错误）。文件共享可能仍然可用。请运行“安装 / 更新 Samba”：它会停止该程序，并安装一个能自行处理此问题的版本。";
 "doctor.check.disk_failing" = "设备的磁盘报告了无法恢复的错误，因此磁盘很可能出现故障，文件共享已停止。重新安装无法修复磁盘，AirPort 实用工具可能仍显示磁盘正常。请复制出你需要的文件，更换磁盘，然后在 AirPort 实用工具中抹掉新磁盘，并运行“安装 / 更新 Samba”。";
 "doctor.check.disk_errors_logged" = "设备的磁盘报告了无法恢复的错误，因此磁盘可能出现故障。文件共享目前仍可使用。请复制出你需要的文件。";
 "doctor.check.disk_errors_logged_internal" = "内部磁盘报告了无法恢复的错误，因此可能出现故障。文件共享目前仍可使用。请复制出你需要的文件。";
@@ -391,6 +392,8 @@
 "event.summary.result.failed" = "失败";
 "event.summary.result.finished" = "完成";
 "event.summary.stage" = "%@：%@";
+"backend.summary.acpd.stopped_stuck_release" = "已停止苹果 AirPort 服务的一个卡住的程序。这不会更改任何文件或设置。";
+"backend.summary.acpd.waiting_for_network" = "苹果的 AirPort 服务尚未响应网络。最多等待 2 分钟…";
 "backend.summary.activation_already_active" = "NetBSD 4 上的软件已在运行。";
 "backend.summary.activation_completed" = "NetBSD 4 服务启动已完成。";
 "backend.summary.configuration_saved" = "配置已保存，SSH 身份验证已通过。";
@@ -1281,6 +1284,10 @@
 "backend.recovery.acpd_network_silent.message" = "设备没有响应 AirPort ACP 读取，无论是从此 Mac 还是通过 SSH。要么是与设备的连接太慢，要么是设备打开的文件太多（多台 Mac 同时连接可能导致这种情况），要么是苹果的 AirPort 服务（ACPd）不再响应网络（苹果固件的错误）。文件共享可能仍然可用。没有进行任何更改。";
 "backend.recovery.acpd_network_silent.action.1" = "如果与设备的连接可能较慢，例如 Wi-Fi 信号弱，请通过以太网重试。";
 "backend.recovery.acpd_network_silent.action.2" = "否则，请尝试拔掉设备电源 10 秒钟，再插回并等待 2 分钟。";
+"backend.recovery.acpd_release_held.title" = "苹果 ACPd 正在等待一个卡住的程序";
+"backend.recovery.acpd_release_held.message" = "苹果的 AirPort 服务正在等待它自己的一个程序，而该程序已卡住，因此服务不响应网络（苹果固件的错误）。TimeCapsuleSMB 等待了 2 分钟，没有收到响应。文件共享可能仍然可用。没有进行任何更改。";
+"backend.recovery.acpd_release_held.action.1" = "请等待 2 分钟，然后再试一次。";
+"backend.recovery.acpd_release_held.action.2" = "如果再次发生，请尝试拔掉设备电源 10 秒钟，再插回并等待 2 分钟。";
 "backend.recovery.acpd_quit.title" = "苹果 ACPd 已停止";
 "backend.recovery.acpd_quit.message" = "设备上的苹果 AirPort 服务（ACPd）已停止运行，在设备重启之前不会再次运行。没有它，文件共享无法开启，也无法通过网络更新或重启设备。这是苹果固件的缺陷，不是 TimeCapsuleSMB 的问题。";
 "backend.recovery.acpd_quit.action.1" = "拔掉设备电源，等待 10 秒，然后重新插上。";
@@ -1641,6 +1648,8 @@
 "timeline.stage.verify_runtime_activation.title" = "验证 SMB 启动";
 "timeline.stage.verify_runtime_reboot.detail" = "设备已重新上线。正在等待受管理服务启动完成。";
 "timeline.stage.verify_runtime_reboot.title" = "验证 SMB 启动";
+"timeline.stage.wait_for_airport_service.detail" = "苹果的 AirPort 服务尚未响应网络。这最多可能需要 2 分钟。";
+"timeline.stage.wait_for_airport_service.title" = "正在等待 AirPort 服务";
 "timeline.stage.wait_for_device_startup.title" = "正在等待设备完成启动";
 "timeline.stage.wait_for_previous_migration.detail" = "正在等待一次中断的安装留在设备上继续运行的元数据迁移。";
 "timeline.stage.wait_for_previous_migration.title" = "等待之前的迁移";

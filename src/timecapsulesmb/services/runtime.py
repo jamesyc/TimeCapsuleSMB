@@ -50,6 +50,7 @@ from timecapsulesmb.device.processes import (
     wifi_client,
 )
 from timecapsulesmb.services.acp_ssh import client_networks_if_off_network, device_off_network
+from timecapsulesmb.services.acpd_release import settled_reading
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.locate import locate_airport
 from timecapsulesmb.transport.local import connect_answered, connect_unanswered, tcp_connect_error, tcp_open
@@ -474,9 +475,14 @@ def require_acpd_ready(
     listing also records whether the device reaches its network over Wi-Fi
     (record_wifi_client). `reading` is
     this command's earlier network read of the device at this address
-    (confirm_device_address); an unanswered one is not read again from here,
-    as the second read would only repeat the same retry, but ACPd's listener
-    is read through SSH (acpd.acpd_problems).
+    (confirm_device_address). An unanswered one says nothing while one of
+    Apple's own programs holds ACPd's listener, or when it ended since: the
+    device is read again once none does (_settled_reading), before anything
+    else is read from it, as that can take minutes. Work with `restarts`
+    False stops such a program as well: a flash backup reads ACPd's listener
+    too, and the app takes one before it writes. A read still unanswered is
+    that program's (acpd_release_held), or ACPd's or this computer's path's,
+    which its listener read through SSH tells apart (acpd.acpd_problems).
     """
     read_here = reading is None
     if reading is None:
@@ -498,6 +504,8 @@ def require_acpd_ready(
         # counts only beside an ACP read that did not either: alone it may be a
         # slow link, which the SSH checks below wait out.
         raise closed_port_error(connection, router_mac=router_mac, ssh_error=ssh_error)
+    if reading.unanswered:
+        reading = _settled_reading(connection, callbacks, reading)
     try:
         problems, stalls = acpd_problems_and_disk_stalls(
             connection, callbacks, network_reading=reading, disk_check=restarts,
@@ -514,7 +522,7 @@ def require_acpd_ready(
             acpd.problem_message(problems[0], note=f"{problems[0].note}Nothing was changed."),
             code=problems[0].error_code,
         )
-    if reading.password_matches is None and reading.error:
+    if reading.unanswered:
         # ACPd answered its own acp and, through SSH, the network: the path
         # from here is what is blocked.
         host = endpoint_host(connection.host)
@@ -529,6 +537,24 @@ def require_acpd_ready(
         if block is not None:
             raise DeviceAccessError(block.message, code=block.code, detail=block.detail)
         raise DeviceAccessError(ACP_UNREACHABLE_MESSAGE, code=ErrorCode.ACP_UNREACHABLE, detail=f"Device address {host}.")
+
+
+def _settled_reading(
+    connection: SshConnection, callbacks: OperationCallbacks, unanswered: device_probe.AirportAcpReading,
+) -> device_probe.AirportAcpReading:
+    """The device read again once no DHCPv6 release holds ACPd's listener
+    (acpd_release.settled_reading), an answer checked as the first read's is.
+    Raises TransportError."""
+    latest = settled_reading(connection, unanswered, callbacks)
+    if latest.unanswered:
+        return latest
+    callbacks.debug(**password_check_fields(latest))
+    if latest.password_matches is False:
+        raise DeviceAccessError(AIRPORT_ADMIN_PASSWORD_REJECTED_MESSAGE, code=ErrorCode.AUTH_FAILED)
+    if unanswered.saved_mac and latest.airport_mac not in (None, unanswered.saved_mac):
+        raise _another_airport(connection.host)
+    report_airport_identity(callbacks, latest, connection.host)
+    return latest
 
 
 def learn_airport_identity(host: str, password: str, callbacks: OperationCallbacks) -> None:
@@ -576,12 +602,16 @@ def confirm_device_address(
     if located.outcome == "password_rejected":
         callbacks.message(located.rejected_note)
     if trigger == "identity_mismatch":
-        raise DeviceAccessError(
-            "A different AirPort answers at the saved address, and this device was not found on the network.",
-            code=ErrorCode.DEVICE_IDENTITY_MISMATCH,
-            detail=f"Saved address {endpoint_host(host)}.",
-        )
-    return host, replace(reading, listed_by_bonjour=located.listed)
+        raise _another_airport(host)
+    return host, replace(reading, listed_by_bonjour=located.listed, saved_mac=airport_mac)
+
+
+def _another_airport(host: str) -> DeviceAccessError:
+    return DeviceAccessError(
+        "A different AirPort answers at the saved address, and this device was not found on the network.",
+        code=ErrorCode.DEVICE_IDENTITY_MISMATCH,
+        detail=f"Saved address {endpoint_host(host)}.",
+    )
 
 
 def follow_saved_device(

@@ -51,6 +51,7 @@ from timecapsulesmb.flash_record import WriteRecord
 from tests.flash_fixtures import inspect_banks, make_inspection, make_payload, plan_full_restore
 from tests.device_ps import stuck_stop_output
 from tests.reboot_support import DEVICE_AIRPORT_MAC
+from tests.release_world import Release, ReleaseWorld
 from timecapsulesmb.services.configure import ConfigureFlowError
 from timecapsulesmb.services.version_check import VersionCheckResult
 from timecapsulesmb.cli import main as cli_main
@@ -129,6 +130,7 @@ from timecapsulesmb.transport.errors import (
     ssh_timeout_slow_device_message,
 )
 from timecapsulesmb.services.runtime import AIRPORT_ADMIN_PASSWORD_REJECTED_MESSAGE, SSH_PASSWORD_NOT_APPLIED_MESSAGE
+from timecapsulesmb.services.acpd_release import settled_read
 from timecapsulesmb.transport.ssh import SshConnection
 from timecapsulesmb.device.acpd import RestartVerdict
 from timecapsulesmb.core.runtime_settings import SettingsSource
@@ -721,6 +723,33 @@ class AppApiTests(unittest.TestCase):
         error = self.assert_single_terminal_event(collector, "error")
         self.assertEqual(error["code"], "remote_error")
         self.assertIn("ACP property cks1 read failed", error["message"])
+
+    def test_flash_work_shows_what_it_waited_for_and_stopped(self) -> None:
+        # A DHCPv6 release (README F25) held ACPd's port at a read of the
+        # backup, or of the write's verification: the app names both lines
+        # itself, by key.
+        def read_beside_a_release(*, callbacks, **_kwargs: object):
+            world = ReleaseWorld(Release(-5))
+            with world.patched():
+                settled_read(SshConnection("root@10.0.0.2", "pw", ""), world.acp_read(lambda: 113), callbacks)
+            raise FlashAnalysisError("the rest is not run")
+
+        backup = CollectingSink()
+        with mock.patch("timecapsulesmb.app.ops.flash.load_request_config", return_value=object()), \
+                mock.patch("timecapsulesmb.app.ops.flash._resolve_flash_target", return_value=FLASH_TARGET), \
+                mock.patch("timecapsulesmb.app.ops.flash.backup_flash", side_effect=read_beside_a_release):
+            service.run_api_request(
+                {"operation": "flash", "params": {"action": "backup", "credentials": {"password": "pw"}}}, backup.sink)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan, manifest = write_plan("patch", follow_up=FollowUp.POWER_CYCLE), {"backup_dir": tmp}
+            first = run_flash_write(plan, manifest, {}, write=read_beside_a_release)
+            details = self.assert_confirmation(first, "flash.patch_write", {"host": "10.0.0.2", "mode": "patch"})
+            write = run_flash_write(
+                plan, manifest, {"confirmation_id": details["confirmation_id"]}, write=read_beside_a_release)
+        for name, events in (("backup", backup.events), ("write", write.events)):
+            with self.subTest(name):
+                self.assertEqual([event["message_key"] for event in events if event.get("message_key")],
+                                 ["acpd.waiting_for_network", "acpd.stopped_stuck_release"])
 
     def test_flash_backup_records_the_boot_state_in_telemetry(self) -> None:
         collector = CollectingSink()

@@ -27,6 +27,7 @@ from timecapsulesmb.flash_payloads import (
     hooked_payload,
 )
 from timecapsulesmb.services import flash as flash_service
+from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.flash import default_flash_backup_root
 from timecapsulesmb.flash import (
     PATCHED_LOGIN_SCRIPT,
@@ -52,6 +53,7 @@ from timecapsulesmb.flash_workflow import FlashPlan, require_primary_patch_ready
 from timecapsulesmb.telemetry.operation import telemetry_details_from_payload
 from timecapsulesmb.transport.ssh import SshConnection, SshError
 
+from tests.release_world import Release, ReleaseWorld
 from tests.flash_fixtures import (
     LIVE_LOGIN_PRIMARY,
     LIVE_LOGIN_SECONDARY,
@@ -141,6 +143,29 @@ class FlashAnalysisTests(unittest.TestCase):
                 self.assertEqual(capture.call_count, 3)
                 self.assertIsNone(inputs.primary_footer_reread)
                 self.assertIsNone(inputs.secondary_footer_reread)
+
+    def test_a_backup_goes_on_after_a_release_that_began_while_the_banks_were_read(self) -> None:
+        # The preflight found ACPd's port open; reading the banks takes minutes.
+        for held in ("cks1", "cks2", "syAP"):
+            with self.subTest(held=held):
+                world = ReleaseWorld()
+                values = {"cks1": 11, "cks2": 22, "syAP": 113}
+                read = world.acp_read(lambda _host, _password, name: values[name])
+
+                def get_property(host: str, password: str, name: str) -> object:
+                    if name == held and not world.releases:
+                        world.releases.append(Release(world.now))
+                    return read(host, password, name)
+
+                heard: list[str] = []
+                with world.patched(), \
+                        mock.patch("timecapsulesmb.services.flash.run_ssh_capture_bytes", return_value=b"bank"), \
+                        mock.patch("timecapsulesmb.services.flash.get_property_int", side_effect=get_property):
+                    inputs = flash_service.read_flash_inputs(
+                        SshConnection("root@10.0.0.2", "pw", "-o foo"), acp_host="10.0.0.2", password="pw",
+                        callbacks=OperationCallbacks(log_summary=lambda summary: heard.append(summary.key)))
+                self.assertEqual((inputs.cks1, inputs.cks2, inputs.syap), (11, 22, "113"))
+                self.assertEqual((world.stops, heard), ([277], ["acpd.waiting_for_network", "acpd.stopped_stuck_release"]))
 
     def test_service_read_flash_inputs_stops_before_login_when_acp_fails(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")

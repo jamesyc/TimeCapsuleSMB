@@ -153,11 +153,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             command_context.succeed()
             return 0
 
-        # Disabling SSH ends in an ACP reboot: check ACPd and the password
-        # before the prompt and before SSH is turned off in the saved settings.
-        require_acpd_ready(connection, command_context.to_operation_callbacks(),
-                           reading=command_context.reading_at(connection), router_mac=saved_router_mac(command_context.config))
-
         if action is SetSshAction.PROMPT_DISABLE:
             command_context.set_stage("prompt_disable_ssh")
             if not args.yes and no_input_enabled(args):
@@ -183,6 +178,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 command_context.succeed()
                 return 0
             action = SetSshAction.DISABLE
+            command_context.set_stage("probe_ssh")
+
+        # Disabling SSH ends in an ACP reboot: check ACPd and the password
+        # before SSH is turned off in the saved settings, but after the
+        # prompt: the check can wait minutes for one of Apple's own programs
+        # and stop it (services.acpd_release), and a "no" touches nothing.
+        require_acpd_ready(connection, command_context.to_operation_callbacks(),
+                           reading=command_context.reading_at(connection), router_mac=saved_router_mac(command_context.config))
 
         command_context.update_fields(set_ssh_action=action.value)
         try:

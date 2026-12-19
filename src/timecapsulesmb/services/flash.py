@@ -39,6 +39,7 @@ from timecapsulesmb.flash_workflow import (
     write_and_validate_secondary_refresh,
 )
 from timecapsulesmb.integrations.acp import ACPError, flash_firmware_bank, get_property_int
+from timecapsulesmb.services.acpd_release import settled_read
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.reboot import RebootFlowError, reboot_device
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh_capture_bytes, run_ssh_input
@@ -163,9 +164,21 @@ def read_live_login(connection: SshConnection, *, log: object | None = None) -> 
     return run_ssh_capture_bytes(connection, "/bin/dd if=/etc/rc.d/LOGIN bs=4096 2>/dev/null", timeout=30)
 
 
-def read_acp_property_int(acp_host: str, password: str, name: str) -> int:
+def settled_property_reader(connection: SshConnection, callbacks: OperationCallbacks | None) -> Callable[..., int]:
+    """integrations.acp.get_property_int for the device at `connection`, read
+    again when one of Apple's own programs held ACPd's network port
+    (acpd_release.settled_read). Every ACP read of the flash commands goes
+    through it: they run minutes after the preflight, and one that fails after
+    a write calls a good write unverified."""
+    def read(host: str, password: str, name: str, **kwargs: object) -> int:
+        return settled_read(
+            connection, lambda: get_property_int(host, password, name, **kwargs), callbacks or OperationCallbacks())
+    return read
+
+
+def read_acp_property_int(read_property: Callable[..., int], acp_host: str, password: str, name: str) -> int:
     try:
-        return get_property_int(acp_host, password, name)
+        return read_property(acp_host, password, name)
     except ACPError as exc:
         raise FlashAnalysisError(f"ACP property {name} read failed: {exc}", code=ErrorCode.REMOTE_ERROR) from exc
 
@@ -176,7 +189,11 @@ def read_flash_inputs(
     acp_host: str,
     password: str,
     log: object | None = None,
+    callbacks: OperationCallbacks | None = None,
 ) -> FlashInputs:
+    """Both banks, ACPd's checksums of them and its product, and the running
+    LOGIN. `callbacks` hears a wait for ACPd's port (settled_property_reader)."""
+    read_property = partial(read_acp_property_int, settled_property_reader(connection, callbacks), acp_host, password)
     _emit(log, "Reading primary firmware bank from /dev/rflash0.raw...")
     primary = dump_remote_bank(connection, "/dev/rflash0.raw", log=log)
     _emit(log, "Reading secondary firmware bank from /dev/rflash1.raw...")
@@ -185,10 +202,10 @@ def read_flash_inputs(
     primary_footer_reread = read_footer_slot(connection, "/dev/rflash0.raw", len(primary), log=log)
     secondary_footer_reread = read_footer_slot(connection, "/dev/rflash1.raw", len(secondary), log=log)
     _emit(log, "Reading ACP checksum properties cks1 and cks2...")
-    cks1 = read_acp_property_int(acp_host, password, "cks1")
-    cks2 = read_acp_property_int(acp_host, password, "cks2")
+    cks1 = read_property("cks1")
+    cks2 = read_property("cks2")
     _emit(log, "Reading ACP product property syAP...")
-    syap = normalize_syap(read_acp_property_int(acp_host, password, "syAP"))
+    syap = normalize_syap(read_property("syAP"))
     _emit(log, "Reading live /etc/rc.d/LOGIN...")
     live_login = read_live_login(connection, log=log)
     return FlashInputs(
@@ -203,6 +220,7 @@ def dump_remote_bank_for_validation(connection: SshConnection, device: str, *, l
 
 
 def get_property_int_for_validation(
+    read_property: Callable[..., int],
     host: str,
     password: str,
     name: str,
@@ -212,7 +230,7 @@ def get_property_int_for_validation(
 ) -> int:
     # The secondary bank write reads cks1 before the write too.
     _emit(log, f"Reading ACP checksum property {name}...")
-    return get_property_int(host, password, name, **kwargs)
+    return read_property(host, password, name, **kwargs)
 
 
 def _mark_manifest_no_write(manifest: dict[str, object], decision: str) -> None:
@@ -524,6 +542,7 @@ def backup_flash(
     backup_dir: Path | None,
     log: object | None = None,
     stage: Callable[[str], None] | None = None,
+    callbacks: OperationCallbacks | None = None,
 ) -> FlashAnalysisBundle:
     if stage is not None:
         stage("read_flash")
@@ -532,6 +551,7 @@ def backup_flash(
         acp_host=target.acp_host,
         password=target.connection.password,
         log=log,
+        callbacks=callbacks,
     )
     return save_flash_backup(target=target, inputs=inputs, backup_dir=backup_dir, log=log, stage=stage)
 
@@ -834,14 +854,17 @@ def write_flash_plan(
     plan: FlashPlan,
     log: object | None = None,
     stage: Callable[[str], None] | None = None,
+    callbacks: OperationCallbacks | None = None,
 ) -> dict[str, object]:
     """Write the plan's bank and prove it, recording each step in the manifest.
 
     `stage` hears the write stage just before the write starts (after the
     reads that come first, such as ACPd's checksum of the primary before a
     secondary rewrite) and post_write_validation once the write itself has
-    finished. A failure is recorded with the stage it reached and whether the
-    write had started, then raised as the FlashAnalysisError it was.
+    finished. `callbacks` hears a wait for ACPd's port at one of the ACP
+    reads (settled_property_reader). A failure is recorded with the stage it
+    reached and whether the write had started, then raised as the
+    FlashAnalysisError it was.
 
     Nothing is sent before the manifest says the write may have started. A
     save that fails keeps the record before it (save_flash_manifest), which
@@ -875,6 +898,8 @@ def write_flash_plan(
         enter(write_stage)
 
     on_written = partial(enter, "post_write_validation")
+    read_property = partial(
+        get_property_int_for_validation, settled_property_reader(target.connection, callbacks), log=log)
     try:
         if plan.secondary_refresh is not None:
             _emit(log, f"Writing the secondary firmware bank with {SECONDARY_BANK_WRITE_COMMAND}; this takes a few minutes...")
@@ -884,7 +909,7 @@ def write_flash_plan(
                 plan=plan,
                 run_write_func=run_ssh_input,
                 dump_remote_bank_func=partial(dump_remote_bank_for_validation, log=log),
-                get_property_int_func=partial(get_property_int_for_validation, log=log),
+                get_property_int_func=read_property,
                 timeout=FLASH_WRITE_TIMEOUT_SECONDS,
                 on_writing=writing,
                 on_written=on_written,
@@ -897,7 +922,7 @@ def write_flash_plan(
                 os_release=target.compatibility.os_release,
                 flash_firmware_bank_func=flash_firmware_bank,
                 dump_remote_bank_func=partial(dump_remote_bank_for_validation, log=log),
-                get_property_int_func=partial(get_property_int_for_validation, log=log),
+                get_property_int_func=read_property,
                 timeout=FLASH_WRITE_TIMEOUT_SECONDS,
                 on_writing=writing,
                 on_written=on_written,

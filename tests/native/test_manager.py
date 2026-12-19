@@ -3482,6 +3482,71 @@ def test_leftover_dhcpv6_clients_are_logged_as_the_cleanups_double(manager):
         held.wait();held.stdout.close()
 
 
+def dhclient_row(pid,slept,wmesg='select',args='-6 -r'):
+    return f'live {pid} 190 190 3 0x80 {slept} 0 {wmesg} dhclient /sbin/dhclient {args}'
+
+
+@pytest.fixture
+def dhclients():
+    """Stand-ins for dhclients, listed by dhclient_row."""
+    made=[]
+    def make(**kwargs):
+        made.append(sleeper(**kwargs))
+        return made[-1]
+    yield make
+    for p in made:
+        if p.poll() is None:p.kill()
+        p.wait()
+        p.stdout.close()
+
+
+def release_counts(log):return re.findall(r"stopping Apple's dhclient -6 -r pid \d+, which would never exit \(count (\d+), next logged at (\d+)\)",log)
+
+
+def test_only_the_stuck_dhcpv6_release_is_stopped(manager,dhclients):
+    # Which dhclient is stuck is test_inspect.c's.
+    root,start,events,wait,_,_=manager
+    stuck,sending,scripting,ipv4=(dhclients() for _ in range(4))
+    write_rows(root,'release',[dhclient_row(stuck.pid,60),dhclient_row(sending.pid,30),
+                               dhclient_row(scripting.pid,90,'wait'),dhclient_row(ipv4.pid,3600,args='-q -d')])
+    start()
+    assert stuck.wait(timeout=30)==-signal.SIGTERM
+    wait(started('smbd'))
+    log=wait_log(root,f"stopping Apple's dhclient -6 -r pid {stuck.pid}, ")
+    assert release_counts(log)==[('1','2')]
+    assert all(p.poll() is None for p in (sending,scripting,ipv4))
+    assert len(smbd_starts(events()))==1
+
+
+def test_stuck_dhcpv6_releases_are_logged_as_their_count_doubles(manager,dhclients):
+    # Each counts once, however many signals it takes: one outlives SIGTERM,
+    # which every audit sends again until the SIGKILL.
+    root,start,_,_,_,_=manager
+    stubborn,*others=dhclients(ignore_term=True),dhclients(),dhclients()
+    write_rows(root,'release',[dhclient_row(p.pid,127) for p in (stubborn,*others)])
+    start()
+    assert [p.wait(timeout=30) for p in others]==[-signal.SIGTERM]*2
+    assert stubborn.wait(timeout=60)==-signal.SIGKILL
+    log=wait_log(root,f'manager: dhclient -6 -r pid {stubborn.pid} ')
+    assert 'foreign dhclient' not in log
+    assert release_counts(log)==[('1','2'),('2','4')]
+
+
+def test_a_stopping_manager_leaves_a_stuck_release_alone(manager,dhclients):
+    root,start,_,wait,_,_=manager
+    (root/'smbd-ignore-term').touch()
+    process=start();wait(lambda events:started('smbd')(events) and started('discovery')(events))
+    # smbd ignores SIGTERM, so the drain lasts the grace period.
+    process.terminate()
+    wait(lambda events:any(e['kind']=='stop' and e['role']=='discovery' for e in events))
+    # The wcifsfs would have a running manager audit at once.
+    release,wcifsfs=dhclients(),dhclients()
+    write_rows(root,'release',[dhclient_row(release.pid,127),
+                               f'live {wcifsfs.pid} 190 190 3 0x80 0 0 select wcifsfs /sbin/wcifsfs'])
+    process.wait(timeout=30)
+    assert release.poll() is None and wcifsfs.poll() is None
+
+
 def test_a_stopping_manager_leaves_dhcpv6_clients_alone(manager,dhcp6_script):
     root,start,_,wait,_,_=manager
     (root/'smbd-ignore-term').touch()
