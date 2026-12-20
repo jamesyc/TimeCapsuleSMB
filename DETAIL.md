@@ -299,6 +299,83 @@ printf '#!/bin/sh\nexit 0\n' > /sbin/.afpserver.$$ && chmod 555 /sbin/.afpserver
 
 With that guard, every start of `/sbin/afpserver` exits at once until the next reboot. While it is in place AFP is off, Time Machine over AFP included. The guard does not stop an `afpserver` that is already running, so make it the first thing the script does: on the devices we checked, ACPd started `afpserver` about 15 seconds after `boot.sh`. If you turned on [Advertise AFP over Bonjour](#advertise-afp-over-bonjour), turn it off, or Macs see an AFP service that refuses connections. The manager never stops `afpserver` itself, whatever the AFP advertising setting.
 
+
+### Running the device as a storage-only appliance over Ethernet
+
+A Time Capsule has one processor and a radio from 2011. When the device
+reaches its network over Wi-Fi, everything it serves goes through that
+radio, and the doctor says so: *"the device reaches its network over Wi-Fi
+rather than an Ethernet cable"* (`processes.wifi_client`), with the warning
+that such a link *"can slow to a few KB/s for hours"*. If the device only
+has to serve files over a cable, the radio is dead weight: it costs CPU on
+a single-core machine, it can hold the network path back, and it puts an
+SSID on the LAN.
+
+Apple's firmware keeps the radio configured whether you use it or not.
+`/mnt/Flash/ACPData.bin` still holds the SSID the firmware invented
+(`Apple Network xxxxxx`), and `ACPd` starts the wireless stack at every
+boot. Two programs come out of that stack, and both have to be stopped:
+
+- `hostapd` - the device offers its own network.
+- `wpa_supplicant` - the device joins or extends another Wi-Fi network.
+  This is the one the doctor looks for, and the quiet one: with an
+  Ethernet cable plugged in, `ACPd` still runs `wpa_supplicant` while the
+  base station extends another network.
+
+Both names belong to the same multi-call binary as `ACPd`, `afpserver` and
+`printd`, so a guard replaces the name with a script that exits at once.
+Write the replacement under another name and rename it over the old one:
+writing into the file itself would change every other name too.
+
+```sh
+# /mnt/Flash/rc.user
+for _d in hostapd wpa_supplicant; do
+    printf '#!/bin/sh
+exit 0
+' > /sbin/.guard.$$ && chmod 555 /sbin/.guard.$$         && mv -f /sbin/.guard.$$ /sbin/$_d
+done
+```
+
+`/sbin` is in RAM and starts fresh at every boot, so the guard has to be
+re-applied at every boot: the user hook runs at every boot and at every
+[Activate](#setup-workflow). Put it at the end of the hook, because `ACPd`
+starts these programs shortly after `boot.sh` (about 15 s later for
+`afpserver`, on the devices we checked) and the hook runs alongside it.
+
+A guard stops a program from starting; it does not stop one that is already
+running, so kill what the firmware already started as well:
+
+```sh
+for _d in hostapd wpa_supplicant; do
+    /usr/bin/pkill -f "$_d" 2>/dev/null
+done
+```
+
+`pkill` is present on the devices we checked. If yours does not have it,
+read the PID in `ps -ax -o pid,comm` and `kill` it.
+
+**Check that the radio is really off.** The interface stays in the list, it
+must simply not be up:
+
+```sh
+ifconfig bwl0
+# bwl0: flags=8802<BROADCAST,SIMPLEX,MULTICAST> metric 0 mtu 2290
+#         media: autoselect hostap (autoselect mode 11b hostap)
+#         status: no carrier
+# no UP and no carrier: the radio is down. An interface that is up reads
+# flags=e943<UP,BROADCAST,RUNNING,...>.
+
+ps -ax -o pid,comm
+# neither hostapd nor wpa_supplicant is listed
+
+ifconfig bridge0
+# member: mgi0 ...  -> Ethernet only; the wireless interfaces are not bridged
+```
+
+One caveat: the SSID stays in `/mnt/Flash/ACPData.bin` and Apple rewrites
+that file at every boot. The guard is what keeps the radio down; the saved
+configuration alone does not.
+
 ### Native manager
 
 The [manager](build/native/service/manager.c) handles everything that repeats:

@@ -66,6 +66,17 @@ Once deployment is complete, you can connect via:
 - Username: `admin` in the docs/examples. The managed Samba config maps incoming SMB usernames to Unix `root`.
 - Password: Your Time Capsule password
 
+
+#### Can I use the Time Capsule as a storage-only device over Ethernet?
+
+Yes, and it is worth it on a single-core device: the Wi-Fi radio costs CPU,
+can hold the file path down to a few KB/s for hours, and puts an SSID on
+your network. The radio is not off by default - Apple's firmware keeps the
+SSID in `/mnt/Flash/ACPData.bin` and starts `hostapd` and `wpa_supplicant`
+at every boot. [DETAIL.md](#running-the-device-as-a-storage-only-appliance-over-ethernet)
+has the guard to put in `/mnt/Flash/rc.user`, and how to check that the
+radio is really off.
+
 #### Can I keep using an existing Time Machine backup?
 
 Yes. Install with the standard settings first and confirm the SMB connection works. Then move the existing `.sparsebundle` into the root of the SMB share Time Machine sees. With standard internal-disk settings, that is the `ShareRoot` folder. If you intentionally enabled "Share internal disk root", that is the disk root.
