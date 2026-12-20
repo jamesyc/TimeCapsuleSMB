@@ -285,6 +285,8 @@ Each saved device is identified by its AirPort MAC address (`TC_AIRPORT_MAC`). I
 
 `/mnt/Flash/rc.user` is a program of your own. It can be any executable file. A script has to be written for `/bin/sh`: the devices have no bash. If the file exists and is executable, `boot.sh` starts it in the background at boot or when you run Activate, before the manager, and it runs alongside Samba. Its input and output go to `/dev/null`. TimeCapsuleSMB never installs, changes or removes the file, so it survives deploys and uninstalls.
 
+The hook runs again on every Activate, not only at boot. If it leaves a background process running, that process is started again: stop the previous instance, or guard it with a pid file, or the number of instances grows with every activation.
+
 `/mnt/Flash` keeps its files across reboots. `/etc`, `/sbin` and `/mnt/Memory` are in RAM and start fresh at every boot, so keep what the script needs on the flash. Changes it makes in RAM last until the next reboot. Apple's firmware can still wipe `/mnt/Flash`: it recreates the filesystem when it finds it damaged at boot. Keep a copy of the script on your Mac.
 
 The flash is small: about 1 MiB, with roughly 500 KiB free once TimeCapsuleSMB is installed. Apple keeps the base station's settings there too, and Install / Update Samba stops if its own files no longer fit, so keep the script and anything it stores small. A file of a few MiB will not fit.
