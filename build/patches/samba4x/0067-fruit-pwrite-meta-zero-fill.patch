@@ -1,7 +1,7 @@
 diff --git a/source3/modules/vfs_fruit.c b/source3/modules/vfs_fruit.c
 --- a/source3/modules/vfs_fruit.c
 +++ b/source3/modules/vfs_fruit.c
-@@ -2856,7 +2856,7 @@ static ssize_t fruit_pwrite_meta(vfs_handle_struct *handle,
+@@ -2946,7 +2946,7 @@ static ssize_t fruit_pwrite_meta(vfs_handle_struct *handle,
  {
  	struct fio *fio = fruit_get_complete_fio(handle, fsp);
  	ssize_t nwritten;

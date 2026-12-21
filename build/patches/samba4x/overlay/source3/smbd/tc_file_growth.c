@@ -23,6 +23,9 @@
  * descriptor that is not on HFS, such as a stream's placeholder, keeps
  * upstream behaviour.
  *
+ * A refused write never reaches the VFS, so the handle's save is marked as
+ * failed here (patch 0088).
+ *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; either version 3 of the License, or
@@ -103,6 +106,7 @@ int tc_file_growth_check(struct files_struct *fsp, off_t end)
 		if (errno == 0) {
 			errno = EIO;
 		}
+		fsp->fsp_flags.tc_save = TC_SAVE_FAILED;
 		return -1;
 	}
 	size = fsp->fsp_name->st.st_ex_size;
@@ -123,6 +127,7 @@ int tc_file_growth_check(struct files_struct *fsp, off_t end)
 		   (intmax_t)size,
 		   (intmax_t)end,
 		   avail);
+	fsp->fsp_flags.tc_save = TC_SAVE_FAILED;
 	errno = ENOSPC;
 	return -1;
 }

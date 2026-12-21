@@ -1,0 +1,21 @@
+diff --git a/source3/lib/string_replace.c b/source3/lib/string_replace.c
+--- a/source3/lib/string_replace.c
++++ b/source3/lib/string_replace.c
+@@ -237,6 +237,17 @@ static void macos_trailing_to_unix(const smb_ucs2_t *start, smb_ucs2_t *end)
+ 	if (last[0] == 0xf028) {
+ 		last[0] = ' ';
+ 	} else if (last[0] == 0xf029) {
++		size_t len = end - start;
++
++		/*
++		 * Never make a "." or ".." component: macos_trailing_to_windows()
++		 * leaves those alone, so no client name stands for them, and
++		 * the caller has already checked the path for them. Such a name
++		 * keeps the code point.
++		 */
++		if ((len == 1) || ((len == 2) && (start[0] == '.'))) {
++			return;
++		}
+ 		last[0] = '.';
+ 	}
+ }

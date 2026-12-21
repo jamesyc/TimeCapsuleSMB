@@ -16,7 +16,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
  	xconn->smb2.credits.seq_low = expected_seq_low;
  	xconn->smb2.credits.seq_range = 1;
  	xconn->smb2.credits.granted = 1;
-@@ -4695,6 +4698,9 @@ static bool is_smb2_recvfile_write(struct smbd_smb2_request_read_state *state)
+@@ -4714,6 +4717,9 @@ static bool is_smb2_recvfile_write(struct smbd_smb2_request_read_state *state)
  	return true;
  }
  
@@ -26,7 +26,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
  static NTSTATUS smbd_smb2_request_next_incoming(struct smbXsrv_connection *xconn)
  {
  	struct smbd_smb2_request_read_state *state = &xconn->smb2.request_read_state;
-@@ -4748,6 +4754,7 @@ static NTSTATUS smbd_smb2_request_next_incoming(struct smbXsrv_connection *xconn
+@@ -4767,6 +4773,7 @@ static NTSTATUS smbd_smb2_request_next_incoming(struct smbXsrv_connection *xconn
  	};
  
  	TEVENT_FD_READABLE(xconn->transport.fde);
@@ -34,7 +34,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
  
  	return NT_STATUS_OK;
  }
-@@ -5023,6 +5030,7 @@ static NTSTATUS smbd_smb2_flush_with_sendmsg(struct smbXsrv_connection *xconn)
+@@ -5042,6 +5049,7 @@ static NTSTATUS smbd_smb2_flush_with_sendmsg(struct smbXsrv_connection *xconn)
  			return status;
  		}
  
@@ -42,7 +42,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
  		status = smbd_smb2_advance_send_queue(xconn, &e, ret);
  		if (NT_STATUS_EQUAL(status, NT_STATUS_RETRY)) {
  			/* retry later */
-@@ -5057,12 +5065,532 @@ static NTSTATUS smbd_smb2_flush_send_queue(struct smbXsrv_connection *xconn)
+@@ -5076,12 +5084,532 @@ static NTSTATUS smbd_smb2_flush_send_queue(struct smbXsrv_connection *xconn)
  	return status;
  }
  
@@ -575,7 +575,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
  	NTSTATUS status;
  	NTTIME now;
  	bool ok;
-@@ -5073,6 +5601,27 @@ static NTSTATUS smbd_smb2_advance_incoming(struct smbXsrv_connection *xconn, siz
+@@ -5092,6 +5620,27 @@ static NTSTATUS smbd_smb2_advance_incoming(struct smbXsrv_connection *xconn, siz
  	}
  
  	if (state->count > 0) {
@@ -603,7 +603,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
  		return NT_STATUS_PENDING;
  	}
  
-@@ -5154,6 +5703,7 @@ static NTSTATUS smbd_smb2_advance_incoming(struct smbXsrv_connection *xconn, siz
+@@ -5173,6 +5722,7 @@ static NTSTATUS smbd_smb2_advance_incoming(struct smbXsrv_connection *xconn, siz
  	if (state->pktbuf == NULL) {
  		return NT_STATUS_NO_MEMORY;
  	}
@@ -611,7 +611,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
  
  	state->_vector[0] = (struct iovec) {
  		.iov_base = (void *)state->pktbuf,
-@@ -5166,9 +5716,34 @@ static NTSTATUS smbd_smb2_advance_incoming(struct smbXsrv_connection *xconn, siz
+@@ -5185,9 +5735,34 @@ static NTSTATUS smbd_smb2_advance_incoming(struct smbXsrv_connection *xconn, siz
  
  got_full:
  
@@ -649,7 +649,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
  
  		req = state->req;
  		/*
-@@ -5235,6 +5810,9 @@ got_full:
+@@ -5254,6 +5829,9 @@ got_full:
  		return status;
  	}
  
@@ -659,7 +659,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
  	status = smbd_smb2_request_dispatch(req);
  	if (!NT_STATUS_IS_OK(status)) {
  		return status;
-@@ -5313,6 +5891,22 @@ static NTSTATUS smbd_smb2_io_handler(struct smbXsrv_connection *xconn,
+@@ -5332,6 +5910,22 @@ static NTSTATUS smbd_smb2_io_handler(struct smbXsrv_connection *xconn,
  
  again:
  
@@ -682,7 +682,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
  	state->msg = (struct msghdr) {
  		.msg_iov = state->vector,
  		.msg_iovlen = state->count,
-@@ -5327,6 +5921,15 @@ again:
+@@ -5346,6 +5940,15 @@ again:
  
  	ret = recvmsg(xconn->transport.sock, &state->msg, recvmsg_flags);
  	if (ret == 0) {
@@ -698,7 +698,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
  		/* propagate end of file */
  		status = NT_STATUS_END_OF_FILE;
  		smbXsrv_connection_disconnect_transport(xconn,
-@@ -5345,7 +5948,11 @@ again:
+@@ -5364,7 +5967,11 @@ again:
  							status);
  		return status;
  	}

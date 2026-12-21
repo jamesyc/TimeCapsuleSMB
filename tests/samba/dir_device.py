@@ -51,8 +51,33 @@ check the directory paths a client can reach:
 - replace-case: a temporary file renamed with replace onto an existing file
   whose name differs only in case, by a Windows-semantics client and by a Mac.
   One file remains, with the new data and the spelling the client sent.
+- dot-space-names: folders and files whose names end in a dot or a space, made
+  over SSH in both spellings a disk can hold: the real character (as AFP and
+  Samba since 4.25.2 store it) and the code point a Mac sends for it (as Samba
+  stored it before). Each opens, saves and deletes by the name a Mac sends, and
+  the folders rename, never making a second one (patch 0086); a new one gets the
+  real character, and so does a saved one (patch 0088). Of two files with one
+  name, the one with the code point opens, as before 4.25.2, and deleting it
+  deletes both. No such name leads out of its folder (patch 0087).
+- rename-on-save: what gives a name stored with the code point its real
+  character (patch 0088), and what does not. A closed save does, with every
+  folder above it, also one that renames a new file over the old and one whose
+  CLOSE waits for its WRITE, and a new file or folder in it; reading, an open
+  that writes nothing or is refused, an extended attribute, a new date and a
+  dropped connection do not. Only the last character changes, whatever capitals
+  the client sends: this runs getattrlist(2) on the device. A file
+  replaces what AFP stored under the real name; a folder is moved aside to
+  "NAME (AFP)", or both keep their names if that is too long. A file another
+  client has open keeps working while its folder is renamed.
+- hidden-names: what becomes of the name AFP stored when the client removes,
+  renames or moves the one that hides it: a file goes too, a folder is moved
+  aside. Removing an extended attribute, or failing to remove the folder,
+  leaves both.
 
-The Mac cases (skipped with --no-mac) mount the share: a 40-file tree with
+The Mac cases (skipped with --no-mac) mount the share: folders and files in
+either or both spellings of a last dot and space saved in the ways programs on
+a Mac save, removed and renamed, then read on disk once the share is unmounted
+(macOS closes a saved file late), a 40-file tree with
 Unicode, mapped and case-only renames copied with ditto and compared, a
 150-entry directory listed twice, and a sparsebundle (Time Machine's band
 directory) created, written, renamed while attached as Time Machine renames a
@@ -90,6 +115,7 @@ STATUS_SUCCESS = 0
 STATUS_NO_MORE_FILES = 0x80000006
 STATUS_NO_SUCH_FILE = 0xC000000F
 STATUS_INVALID_DEVICE_REQUEST = 0xC0000010
+STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034
 STATUS_OBJECT_NAME_COLLISION = 0xC0000035
 STATUS_FILE_IS_A_DIRECTORY = 0xC00000BA
 STATUS_DIRECTORY_NOT_EMPTY = 0xC0000101
@@ -281,6 +307,23 @@ class Client:
     def delete_on_close(self, handle) -> None:
         self.set_info(handle, 13, b"\x01")  # FileDispositionInformation
 
+    def write_and_close(self, handle, data: bytes) -> None:
+        """Send WRITE, CLOSE and another tree's disconnect without waiting for
+        answers: smbd closes the file when the write is done, by then outside
+        this share."""
+        from smbprotocol.tree import SMB2TreeDisconnect, TreeConnect
+
+        other = TreeConnect(self.sess, rf"\\{self.device.host}\IPC$")
+        other.connect()
+        write, written = handle.write(data, 0, send=False)
+        close, closed = handle.close(send=False)
+        requests = [self.conn.send(message, self.sess.session_id, tree.tree_connect_id)
+                    for message, tree in ((write, self.tree), (close, self.tree), (SMB2TreeDisconnect(), other))]
+        if written(requests[0]) != len(data):
+            raise AssertionError("short write")
+        closed(requests[1])
+        self.conn.receive(requests[2])
+
     def set_write_time(self, handle, filetime: int) -> None:
         import struct
 
@@ -312,8 +355,54 @@ def on_disk(device: Device, path: str) -> bool:
     return "present" in device.sh(f"test -e {shlex.quote(path)} && echo present || echo absent")
 
 
+def disk_text(device: Device, path: str) -> str:
+    """A small text file's content as the device reads it, "" if it is not there."""
+    return device.sh(f"cat {shlex.quote(path)}", check=False).strip()
+
+
+def disk_tree(device: Device, path: str) -> dict[str, str | None]:
+    """What is stored under path, three levels deep: a file's text, None for a folder."""
+    out = device.sh(f"cd {shlex.quote(path)} && for f in * */* */*/*; do "
+                    'if [ -d "$f" ]; then echo "$f/"; elif [ -f "$f" ]; then echo "$f=$(cat "$f")"; fi; done')
+    return {line[:-1]: None for line in out.splitlines() if line.endswith("/")} | \
+        dict(line.split("=", 1) for line in out.splitlines() if not line.endswith("/"))
+
+
 def rel(*parts: str) -> str:
     return "\\".join((TEST_DIR,) + parts)
+
+
+def open_status(client, path: str, access: int, disposition: int, options: int, use=None, **more) -> int:
+    """The status of opening path, using the handle and closing it."""
+    def run() -> None:
+        handle = client.open(path, access, disposition, options, **more)
+        try:
+            if use is not None:
+                use(handle)
+        finally:
+            handle.close()
+    return status_of(run)[0]
+
+
+def folder_names(client, path: str) -> list[str]:
+    handle = client.open(path, ACCESS["list"], DISPOSITIONS["open"], FILE_DIRECTORY_FILE)
+    try:
+        return sorted(n for n in client.names(handle) if n not in (".", ".."))
+    finally:
+        handle.close()
+
+
+def file_content(client, path: str, save: bytes = b"") -> tuple[int, str]:
+    """The file's text, then save written over it."""
+    got: list[bytes] = []
+
+    def use(handle) -> None:
+        got.append(bytes(handle.read(0, 16)))
+        if save:
+            handle.write(save, 0)
+
+    code = open_status(client, path, GENERIC_READ | GENERIC_WRITE, DISPOSITIONS["open"], FILE_NON_DIRECTORY_FILE, use)
+    return code, b"".join(got).decode().strip()
 
 
 def fill(device: Device, directory: str, count: int, prefix: str = "e") -> None:
@@ -723,6 +812,150 @@ def tree_contents(root: Path) -> dict[str, bytes | None]:
     return out
 
 
+def foundation(call: str, *paths: Path) -> bool:
+    """Run call, a Foundation call on f (NSFileManager) that returns true if it worked, with p[] the paths."""
+    script = ("ObjC.import('Foundation'); var f = $.NSFileManager.defaultManager; "
+              f"var p = {json.dumps([str(path) for path in paths])}; ({call}) ? 'worked' : 'failed'")
+    done = subprocess.run(["osascript", "-l", "JavaScript", "-e", script], capture_output=True, text=True, timeout=120)
+    return done.stdout.strip() == "worked"
+
+
+def beside(path: Path) -> Path:
+    """A new file to replace path with."""
+    new = path.parent / "new file"
+    new.write_text("new")
+    return new
+
+
+# How programs on a Mac save over a file.
+MAC_SAVES = {
+    "a write in place": lambda path: path.write_text("new") == 3,
+    "a new file renamed over it": lambda path: os.replace(beside(path), path) is None,
+    "NSString's atomic write": lambda path: foundation(
+        "$('new').writeToFileAtomicallyEncodingError(p[0], true, 4, null)", path),
+    "NSFileManager's replaceItemAtURL": lambda path: foundation(
+        "f.replaceItemAtURLWithItemAtURLBackupItemNameOptionsResultingItemURLError($.NSURL.fileURLWithPath(p[0]), "
+        "$.NSURL.fileURLWithPath(p[1]), 'backup', 0, null, null)", path, beside(path)),
+    "delete and create": lambda path: path.unlink() is None and path.write_text("new") == 3,
+}
+
+
+def mac_names(r: Results, device: Device) -> None:
+    """Names ending in a dot or a space, stored either way or both: macOS itself maps the names here, so this
+    checks what it really sends. It closes a saved file up to a minute later, or when the share is unmounted: look
+    at the disk after that."""
+    def xattr(path: Path) -> bool:
+        subprocess.run(["xattr", "-w", "tc.test", "value", str(path)], check=True, timeout=120)
+        return subprocess.run(["xattr", "-p", "tc.test", str(path)], capture_output=True, text=True,
+                              timeout=120).stdout == "value\n"
+
+    def fork(path: Path) -> bool:
+        """The resource fork, opened by path and not through the file's handle, survives a save."""
+        rsrc, data = Path(f"{path}/..namedfork/rsrc"), bytes(range(256)) * 16
+        rsrc.write_bytes(data)
+        path.write_text("new")
+        return rsrc.read_bytes() == data
+
+    def untouched(path: Path) -> bool:
+        tagged = xattr(path)
+        subprocess.run(["xattr", "-d", "tc.test", str(path)], check=True, timeout=120)
+        path.chmod(0o600)
+        os.utime(path, (1_200_000_000, 1_200_000_000))
+        return tagged and path.read_text() == "old\n"
+
+    def delete_twice(path: Path) -> bool:
+        """The first time the hidden folder turns up as "(AFP)", which the program did not know of."""
+        try:
+            shutil.rmtree(path)
+        except OSError:
+            shutil.rmtree(path)
+            return True
+        return False
+
+    def ran(operation, top: Path) -> object:
+        try:
+            return operation(top)
+        except (OSError, subprocess.SubprocessError) as error:
+            return error
+
+    cases = []  # (check, names on disk, what to do in their folder, what the disk holds then)
+    for label, (real, code) in LAST_CHARACTERS.items():
+        aside = f"D{real.strip()} (AFP)"
+        both, folders = {f"n{code}": "old", f"n{real}": "afp"}, {f"D{code}/in": "old", f"D{real}/in": "afp"}
+        moved_aside, name = {aside: None, f"{aside}/in": "afp"}, f"n{real}"
+        for spelling, last in (("real", real), ("old", code)):
+            cases += [
+                (f"the {spelling} {label} folder opens, reads, saves and keeps an xattr", {f"D{last}/in": "old"},
+                 lambda top, real=real: (top / f"D{real}/in").read_text() == "old\n" and xattr(top / f"D{real}")
+                 and (top / f"D{real}/saved").write_text("new") == 3,
+                 {f"D{real}": None, f"D{real}/in": "old", f"D{real}/saved": "new"}),
+                (f"the {spelling} {label} file reads, saves and keeps a resource fork", {f"n{last}": "old"},
+                 lambda top, name=name: (top / name).read_text() == "old\n" and fork(top / name), {name: "new"})]
+        cases.append((f"a new {label} folder has the real {label} on disk", {},
+                      lambda top, real=real: (top / f"D{real}").mkdir() is None, {f"D{real}": None}))
+        for way, save in MAC_SAVES.items():
+            for how, files in ((f"with the old {label}", {f"n{code}": "old"}), (f"with either {label}", both)):
+                cases.append((f"{way}, for a name stored {how}, leaves the new file", files,
+                              lambda top, name=name, save=save: save(top / name), {name: "new"}))
+        cases += [
+            (f"reading, an xattr, a mode and a date leave both {label} files", both,
+             lambda top, name=name: untouched(top / name), {f"n{code}": "old", name: "afp"}),
+            (f"rm of a file stored with either {label}", both,
+             lambda top, name=name: (top / name).unlink() is None, {}),
+            (f"mv of a file stored with either {label}", both,
+             lambda top, name=name: (top / name).rename(top / "moved") and True, {"moved": "old"}),
+            (f"a save in a folder stored with either {label}", folders,
+             lambda top, real=real: (top / f"D{real}/in").write_text("new") == 3,
+             {f"D{real}": None, f"D{real}/in": "new", **moved_aside}),
+            (f"an empty new file in one stored with the old {label}", {f"D{code}/in": "old"},
+             lambda top, real=real: (top / f"D{real}/empty").touch() is None,
+             {f"D{real}": None, f"D{real}/in": "old", f"D{real}/empty": ""}),
+            (f"rm -r of a folder stored with either {label}", folders,
+             lambda top, real=real: shutil.rmtree(top / f"D{real}") is None, moved_aside),
+            (f"mv of a folder stored with either {label}", folders,
+             lambda top, real=real: (top / f"D{real}").rename(top / "Moved") and True,
+             {"Moved": None, "Moved/in": "old", **moved_aside}),
+            (f"rm -r of the folder above one stored with either {label}: the second one succeeds",
+             {f"Up/{path}": text for path, text in folders.items()}, lambda top: delete_twice(top / "Up"), {}),
+            (f"other capitals than the old {label} names on disk", {f"My D{code}/NoTes{code}": "old"},
+             lambda top, real=real: (top / f"my d{real}/notes{real}").write_text("new") == 3,
+             {f"My D{real}": None, f"My D{real}/NoTes{real}": "new"}),
+        ]
+
+    folder = f"{device.dir}/names"
+    commands = [f"mkdir -p {shlex.quote(folder)}"]
+    for i, (_, files, _, _) in enumerate(cases):
+        commands.append(f"mkdir -p {shlex.quote(f'{folder}/{i}')}")
+        for path, text in files.items():
+            if "/" in path:
+                commands.append(f"mkdir -p {shlex.quote(f'{folder}/{i}/' + path.rpartition('/')[0])}")
+            commands.append(f"echo {text} > {shlex.quote(f'{folder}/{i}/{path}')}")
+    for i in range(0, len(commands), 40):
+        device.sh(" && ".join(commands[i:i + 40]))
+    mountpoint = Path(tempfile.mkdtemp(prefix="tc-dir-mnt-"))
+    try:
+        mount("smb", device, mountpoint)
+        results = [ran(operation, mountpoint / TEST_DIR / "names" / str(i))
+                   for i, (_, _, operation, _) in enumerate(cases)]
+    finally:
+        unmount(mountpoint)
+        try:
+            mountpoint.rmdir()
+        except OSError:
+            pass
+    # smbd can still be closing files. Read everything again each time: a case that changes nothing is only
+    # right once the others have changed.
+    deadline = time.monotonic() + 30
+    while True:
+        time.sleep(2)
+        trees = [disk_tree(device, f"{folder}/{i}") for i in range(len(cases))]
+        if trees == [want for *_, want in cases] or time.monotonic() > deadline:
+            break
+    for (name, _, _, want), result, got in zip(cases, results, trees):
+        r.check(f"mac: {name}{'' if result is True and got == want else f' ({result}, {got})'}",
+                lambda: result is True and got == want)
+
+
 def mac_cases(r: Results, device: Device) -> None:
     mountpoint = Path(tempfile.mkdtemp(prefix="tc-dir-mnt-"))
     local = Path(tempfile.mkdtemp(prefix="tc-dir-src-"))
@@ -1079,8 +1312,341 @@ def replace_case(r: Results, device: Device, record: dict, connect=None) -> None
             client.close()
 
 
+# A name's last character on disk, and the code point a Mac sends for it.
+LAST_CHARACTERS = {"dot": (".", "\uf029"), "space": (" ", "\uf028")}
+
+
+def dot_space_names(r: Results, device: Device, record: dict, connect=None) -> None:
+    """Names ending in a dot or a space, stored either way, by the names a Mac sends."""
+    connect = connect or (lambda: Client(device, aapl=True))
+    folder = "dot-space-names"
+    base = f"{device.dir}/{folder}"
+    paths, files = [], {}
+    for label, (real, code) in LAST_CHARACTERS.items():
+        for spelling, last in (("real", real), ("old", code)):
+            paths += [f"{base}/{spelling} {label}{last}", f"{base}/{spelling} {label}{last}/inside"]
+            files |= {f"{base}/{spelling} {label} file{last}": spelling, f"{base}/both {label}{last}": spelling}
+    device.sh(f"mkdir -p {' '.join(shlex.quote(p) for p in paths)} && "
+              + " && ".join(f"echo {text} > {shlex.quote(path)}" for path, text in files.items()))
+    seen = record.setdefault("dot-space-names", {})
+    client = connect()
+    try:
+        def status(path: str, access: int, disposition: int, options: int, use=None) -> int:
+            return open_status(client, path, access, disposition, options, use)
+
+        def delete(path: str) -> int:
+            return status(path, DELETE | FILE_READ_ATTRIBUTES, DISPOSITIONS["open"], FILE_NON_DIRECTORY_FILE,
+                          client.delete_on_close)
+
+        listed = folder_names(client, rel(folder))
+        r.check(f"dot-space-names: every name is listed as a Mac sends it ({listed})",
+                lambda: listed == sorted(f"{name}{code}" for label, (_, code) in LAST_CHARACTERS.items()
+                                         for name in (f"real {label}", f"old {label}", f"real {label} file",
+                                                      f"old {label} file", f"both {label}")))
+        for label, (real, code) in LAST_CHARACTERS.items():
+            for spelling in ("real", "old"):
+                # A save gives both the real character; no step makes a second one.
+                sent, stored = f"{spelling} {label}{code}", f"{base}/{spelling} {label}{real}"
+                other = f"{base}/{spelling} {label}{code}"
+                opened, inside = status_of(lambda: folder_names(client, rel(folder, sent)))
+                seen[f"{spelling} {label}: open"] = f"0x{opened:08x}"
+                r.check(f"dot-space-names: the {spelling} {label} folder opens and lists (0x{opened:08x})",
+                        lambda: opened == STATUS_SUCCESS and inside == ["inside"])
+                # A Mac saves a new file inside, by its path from the share.
+                saved = status(rel(folder, sent, f"saved{code}"), GENERIC_READ | GENERIC_WRITE,
+                               DISPOSITIONS["create"], FILE_NON_DIRECTORY_FILE, lambda h: h.write(b"new", 0))
+                r.check(f"dot-space-names: a file saved in the {spelling} {label} folder gets the real {label} "
+                        f"and so does the folder (0x{saved:08x})",
+                        lambda: saved == STATUS_SUCCESS and on_disk(device, f"{stored}/saved{real}")
+                        and not on_disk(device, other))
+                # macOS keeps extended attributes in named streams.
+                got: list[bytes] = []
+
+                def stream(handle) -> None:
+                    handle.write(b"xattr", 0)
+                    got.append(bytes(handle.read(0, 16)))
+
+                kept = status(rel(folder, f"{sent}:tc.test"), GENERIC_READ | GENERIC_WRITE,
+                              DISPOSITIONS["open_if"], FILE_NON_DIRECTORY_FILE, stream)
+                r.check(f"dot-space-names: the {spelling} {label} folder keeps a named stream (0x{kept:08x})",
+                        lambda: kept == STATUS_SUCCESS and got == [b"xattr"] and not on_disk(device, other))
+                again = status(rel(folder, sent), ACCESS["list"], DISPOSITIONS["create"], FILE_DIRECTORY_FILE)
+                r.check(f"dot-space-names: creating the {spelling} {label} folder again is a collision "
+                        f"(0x{again:08x})",
+                        lambda: again == STATUS_OBJECT_NAME_COLLISION and not on_disk(device, other))
+                removed = delete(rel(folder, sent, f"saved{code}"))
+                r.check(f"dot-space-names: the file in the {spelling} {label} folder is deleted (0x{removed:08x})",
+                        lambda: removed == STATUS_SUCCESS and not on_disk(device, f"{stored}/saved{real}"))
+                moved = status(rel(folder, sent), RENAME_ACCESS, DISPOSITIONS["open"], FILE_DIRECTORY_FILE,
+                               lambda h: client.rename(h, rel(folder, f"moved {spelling} {label}{code}")))
+                r.check(f"dot-space-names: the {spelling} {label} folder renames, to a name with the real {label} "
+                        f"(0x{moved:08x})",
+                        lambda: moved == STATUS_SUCCESS and not on_disk(device, stored)
+                        and on_disk(device, f"{base}/moved {spelling} {label}{real}/inside"))
+                name = rel(folder, f"{spelling} {label} file{code}")
+                stored, other = f"{base}/{spelling} {label} file{real}", f"{base}/{spelling} {label} file{code}"
+                read, was = file_content(client, name, b"saved")
+                r.check(f"dot-space-names: the {spelling} {label} file reads and is saved over (0x{read:08x}, {was})",
+                        lambda: (read, was) == (STATUS_SUCCESS, spelling) and disk_text(device, stored) == "saved"
+                        and not on_disk(device, other))
+                gone = delete(name)
+                r.check(f"dot-space-names: the {spelling} {label} file is deleted (0x{gone:08x})",
+                        lambda: gone == STATUS_SUCCESS and not on_disk(device, stored))
+            # Two files a Mac sees under one name.
+            both = rel(folder, f"both {label}{code}")
+            first, gone, then = file_content(client, both), delete(both), file_content(client, both)
+            seen[f"both {label}"] = f"{first[1]}, then 0x{then[0]:08x}"
+            r.check(f"dot-space-names: with a {label} file in both spellings the code point's opens ({first[1]})",
+                    lambda: first == (STATUS_SUCCESS, "old"))
+            r.check(f"dot-space-names: deleting it deletes both {label} files (0x{gone:08x}, then 0x{then[0]:08x})",
+                    lambda: gone == STATUS_SUCCESS and then[0] == STATUS_OBJECT_NAME_NOT_FOUND)
+        # "." and ".." with their last dot sent as the code point: names, not directories.
+        for name, meaning in (("\uf029", "itself"), (".\uf029", "its parent")):
+            code = status(rel(folder, name), ACCESS["list"], DISPOSITIONS["open"], FILE_DIRECTORY_FILE)
+            seen[f"dots: {meaning}"] = f"0x{code:08x}"
+            r.check(f"dot-space-names: no name opens as the folder {meaning} (0x{code:08x})",
+                    lambda: code == STATUS_OBJECT_NAME_NOT_FOUND)
+    finally:
+        client.close()
+
+
+RW = GENERIC_READ | GENERIC_WRITE
+OPEN, CREATE = DISPOSITIONS["open"], DISPOSITIONS["create"]
+
+
+class NameFolder:
+    """A folder for one of LAST_CHARACTERS: puts names on disk, saves over SMB, and compares the disk after each
+    step. A file made on the device holds "old" if its path has the code point, else "afp"."""
+
+    def __init__(self, r: Results, device: Device, record: dict, client, case: str, label: str) -> None:
+        self.r, self.device, self.client, self.case, self.label = r, device, client, case, label
+        self.seen = record.setdefault(case, {})
+        self.real, self.code = LAST_CHARACTERS[label]
+        self.folder = f"{case} {label}"
+        self.base = f"{device.dir}/{self.folder}"
+        self.aside = self.real.strip() + " (AFP"
+
+    def start(self, *names: str) -> None:
+        """The folder with these files and nothing else; "/" ends an empty folder."""
+        commands = [f"rm -rf {shlex.quote(self.base)}", f"mkdir -p {shlex.quote(self.base)}"]
+        for name in names:
+            parent = name.rpartition("/")[0]
+            if parent:
+                commands.append(f"mkdir -p {shlex.quote(f'{self.base}/{parent}')}")
+            if not name.endswith("/"):
+                text = "old" if self.code in name else "afp"
+                commands.append(f"echo {text} > {shlex.quote(f'{self.base}/{name}')}")
+        self.device.sh(" && ".join(commands))
+
+    def path(self, *parts: str) -> str:
+        return rel(self.folder, *parts)
+
+    def save(self, *parts: str, disposition: int = DISPOSITIONS["open"], text: bytes = b"new") -> int:
+        """Open, write and close; with no text, only open and close."""
+        return open_status(self.client, self.path(*parts), RW, disposition, FILE_NON_DIRECTORY_FILE,
+                           lambda h: h.write(text, 0) if text else None)
+
+    def delete(self, *parts: str, options: int = FILE_NON_DIRECTORY_FILE) -> int:
+        return open_status(self.client, self.path(*parts), DELETE | FILE_READ_ATTRIBUTES, OPEN, options,
+                           self.client.delete_on_close)
+
+    def rename(self, old: str, new: str, options: int = FILE_NON_DIRECTORY_FILE) -> int:
+        return open_status(self.client, self.path(*old.split("/")), RENAME_ACCESS, OPEN, options,
+                           lambda h: self.client.rename(h, self.path(*new.split("/")), True))
+
+    def check(self, name: str, status: int, want: dict[str, str | None]) -> None:
+        """status is success, and the folder holds want and nothing else. HFS stores names decomposed."""
+        got = disk_tree(self.device, self.base)
+        want = {unicodedata.normalize("NFD", path): text for path, text in want.items()}
+        self.seen[f"{self.label}: {name}"] = f"0x{status:08x}"
+        self.r.check(f"{self.case}: {self.label}: {name} (0x{status:08x}, {got if got != want else 'as expected'})",
+                     lambda: status == STATUS_SUCCESS and got == want)
+
+
+def for_each_last_character(r: Results, device: Device, record: dict, case: str, connect, run) -> None:
+    """run(NameFolder) for the dot and the space, each on its own connection: if one breaks off, the other still
+    runs."""
+    for label in LAST_CHARACTERS:
+        try:
+            client = connect()
+            try:
+                run(NameFolder(r, device, record, client, case, label))
+            finally:
+                client.close()
+        except Exception as error:
+            r.check(f"{case}: {label}: ran without an unexpected error",
+                    lambda error=error: (_ for _ in ()).throw(error))
+
+
+def rename_on_save(r: Results, device: Device, record: dict, connect=None) -> None:
+    """Names stored with a Mac's code point get the real character as they are saved."""
+    connect = connect or (lambda: Client(device, aapl=True))
+    for_each_last_character(r, device, record, "rename-on-save", connect, lambda f: rename_on_save_steps(f, connect))
+
+
+def rename_on_save_steps(f: NameFolder, connect) -> None:
+    r, device, client, label, real, code, aside = f.r, f.device, f.client, f.label, f.real, f.code, f.aside
+    base, start, path, save, check = f.base, f.start, f.path, f.save, f.check
+
+    # What is no save.
+    start(f"Dir{code}/file{code}")
+    unchanged = {f"Dir{code}": None, f"Dir{code}/file{code}": "old"}
+    name = path(f"Dir{code}", f"file{code}")
+    read, text = file_content(client, name)
+    check("reading and an open that writes nothing change no name",
+          read if text == "old" else STATUS_ACCESS_DENIED, unchanged)
+    check("an extended attribute changes no name",
+          open_status(client, f"{name}:tc.test", RW, DISPOSITIONS["open_if"], FILE_NON_DIRECTORY_FILE,
+                      lambda h: h.write(b"value", 0)), unchanged)
+    check("a new date changes no name",
+          open_status(client, name, ACCESS["attributes"], OPEN, FILE_NON_DIRECTORY_FILE,
+                      lambda h: client.set_write_time(h, filetime(1_000_000_000))), unchanged)
+    dropped = connect()
+    try:
+        handle = dropped.open(name, RW, OPEN, FILE_NON_DIRECTORY_FILE)
+        handle.write(b"cut", 0)
+    finally:
+        dropped.close()
+    check("a connection that ends before the close changes no name", STATUS_SUCCESS,
+          {f"Dir{code}": None, f"Dir{code}/file{code}": "cut"})
+
+    # Saves.
+    check("a save renames the file and its folder", save(f"Dir{code}", f"file{code}"),
+          {f"Dir{real}": None, f"Dir{real}/file{real}": "new"})
+    start(f"Dir{code}/file{code}", f"Dir{code}/other{code}")
+    handle = client.open(name, RW, OPEN, FILE_NON_DIRECTORY_FILE)
+    data = b"x" * (1 << 20)
+    sent, _ = status_of(lambda: client.write_and_close(handle, data))
+    fields = device.sh(f"ls -ln {shlex.quote(f'{base}/Dir{real}/file{real}')}", check=False).split()
+    size = fields[4] if len(fields) > 4 else "no"
+    device.sh(f"echo new > {shlex.quote(f'{base}/Dir{real}/file{real}')}", check=False)
+    check(f"a close that waits for its write renames too ({size} bytes)",
+          sent if size == str(len(data)) else STATUS_ACCESS_DENIED,
+          {f"Dir{real}": None, f"Dir{real}/file{real}": "new", f"Dir{real}/other{code}": "old"})
+    start(f"Dir{code}/")
+    check("a new folder renames the folder it is in",
+          open_status(client, path(f"Dir{code}", f"new{code}"), ACCESS["list"], CREATE, FILE_DIRECTORY_FILE),
+          {f"Dir{real}": None, f"Dir{real}/new{real}": None})
+    start(f"Dir{code}/")
+    check("so does a new file that stays empty", save(f"Dir{code}", "empty", disposition=CREATE, text=b""),
+          {f"Dir{real}": None, f"Dir{real}/empty": ""})
+    # HFS finds a name whatever its case. Its accents are decomposed on disk; the shell on the devices
+    # cannot take every byte that makes, but it can take these.
+    start(f"My Cr\u00e8me{code}/NoTes{code}")
+    check("saving by other capitals changes only the last character", save(f"my cr\u00c8me{code}", f"notes{code}"),
+          {f"My Cr\u00e8me{real}": None, f"My Cr\u00e8me{real}/NoTes{real}": "new"})
+
+    # The real name is taken.
+    start(f"both{code}", f"both{real}")
+    check("a saved file replaces the one AFP stored", save(f"both{code}"), {f"both{real}": "new"})
+    start(f"Both{code}", f"BOTH{real}")
+    check("and one with other capitals, keeping its own", save(f"both{code}"), {f"Both{real}": "new"})
+    start(f"both{code}", f"both{real}")
+    made = save("temp", disposition=CREATE)
+    moved = open_status(client, path("temp"), RENAME_ACCESS, OPEN, FILE_NON_DIRECTORY_FILE,
+                        lambda h: client.rename(h, path(f"both{code}"), True))
+    check("so does a new file renamed over the old one", made or moved, {f"both{real}": "new"})
+    start(f"Dir{code}/in", f"Dir{real}/in")
+    check("a folder AFP stored is moved aside", save(f"Dir{code}", "in", text=b"one"),
+          {f"Dir{real}": None, f"Dir{real}/in": "one", f"Dir{aside})": None, f"Dir{aside})/in": "afp"})
+    # The name aside is taken now.
+    device.sh(f"mkdir {shlex.quote(f'{base}/Dir{code}')} && "
+              f"echo old > {shlex.quote(f'{base}/Dir{code}/in')}")
+    check("and the next one to another name", save(f"Dir{code}", "in", text=b"two"),
+          {f"Dir{real}": None, f"Dir{real}/in": "two", f"Dir{aside})": None, f"Dir{aside})/in": "afp",
+           f"Dir{aside} 2)": None, f"Dir{aside} 2)/in": "one"})
+    opened, text = file_content(client, path(f"Dir{aside})", "in"))
+    r.check(f"rename-on-save: {label}: a folder moved aside opens (0x{opened:08x}, {text})",
+            lambda: (opened, text) == (STATUS_SUCCESS, "afp"))
+    # 253 characters: HFS takes 255, and " (AFP)" is more than that leaves.
+    long = "L" * 252
+    start(f"{long}{code}/in", f"{long}{real}/in")
+    check("a name too long to move aside: both stay, and the save succeeds", save(f"{long}{code}", "in"),
+          {f"{long}{code}": None, f"{long}{code}/in": "new", f"{long}{real}": None, f"{long}{real}/in": "afp"})
+
+    # A file open elsewhere while its folder is renamed.
+    start(f"Dir{code}/open{code}", f"Dir{code}/file")
+    stamp = filetime(1_200_000_000)
+    other = connect()
+    try:
+        handle = other.open(name.replace("file", "open"), RW | FILE_WRITE_ATTRIBUTES, OPEN,
+                            FILE_NON_DIRECTORY_FILE)
+        try:
+            renamed = save(f"Dir{code}", "file")
+
+            def still_works() -> bool:
+                before = bytes(handle.read(0, 16))
+                handle.write(b"end", 0)
+                other.set_write_time(handle, stamp)
+                return before == b"old\n" and other.write_time(handle) == stamp
+
+            used, works = status_of(still_works)
+        finally:
+            handle.close()
+    finally:
+        other.close()
+    check("a file open elsewhere reads, writes and takes a date while its folder is renamed",
+          (renamed or used) if works else STATUS_ACCESS_DENIED,
+          {f"Dir{real}": None, f"Dir{real}/file": "new", f"Dir{real}/open{real}": "end"})
+
+
+def hidden_names(r: Results, device: Device, record: dict, connect=None) -> None:
+    """What becomes of the name another file server stored, when the client changes the one that hides it."""
+    connect = connect or (lambda: Client(device, aapl=True))
+    for_each_last_character(r, device, record, "hidden-names", connect, hidden_names_steps)
+
+
+def hidden_names_steps(f: NameFolder) -> None:
+    r, client, label, real, code = f.r, f.client, f.label, f.real, f.code
+    start, check, directory = f.start, f.check, FILE_DIRECTORY_FILE
+    aside = f"Dir{f.aside})"
+    file, folder = (f"both{code}", f"both{real}"), (f"Dir{code}/in", f"Dir{real}/in")
+
+    # Files: the hidden one is an older version, and goes.
+    start(*file, f"Dir{code}/", f"Dir{real}/")
+    listed = folder_names(client, f.path())
+    r.check(f"hidden-names: {label}: a file stored both ways is listed once, a folder twice ({listed})",
+            lambda: listed == [f"Dir{code}", f"Dir{code}", f"both{code}"])
+    start(*file)
+    check("deleting a file deletes both", f.delete(file[0]), {})
+    start(*file)
+    check("renaming a file leaves only the renamed one", f.rename(file[0], "moved"), {"moved": "old"})
+    start(*file, "To/")
+    check("so does moving it to another folder", f.rename(file[0], f"To/{file[0]}"),
+          {"To": None, f"To/both{real}": "old"})
+    start(*file)
+    stream = f.path(f"{file[0]}:tc.test")
+    made = open_status(client, stream, RW, DISPOSITIONS["open_if"], FILE_NON_DIRECTORY_FILE,
+                       lambda h: h.write(b"value", 0))
+    gone = open_status(client, stream, DELETE | FILE_READ_ATTRIBUTES, OPEN, FILE_NON_DIRECTORY_FILE,
+                       client.delete_on_close)
+    check("adding and deleting an extended attribute leaves both", made or gone, {file[0]: "old", file[1]: "afp"})
+
+    # Folders: the hidden one is moved aside with what it holds.
+    start(f"Dir{code}/", folder[1])
+    check("deleting a folder moves the other aside", f.delete(f"Dir{code}", options=directory),
+          {aside: None, f"{aside}/in": "afp"})
+    start(f"Dir{code}/", f"Dir{real}/")
+    check("also an empty one", f.delete(f"Dir{code}", options=directory), {aside: None})
+    start(*folder)
+    check("renaming a folder moves the other aside", f.rename(f"Dir{code}", "Moved", directory),
+          {"Moved": None, "Moved/in": "old", aside: None, f"{aside}/in": "afp"})
+    start(*folder)
+    check("deleting a file in it leaves both folders", f.delete(f"Dir{code}", "in"),
+          {f"Dir{code}": None, f"Dir{real}": None, f"Dir{real}/in": "afp"})
+    start(*folder)
+    refused = f.delete(f"Dir{code}", options=directory)
+    check("a folder that is not empty is not deleted, and both stay",
+          STATUS_SUCCESS if refused == STATUS_DIRECTORY_NOT_EMPTY else refused or STATUS_ACCESS_DENIED,
+          {f"Dir{code}": None, f"Dir{code}/in": "old", f"Dir{real}": None, f"Dir{real}/in": "afp"})
+    start(f"Dir{code}", folder[1])
+    check("deleting a file moves a folder of that name aside", f.delete(f"Dir{code}"),
+          {aside: None, f"{aside}/in": "afp"})
+
+
 SMB_CASES = ("open-matrix", "listing", "mapped-names", "renamed-open", "deep", "delete", "times",
-             "listing-changes", "read-only", "rename-open-below", "replace-case")
+             "listing-changes", "read-only", "rename-open-below", "replace-case", "dot-space-names",
+             "rename-on-save", "hidden-names")
 
 
 # --quick (AGENTS.md "Test tiers"): no Mac case, and 300 files for
@@ -1112,7 +1678,14 @@ def run_case(case: str, r: Results, device: Device, record: dict, quick: bool = 
         rename_open_below(r, device, record)
     elif case == "replace-case":
         replace_case(r, device, record)
+    elif case == "dot-space-names":
+        dot_space_names(r, device, record)
+    elif case == "rename-on-save":
+        rename_on_save(r, device, record)
+    elif case == "hidden-names":
+        hidden_names(r, device, record)
     elif case == "mac":
+        mac_names(r, device)
         mac_cases(r, device)
 
 

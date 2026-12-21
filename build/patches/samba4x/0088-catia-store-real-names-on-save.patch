@@ -1,0 +1,998 @@
+diff --git a/source3/include/vfs.h b/source3/include/vfs.h
+--- a/source3/include/vfs.h
++++ b/source3/include/vfs.h
+@@ -447,6 +447,14 @@ struct fsp_lease {
+ 	struct smb2_lease lease;
+ };
+ 
++/* files_struct.fsp_flags.tc_save. */
++enum tc_save_state {
++	TC_SAVE_NONE = 0,   /* nothing stored */
++	TC_SAVE_STORED = 1, /* data stored, still open */
++	TC_SAVE_FAILED = 2, /* a write failed: never complete */
++	TC_SAVE_DONE = 3,   /* data stored, and the client closes the file */
++};
++
+ struct files_struct {
+ 	struct files_struct *next, *prev;
+ 	uint64_t fnum;
+@@ -496,6 +504,11 @@ struct files_struct {
+ 		bool ntcreatex_deny_dos : 1;
+ 		bool ntcreatex_deny_fcb : 1;
+ 		bool ntcreatex_stream_baseopen : 1;
++		/*
++		 * Whether a save through this handle is complete, for
++		 * vfs_catia (Time Capsule patch 0088): enum tc_save_state.
++		 */
++		unsigned tc_save : 2;
+ 	} fsp_flags;
+ 
+ 	/* Only used for SMB1 close with explicit time */
+diff --git a/source3/modules/vfs_catia.c b/source3/modules/vfs_catia.c
+--- a/source3/modules/vfs_catia.c
++++ b/source3/modules/vfs_catia.c
+@@ -167,25 +167,345 @@ static int catia_string_replace_allocate(
+ #define MACOS_LAST_DOT "\xef\x80\xa9"   /* U+F029 */
+ #define MACOS_LAST_LEN 3
+ 
+-/* Whether name exists below dirfsp. Never follows a symlink. */
++/* The one of the two that stands for the real character c, or NULL. */
++static const char *catia_code_point(char c)
++{
++	return (c == ' ') ? MACOS_LAST_SPACE : (c == '.') ? MACOS_LAST_DOT : NULL;
++}
++
++/* Whether a client's name or a path on disk can hold one of the two. */
++static bool catia_has_last(const char *path)
++{
++	return (strstr(path, MACOS_LAST_SPACE) != NULL) ||
++	       (strstr(path, MACOS_LAST_DOT) != NULL);
++}
++
++/*
++ * Whether name exists below dirfsp, with its stat; errno tells why not. Never
++ * follows a symlink.
++ */
+ static bool catia_name_exists(struct vfs_handle_struct *handle,
+ 			      const struct files_struct *dirfsp,
+ 			      const struct smb_filename *smb_fname,
+-			      const char *name)
++			      const char *name,
++			      SMB_STRUCT_STAT *st)
+ {
+ 	struct smb_filename tmp = {
+ 		.base_name = discard_const_p(char, name),
+ 		.twrp = smb_fname->twrp,
+ 		.flags = smb_fname->flags,
+ 	};
+-	SMB_STRUCT_STAT st;
+ 	int ret;
+ 
+ 	ret = SMB_VFS_NEXT_FSTATAT(
+-		handle, dirfsp, &tmp, &st, AT_SYMLINK_NOFOLLOW);
++		handle, dirfsp, &tmp, st, AT_SYMLINK_NOFOLLOW);
++	return ret == 0;
++}
++
++/*
++ * Whether the folder path, which ends in '/', was found under the code point
++ * and is gone by now: another client's save has renamed it.
++ */
++static bool catia_folder_gone(struct vfs_handle_struct *handle,
++			      const struct files_struct *dirfsp,
++			      const struct smb_filename *smb_fname,
++			      char *path)
++{
++	SMB_STRUCT_STAT st;
++	char *slash = NULL;
++	bool gone;
++
++	if (!catia_has_last(path)) {
++		return false;
++	}
++	slash = path + strlen(path) - 1;
++	*slash = '\0';
++	gone = !catia_name_exists(handle, dirfsp, smb_fname, path, &st) &&
++	       (errno == ENOENT);
++	*slash = '/';
++	return gone;
++}
++
++/*
++ * For a path on disk whose last component ends in one of the two code points:
++ * the same with the real character, if this share maps it. Otherwise NULL.
++ */
++static char *catia_real_path(struct vfs_handle_struct *handle, const char *old)
++{
++	const char *slash = strrchr(old, '/');
++	const char *last = (slash != NULL) ? slash + 1 : old;
++	size_t len = strlen(old);
++	const char *code = NULL;
++	char *mapped = NULL;
++	char *real = NULL;
++	char c;
++
++	if (!catia_has_last(last) ||
++	    catia_string_replace_allocate(handle->conn,
++					  last,
++					  &mapped,
++					  vfs_translate_to_unix) != 0)
++	{
++		return NULL;
++	}
++	c = mapped[strlen(mapped) - 1];
++	code = catia_code_point(c);
++	if ((code != NULL) && (strcmp(old + len - MACOS_LAST_LEN, code) == 0)) {
++		real = talloc_asprintf(talloc_tos(),
++				       "%.*s%c",
++				       (int)(len - MACOS_LAST_LEN),
++				       old,
++				       c);
++	}
++	TALLOC_FREE(mapped);
++	return real;
++}
++
++/*
++ * getattrlist(2): Apple's kernels have it, NetBSD's headers do not. The last
++ * argument is FSOPT_NOFOLLOW.
++ */
++#if defined(__NetBSD__) && !defined(TC_GETATTRLIST)
++#define TC_GETATTRLIST(path, list, reply, size) \
++	syscall(487, (path), (list), (reply), (size), 1)
++#endif
++
++/*
++ * path with its last component spelled as it is on disk. HFS finds a name
++ * whatever its case, so a client can spell it differently, and renaming it by
++ * the client's spelling would change more than the last character. The disk
++ * answers from its index: no folder is read, however many names it holds.
++ *
++ * Returns NULL if the disk does not answer.
++ */
++static char *catia_stored_path(const char *path, const SMB_STRUCT_STAT *st)
++{
++#ifdef TC_GETATTRLIST
++	struct {
++		uint16_t count;
++		uint16_t reserved;
++		uint32_t common;
++		uint32_t others[4];
++	} list = {
++		.count = 5,
++		.common = 1, /* ATTR_CMN_NAME */
++	};
++	struct {
++		uint32_t size;
++		int32_t offset; /* of the name, from this field */
++		uint32_t len;	/* of the name, with its NUL */
++		char name[1024];
++	} reply = {
++		.size = 0,
++	};
++	const char *slash = strrchr(path, '/');
++
++	/* A file with more names than one can be known by another of them. */
++	if (!S_ISDIR(st->st_ex_mode) && (st->st_ex_nlink > 1)) {
++		return talloc_strdup(talloc_tos(), path);
++	}
++	if (TC_GETATTRLIST(path, &list, &reply, sizeof(reply)) != 0) {
++		return NULL;
++	}
++	if ((reply.offset != 8) || (reply.len < 2) ||
++	    (reply.len > sizeof(reply.name)) ||
++	    (reply.name[reply.len - 1] != '\0'))
++	{
++		errno = EINVAL;
++		return NULL;
++	}
++	return talloc_asprintf(talloc_tos(),
++			       "%.*s%s",
++			       (slash != NULL) ? (int)(slash + 1 - path) : 0,
++			       path,
++			       reply.name);
++#else
++	return talloc_strdup(talloc_tos(), path);
++#endif
++}
++
++/* Rename a path on disk below the share root. st is what from names. */
++static bool catia_rename_on_disk(struct vfs_handle_struct *handle,
++				 const char *from,
++				 const SMB_STRUCT_STAT *st,
++				 const char *to)
++{
++	struct files_struct *root = handle->conn->cwd_fsp;
++	struct smb_filename src = {
++		.base_name = discard_const_p(char, from),
++		.st = *st,
++	};
++	struct smb_filename dst = {
++		.base_name = discard_const_p(char, to),
++	};
++	struct vfs_rename_how how = { .flags = 0 };
++	int ret;
++
++	ret = SMB_VFS_NEXT_RENAMEAT(handle, root, &src, root, &dst, &how);
+ 	return ret == 0;
+ }
+ 
++/*
++ * Take what is stored as real out of the way: "Name." becomes "Name. (AFP)",
++ * or "Name. (AFP 2)" and so on.
++ */
++static bool catia_move_aside(struct vfs_handle_struct *handle,
++			     const struct smb_filename *path,
++			     const char *real,
++			     const SMB_STRUCT_STAT *st)
++{
++	const char *space = (real[strlen(real) - 1] == ' ') ? "" : " ";
++	char *stored = catia_stored_path(real, st);
++	int i;
++
++	for (i = 1; i < 100; i++) {
++		SMB_STRUCT_STAT taken;
++		char *aside = NULL;
++		bool ok;
++
++		aside = (i == 1) ? talloc_asprintf(talloc_tos(),
++						   "%s%s(AFP)",
++						   stored ? stored : real,
++						   space)
++				 : talloc_asprintf(talloc_tos(),
++						   "%s%s(AFP %d)",
++						   stored ? stored : real,
++						   space,
++						   i);
++		if (aside == NULL) {
++			return false;
++		}
++		if (catia_name_exists(handle,
++				      handle->conn->cwd_fsp,
++				      path,
++				      aside,
++				      &taken))
++		{
++			TALLOC_FREE(aside);
++			continue;
++		}
++		ok = (errno == ENOENT) &&
++		     catia_rename_on_disk(handle, real, st, aside);
++		if (ok &&
++		    catia_name_exists(handle,
++				      handle->conn->cwd_fsp,
++				      path,
++				      aside,
++				      &taken) &&
++		    !check_same_dev_ino(&taken, st))
++		{
++			/*
++			 * Another client's smbd stored real since we looked:
++			 * put it back.
++			 */
++			if (!catia_rename_on_disk(handle, aside, &taken, real))
++			{
++				DBG_ERR("tc_rename_on_save: another client's "
++					"\"%s\" is left as \"%s\": %s\n",
++					real,
++					aside,
++					strerror(errno));
++			}
++			errno = EBUSY;
++			ok = false;
++		} else if (ok) {
++			DBG_ERR("tc_rename_on_save: moved \"%s\" aside to "
++				"\"%s\"\n",
++				real,
++				aside);
++		}
++		TALLOC_FREE(aside);
++		TALLOC_FREE(stored);
++		return ok;
++	}
++	TALLOC_FREE(stored);
++	return false;
++}
++
++/*
++ * Whether what another file server stored under the real name is an older
++ * version of what is stored with the code point, to be replaced or removed.
++ * Only a file is a version of a file. Folders and links are moved aside.
++ */
++static bool catia_is_version(const SMB_STRUCT_STAT *old_st,
++			     const SMB_STRUCT_STAT *real_st)
++{
++	return S_ISREG(old_st->st_ex_mode) && S_ISREG(real_st->st_ex_mode);
++}
++
++/*
++ * Rename old, a path whose last character is one of the two code points, to
++ * the same with the real character, and change nothing else in its name. What
++ * another file server stored as that is replaced or moved aside. If anything
++ * fails old keeps its name, which still opens, and the next save tries again.
++ *
++ * The lookup of the real name and the rename are two calls: a file stored
++ * under it between them is replaced too. NetBSD has no
++ * renameat2(RENAME_NOREPLACE).
++ */
++static bool catia_store_real_name(struct vfs_handle_struct *handle,
++				  const struct smb_filename *path,
++				  const char *old,
++				  const SMB_STRUCT_STAT *old_st)
++{
++	SMB_STRUCT_STAT st;
++	char *stored = NULL;
++	char *real = catia_real_path(handle, old);
++	bool taken;
++	bool replaced;
++	bool ok = false;
++
++	if (real == NULL) {
++		goto out;
++	}
++	taken = catia_name_exists(
++		handle, handle->conn->cwd_fsp, path, real, &st);
++	if (!taken && (errno != ENOENT)) {
++		goto out;
++	}
++	if (taken && check_same_dev_ino(&st, old_st)) {
++		/* Another client's smbd just renamed it. */
++		TALLOC_FREE(real);
++		return true;
++	}
++
++	stored = catia_stored_path(old, old_st);
++	if (stored == NULL) {
++		goto out;
++	}
++	TALLOC_FREE(real);
++	real = catia_real_path(handle, stored);
++	if (real == NULL) {
++		errno = EINVAL;
++		goto out;
++	}
++
++	replaced = taken && catia_is_version(old_st, &st);
++	if (taken && !replaced && !catia_move_aside(handle, path, real, &st)) {
++		goto out;
++	}
++	ok = catia_rename_on_disk(handle, old, old_st, real);
++	if (ok && replaced) {
++		DBG_ERR("tc_rename_on_save: \"%s\" replaced the file stored as "
++			"\"%s\"\n",
++			old,
++			real);
++	} else if (ok) {
++		DBG_NOTICE("tc_rename_on_save: \"%s\" is now \"%s\"\n",
++			   old,
++			   real);
++	}
++out:
++	if (!ok) {
++		DBG_NOTICE("tc_rename_on_save: keeping \"%s\": %s\n",
++			   old,
++			   strerror(errno));
++	}
++	TALLOC_FREE(stored);
++	TALLOC_FREE(real);
++	return ok;
++}
++
+ /*
+  * Map the name a client sent to the one on disk, below dirfsp.
+  *
+@@ -200,20 +520,28 @@ static bool catia_name_exists(struct vfs_handle_struct *handle,
+  *
+  * A folder can still hold both, one stored by another file server. The code
+  * point's is then the one that opens, as it did before the character was
+- * mapped: an update never changes which file a name means. The other opens
+- * once that one is renamed or removed.
++ * mapped: an update never changes which file a name means. The first change to
++ * that one, a save, a rename or a removal, also deals with the other, so that
++ * it never turns up in its place: a file is removed, and a folder is moved
++ * aside.
++ *
++ * With store_real, each component found under the code point is renamed to the
++ * real character on the way (catia_store_real_name()); dirfsp is then the
++ * share root.
+  *
+  * dirfsp is NULL for a named stream. Returns 0 or an errno.
+  */
+-static int catia_path_to_unix(struct vfs_handle_struct *handle,
+-			      const struct files_struct *dirfsp,
+-			      const struct smb_filename *smb_fname,
+-			      char **_mapped_name)
++static int catia_walk_path(struct vfs_handle_struct *handle,
++			   const struct files_struct *dirfsp,
++			   const struct smb_filename *smb_fname,
++			   bool store_real,
++			   char **_mapped_name)
+ {
+ 	const char *in = smb_fname->base_name;
+ 	const char *out = NULL;
+ 	char *mapped = NULL;
+ 	char *path = NULL;
++	int again = 3;
+ 	int ret;
+ 
+ 	ret = catia_string_replace_allocate(
+@@ -227,19 +555,20 @@ static int catia_path_to_unix(struct vfs_handle_struct *handle,
+ 	 * handle. That handle's own path is looked up, and the modules below
+ 	 * use only that: there is nothing to find here.
+ 	 */
+-	if ((dirfsp == NULL) || ((strstr(in, MACOS_LAST_SPACE) == NULL) &&
+-				 (strstr(in, MACOS_LAST_DOT) == NULL)))
+-	{
++	if ((dirfsp == NULL) || !catia_has_last(in)) {
+ 		*_mapped_name = mapped;
+ 		return 0;
+ 	}
+ 
++start:
++	TALLOC_FREE(path);
+ 	path = talloc_strdup(talloc_tos(), "");
+ 	if (path == NULL) {
+ 		goto nomem;
+ 	}
+ 
+ 	/* No mapping adds or removes a '/': walk both names together. */
++	in = smb_fname->base_name;
+ 	out = mapped;
+ 	while (true) {
+ 		size_t in_len = strcspn(in, "/");
+@@ -249,10 +578,7 @@ static int catia_path_to_unix(struct vfs_handle_struct *handle,
+ 
+ 		if ((in_len >= MACOS_LAST_LEN) && (out_len > 0)) {
+ 			const char *p = in + in_len - MACOS_LAST_LEN;
+-			char c = out[out_len - 1];
+-			const char *code = (c == ' ')	? MACOS_LAST_SPACE
+-					   : (c == '.') ? MACOS_LAST_DOT
+-							: NULL;
++			const char *code = catia_code_point(out[out_len - 1]);
+ 
+ 			if ((code != NULL) &&
+ 			    (memcmp(p, code, MACOS_LAST_LEN) == 0))
+@@ -262,6 +588,8 @@ static int catia_path_to_unix(struct vfs_handle_struct *handle,
+ 		}
+ 
+ 		if (last != NULL) {
++			SMB_STRUCT_STAT st;
++
+ 			next = talloc_asprintf(talloc_tos(),
+ 					       "%s%.*s%.*s",
+ 					       path,
+@@ -273,7 +601,18 @@ static int catia_path_to_unix(struct vfs_handle_struct *handle,
+ 				goto nomem;
+ 			}
+ 			if (!catia_name_exists(
+-				    handle, dirfsp, smb_fname, next))
++				    handle, dirfsp, smb_fname, next, &st))
++			{
++				TALLOC_FREE(next);
++				if (catia_folder_gone(
++					    handle, dirfsp, smb_fname, path) &&
++				    (again-- > 0))
++				{
++					goto start;
++				}
++			} else if (store_real &&
++				   catia_store_real_name(
++					   handle, smb_fname, next, &st))
+ 			{
+ 				TALLOC_FREE(next);
+ 			}
+@@ -317,6 +656,209 @@ nomem:
+ 	return ENOMEM;
+ }
+ 
++static int catia_path_to_unix(struct vfs_handle_struct *handle,
++			      const struct files_struct *dirfsp,
++			      const struct smb_filename *smb_fname,
++			      char **_mapped_name)
++{
++	return catia_walk_path(
++		handle, dirfsp, smb_fname, false, _mapped_name);
++}
++
++/*
++ * After a call on name, the path on disk of smb_fname, failed: whether to try
++ * again with a new path in name. Another client's save can rename what the old
++ * one led to between its lookup and the call.
++ */
++static bool catia_look_again(struct vfs_handle_struct *handle,
++			     const struct files_struct *dirfsp,
++			     const struct smb_filename *smb_fname,
++			     char **name)
++{
++	char *now = NULL;
++	int ret;
++
++	if (errno != ENOENT || !catia_has_last(*name)) {
++		return false;
++	}
++	ret = catia_path_to_unix(handle, dirfsp, smb_fname, &now);
++	errno = ENOENT;
++	if (ret != 0) {
++		return false;
++	}
++	TALLOC_FREE(*name);
++	*name = now;
++	return true;
++}
++
++/*
++ * A save is complete: give what it stored, and every folder above it, the real
++ * character where the code point is still on disk. path is the client's name
++ * from the share root and st what was saved, so that nothing happens if the
++ * path names something else by now.
++ *
++ * No client sees the renames: both spellings are the same name to it, and open
++ * handles stay open. Handles that act by path look theirs up again
++ * (catia_cc_moved()).
++ */
++static void catia_store_real_names(struct vfs_handle_struct *handle,
++				   const struct smb_filename *path,
++				   const SMB_STRUCT_STAT *st)
++{
++	const struct files_struct *root = handle->conn->cwd_fsp;
++	SMB_STRUCT_STAT now;
++	char *name = NULL;
++	int saved_errno = errno;
++	int ret;
++
++	if (!catia_has_last(path->base_name)) {
++		return;
++	}
++
++	ret = catia_walk_path(handle, root, path, false, &name);
++	if (ret == 0 && catia_has_last(name) &&
++	    (catia_name_exists(handle, root, path, name, &now) ||
++	     (catia_look_again(handle, root, path, &name) &&
++	      catia_name_exists(handle, root, path, name, &now))) &&
++	    check_same_dev_ino(&now, st))
++	{
++		TALLOC_FREE(name);
++		catia_walk_path(handle, root, path, true, &name);
++	}
++	TALLOC_FREE(name);
++	errno = saved_errno;
++}
++
++/*
++ * The same for a name just made below dirfsp: a client's rename or a new
++ * folder. mapped is that name on disk.
++ */
++static void catia_store_real_names_at(struct vfs_handle_struct *handle,
++				      const struct files_struct *dirfsp,
++				      const struct smb_filename *smb_fname,
++				      const char *mapped)
++{
++	struct smb_filename *path = NULL;
++	SMB_STRUCT_STAT st;
++
++	if (!catia_has_last(smb_fname->base_name) &&
++	    !catia_has_last(dirfsp->fsp_name->base_name))
++	{
++		return;
++	}
++	if (!catia_name_exists(handle, dirfsp, smb_fname, mapped, &st)) {
++		return;
++	}
++	path = full_path_from_dirfsp_atname(talloc_tos(), dirfsp, smb_fname);
++	if (path == NULL) {
++		return;
++	}
++	catia_store_real_names(handle, path, &st);
++	TALLOC_FREE(path);
++}
++
++/*
++ * What another file server stored under the real name of something stored with
++ * the code point. No client can open it, or see that there are two of a file.
++ */
++struct catia_hidden {
++	SMB_STRUCT_STAT st; /* not valid if there is none */
++	bool is_version;
++};
++
++/*
++ * Before the client's smb_fname, on disk mapped, is removed or renamed: note
++ * what it hides. This has to come first. Once the name is gone, another client
++ * can store a new file under it, and that one is not to be removed.
++ */
++static void catia_note_hidden(struct vfs_handle_struct *handle,
++			      const struct files_struct *dirfsp,
++			      const struct smb_filename *smb_fname,
++			      const char *mapped,
++			      struct catia_hidden *hidden)
++{
++	SMB_STRUCT_STAT old;
++	SMB_STRUCT_STAT st;
++	char *real = NULL;
++
++	/* Removing an attribute or resource fork leaves the file. */
++	if (is_named_stream(smb_fname)) {
++		return;
++	}
++	real = catia_real_path(handle, mapped);
++	if (real == NULL) {
++		return;
++	}
++	if (catia_name_exists(handle, dirfsp, smb_fname, real, &st) &&
++	    catia_name_exists(handle, dirfsp, smb_fname, mapped, &old))
++	{
++		hidden->st = st;
++		hidden->is_version = catia_is_version(&old, &st);
++	}
++	TALLOC_FREE(real);
++}
++
++/*
++ * The client has removed or renamed smb_fname: do away with what it hid, or
++ * that would take its place. The lookup and the removal are two calls: a file
++ * another client stores between them is lost.
++ */
++static void catia_drop_hidden(struct vfs_handle_struct *handle,
++			      const struct files_struct *dirfsp,
++			      const struct smb_filename *smb_fname,
++			      const struct catia_hidden *hidden)
++{
++	struct files_struct *root = handle->conn->cwd_fsp;
++	struct smb_filename *path = NULL;
++	struct smb_filename doomed = { .base_name = NULL };
++	bool ok;
++
++	if (!VALID_STAT(hidden->st)) {
++		return;
++	}
++	/* A save can have renamed the folders above it since. */
++	path = full_path_from_dirfsp_atname(talloc_tos(), dirfsp, smb_fname);
++	if (path == NULL ||
++	    catia_path_to_unix(handle, root, path, &doomed.base_name) != 0 ||
++	    !catia_name_exists(
++		    handle, root, path, doomed.base_name, &doomed.st) ||
++	    !check_same_dev_ino(&doomed.st, &hidden->st))
++	{
++		goto out;
++	}
++
++	if (hidden->is_version) {
++		ok = SMB_VFS_NEXT_UNLINKAT(handle, root, &doomed, 0) == 0;
++		if (ok) {
++			DBG_ERR("tc_rename_on_save: removed the file stored as "
++				"\"%s\" with the one that hid it\n",
++				doomed.base_name);
++		}
++	} else {
++		ok = catia_move_aside(
++			handle, path, doomed.base_name, &doomed.st);
++	}
++	if (!ok) {
++		DBG_ERR("tc_rename_on_save: \"%s\" is no longer hidden and "
++			"stays: %s\n",
++			doomed.base_name,
++			strerror(errno));
++	}
++out:
++	TALLOC_FREE(doomed.base_name);
++	TALLOC_FREE(path);
++}
++
++/* A write or truncate through fsp stored data, or failed. */
++static void catia_note_write(struct files_struct *fsp, bool ok)
++{
++	if (!ok) {
++		fsp->fsp_flags.tc_save = TC_SAVE_FAILED;
++	} else if (fsp->fsp_flags.tc_save == TC_SAVE_NONE) {
++		fsp->fsp_flags.tc_save = TC_SAVE_STORED;
++	}
++}
++
+ static int catia_connect(struct vfs_handle_struct *handle,
+ 			 const char *service,
+ 			 const char *user)
+@@ -419,6 +961,35 @@ static void catia_free_cc(struct catia_cache **_cc,
+ 	*_cc = NULL;
+ }
+ 
++/*
++ * Whether a save has renamed something in the handle's cached path since it
++ * was looked up. Calls on a handle without a descriptor use that path, and
++ * without /proc so do some on one with a path descriptor, such as setting
++ * times. The new path has to be there: from another working directory neither
++ * is, and the cached one stays.
++ */
++static bool catia_cc_moved(struct vfs_handle_struct *handle,
++			   const struct files_struct *fsp,
++			   const struct catia_cache *cc)
++{
++	const struct files_struct *root = handle->conn->cwd_fsp;
++	SMB_STRUCT_STAT st;
++	char *now = NULL;
++	bool moved;
++
++	if (!catia_has_last(cc->fname) ||
++	    catia_name_exists(handle, root, fsp->fsp_name, cc->fname, &st))
++	{
++		return false;
++	}
++	if (catia_path_to_unix(handle, root, fsp->fsp_name, &now) != 0) {
++		return false;
++	}
++	moved = catia_name_exists(handle, root, fsp->fsp_name, now, &st);
++	TALLOC_FREE(now);
++	return moved;
++}
++
+ static struct catia_cache *catia_validate_and_apply_cc(
+ 				       vfs_handle_struct *handle,
+ 				       files_struct *fsp,
+@@ -475,10 +1046,12 @@ static struct catia_cache *catia_validate_and_apply_cc(
+ 	if ((cc->orig_fname != fsp->fsp_name->base_name)
+ 	    ||
+ 	    (fsp_is_alternate_stream(fsp) &&
+-	     (cc->orig_base_fname != fsp->base_fsp->fsp_name->base_name)))
++	     (cc->orig_base_fname != fsp->base_fsp->fsp_name->base_name)) ||
++	    catia_cc_moved(handle, fsp, cc))
+ 	{
+ 		/*
+-		 * fsp names changed, this can happen in an rename op.
++		 * fsp names changed, this can happen in an rename op, or a
++		 * save renamed them on disk.
+ 		 * Trigger recreation as a full fledged fsp extension.
+ 		 */
+ 
+@@ -680,8 +1253,21 @@ static int catia_openat(vfs_handle_struct *handle,
+ 				  smb_fname,
+ 				  fsp,
+ 				  how);
++	if (ret == -1 &&
++	    catia_look_again(handle, dirfsp, smb_fname_in, &mapped_name))
++	{
++		smb_fname->base_name = mapped_name;
++		ret = SMB_VFS_NEXT_OPENAT(handle,
++					  dirfsp,
++					  smb_fname,
++					  fsp,
++					  how);
++	}
+ 	if (ret == -1) {
+ 		saved_errno = errno;
++	} else if ((how->flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
++		/* A new file is a save, even if it stays empty. */
++		catia_note_write(fsp, true);
+ 	}
+ 	TALLOC_FREE(smb_fname);
+ 	TALLOC_FREE(mapped_name);
+@@ -704,6 +1290,7 @@ static int catia_renameat(vfs_handle_struct *handle,
+ 	struct smb_filename *smb_fname_dst_tmp = NULL;
+ 	char *src_name_mapped = NULL;
+ 	char *dst_name_mapped = NULL;
++	struct catia_hidden hidden = { .is_version = false };
+ 	int ret = -1;
+ 
+ 	ret = catia_path_to_unix(
+@@ -744,12 +1331,20 @@ static int catia_renameat(vfs_handle_struct *handle,
+ 	DEBUG(10, ("converted new name: %s\n",
+ 				smb_fname_str_dbg(smb_fname_dst_tmp)));
+ 
++	catia_note_hidden(
++		handle, src_dirfsp, smb_fname_src, src_name_mapped, &hidden);
+ 	ret = SMB_VFS_NEXT_RENAMEAT(handle,
+ 				    src_dirfsp,
+ 				    smb_fname_src_tmp,
+ 				    dst_dirfsp,
+ 				    smb_fname_dst_tmp,
+ 				    how);
++	if (ret == 0) {
++		/* Many programs save by renaming a new file over the old. */
++		catia_store_real_names_at(
++			handle, dst_dirfsp, smb_fname_dst, dst_name_mapped);
++		catia_drop_hidden(handle, src_dirfsp, smb_fname_src, &hidden);
++	}
+ 
+ out:
+ 	TALLOC_FREE(src_name_mapped);
+@@ -782,6 +1377,11 @@ static int catia_fstatat(struct vfs_handle_struct *handle,
+ 	}
+ 
+ 	ret = SMB_VFS_NEXT_FSTATAT(handle, dirfsp, tmp, sbuf, flags);
++	if (ret == -1 &&
++	    catia_look_again(handle, dirfsp, smb_fname, &tmp->base_name))
++	{
++		ret = SMB_VFS_NEXT_FSTATAT(handle, dirfsp, tmp, sbuf, flags);
++	}
+ 
+ 	{
+ 		int err = errno;
+@@ -847,6 +1447,7 @@ static int catia_unlinkat(vfs_handle_struct *handle,
+ {
+ 	struct catia_cache *cc = NULL;
+ 	struct smb_filename *smb_fname_tmp = NULL;
++	struct catia_hidden hidden = { .is_version = false };
+ 	char *name = NULL;
+ 	int ret;
+ 
+@@ -871,6 +1472,7 @@ static int catia_unlinkat(vfs_handle_struct *handle,
+ 	smb_fname_tmp->base_name = name;
+ 	smb_fname_tmp->fsp = smb_fname->fsp;
+ 
++	catia_note_hidden(handle, dirfsp, smb_fname, name, &hidden);
+ 	ret = SMB_VFS_NEXT_UNLINKAT(handle,
+ 			dirfsp,
+ 			smb_fname_tmp,
+@@ -880,9 +1482,67 @@ static int catia_unlinkat(vfs_handle_struct *handle,
+ 
+ out:
+ 	CATIA_FETCH_FSP_POST_NEXT(&cc, dirfsp);
++	if (ret == 0) {
++		catia_drop_hidden(handle, dirfsp, smb_fname, &hidden);
++	}
+ 	return ret;
+ }
+ 
++/*
++ * List a file stored both ways once: both would have the same name to the
++ * client, which can only open the one stored with the code point. Folders are
++ * all listed.
++ */
++static struct dirent *catia_readdir(struct vfs_handle_struct *handle,
++				    struct files_struct *dirfsp,
++				    DIR *dirp)
++{
++	static const struct smb_filename none = { .base_name = NULL };
++	struct dirent *entry = NULL;
++
++	while (true) {
++		const char *code = NULL;
++		char *old = NULL;
++		char *real = NULL;
++		SMB_STRUCT_STAT old_st;
++		SMB_STRUCT_STAT st;
++		size_t len;
++		bool hidden;
++
++		entry = SMB_VFS_NEXT_READDIR(handle, dirfsp, dirp);
++		if (entry == NULL) {
++			return NULL;
++		}
++		len = strlen(entry->d_name);
++		code = (len > 0) ? catia_code_point(entry->d_name[len - 1])
++				 : NULL;
++		if (code == NULL) {
++			return entry;
++		}
++		old = talloc_asprintf(talloc_tos(),
++				      "%.*s%s",
++				      (int)len - 1,
++				      entry->d_name,
++				      code);
++		if (old == NULL) {
++			return entry;
++		}
++		/* NULL for "." and "..", and if this share maps neither. */
++		real = catia_real_path(handle, old);
++		hidden = (real != NULL) &&
++			 catia_name_exists(
++				 handle, dirfsp, &none, old, &old_st) &&
++			 catia_name_exists(
++				 handle, dirfsp, &none, entry->d_name, &st) &&
++			 catia_is_version(&old_st, &st);
++		TALLOC_FREE(real);
++		TALLOC_FREE(old);
++		if (!hidden) {
++			return entry;
++		}
++	}
++}
++
+ /*
+  * Time Capsule native links (patch 0058): symlinks are objects clients see,
+  * so their names need the same mapping as every other at-call. Without it a
+@@ -1033,12 +1693,34 @@ static int catia_mkdirat(vfs_handle_struct *handle,
+ 			dirfsp,
+ 			catia_smb_fname,
+ 			mode);
++	if (ret == 0) {
++		catia_store_real_names_at(handle, dirfsp, smb_fname, name);
++	}
+ 	TALLOC_FREE(name);
+ 	TALLOC_FREE(catia_smb_fname);
+ 
+ 	return ret;
+ }
+ 
++static int catia_close(vfs_handle_struct *handle, struct files_struct *fsp)
++{
++	int ret;
++
++	ret = SMB_VFS_NEXT_CLOSE(handle, fsp);
++
++	/*
++	 * An attribute or resource fork is no save: macOS writes some just
++	 * from opening a document.
++	 */
++	if (ret == 0 && fsp->fsp_flags.tc_save == TC_SAVE_DONE &&
++	    !fsp_is_alternate_stream(fsp))
++	{
++		catia_store_real_names(
++			handle, fsp->fsp_name, &fsp->fsp_name->st);
++	}
++	return ret;
++}
++
+ static int catia_chdir(vfs_handle_struct *handle,
+ 			const struct smb_filename *smb_fname)
+ {
+@@ -1308,6 +1990,7 @@ static ssize_t catia_pwrite(vfs_handle_struct *handle,
+ 	result = SMB_VFS_NEXT_PWRITE(handle, fsp, data, n, offset);
+ 
+ 	CATIA_FETCH_FSP_POST_NEXT(&cc, fsp);
++	catia_note_write(fsp, result == (ssize_t)n);
+ 
+ 	return result;
+ }
+@@ -1327,6 +2010,7 @@ static int catia_ftruncate(struct vfs_handle_struct *handle,
+ 	ret = SMB_VFS_NEXT_FTRUNCATE(handle, fsp, offset);
+ 
+ 	CATIA_FETCH_FSP_POST_NEXT(&cc, fsp);
++	catia_note_write(fsp, ret == 0);
+ 
+ 	return ret;
+ }
+@@ -1740,6 +2424,7 @@ static ssize_t catia_pread_recv(struct tevent_req *req,
+ 
+ struct catia_pwrite_state {
+ 	ssize_t ret;
++	size_t n;
+ 	struct vfs_aio_state vfs_aio_state;
+ 	struct files_struct *fsp;
+ 	struct catia_cache *cc;
+@@ -1765,6 +2450,7 @@ static struct tevent_req *catia_pwrite_send(struct vfs_handle_struct *handle,
+ 		return NULL;
+ 	}
+ 	state->fsp = fsp;
++	state->n = n;
+ 
+ 	ret = CATIA_FETCH_FSP_PRE_NEXT(state, handle, fsp, &state->cc);
+ 	if (ret != 0) {
+@@ -1793,6 +2479,7 @@ static void catia_pwrite_done(struct tevent_req *subreq)
+ 	TALLOC_FREE(subreq);
+ 
+ 	CATIA_FETCH_FSP_POST_NEXT(&state->cc, state->fsp);
++	catia_note_write(state->fsp, state->ret == (ssize_t)state->n);
+ 
+ 	tevent_req_done(req);
+ }
+@@ -2175,9 +2862,11 @@ static struct vfs_fn_pointers vfs_catia_fns = {
+ 
+ 	/* Directory operations */
+ 	.mkdirat_fn = catia_mkdirat,
++	.readdir_fn = catia_readdir,
+ 
+ 	/* File operations */
+ 	.openat_fn = catia_openat,
++	.close_fn = catia_close,
+ 	.pread_fn = catia_pread,
+ 	.pread_send_fn = catia_pread_send,
+ 	.pread_recv_fn = catia_pread_recv,
+diff --git a/source3/smbd/close.c b/source3/smbd/close.c
+--- a/source3/smbd/close.c
++++ b/source3/smbd/close.c
+@@ -960,6 +960,16 @@ static NTSTATUS close_normal_file(struct smb_request *req, files_struct *fsp,
+ 
+ 	assert_no_pending_aio(fsp, close_type);
+ 
++	/*
++	 * A save is complete when the client closes the file. A connection
++	 * that drops can leave half of one, and a durable handle comes back.
++	 */
++	if (close_type == NORMAL_CLOSE &&
++	    fsp->fsp_flags.tc_save == TC_SAVE_STORED)
++	{
++		fsp->fsp_flags.tc_save = TC_SAVE_DONE;
++	}
++
+ 	while (talloc_array_length(fsp->blocked_smb1_lock_reqs) != 0) {
+ 		smbd_smb1_brl_finish_by_req(
+ 			fsp->blocked_smb1_lock_reqs[0],

@@ -14,27 +14,27 @@
     },
     "smbd": {
       "path": "bin/samba4/smbd",
-      "sha256": "e8baeffe809d4ae7f169484a6a88b92ef7c9cc903112e113677439e7aefe47ef"
+      "sha256": "dded04ed45d7fda1465a0ea9ba330a006390e326fd9972cd1049249ee72cb145"
     },
     "smbd-netbsd4le": {
       "path": "bin/samba4-netbsd4le/smbd",
-      "sha256": "f90b155cb98539828fbdeff31a1159d55310b61fdb3e6a723c89777acd8b4186"
+      "sha256": "a502e4ece6d38536bea5c29b728c17f7f5944e5fd3d631f230dacfee05079d26"
     },
     "smbd-netbsd4be": {
       "path": "bin/samba4-netbsd4be/smbd",
-      "sha256": "6a7cdddc102b07cd079b2af41f3240a5768ea79e9ee8ad5f9272f8b382a1ea17"
+      "sha256": "f774787fb4d1efaf38e39fe5be2d8b0e3c3bb9e2470fbb076920cbb03abe7c92"
     },
     "xattr-migrator": {
       "path": "bin/xattr-migrate/xattr-hfs-migrate",
-      "sha256": "72bb23f44a7e87f5984d17d14425c85917124004d2b93d03ee42d4a4cc309b0d"
+      "sha256": "2ce9fd671a1a411a1034d848d3521dac4565979133add3d146bb0be8a83f9bab"
     },
     "xattr-migrator-netbsd4le": {
       "path": "bin/xattr-migrate-netbsd4le/xattr-hfs-migrate",
-      "sha256": "d86d0e693bdbd82e5f6e6d255eaf419c3e5ebca27f575de255525cce2d3e9d9c"
+      "sha256": "b09cc328d46b7e042bf43bf1c614489daa3e88a2cc7604c99b70eabb86c9e107"
     },
     "xattr-migrator-netbsd4be": {
       "path": "bin/xattr-migrate-netbsd4be/xattr-hfs-migrate",
-      "sha256": "60b53132e579228e935360726aef0ea1b9ea857b52bf98167c67a8a4e1470540"
+      "sha256": "fcb78403423ba14235b5665ea4d79784f793f38fa0fdbe601318d5f78bc0f1b4"
     },
     "service": {
       "path": "bin/service/service",

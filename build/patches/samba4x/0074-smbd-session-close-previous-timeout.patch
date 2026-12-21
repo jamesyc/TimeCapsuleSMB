@@ -1,7 +1,7 @@
 diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
 --- a/source3/smbd/smb2_sesssetup.c
 +++ b/source3/smbd/smb2_sesssetup.c
-@@ -908,6 +908,16 @@ auth:
+@@ -928,6 +928,16 @@ auth:
  	return req;
  }
  
@@ -18,7 +18,7 @@ diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
  static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
  {
  	struct tevent_req *req =
-@@ -955,6 +965,11 @@ static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
+@@ -975,6 +985,11 @@ static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
  		if (tevent_req_nomem(subreq, req)) {
  			return;
  		}
@@ -30,7 +30,7 @@ diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
  		tevent_req_set_callback(subreq,
  					smbd_smb2_session_setup_previous_done,
  					req);
-@@ -973,6 +988,17 @@ static void smbd_smb2_session_setup_previous_done(struct tevent_req *subreq)
+@@ -993,6 +1008,17 @@ static void smbd_smb2_session_setup_previous_done(struct tevent_req *subreq)
  
  	status = smb2srv_session_close_previous_recv(subreq);
  	TALLOC_FREE(subreq);

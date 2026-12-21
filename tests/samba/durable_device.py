@@ -60,7 +60,7 @@ must be answered and the data written.
 
 Every durable-v2 grant must carry the timeout the client asked for, up to
 300 s (60 s for none): macOS fails Time Machine's reconnect timeout setting
-otherwise. 0024 still keeps each handle 300 s. The expiry case resets two
+otherwise. 0024 still keeps each handle 300 s. The expiry case resets three
 connections, each holding a durable open granted 30 s, and waits out the 300 s.
 The smbd parent forks a scavenger for the expiry (0008 runs notifyd and
 cleanupd in the parent but not the scavenger): with the scavenger stopped, a
@@ -68,7 +68,10 @@ new connection must still be served, since the expiry's lock waits must never
 hold up the parent. One open must still reconnect after twice its 30 s. Then
 the scavenger must expire the other: the reconnect is refused, and another
 client's exclusive open gets the file at once, with no stale share mode or
-lease left behind.
+lease left behind. A third open is reconnected with a wrong lease key, again and
+again, until it should have expired. smbd sees the key only after it reopened
+the file, and must give the open back with its own disconnect time: a client
+that keeps retrying must not keep the handle (bug 16390).
 
 The timemachine case asks for the reconnect timeouts Time Machine has macOS
 set (30, 60, 120 and 180 s) the way macOS does, and requires each to be granted
@@ -159,7 +162,7 @@ WRITE_MODES = ("short-write", "short-write+twice", "short-write+lost", "short-wr
                "smb-in-data", "smb-in-data+pause", "smb-in-data+compound")
 DELETE_ON_CLOSE_MODES = ("drop", "drop+ipc-tdis", "logoff", "logoff+ipc-tdis")
 SETTIME_MODES = ("data", "attributes")
-RENAME_MODES = ("same", "unicode", "case", "other-client", "other-client-case")
+RENAME_MODES = ("same", "unicode", "case", "other-client", "other-client-case", "other-client-save")
 ORPHAN_MODES = ("killed", "superseded", "failed-reconnect")
 CASES = (DROP_MODES + ("stopped+previous",) + WRITE_MODES + tuple(f"doc:{mode}" for mode in DELETE_ON_CLOSE_MODES)
          + tuple(f"settime:{mode}" for mode in SETTIME_MODES) + ("timemachine", "expiry")
@@ -181,6 +184,9 @@ TIME_MACHINE_TIMEOUTS_SECONDS = (30, 60, 120, 180)
 # Time a scavenger resumed from SIGSTOP gets to run the expiries it missed
 # before expiry checks that a handle is still there.
 SCAVENGER_CATCH_UP_SECONDS = 10
+# How often expiry sends the reconnect that must be refused. If a refusal
+# restarted the 300 s, any of them would keep the handle past its expiry.
+REFUSED_RECONNECT_SECONDS = 20
 # A reset connection's smbd exits within this, even when closing its files
 # waits a minute for a slow disk.
 OLD_SMBD_EXIT_SECONDS = 120
@@ -525,12 +531,19 @@ def time_machine_case(r: Results, device: Device) -> None:
 
 
 def rename_case(r: Results, device: Device, mode: str = "same") -> None:
-    """A Mac renames a folder with a durable band open, then reconnects it."""
-    from tests.samba.dir_device import Client, FILE_DIRECTORY_FILE, RENAME_ACCESS
+    """A Mac renames a folder with a durable band open, then reconnects it. In
+    other-client-save the folder is stored with a Mac's code point for its last
+    dot, and another client's save inside renames it on disk (patch 0088)."""
+    from tests.samba.dir_device import (Client, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, GENERIC_READ,
+                                        GENERIC_WRITE, LAST_CHARACTERS, RENAME_ACCESS, on_disk)
 
-    basename = "café" if mode == "unicode" else f"rename-{mode}"
+    real, code = LAST_CHARACTERS["dot"]
+    saves = mode == "other-client-save"
+    basename = "café" if mode == "unicode" else f"rename-{mode}" + (code if saves else "")
     src = f"{TEST_DIR}\\{basename}"
     dst = f"{TEST_DIR}\\{basename.upper() if mode in ('case', 'other-client-case') else basename + '-moved'}"
+    if saves:
+        dst = src  # the client's name for it does not change
     device.sh(f"mkdir {shlex.quote(device.root + '/' + TEST_DIR + '/' + basename)}")
     before = set(_smbd_children(device))
     directory = Client(device, aapl=True)
@@ -551,11 +564,20 @@ def rename_case(r: Results, device: Device, mode: str = "same") -> None:
                 return False
             file_id = band.file_id
             band.write(b"before", 0)
-            folder = renamer.open(src, RENAME_ACCESS, 1, FILE_DIRECTORY_FILE)
-            try:
-                renamer.rename(folder, dst)
-            finally:
-                folder.close()
+            if saves:
+                saved = renamer.open(src + "\\saved", GENERIC_READ | GENERIC_WRITE, 2, FILE_NON_DIRECTORY_FILE)
+                try:
+                    saved.write(b"saved", 0)
+                finally:
+                    saved.close()
+                if not on_disk(device, f"{device.root}/{TEST_DIR}/{basename[:-1]}{real}/band"):
+                    return False
+            else:
+                folder = renamer.open(src, RENAME_ACCESS, 1, FILE_DIRECTORY_FILE)
+                try:
+                    renamer.rename(folder, dst)
+                finally:
+                    folder.close()
             expected = b"before"
             if renamer is directory:
                 band.write(b" after", 6)
@@ -585,28 +607,44 @@ def rename_case(r: Results, device: Device, mode: str = "same") -> None:
             directory.close()
 
 
-def expiry_case(r: Results, device: Device) -> None:
+def _reconnect_status(client: DurableClient, tree, path: str, file_id: bytes) -> int:
+    """Reconnect and close; the status it is refused with, or 0."""
     from smbprotocol.exceptions import SMBResponseException
+
+    try:
+        client.reconnect(tree, path, file_id).close()
+    except SMBResponseException as error:
+        return error.status
+    return 0
+
+
+def expiry_case(r: Results, device: Device) -> None:
     from smbprotocol.open import (CreateDisposition, CreateOptions, FilePipePrinterAccessMask,
                                   ImpersonationLevel, Open)
 
-    # A second client, since one lease key serves one file: its handle must
-    # outlive the 30 s it was granted.
-    client, keeper = DurableClient(device), DurableClient(device)
+    # One client for each file, since a lease key serves one file: keeper's
+    # handle must outlive the 30 s it was granted, and refused's reconnects are
+    # refused until it expires.
+    client, keeper, refused = DurableClient(device), DurableClient(device), DurableClient(device)
     path, kept_path = f"{TEST_DIR}\\expiry.bin", f"{TEST_DIR}\\expiry-kept.bin"
+    refused_path = f"{TEST_DIR}\\expiry-refused.bin"
     payload = b"durable payload expiry\n"
     before = set(_smbd_children(device))
     conn1, _, tree1 = client.connect()
     kept_conn, _, kept_tree = keeper.connect()
+    refused_conn, _, refused_tree = refused.connect()
     old = sorted(set(_smbd_children(device)) - before)
     handle, granted = client.open_durable(tree1, path)
     kept, kept_granted = keeper.open_durable(kept_tree, kept_path)
+    refused_handle, refused_granted = refused.open_durable(refused_tree, refused_path)
     r.check("expiry: durable handle granted the requested timeout", lambda: granted)
     r.check("expiry: kept durable handle granted the requested timeout", lambda: kept_granted)
+    r.check("expiry: refused durable handle granted the requested timeout", lambda: refused_granted)
     handle.write(payload, 0)
     kept.write(payload, 0)
     _reset(conn1)
     _reset(kept_conn)
+    _reset(refused_conn)
     # The old smbd marks the open disconnected, asks the parent to expire it
     # and exits; the parent hands the expiry to its scavenger, a child with no
     # client connection. Stopping the scavenger must not stop new connections.
@@ -635,7 +673,7 @@ def expiry_case(r: Results, device: Device) -> None:
             device.sh(f"kill -CONT {scavengers[0]}")
             resumed_at = time.monotonic()
     # Retention begins when smbd disconnects each open, not at the TCP reset.
-    # Once both old processes have exited every handle has disconnected.
+    # Once the old processes have exited every handle has disconnected.
     # Reconnect only once the resumed scavenger has had time to run what it
     # missed: a handle wrongly expired at its grant must not reconnect first.
     outlive_at = max(disconnected_at + 2 * REQUESTED_TIMEOUT_MSEC / 1000,
@@ -653,19 +691,28 @@ def expiry_case(r: Results, device: Device) -> None:
     finally:
         with contextlib.suppress(Exception):
             kept_conn.disconnect()
-    wait = DURABLE_TIMEOUT_SECONDS + 20 - (time.monotonic() - disconnected_at)
-    print(f"expiry: waiting {wait:.0f} s for the handle to expire", flush=True)
-    time.sleep(max(wait, 0))
+    expired_at = disconnected_at + DURABLE_TIMEOUT_SECONDS + 20
+    print(f"expiry: waiting {expired_at - time.monotonic():.0f} s for the handles to expire", flush=True)
+    refused_conn, _, refused_tree = refused.connect()
+    try:
+        own_key, refusals = refused.lease_key, set()
+        while (left := expired_at - time.monotonic()) > 0:
+            refused.lease_key = uuid.uuid4().bytes
+            refusals.add(_reconnect_status(refused, refused_tree, refused_path, refused_handle.file_id))
+            time.sleep(min(left, REFUSED_RECONNECT_SECONDS))
+        refused.lease_key = own_key
+        r.check("expiry: every reconnect with another lease key is refused",
+                lambda: refusals == {STATUS_OBJECT_NAME_NOT_FOUND})
+        r.check("expiry: the handle refused until it expired no longer reconnects",
+                lambda: _reconnect_status(refused, refused_tree, refused_path, refused_handle.file_id)
+                == STATUS_OBJECT_NAME_NOT_FOUND)
+    finally:
+        with contextlib.suppress(Exception):
+            refused_conn.disconnect()
     conn2, _, tree2 = client.connect()
     try:
-        def expired() -> bool:
-            try:
-                client.reconnect(tree2, path, handle.file_id).close()
-            except SMBResponseException as error:
-                return error.status == STATUS_OBJECT_NAME_NOT_FOUND
-            return False
-
-        r.check("expiry: the expired handle no longer reconnects", expired)
+        r.check("expiry: the expired handle no longer reconnects",
+                lambda: _reconnect_status(client, tree2, path, handle.file_id) == STATUS_OBJECT_NAME_NOT_FOUND)
     finally:
         with contextlib.suppress(Exception):
             conn2.disconnect()

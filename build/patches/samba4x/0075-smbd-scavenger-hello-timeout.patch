@@ -9,7 +9,7 @@ diff --git a/source3/smbd/scavenger.c b/source3/smbd/scavenger.c
  #include "smbd/globals.h"
  #include "smbd/smbXsrv_open.h"
  #include "smbd/scavenger.h"
-@@ -166,25 +167,56 @@ static bool scavenger_say_hello(int fd, struct server_id self)
+@@ -170,25 +171,56 @@ static bool scavenger_say_hello(int fd, struct server_id self)
  	return true;
  }
  
@@ -69,7 +69,7 @@ diff --git a/source3/smbd/scavenger.c b/source3/smbd/scavenger.c
  }
  
  static bool smbd_scavenger_start(struct smbd_scavenger_state *state)
-@@ -293,7 +325,7 @@ static bool smbd_scavenger_start(struct smbd_scavenger_state *state)
+@@ -304,7 +336,7 @@ static bool smbd_scavenger_start(struct smbd_scavenger_state *state)
  	/* parent */
  	close(fds[1]);
  

@@ -1,23 +1,27 @@
 """The host-side parts of tests/samba/dir_device.py: how --compare reads two
 records, the SMB2 hard link request the deep case sends, the AAPL query a Mac
-client sends, and how the rename-open-below and replace-case cases judge a
-server."""
+client sends, and how the rename-open-below, replace-case, dot-space-names,
+rename-on-save and hidden-names cases judge a server."""
 from __future__ import annotations
 
 import itertools
 import shlex
 import struct
+import unicodedata
 import unittest
 from unittest import mock
 
 from smbprotocol.exceptions import SMBResponseException
 from smbprotocol.header import SMB2HeaderResponse
 
+from tests.samba import dir_device
 from tests.samba.dir_device import (DISPOSITIONS, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, HFS_FIRST,
-                                    HFS_LAST, NETBSD4_LAST, RENAME_ACCESS, REPLACE_CASE_EXISTING,
-                                    REPLACE_CASE_TARGET, STATUS_ACCESS_DENIED, TIME_RANGE, Client, aapl_query,
-                                    compare_records, filetime, kept_time, rel, rename_open_below, replace_case,
-                                    time_range)
+                                    HFS_LAST, LAST_CHARACTERS, NETBSD4_LAST, RENAME_ACCESS,
+                                    REPLACE_CASE_EXISTING, REPLACE_CASE_TARGET, STATUS_ACCESS_DENIED,
+                                    STATUS_DIRECTORY_NOT_EMPTY, STATUS_OBJECT_NAME_COLLISION,
+                                    STATUS_OBJECT_NAME_NOT_FOUND, TIME_RANGE, Client, aapl_query,
+                                    compare_records, dot_space_names, filetime, hidden_names, kept_time, rel,
+                                    rename_on_save, rename_open_below, replace_case, time_range)
 from tests.samba.links_device import Results
 
 
@@ -440,6 +444,393 @@ class ReplaceCaseTest(unittest.TestCase):
 
         self.assertEqual(r.passed, 0)
         self.assertEqual(record["replace-case"]["mac"]["status"], "0x00000000")
+
+
+def nfd(text: str) -> str:
+    return unicodedata.normalize("NFD", text)
+
+
+class NameDevice:
+    """The files (their bytes) and folders (None) of a device, as the commands
+    dot_space_names, rename_on_save and hidden_names send over SSH see them.
+    Like HFS it decomposes names, and finds one whatever its case."""
+
+    def __init__(self) -> None:
+        self.dir = "/Volumes/dk2/__tc_dir_test__"
+        self.paths: dict[str, bytearray | None] = {self.dir: None}
+
+    def stored(self, path: str) -> str:
+        """path as it is spelled on disk, or as it would be."""
+        return next((p for p in self.paths if p.lower() == nfd(path).lower()), nfd(path))
+
+    def below(self, path: str) -> list[str]:
+        return [p for p in self.paths if p.startswith(path + "/")]
+
+    def move(self, old: str, new: str) -> None:
+        self.paths = {new + p[len(old):] if p == old or p.startswith(old + "/") else p: data
+                      for p, data in self.paths.items()}
+
+    def sh(self, command: str, check: bool = True) -> str:
+        args = shlex.split(nfd(command))
+        if args[0] == "test":
+            return "present" if args[2] in self.paths else "absent"
+        if args[0] == "cat":
+            return bytes(self.paths.get(args[1]) or b"").decode()
+        if args[0] == "ls":
+            size = len(self.paths.get(args[2]) or b"")
+            return f"-rw-r--r--  1 0  0  {size} Jan  1 00:00 {args[2]}\n" if args[2] in self.paths else ""
+        while args:
+            end = args.index("&&") if "&&" in args else len(args)
+            words, args = args[:end], args[end + 1:]
+            if words[:2] == ["mkdir", "-p"]:
+                for path in words[2:]:
+                    parts = path.split("/")
+                    self.paths.update(("/".join(parts[:i]), None) for i in range(2, len(parts) + 1))
+            elif words[0] == "mkdir":
+                self.paths[words[1]] = None
+            elif words[:2] == ["rm", "-rf"]:
+                self.paths = {p: d for p, d in self.paths.items() if p != words[2] and not p.startswith(words[2] + "/")}
+            elif words[0] == "echo" and words[2] == ">":
+                self.paths[words[3]] = bytearray(f"{words[1]}\n".encode())
+            else:
+                raise AssertionError(command)
+        return ""
+
+
+class NameClient:
+    """An smbd over NameDevice. `rule` is how it finds a name whose last
+    character a Mac sent as a code point: "both" looks for the code point, then
+    the real character (patch 0086), "real first" the other way round, and
+    "real" and "code" know one (Samba from 4.25.2, and before).
+    `dots` maps the last dot of "." and ".." too (no patch 0087).
+    `renames` is what gives a name found under the code point its real one: a
+    save ("save", patch 0088), nothing ("never"), any open ("open"), or a save
+    that replaces folders too instead of moving them aside ("replace").
+    `spelling` is whose the rest of the name then is, the "disk"'s or the
+    "client"'s. `hidden` is what becomes of the other of two names when the
+    client removes or renames the one it sees: "dealt with" (patch 0088),
+    "left", "removed" even if it is a folder, or dealt with "by attributes"
+    being removed too."""
+
+    REAL = {code: real for real, code in LAST_CHARACTERS.values()}
+
+    def __init__(self, device: NameDevice, rule: str, dots: bool = False, renames: str = "save",
+                 spelling: str = "disk", hidden: str = "dealt with") -> None:
+        self.device, self.rule, self.dots, self.renames = device, rule, dots, renames
+        self.spelling, self.hidden = spelling, hidden
+        self.closed, self.open_handles = False, 0
+
+    def with_real_end(self, path: str) -> str:
+        return path[:-1] + self.REAL.get(path[-1], path[-1])
+
+    def move_aside(self, path: str) -> bool:
+        aside = next(name for name in (f"{path.rstrip()} (AFP{n})" for n in ("", *(f" {i}" for i in range(2, 9))))
+                     if name not in self.device.paths)
+        if len(aside.rsplit("/", 1)[1]) > 255:
+            return False
+        self.device.move(path, aside)
+        return True
+
+    def store_real(self, smb_path: str) -> None:
+        """Give what a save stored, and the folders above it, the real character."""
+        path = self.device.dir
+        for part in smb_path.split("\\")[1:]:
+            old = self.device.stored(f"{path}/{part}")
+            real = self.with_real_end(old if self.spelling == "disk" else nfd(f"{path}/{part}"))
+            if old not in self.device.paths or old[-1] not in self.REAL or real.rsplit("/", 1)[1] in (".", ".."):
+                path = self.device.stored(real)
+                continue
+            paths, taken = self.device.paths, self.device.stored(real)
+            if taken in paths and self.renames == "save" and (paths[old] is None or paths[taken] is None):
+                if not self.move_aside(taken):
+                    path = old
+                    continue
+            self.remove(taken)
+            self.device.move(old, real)
+            path = real
+
+    def remove(self, path: str) -> None:
+        self.device.paths = {p: d for p, d in self.device.paths.items() if p != path and not p.startswith(path + "/")}
+
+    def drop_hidden(self, path: str, was_file: bool) -> None:
+        """path, which the client saw, is gone: what of the one it hid?"""
+        real = self.device.stored(self.with_real_end(path))
+        if path[-1] not in self.REAL or real not in self.device.paths or self.hidden == "left":
+            return
+        if self.hidden == "removed" or (was_file and self.device.paths[real] is not None):
+            self.remove(real)
+        else:
+            self.move_aside(real)
+
+    def find(self, smb_path: str) -> str:
+        path = self.device.dir
+        for part in smb_path.split("\\")[1:]:
+            real = part[:-1] + self.REAL.get(part[-1], part[-1])
+            if self.rule == "code" or (real in (".", "..") and not self.dots):
+                real = part
+            if real in (".", ".."):
+                path = path.rsplit("/", 1)[0] if real == ".." else path
+                continue
+            if self.device.stored(f"{path}/{part}") in self.device.paths and (
+                    self.rule == "both" or
+                    (self.rule == "real first" and self.device.stored(f"{path}/{real}") not in self.device.paths)):
+                real = part
+            path = self.device.stored(f"{path}/{real}")
+        return path
+
+    def open(self, smb_path: str, access: int, disposition: int = 1, options: int = 0):
+        smb_path, _, stream = smb_path.partition(":")
+        path = self.find(smb_path)
+        exists, creates = path in self.device.paths, disposition == DISPOSITIONS["create"]
+        if disposition == DISPOSITIONS["open_if"] and stream and not exists:
+            self.device.paths[path] = bytearray()  # a stream's base file is made with it
+        elif creates:
+            if exists:
+                raise refused(STATUS_OBJECT_NAME_COLLISION)
+            if path.rsplit("/", 1)[0] not in self.device.paths:
+                raise refused(STATUS_OBJECT_NAME_NOT_FOUND)
+            self.device.paths[path] = None if options == FILE_DIRECTORY_FILE else bytearray()
+        elif not exists:
+            raise refused(STATUS_OBJECT_NAME_NOT_FOUND)
+        self.open_handles += 1
+        handle = mock.Mock(path=path, smb_path=smb_path, stream=stream, saved=creates, open=True)
+        data = bytearray() if stream else self.device.paths[path]
+        if self.renames == "open":
+            self.store_real(smb_path)
+
+        def close() -> None:
+            self.open_handles -= 1
+            handle.open = False
+            if handle.saved and self.renames in ("save", "replace"):
+                self.store_real(handle.smb_path)
+
+        def write(chunk: bytes, offset: int) -> None:
+            data[offset:offset + len(chunk)] = chunk
+            handle.saved = not stream
+
+        handle.close.side_effect = close
+        handle.write.side_effect = write
+        handle.read.side_effect = lambda offset, length: bytes(data[offset:offset + length])
+        return handle
+
+    def names(self, handle) -> list[str]:
+        prefix, paths = handle.path + "/", self.device.paths
+        code = {real: code for real, code in LAST_CHARACTERS.values()}
+        found = [p for p in self.device.below(handle.path) if "/" not in p[len(prefix):]]
+        if self.hidden == "dealt with":
+            hidden = {self.with_real_end(p) for p in found if p[-1] in self.REAL and paths[p] is not None}
+            found = [p for p in found if p not in hidden or paths[p] is None]
+        found = [p[len(prefix):] for p in found]
+        return [".", ".."] + [n if self.rule == "code" else n[:-1] + code.get(n[-1], n[-1]) for n in found]
+
+    def delete_on_close(self, handle) -> None:
+        if handle.stream:
+            if self.hidden == "by attributes":
+                self.drop_hidden(handle.path, True)
+            return
+        if self.device.below(handle.path):
+            raise refused(STATUS_DIRECTORY_NOT_EMPTY)
+        data = self.device.paths.pop(handle.path)
+        self.drop_hidden(handle.path, data is not None)
+
+    def rename(self, handle, new_path: str, replace: bool = False) -> None:
+        old, new = handle.path, self.find(new_path)
+        was_file = self.device.paths[old] is not None
+        self.device.paths.pop(new, None)
+        self.device.move(old, new)
+        self.drop_hidden(old, was_file)
+        handle.smb_path, handle.saved = new_path, True
+
+    def write_and_close(self, handle, data: bytes) -> None:
+        handle.write(data, 0)
+        handle.close()
+
+    def set_write_time(self, handle, value: int) -> None:
+        self.time = value
+
+    def write_time(self, handle) -> int:
+        return self.time
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class DotSpaceNamesTest(unittest.TestCase):
+    def run_case(self, rule: str, dots: bool = False):
+        device, r, record = NameDevice(), Results(), {}
+        client = NameClient(device, rule, dots)
+        with mock.patch("builtins.print"):
+            dot_space_names(r, device, record, connect=lambda: client)
+        self.assertTrue(client.closed)
+        self.assertEqual(client.open_handles, 0)
+        return device, r, record["dot-space-names"]
+
+    def test_an_smbd_that_reads_both_spellings_passes(self) -> None:
+        device, r, record = self.run_case("both")
+
+        self.assertEqual(r.failed, [])
+        # Saving gave every name the real character. The checks: the listing, six
+        # for each of the four folders and two for each of
+        # the four files, two for each pair of files, and the two dot names.
+        self.assertEqual(r.passed, 1 + (6 + 2) * 4 + 2 * 2 + 2)
+        self.assertEqual(record["both dot"], f"old, then 0x{STATUS_OBJECT_NAME_NOT_FOUND:08x}")
+        self.assertEqual(record["old dot: open"], "0x00000000")
+        self.assertEqual(record["dots: its parent"], f"0x{STATUS_OBJECT_NAME_NOT_FOUND:08x}")
+        # Whatever a folder was called, its new name ends in the real character.
+        base = f"{device.dir}/dot-space-names"
+        self.assertEqual({p for p in device.paths if p.startswith(base + "/") and p.count("/") == base.count("/") + 1},
+                         {f"{base}/{name} {label}{real}" for label, (real, _) in LAST_CHARACTERS.items()
+                          for name in ("moved real", "moved old")})
+
+    def test_preferring_the_real_character_opens_the_wrong_one_of_two_files(self) -> None:
+        _, r, record = self.run_case("real first")
+
+        self.assertEqual(record["both space"], "real, then 0x00000000")
+        self.assertEqual(r.failed, [
+            f"dot-space-names: {check}" for label in LAST_CHARACTERS for check in (
+                f"with a {label} file in both spellings the code point's opens (real)",
+                f"deleting it deletes both {label} files (0x00000000, then 0x00000000)")])
+
+    def test_knowing_only_the_real_character_fails_every_old_name(self) -> None:
+        _, r, record = self.run_case("real")
+
+        self.assertEqual(record["old space: open"], f"0x{STATUS_OBJECT_NAME_NOT_FOUND:08x}")
+        self.assertEqual(record["real space: open"], "0x00000000")
+        self.assertTrue(all("the old " in name or "both spellings" in name
+                            for name in r.failed), r.failed)
+        self.assertIn(f"dot-space-names: the old dot file reads and is saved over "
+                      f"(0x{STATUS_OBJECT_NAME_NOT_FOUND:08x}, )", r.failed)
+        # A stream opened on an old folder "worked": on a second one made beside it.
+        for label in LAST_CHARACTERS:
+            self.assertIn(f"dot-space-names: the old {label} folder keeps a named stream (0x00000000)", r.failed)
+
+    def test_knowing_only_the_code_point_fails_the_real_folders(self) -> None:
+        _, r, record = self.run_case("code")
+
+        self.assertEqual(record["real dot: open"], f"0x{STATUS_OBJECT_NAME_NOT_FOUND:08x}")
+        self.assertEqual(record["old dot: open"], "0x00000000")
+        self.assertTrue(any("the real dot folder opens" in name for name in r.failed), r.failed)
+
+    def test_a_dot_name_that_leaves_the_folder_fails(self) -> None:
+        _, r, record = self.run_case("both", dots=True)
+
+        self.assertEqual(record["dots: its parent"], "0x00000000")
+        self.assertEqual(r.failed, ["dot-space-names: no name opens as the folder itself (0x00000000)",
+                                    "dot-space-names: no name opens as the folder its parent (0x00000000)"])
+
+
+def name_tree(device, path: str) -> dict[str, str | None]:
+    """disk_tree() of a NameDevice."""
+    return {p[len(path) + 1:]: None if data is None else bytes(data).decode().rstrip("\n")
+            for p, data in device.paths.items() if p.startswith(path + "/")}
+
+
+class LastCharacterCase(unittest.TestCase):
+    """A case that runs for the dot and for the space, over NameClients made with the given faults."""
+    case, name = staticmethod(rename_on_save), "rename-on-save"
+
+    def run_case(self, **faults: str):
+        device, r, record = NameDevice(), Results(), {}
+        clients = []
+
+        def connect() -> NameClient:
+            clients.append(NameClient(device, "both", **faults))
+            return clients[-1]
+
+        with mock.patch("builtins.print"), mock.patch.object(dir_device, "disk_tree", name_tree):
+            self.case(r, device, record, connect=connect)
+        self.assertTrue(all(client.closed for client in clients))
+        return r, record[self.name]
+
+    def failed(self, r: Results) -> set[str]:
+        """The failed checks, without their results and the label."""
+        return {name.split(": ", 2)[2].split(" (")[0] for name in r.failed}
+
+
+class RenameOnSaveTest(LastCharacterCase):
+    def test_an_smbd_that_renames_on_save_passes(self) -> None:
+        r, record = self.run_case()
+
+        self.assertEqual(r.failed, [])
+        self.assertEqual(r.passed, 17 * len(LAST_CHARACTERS))
+        self.assertEqual(set(record.values()), {"0x00000000"})
+
+    def test_an_smbd_that_never_renames_fails_every_save(self) -> None:
+        r, _ = self.run_case(renames="never")
+
+        self.assertEqual(self.failed(r), {
+            "a save renames the file and its folder", "a close that waits for its write renames too",
+            "a new folder renames the folder it is in", "so does a new file that stays empty",
+            "saving by other capitals changes only the last character", "a saved file replaces the one AFP stored",
+            "and one with other capitals, keeping its own",
+            "so does a new file renamed over the old one", "a folder AFP stored is moved aside",
+            "and the next one to another name", "a folder moved aside opens",
+            "a file open elsewhere reads, writes and takes a date while its folder is renamed"})
+
+    def test_renaming_at_the_open_fails_the_reads(self) -> None:
+        r, _ = self.run_case(renames="open")
+
+        self.assertIn("reading and an open that writes nothing change no name", self.failed(r))
+
+    def test_replacing_a_folder_fails(self) -> None:
+        r, _ = self.run_case(renames="replace")
+
+        self.assertEqual(self.failed(r), {
+            "a folder AFP stored is moved aside", "and the next one to another name", "a folder moved aside opens",
+            "a name too long to move aside: both stay, and the save succeeds"})
+
+    def test_renaming_to_the_clients_spelling_fails(self) -> None:
+        r, _ = self.run_case(spelling="client")
+
+        self.assertEqual(self.failed(r), {"saving by other capitals changes only the last character",
+                                          "and one with other capitals, keeping its own"})
+
+    def test_one_label_that_breaks_off_does_not_hide_the_other(self) -> None:
+        device, r, record = NameDevice(), Results(), {}
+        clients = itertools.count()
+
+        def connect() -> NameClient:
+            if next(clients) == 0:
+                raise ConnectionError("gone")
+            return NameClient(device, "both")
+
+        with mock.patch("builtins.print"), mock.patch.object(dir_device, "disk_tree", name_tree):
+            rename_on_save(r, device, record, connect=connect)
+        self.assertEqual(r.passed, 17)
+        self.assertEqual(len(r.failed), 1)
+        self.assertIn("rename-on-save: dot: ran without an unexpected error", r.failed[0])
+
+
+class HiddenNamesTest(LastCharacterCase):
+    case, name = staticmethod(hidden_names), "hidden-names"
+    files = {"deleting a file deletes both", "renaming a file leaves only the renamed one",
+             "so does moving it to another folder"}
+    folders = {"deleting a folder moves the other aside", "also an empty one",
+               "renaming a folder moves the other aside", "deleting a file moves a folder of that name aside"}
+
+    def test_an_smbd_that_deals_with_hidden_names_passes(self) -> None:
+        r, record = self.run_case()
+
+        self.assertEqual(r.failed, [])
+        self.assertEqual(r.passed, 11 * len(LAST_CHARACTERS))
+        self.assertEqual(set(record.values()), {"0x00000000"})
+
+    def test_leaving_them_fails_every_change(self) -> None:
+        r, _ = self.run_case(hidden="left")
+
+        self.assertEqual(self.failed(r), self.files | self.folders | {
+            "a file stored both ways is listed once, a folder twice"})
+
+    def test_removing_folders_fails(self) -> None:
+        r, _ = self.run_case(hidden="removed")
+
+        self.assertEqual(self.failed(r), self.folders | {"a file stored both ways is listed once, a folder twice"})
+
+    def test_an_attribute_that_takes_the_file_along_fails(self) -> None:
+        r, _ = self.run_case(hidden="by attributes")
+
+        self.assertEqual(self.failed(r), {"adding and deleting an extended attribute leaves both",
+                                          "a file stored both ways is listed once, a folder twice"})
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ diff --git a/source3/lib/dbwrap/dbwrap_open.c b/source3/lib/dbwrap/dbwrap_open.c
  	struct loadparm_context *lp_ctx = NULL;
  	bool persistent = (tdb_flags & TDB_CLEAR_IF_FIRST) == 0;
  
-@@ -222,6 +223,23 @@ struct db_context *db_open_ex(TALLOC_CTX *mem_ctx,
+@@ -224,6 +225,23 @@ struct db_context *db_open_ex(TALLOC_CTX *mem_ctx,
  		}
  	}
  
@@ -60,7 +60,7 @@ diff --git a/source3/lib/dbwrap/dbwrap_open.c b/source3/lib/dbwrap/dbwrap_open.c
  	lp_ctx = loadparm_init_s3(mem_ctx, loadparm_s3_helpers());
  
  	if (hash_size == 0) {
-@@ -238,6 +256,10 @@ struct db_context *db_open_ex(TALLOC_CTX *mem_ctx,
+@@ -240,6 +258,10 @@ struct db_context *db_open_ex(TALLOC_CTX *mem_ctx,
  				   lock_order,
  				   dbwrap_flags);
  	talloc_unlink(mem_ctx, lp_ctx);

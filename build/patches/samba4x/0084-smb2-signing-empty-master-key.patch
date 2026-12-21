@@ -1,7 +1,7 @@
 diff --git a/libcli/smb/smb2_signing.c b/libcli/smb/smb2_signing.c
 --- a/libcli/smb/smb2_signing.c
 +++ b/libcli/smb/smb2_signing.c
-@@ -247,9 +247,15 @@ static NTSTATUS smb2_signing_key_create(TALLOC_CTX *mem_ctx,
+@@ -246,9 +246,15 @@ static NTSTATUS smb2_signing_key_create(TALLOC_CTX *mem_ctx,
  		TALLOC_FREE(key);
  		return NT_STATUS_NO_MEMORY;
  	}

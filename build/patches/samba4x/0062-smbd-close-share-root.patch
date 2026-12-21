@@ -1,0 +1,33 @@
+diff --git a/source3/smbd/close.c b/source3/smbd/close.c
+--- a/source3/smbd/close.c
++++ b/source3/smbd/close.c
+@@ -1417,6 +1417,29 @@ NTSTATUS close_file_smb(struct smb_request *req,
+ 	 */
+ 	SMB_ASSERT(fsp->stream_fsp == NULL);
+ 
++	/*
++	 * Two kinds of close do not run as a request on this file's tree, so
++	 * nothing has changed into its share: a shutdown close from a dropped
++	 * connection or an SMB2 LOGOFF, and an SMB2 CLOSE that waited for the
++	 * handle's pending I/O. The working directory can then be "/" after
++	 * another tree's close_cnum(), or another share's root. Closing a
++	 * file or directory resolves fsp_name from the working directory
++	 * (delete on close, durable disconnect), so start from this file's
++	 * share root; that costs nothing when smbd is there already. Named
++	 * pipes and print files have no name to resolve.
++	 */
++	if (fsp->fsp_flags.is_fsa &&
++	    fsp->fake_file_handle == NULL &&
++	    fsp->print_file == NULL &&
++	    vfs_ChDir_shareroot(fsp->conn) != 0)
++	{
++		DBG_INFO("close of %s: vfs_ChDir_shareroot(%s) "
++			 "failed: %s\n",
++			 fsp_str_dbg(fsp),
++			 fsp->conn->connectpath,
++			 strerror(errno));
++	}
++
+ 	if (fsp->fake_file_handle != NULL) {
+ 		/*
+ 		 * Named pipes are opened as fake files and

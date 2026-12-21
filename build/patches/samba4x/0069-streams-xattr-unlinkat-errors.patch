@@ -1,7 +1,7 @@
 diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_xattr.c
 --- a/source3/modules/vfs_streams_xattr.c
 +++ b/source3/modules/vfs_streams_xattr.c
-@@ -1090,6 +1090,7 @@ static int streams_xattr_unlinkat(vfs_handle_struct *handle,
+@@ -1091,6 +1091,7 @@ static int streams_xattr_unlinkat(vfs_handle_struct *handle,
  				     &xattr_name);
  	if (ret != 0) {
  		errno = ret;
@@ -9,7 +9,7 @@ diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_x
  		goto fail;
  	}
  
-@@ -1104,6 +1105,7 @@ static int streams_xattr_unlinkat(vfs_handle_struct *handle,
+@@ -1105,6 +1106,7 @@ static int streams_xattr_unlinkat(vfs_handle_struct *handle,
  					&pathref);
  		if (!NT_STATUS_IS_OK(status)) {
  			errno = ENOENT;
@@ -17,7 +17,7 @@ diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_x
  			goto fail;
  		}
  		fsp = pathref->fsp;
-@@ -1114,8 +1116,11 @@ static int streams_xattr_unlinkat(vfs_handle_struct *handle,
+@@ -1115,8 +1117,11 @@ static int streams_xattr_unlinkat(vfs_handle_struct *handle,
  
  	ret = fremovexattr_multi(config, fsp, raw_stream_name);
  

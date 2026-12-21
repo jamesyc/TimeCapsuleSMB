@@ -77,7 +77,7 @@ diff --git a/source3/smbd/close.c b/source3/smbd/close.c
  	if (!lck_state.delete_object) {
  		status = NT_STATUS_OK;
  		goto done;
-@@ -920,6 +944,8 @@ static NTSTATUS close_normal_file(struct smb_request *req, files_struct *fsp,
+@@ -928,6 +952,8 @@ static NTSTATUS close_normal_file(struct smb_request *req, files_struct *fsp,
  	NTSTATUS status = NT_STATUS_OK;
  	NTSTATUS tmp;
  	connection_struct *conn = fsp->conn;
@@ -86,7 +86,7 @@ diff --git a/source3/smbd/close.c b/source3/smbd/close.c
  	bool is_durable;
  
  	SMB_ASSERT(fsp->fsp_flags.is_fsa);
-@@ -953,12 +979,26 @@ static NTSTATUS close_normal_file(struct smb_request *req, files_struct *fsp,
+@@ -961,12 +987,26 @@ static NTSTATUS close_normal_file(struct smb_request *req, files_struct *fsp,
  			     fsp_get_smb2_lease(fsp));
  	}
  
@@ -114,7 +114,7 @@ diff --git a/source3/smbd/close.c b/source3/smbd/close.c
  
  	/*
  	 * Ensure pending modtime is set before closing underlying fd.
-@@ -977,6 +1017,9 @@ static NTSTATUS close_normal_file(struct smb_request *req, files_struct *fsp,
+@@ -985,6 +1025,9 @@ static NTSTATUS close_normal_file(struct smb_request *req, files_struct *fsp,
  	tmp = fd_close(fsp);
  	status = ntstatus_keeperror(status, tmp);
  

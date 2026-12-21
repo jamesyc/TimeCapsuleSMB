@@ -1,0 +1,382 @@
+diff --git a/source3/modules/vfs_catia.c b/source3/modules/vfs_catia.c
+--- a/source3/modules/vfs_catia.c
++++ b/source3/modules/vfs_catia.c
+@@ -158,6 +158,165 @@ static int catia_string_replace_allocate(
+ 	return ret;
+ }
+ 
++/*
++ * What macOS sends for the last character of a name that ends in a space or a
++ * dot, in UTF-8. With any other "unix charset" these match nothing, and
++ * catia_path_to_unix() only maps the name.
++ */
++#define MACOS_LAST_SPACE "\xef\x80\xa8" /* U+F028 */
++#define MACOS_LAST_DOT "\xef\x80\xa9"   /* U+F029 */
++#define MACOS_LAST_LEN 3
++
++/* Whether name exists below dirfsp. Never follows a symlink. */
++static bool catia_name_exists(struct vfs_handle_struct *handle,
++			      const struct files_struct *dirfsp,
++			      const struct smb_filename *smb_fname,
++			      const char *name)
++{
++	struct smb_filename tmp = {
++		.base_name = discard_const_p(char, name),
++		.twrp = smb_fname->twrp,
++		.flags = smb_fname->flags,
++	};
++	SMB_STRUCT_STAT st;
++	int ret;
++
++	ret = SMB_VFS_NEXT_FSTATAT(
++		handle, dirfsp, &tmp, &st, AT_SYMLINK_NOFOLLOW);
++	return ret == 0;
++}
++
++/*
++ * Map the name a client sent to the one on disk, below dirfsp.
++ *
++ * A Mac sends the last dot or space of a name as U+F029 or U+F028, and
++ * string_replace.c maps it to the real character. Before it did (bug 11255),
++ * a name was stored with the code point itself, and such names are still on
++ * disk. Both spellings reach the client as the same name, so it cannot say
++ * which one it means: each path component ending in one of the two means the
++ * code point if a name is stored with it, else the real character. So a new
++ * name gets the real character. Creating, renaming onto and removing a name
++ * follow the same rule, so a name is never stored twice.
++ *
++ * A folder can still hold both, one stored by another file server. The code
++ * point's is then the one that opens, as it did before the character was
++ * mapped: an update never changes which file a name means. The other opens
++ * once that one is renamed or removed.
++ *
++ * dirfsp is NULL for a named stream. Returns 0 or an errno.
++ */
++static int catia_path_to_unix(struct vfs_handle_struct *handle,
++			      const struct files_struct *dirfsp,
++			      const struct smb_filename *smb_fname,
++			      char **_mapped_name)
++{
++	const char *in = smb_fname->base_name;
++	const char *out = NULL;
++	char *mapped = NULL;
++	char *path = NULL;
++	int ret;
++
++	ret = catia_string_replace_allocate(
++		handle->conn, in, &mapped, vfs_translate_to_unix);
++	if (ret != 0) {
++		return ret;
++	}
++
++	/*
++	 * A named stream is opened without a dirfsp, relative to its base
++	 * handle. That handle's own path is looked up, and the modules below
++	 * use only that: there is nothing to find here.
++	 */
++	if ((dirfsp == NULL) || ((strstr(in, MACOS_LAST_SPACE) == NULL) &&
++				 (strstr(in, MACOS_LAST_DOT) == NULL)))
++	{
++		*_mapped_name = mapped;
++		return 0;
++	}
++
++	path = talloc_strdup(talloc_tos(), "");
++	if (path == NULL) {
++		goto nomem;
++	}
++
++	/* No mapping adds or removes a '/': walk both names together. */
++	out = mapped;
++	while (true) {
++		size_t in_len = strcspn(in, "/");
++		size_t out_len = strcspn(out, "/");
++		const char *last = NULL;
++		char *next = NULL;
++
++		if ((in_len >= MACOS_LAST_LEN) && (out_len > 0)) {
++			const char *p = in + in_len - MACOS_LAST_LEN;
++			char c = out[out_len - 1];
++			const char *code = (c == ' ')	? MACOS_LAST_SPACE
++					   : (c == '.') ? MACOS_LAST_DOT
++							: NULL;
++
++			if ((code != NULL) &&
++			    (memcmp(p, code, MACOS_LAST_LEN) == 0))
++			{
++				last = p;
++			}
++		}
++
++		if (last != NULL) {
++			next = talloc_asprintf(talloc_tos(),
++					       "%s%.*s%.*s",
++					       path,
++					       (int)out_len - 1,
++					       out,
++					       MACOS_LAST_LEN,
++					       last);
++			if (next == NULL) {
++				goto nomem;
++			}
++			if (!catia_name_exists(
++				    handle, dirfsp, smb_fname, next))
++			{
++				TALLOC_FREE(next);
++			}
++		}
++
++		if (next == NULL) {
++			next = talloc_asprintf(talloc_tos(),
++					       "%s%.*s",
++					       path,
++					       (int)out_len,
++					       out);
++			if (next == NULL) {
++				goto nomem;
++			}
++		}
++
++		TALLOC_FREE(path);
++		path = next;
++
++		in += in_len;
++		out += out_len;
++		if ((*in == '\0') || (*out == '\0')) {
++			break;
++		}
++
++		path = talloc_strdup_append_buffer(path, "/");
++		if (path == NULL) {
++			goto nomem;
++		}
++		in += 1;
++		out += 1;
++	}
++
++	TALLOC_FREE(mapped);
++	*_mapped_name = path;
++	return 0;
++
++nomem:
++	TALLOC_FREE(path);
++	TALLOC_FREE(mapped);
++	return ENOMEM;
++}
++
+ static int catia_connect(struct vfs_handle_struct *handle,
+ 			 const char *service,
+ 			 const char *user)
+@@ -398,10 +557,8 @@ static int catia_fetch_fsp_pre_next(TALLOC_CTX *mem_ctx,
+ 		mem_ctx = cc;
+ 	}
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    fsp->fsp_name->base_name,
+-					    &cc->fname,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(
++		handle, handle->conn->cwd_fsp, fsp->fsp_name, &cc->fname);
+ 	if (ret != 0) {
+ 		catia_free_cc(&cc, handle, fsp);
+ 		errno = ret;
+@@ -410,11 +567,10 @@ static int catia_fetch_fsp_pre_next(TALLOC_CTX *mem_ctx,
+ 	talloc_steal(mem_ctx, cc->fname);
+ 
+ 	if (fsp_is_alternate_stream(fsp)) {
+-		ret = catia_string_replace_allocate(
+-			handle->conn,
+-			fsp->base_fsp->fsp_name->base_name,
+-			&cc->base_fname,
+-			vfs_translate_to_unix);
++		ret = catia_path_to_unix(handle,
++					 handle->conn->cwd_fsp,
++					 fsp->base_fsp->fsp_name,
++					 &cc->base_fname);
+ 		if (ret != 0) {
+ 			catia_free_cc(&cc, handle, fsp);
+ 			errno = ret;
+@@ -499,10 +655,7 @@ static int catia_openat(vfs_handle_struct *handle,
+ 	int ret;
+ 	int saved_errno = 0;
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname_in->base_name,
+-					    &mapped_name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(handle, dirfsp, smb_fname_in, &mapped_name);
+ 	if (ret != 0) {
+ 		errno = ret;
+ 		return -1;
+@@ -553,19 +706,15 @@ static int catia_renameat(vfs_handle_struct *handle,
+ 	char *dst_name_mapped = NULL;
+ 	int ret = -1;
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname_src->base_name,
+-					    &src_name_mapped,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(
++		handle, src_dirfsp, smb_fname_src, &src_name_mapped);
+ 	if (ret != 0) {
+ 		errno = ret;
+ 		return -1;
+ 	}
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname_dst->base_name,
+-					    &dst_name_mapped,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(
++		handle, dst_dirfsp, smb_fname_dst, &dst_name_mapped);
+ 	if (ret != 0) {
+ 		TALLOC_FREE(src_name_mapped);
+ 		errno = ret;
+@@ -625,10 +774,7 @@ static int catia_fstatat(struct vfs_handle_struct *handle,
+ 		return -1;
+ 	}
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname->base_name,
+-					    &tmp->base_name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(handle, dirfsp, smb_fname, &tmp->base_name);
+ 	if (ret != 0) {
+ 		TALLOC_FREE(tmp);
+ 		errno = ret;
+@@ -653,10 +799,8 @@ static int catia_stat(vfs_handle_struct *handle,
+ 	char *tmp_base_name;
+ 	int ret;
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname->base_name,
+-					    &name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(
++		handle, handle->conn->cwd_fsp, smb_fname, &name);
+ 	if (ret != 0) {
+ 		errno = ret;
+ 		return -1;
+@@ -679,10 +823,8 @@ static int catia_lstat(vfs_handle_struct *handle,
+ 	char *tmp_base_name;
+ 	int ret;
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname->base_name,
+-					    &name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(
++		handle, handle->conn->cwd_fsp, smb_fname, &name);
+ 	if (ret != 0) {
+ 		errno = ret;
+ 		return -1;
+@@ -713,10 +855,7 @@ static int catia_unlinkat(vfs_handle_struct *handle,
+ 		return ret;
+ 	}
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname->base_name,
+-					    &name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(handle, dirfsp, smb_fname, &name);
+ 	if (ret != 0) {
+ 		errno = ret;
+ 		goto out;
+@@ -754,10 +893,8 @@ static int catia_lchown(vfs_handle_struct *handle,
+ 	int saved_errno;
+ 	struct smb_filename *catia_smb_fname = NULL;
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname->base_name,
+-					    &name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(
++		handle, handle->conn->cwd_fsp, smb_fname, &name);
+ 	if (ret != 0) {
+ 		errno = ret;
+ 		return -1;
+@@ -791,10 +928,7 @@ static int catia_mkdirat(vfs_handle_struct *handle,
+ 	int ret;
+ 	struct smb_filename *catia_smb_fname = NULL;
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname->base_name,
+-					    &name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(handle, dirfsp, smb_fname, &name);
+ 	if (ret != 0) {
+ 		errno = ret;
+ 		return -1;
+@@ -828,10 +962,8 @@ static int catia_chdir(vfs_handle_struct *handle,
+ 	struct smb_filename *catia_smb_fname = NULL;
+ 	int ret;
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname->base_name,
+-					    &name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(
++		handle, handle->conn->cwd_fsp, smb_fname, &name);
+ 	if (ret != 0) {
+ 		errno = ret;
+ 		return -1;
+@@ -884,10 +1016,8 @@ catia_realpath(vfs_handle_struct *handle,
+ 	struct smb_filename *return_fname = NULL;
+ 	int ret;
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname->base_name,
+-					    &mapped_name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(
++		handle, handle->conn->cwd_fsp, smb_fname, &mapped_name);
+ 	if (ret != 0) {
+ 		errno = ret;
+ 		return NULL;
+@@ -930,10 +1060,8 @@ catia_fstreaminfo(struct vfs_handle_struct *handle,
+ 	*_num_streams = 0;
+ 	*_streams = NULL;
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    smb_fname->base_name,
+-					    &mapped_name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(
++		handle, handle->conn->cwd_fsp, smb_fname, &mapped_name);
+ 	if (ret != 0) {
+ 		return map_nt_error_from_unix(ret);
+ 	}
+@@ -1828,15 +1956,11 @@ static NTSTATUS catia_create_dfs_pathat(struct vfs_handle_struct *handle,
+ 			size_t referral_count)
+ {
+ 	char *mapped_name = NULL;
+-	const char *path = smb_fname->base_name;
+ 	struct smb_filename *mapped_smb_fname = NULL;
+ 	NTSTATUS status;
+ 	int ret;
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    path,
+-					    &mapped_name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(handle, dirfsp, smb_fname, &mapped_name);
+ 	if (ret != 0) {
+ 		return map_nt_error_from_unix(ret);
+ 	}
+@@ -1869,15 +1993,11 @@ static NTSTATUS catia_read_dfs_pathat(struct vfs_handle_struct *handle,
+ 			size_t *preferral_count)
+ {
+ 	char *mapped_name = NULL;
+-	const char *path = smb_fname->base_name;
+ 	struct smb_filename *mapped_smb_fname = NULL;
+ 	NTSTATUS status;
+ 	int ret;
+ 
+-	ret = catia_string_replace_allocate(handle->conn,
+-					    path,
+-					    &mapped_name,
+-					    vfs_translate_to_unix);
++	ret = catia_path_to_unix(handle, dirfsp, smb_fname, &mapped_name);
+ 	if (ret != 0) {
+ 		return map_nt_error_from_unix(ret);
+ 	}

@@ -5,7 +5,7 @@ This file covers what runs on the Time Capsule, what each setting and command do
 ## What works today
 
 TimeCapsuleSMB works end to end on the AirPort Time Capsule:
-- static Samba 4.25.1, built from NetBSD 7 sources for NetBSD 6-era AirPort storage devices and from NetBSD 4 sources for older ones
+- static Samba 4.25.4, built from NetBSD 7 sources for NetBSD 6-era AirPort storage devices and from NetBSD 4 sources for older ones
 - one static `service` image with manager, discovery, telemetry, and diagnostic roles
 - startup from `/mnt/Flash/rc.local` at boot
 - a native manager for `smbd`, discovery, telemetry, and optional rsync
@@ -125,7 +125,7 @@ Names:
 
 ## Why Samba 4.8, then 4.25
 
-Samba 4.8 was the first version that worked as a Time Machine target on this hardware. The current release ships Samba 4.25.1.
+Samba 4.8 was the first version that worked as a Time Machine target on this hardware. The current release ships Samba 4.25.4.
 
 ### Samba 3
 
@@ -151,7 +151,7 @@ Samba 4.8 was the first stable target, with a working Time Machine stack through
 
 ### Samba 4.25
 
-Samba 4.25.1 is the shipped version. It keeps the static-module build and uses the newer `samba4x` build lanes.
+Samba 4.25.4 is the shipped version. It keeps the static-module build and uses the newer `samba4x` build lanes.
 
 The shipped build includes:
 - `catia`
@@ -179,7 +179,7 @@ The first working build used:
 
 It builds reproducibly, runs on the Time Capsule, serves files, and supports Time Machine through `vfs_fruit`.
 
-The shipped Samba 4.25.1 uses the same NetBSD 7 / NetBSD 4 SDK split. The build scripts are under [build/](build); see [What the build pipeline produces](#what-the-build-pipeline-produces).
+The shipped Samba 4.25.4 uses the same NetBSD 7 / NetBSD 4 SDK split. The build scripts are under [build/](build); see [What the build pipeline produces](#what-the-build-pipeline-produces).
 
 ## Mac metadata on HFS
 
@@ -390,7 +390,8 @@ Generated `smb.conf` settings:
 - `fruit:veto_appledouble = yes`
 - `fruit:metadata = netatalk` by default, or `stream` when Netatalk metadata is turned off
 - `fruit:time machine = yes`
-- `mangled names = no`: names are listed as stored, so a Mac can open files named after DOS devices such as `AUX` or `con.txt`. A Mac cannot open a name that AFP or SSH stored with a trailing dot or space, though it is listed.
+- `mangled names = no`: names are listed as stored, so a Mac can open files named after DOS devices such as `AUX` or `con.txt`
+- `fruit:encoding = native`: the characters a Mac encodes in a name are stored as themselves, as AFP stores them. A Mac sends the last dot or space of a name as U+F029 or U+F028. Releases up to v3.9.0 stored that code point, so a disk can hold names of both kinds, and `smbd` looks for both. Saving a file gives it and the folders above it the real character on disk; reading changes nothing. If a folder holds the same name in both spellings, the one with the code point opens, as it did in those releases, and a file is listed only once. The first save, rename, move or delete of that one over SMB also deals with the other, which AFP, SSH or rsync stored: a file is deleted, and a folder is renamed to `NAME (AFP)`, which can then be opened over SMB. So deleting the folder that holds such a pair of folders fails the first time ("Directory not empty"), because `NAME (AFP)` has just appeared in it, and works the second time. A Mac can keep a saved file open for about a minute, and the renaming waits for it to close the file. Finder also saves a `.DS_Store` file in folders it shows, which renames them. `smbd`'s log names what it deletes or moves aside (`tc_rename_on_save`); the log is capped, so it holds only the latest.
 - `acl_xattr:ignore system acls = yes`
 - `xattr_tdb:file = /Volumes/dkX/.samba4/private/xattr.tdb`; HFS shares do not use it
 - `veto files = /.samba4/` on every share, which hides the payload when a share exposes the disk root
@@ -1088,7 +1089,7 @@ Building needs a NetBSD VM, a root-owned cross-build tree under `/root`, and `su
 Build scripts:
 - NetBSD 7 SDK: [build/download.sh](build/download.sh), [build/bootstrap.sh](build/bootstrap.sh)
 - NetBSD 4 SDKs: [build/downloadoldle.sh](build/downloadoldle.sh), [build/bootstrapoldle.sh](build/bootstrapoldle.sh), [build/downloadoldbe.sh](build/downloadoldbe.sh), [build/bootstrapoldbe.sh](build/bootstrapoldbe.sh)
-- Samba 4.25.1: [build/downloadsamba4x.sh](build/downloadsamba4x.sh) and [build/samba4x.sh](build/samba4x.sh); [build/downloadsamba4xoldle.sh](build/downloadsamba4xoldle.sh), [build/samba4xoldle.sh](build/samba4xoldle.sh), [build/downloadsamba4xoldbe.sh](build/downloadsamba4xoldbe.sh), [build/samba4xoldbe.sh](build/samba4xoldbe.sh); or [build/samba4xall.sh](build/samba4xall.sh) for all three
+- Samba 4.25.4: [build/downloadsamba4x.sh](build/downloadsamba4x.sh) and [build/samba4x.sh](build/samba4x.sh); [build/downloadsamba4xoldle.sh](build/downloadsamba4xoldle.sh), [build/samba4xoldle.sh](build/samba4xoldle.sh), [build/downloadsamba4xoldbe.sh](build/downloadsamba4xoldbe.sh), [build/samba4xoldbe.sh](build/samba4xoldbe.sh); or [build/samba4xall.sh](build/samba4xall.sh) for all three
 - rsync: [build/downloadrsync.sh](build/downloadrsync.sh), [build/rsync.sh](build/rsync.sh), [build/rsyncoldle.sh](build/rsyncoldle.sh), [build/rsyncoldbe.sh](build/rsyncoldbe.sh)
 - `service`: [build/service.sh](build/service.sh), [build/serviceoldle.sh](build/serviceoldle.sh), [build/serviceoldbe.sh](build/serviceoldbe.sh)
 
@@ -1231,7 +1232,7 @@ TimeCapsuleSMB:
 - on NetBSD 4, starts at boot with the firmware boot-hook patch, or with `activate` after each reboot on tested unpatched 1st-generation hardware
 - advertises itself over Bonjour
 - logs in with the AirPort password; the docs use the SMB username `admin`
-- serves the internal disk through Samba 4.25.1
+- serves the internal disk through Samba 4.25.4
 - works as a Time Machine destination through `vfs_fruit`
 
 The core features work. What remains is polish.

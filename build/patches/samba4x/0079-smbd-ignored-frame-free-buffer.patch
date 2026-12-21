@@ -1,7 +1,7 @@
 diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
 --- a/source3/smbd/smb2_server.c
 +++ b/source3/smbd/smb2_server.c
-@@ -5171,6 +5171,12 @@ got_full:
+@@ -5190,6 +5190,12 @@ got_full:
  			 state->hdr.nbt[0]));
  
  		req = state->req;

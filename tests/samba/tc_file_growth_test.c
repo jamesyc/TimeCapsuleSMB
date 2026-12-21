@@ -273,8 +273,11 @@ static int grow(struct handle *h, off_t cached, off_t on_disk, off_t end)
 
 	h->fsp.fsp_name->st.st_ex_size = cached;
 	disk_size = on_disk;
+	h->fsp.fsp_flags.tc_save = TC_SAVE_NONE;
 	errno = 0;
 	ret = t_file_growth_check(&h->fsp, end);
+	/* A refused write never reaches the VFS: the check itself notes that this save failed. */
+	CHECK(h->fsp.fsp_flags.tc_save == (ret == -1 ? TC_SAVE_FAILED : TC_SAVE_NONE));
 	return ret;
 }
 

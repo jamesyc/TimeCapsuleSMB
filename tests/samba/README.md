@@ -1,6 +1,6 @@
 # Patched Samba regression tests
 
-These tests compile the actual Samba 4.25.1 sources after applying the repository's
+These tests compile the actual Samba 4.25.4 sources after applying the repository's
 ordered patch series. The AIO, durable and stream drivers include the production C files,
 following Samba's existing VFS unit-test pattern. They use real bundled talloc,
 tevent, worker processes and DB/NDR code. Only I/O failures, process liveness and
@@ -84,7 +84,7 @@ parent's wait for a new scavenger's hello (patch 0075) against a forked child
 that says hello, exits without one, or stays silent: only the silent child is
 waited out and killed, with the limit set to 3 s for that case alone. The
 `brlock_reconnect*` cases run a durable reconnect's byte-range lock steps
-(patches 0080 and 0082) inside the real `share_mode_do_locked_brl_fn()`, which reads,
+(patch 0082) inside the real `share_mode_do_locked_brl_fn()`, which reads,
 stores and frees the lock record, with brlock.c's own record format: the
 handle's disconnected lock is taken over; taken over and given up again when a
 later step fails (`brl_drop_reconnected()`); or, with another open's lock before
@@ -325,7 +325,22 @@ unchanged.
 NEXT module, with the mappings vfs_fruit sets for macOS. Link reads and creates,
 and the xattr calls made by path on a link without an fd, must reach the name on
 disk (`x:y`, not the private-use character the Mac sends). The caller's handle
-must keep its client name. It is a separate binary because including
+must keep its client name. The `dot_space_names` case gives the module a fake
+disk and checks names that end in a dot or a space (patches 0086 and 0087):
+which spelling each name resolves to and how many lookups that takes, for every
+call that takes a name or a path and for an open handle's own path. No name may
+become `.` or `..`. The `rename_on_save` case gives it a fake tree that can
+change, and checks what a completed save renames (patch 0088), what is no save,
+what replaces or moves aside a name already taken, what a failed rename or lookup
+leaves, that the path is still the saved file's, that open handles follow,
+which writes count as stored, and what happens when another client's smbd
+renames the same folder in the middle of a lookup or a save. The tree finds a
+name whatever its case, as HFS does, and answers `getattrlist(2)` as Apple's
+kernels do, rightly or wrongly, so the case also checks that a rename changes
+only the last character. The `hidden_names` case removes and renames names that
+hide another file server's: a hidden file goes too, a folder or link is moved
+aside, and a file another client stores under the name just then stays. It is a separate
+binary because including
 `vfs_catia.c` pulls in most of the VFS layer. At that size, the other link cases
 aborted in talloc when run from the HFS disk and passed from RAM; the cause is
 not known. On NetBSD 4 the catia binary itself runs from the drivers' RAM disk above.
@@ -430,7 +445,7 @@ cases set a file's last-write time through a handle opened for data (as
 Windows `CopyFile` does) and through one opened only for attributes (as macOS
 does), then read it back; NetBSD 4's `futimens` replacement (0002) once failed
 the data case with NOT_SUPPORTED. `--case NAME`
-(repeatable) runs only the named cases. `expiry` resets two connections, each
+(repeatable) runs only the named cases. `expiry` resets three connections, each
 holding a durable open granted 30 s, and waits out the 300 s (about 5.5
 minutes). It first stops the scavenger and requires a new connection to be
 served meanwhile. The scavenger is the smbd parent's only child serving no
@@ -438,8 +453,10 @@ client (no TCP socket with both ends in `fstat`; every child holds the
 parent's listeners), counted once the reset connections' smbds have exited
 (up to 120 s). One open must still reconnect 60 s after that teardown, and at
 least 10 s after the scavenger is resumed, so that a scavenger that wrongly
-expires it at its 30 s grant has already run. Then the
-scavenger must expire the other, so the reconnect is refused and another client's exclusive open gets the
+expires it at its 30 s grant has already run. Another is reconnected with a
+wrong lease key every 20 s until it should have expired: each refusal must leave
+its own disconnect time, so that it still expires (bug 16390). Then the
+scavenger must expire the last, so the reconnect is refused and another client's exclusive open gets the
 file within 15 s (a stale lease's break would take
 35 s; the margin covers a data disk that spun down during the wait). The
 `orphan:` cases read `/mnt/Locks` over SSH (`tdb_records.py`, the devices
@@ -475,7 +492,9 @@ and checks that the Mac's reconnect keeps the handle and its data. It works in a
 The durable `rename:` cases negotiate AAPL, keep a band open through a parent
 directory rename, reset the connection, and reconnect the same durable handle
 under its new path. They cover one client, non-ASCII names, and another client
-renaming the directory, including a case-only rename. The host durable driver covers descendant name/hash updates,
+renaming the directory, including a case-only rename; in `other-client-save` the
+directory is stored with a Mac's code point for its last dot, and another
+client's save in it gives it the real dot (patch 0088). The host durable driver covers descendant name/hash updates,
 streams, duplicate handles, internal path references, unrelated names and
 case-sensitive versus case-insensitive parent matching, UTF-8 names, and the
 real directory-message decoder and receiver. A delayed notification must leave

@@ -26,6 +26,9 @@ smb2.durable-open.delete_on_close2
 smb2.durable-v2-open.app-instance
 smb2.durable-v2-open.keep-disconnected-rh-with-rh-open
 smb2.durable-v2-open.keep-disconnected-rh-with-rwh-open
+# Samba refuses the reconnect of a second open while the first holds a
+# byte-range lock (bug 16467); Windows allows it.
+smb2.durable-v2-open.two-same-lease-lock
 smb2.oplock.stream1
 # Upstream flapping list: the test tells the two lease breaks apart by arrival
 # order, which varies.
@@ -37,6 +40,11 @@ flaky smb2.lease.two-leases
 # up after 60 s with IO_TIMEOUT. durable_device.py checks that the reconnect is
 # refused after the full wait.
 smb2.durable-open.reopen5
+# Patch 0024 keeps a durable-v2 handle 300 s whatever timeout it granted; the
+# test expects one granted 5 s to be gone after 10 s of refused reconnects.
+# durable_device.py's expiry case has reconnects refused the same way, for a
+# wrong lease key, and checks that the handle still expires after its 300 s.
+smb2.durable-v2-open.reconnect-reject-no-renew
 # Multichannel is off, so a second connection with the same client GUID gets
 # its own smbd, which sends the lease break on its own connection.
 smb2.lease.v2_complex1

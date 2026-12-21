@@ -204,9 +204,9 @@ int tc_samba_render(FILE *file, const struct tc_runtime_config *config,
          * search, so a Mac could create a folder named Aux but not open it
          * (issue 347). Apple's firmware has no device-name list, and
          * fruit:encoding already maps the characters NTFS forbids, so list every
-         * name as stored. That includes a name AFP or SSH stored with a
-         * trailing dot or space, which a Mac cannot open: it sends that last
-         * character as U+F029 or U+F028. */
+         * name as stored. It also maps the last dot or space of a name, which a
+         * Mac sends as U+F029 or U+F028; patch 0086 finds a file stored under
+         * either spelling, and 0088 renames it to the real one when it is saved. */
         fprintf(file,
                 "    acl_xattr:ignore system acls = yes\n    smbd max xattr size = 3802\n"
                 "    streams_xattr:max xattrs per stream = 35\n    fruit:resource = file\n"

@@ -9,7 +9,7 @@ diff --git a/source3/locking/share_mode_lock.c b/source3/locking/share_mode_lock
  #include "locking/leases_db.h"
  #include "../lib/util/memcache.h"
  #include "lib/util/tevent_ntstatus.h"
-@@ -2237,7 +2238,8 @@ static bool share_mode_for_one_entry(
+@@ -2242,7 +2243,8 @@ static bool share_mode_for_one_entry(
  	size_t *i,
  	uint8_t *data,
  	size_t *num_share_modes,
@@ -19,7 +19,7 @@ diff --git a/source3/locking/share_mode_lock.c b/source3/locking/share_mode_lock
  {
  	DATA_BLOB blob = {
  		.data = data + (*i) * SHARE_MODE_ENTRY_SIZE,
-@@ -2280,6 +2282,25 @@ static bool share_mode_for_one_entry(
+@@ -2285,6 +2287,25 @@ static bool share_mode_for_one_entry(
  			NDR_PRINT_DEBUG(share_mode_entry, &e);
  		}
  
@@ -45,7 +45,7 @@ diff --git a/source3/locking/share_mode_lock.c b/source3/locking/share_mode_lock
  		if (*i < *num_share_modes) {
  			memmove(blob.data,
  				blob.data + SHARE_MODE_ENTRY_SIZE,
-@@ -2347,6 +2368,7 @@ bool share_mode_forall_entries(
+@@ -2352,6 +2373,7 @@ bool share_mode_forall_entries(
  	uint8_t *share_entries = NULL;
  	size_t num_share_entries;
  	bool writeback = false;
@@ -53,7 +53,7 @@ diff --git a/source3/locking/share_mode_lock.c b/source3/locking/share_mode_lock
  	NTSTATUS status;
  	bool stop = false;
  	size_t i;
-@@ -2382,7 +2404,8 @@ bool share_mode_forall_entries(
+@@ -2387,7 +2409,8 @@ bool share_mode_forall_entries(
  			&i,
  			share_entries,
  			&num_share_entries,
@@ -63,7 +63,7 @@ diff --git a/source3/locking/share_mode_lock.c b/source3/locking/share_mode_lock
  		if (stop) {
  			break;
  		}
-@@ -2413,9 +2436,26 @@ bool share_mode_forall_entries(
+@@ -2418,9 +2441,26 @@ bool share_mode_forall_entries(
  	if (!NT_STATUS_IS_OK(status)) {
  		DBG_ERR("share_mode_data_ltdb_store failed: %s\n",
  			nt_errstr(status));
@@ -93,7 +93,7 @@ diff --git a/source3/locking/share_mode_lock.c b/source3/locking/share_mode_lock
 diff --git a/source3/smbd/scavenger.c b/source3/smbd/scavenger.c
 --- a/source3/smbd/scavenger.c
 +++ b/source3/smbd/scavenger.c
-@@ -494,7 +494,6 @@ struct cleanup_disconnected_state {
+@@ -530,7 +530,6 @@ struct cleanup_disconnected_state {
  	uint32_t name_hash;
  	struct share_mode_lock *lck;
  	uint64_t open_persistent_id;
@@ -101,7 +101,7 @@ diff --git a/source3/smbd/scavenger.c b/source3/smbd/scavenger.c
  };
  
  static bool cleanup_disconnected_share_mode_entry_fn(
-@@ -537,7 +536,6 @@ static bool cleanup_disconnected_share_mode_entry_fn(
+@@ -573,7 +572,6 @@ static bool cleanup_disconnected_share_mode_entry_fn(
  	 * the indication to delete the entry.
  	 */
  	e->stale = true;
@@ -109,7 +109,7 @@ diff --git a/source3/smbd/scavenger.c b/source3/smbd/scavenger.c
  
  	return true;
  }
-@@ -554,7 +552,6 @@ bool share_mode_cleanup_disconnected(
+@@ -590,7 +588,6 @@ bool share_mode_cleanup_disconnected(
  	TALLOC_CTX *frame = talloc_stackframe();
  	char *name = NULL;
  	struct file_id_buf idbuf;
@@ -117,7 +117,7 @@ diff --git a/source3/smbd/scavenger.c b/source3/smbd/scavenger.c
  	bool ok;
  
  	state.lck = get_existing_share_mode_lock(frame, fid);
-@@ -600,39 +597,10 @@ bool share_mode_cleanup_disconnected(
+@@ -636,39 +633,10 @@ bool share_mode_cleanup_disconnected(
  		goto done;
  	}
  

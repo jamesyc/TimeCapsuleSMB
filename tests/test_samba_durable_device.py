@@ -19,9 +19,9 @@ from unittest import mock
 
 from tests.device_ps import ps_row
 from tests.samba import device_processes, durable_device, tdb_records
-from tests.samba.durable_device import (DURABLE_TIMEOUT_SECONDS, OLD_SMBD_EXIT_SECONDS, REQUESTED_TIMEOUT_MSEC,
-                                        STATUS_OBJECT_NAME_NOT_FOUND, _scavengers,
-                                        serves_client)
+from tests.samba.durable_device import (DURABLE_TIMEOUT_SECONDS, OLD_SMBD_EXIT_SECONDS,
+                                        REFUSED_RECONNECT_SECONDS, REQUESTED_TIMEOUT_MSEC,
+                                        STATUS_OBJECT_NAME_NOT_FOUND, _scavengers, serves_client)
 from tests.samba.links_device import Results
 
 HEADER = "USER     CMD          PID   FD MOUNT      INUM MODE         SZ|DV R/W"
@@ -320,6 +320,7 @@ class TimeMachineCaseTest(unittest.TestCase):
 
 EXPIRY_PAYLOAD = b"durable payload expiry\n"
 KEPT_CHECK = "expiry: the kept handle reconnects after twice its granted timeout"
+REFUSED_CHECK = "expiry: the handle refused until it expired no longer reconnects"
 
 
 class FakeClock:
@@ -360,11 +361,18 @@ class FileOpen:
 
 
 class ExpiryClient:
-    """DurableClient as expiry_case uses it. Each reconnect is recorded with
-    the clock's time and expires the handle from its server disconnect time."""
+    """DurableClient as expiry_case uses it. Each reconnect with its own lease
+    key is recorded with the clock's time and expires the handle from its server
+    disconnect time. One with another key is refused, or taken with `any_key`;
+    with `restarts` the refusal restarts the retention, as before bug 16390 was
+    fixed."""
 
-    def __init__(self, clock: FakeClock, retention: float = DURABLE_TIMEOUT_SECONDS) -> None:
+    def __init__(self, clock: FakeClock, retention: float = DURABLE_TIMEOUT_SECONDS,
+                 restarts: bool = False, any_key: bool = False) -> None:
         self.clock, self.retention = clock, retention
+        self.restarts, self.any_key = restarts, any_key
+        self.lease_key = self.own_key = b"own lease key"
+        self.refusals: list[float] = []
         self.disconnected_at: float | None = None
         self.conns: list[mock.Mock] = []
         self.reconnects: list[float] = []
@@ -378,6 +386,11 @@ class ExpiryClient:
         return mock.Mock(file_id=b"id"), True
 
     def reconnect(self, tree, path, file_id):
+        if self.lease_key != self.own_key and not self.any_key:
+            self.refusals.append(self.clock.now)
+            if self.restarts:
+                self.disconnected_at = self.clock.now
+            raise ResponseError(STATUS_OBJECT_NAME_NOT_FOUND)
         self.reconnects.append(self.clock.now)
         if self.disconnected_at is not None and self.clock.now >= self.disconnected_at + self.retention:
             raise ResponseError(STATUS_OBJECT_NAME_NOT_FOUND)
@@ -395,33 +408,35 @@ class ExpiryDevice:
 
 
 class ExpiryCaseTest(unittest.TestCase):
-    def run_case(self, exit_seconds: float = 0, retention: float = DURABLE_TIMEOUT_SECONDS):
+    def run_case(self, exit_seconds: float = 0, retention: float = DURABLE_TIMEOUT_SECONDS, **refusing):
         """Run expiry_case; the reset connections' smbds take exit_seconds to
-        exit before the scavenger is found."""
+        exit before the scavenger is found. refusing: how the server answers
+        another lease key (ExpiryClient)."""
         clock = FakeClock()
         device = ExpiryDevice(clock)
         client = ExpiryClient(clock, retention)
         keeper = ExpiryClient(clock, retention)
-        clients = iter((client, keeper, ExpiryClient(clock), ExpiryClient(clock)))
+        self.refused = ExpiryClient(clock, retention, **refusing)
+        clients = iter((client, keeper, self.refused, ExpiryClient(clock), ExpiryClient(clock)))
         resets: list[float] = []
 
         def scavengers(_device, old):
-            self.assertEqual(old, [3994, 3995])
+            self.assertEqual(old, [3994, 3995, 3996])
             clock.now += exit_seconds
-            client.disconnected_at = keeper.disconnected_at = clock.now
+            client.disconnected_at = keeper.disconnected_at = self.refused.disconnected_at = clock.now
             return [4100]
 
         results = Results()
         with mock.patch.object(durable_device, "time", clock), \
                 mock.patch.object(durable_device, "DurableClient", lambda _device: next(clients)), \
-                mock.patch.object(durable_device, "_smbd_children", side_effect=[[457], [457, 3994, 3995]]), \
+                mock.patch.object(durable_device, "_smbd_children", side_effect=[[457], [457, 3994, 3995, 3996]]), \
                 mock.patch.object(durable_device, "_reset", lambda conn: resets.append(clock.now)), \
                 mock.patch.object(durable_device, "_scavengers", scavengers), \
                 mock.patch("smbprotocol.open.Open", FileOpen), \
                 mock.patch("smbprotocol.exceptions.SMBResponseException", ResponseError), \
                 contextlib.redirect_stdout(io.StringIO()):
             durable_device.expiry_case(results, device)
-        self.assertEqual(len(resets), 2)
+        self.assertEqual(len(resets), 3)
         resumed_at = next(at for at, command in device.commands if command == "kill -CONT 4100")
         return results, client, keeper, resets[-1], resumed_at
 
@@ -429,7 +444,7 @@ class ExpiryCaseTest(unittest.TestCase):
         results, client, keeper, reset_at, _ = self.run_case()
 
         self.assertEqual(results.failed, [])
-        self.assertEqual(results.passed, 7)
+        self.assertEqual(results.passed, 10)
         self.assertEqual(keeper.reconnects, [reset_at + 2 * REQUESTED_TIMEOUT_MSEC / 1000])
         self.assertEqual(client.reconnects, [reset_at + DURABLE_TIMEOUT_SECONDS + 20])
         keeper.conns[1].disconnect.assert_called()
@@ -448,7 +463,7 @@ class ExpiryCaseTest(unittest.TestCase):
         results, client, keeper, _, _ = self.run_case(exit_seconds=100, retention=30)
 
         self.assertEqual(results.failed, [KEPT_CHECK])
-        self.assertEqual(results.passed, 6)
+        self.assertEqual(results.passed, 9)
         # The expiry is still checked, and the kept handle's connection closed.
         self.assertEqual(len(client.reconnects), 1)
         keeper.conns[1].disconnect.assert_called()
@@ -459,7 +474,26 @@ class ExpiryCaseTest(unittest.TestCase):
 
     def test_a_handle_retained_past_the_deadline_fails_expiry(self) -> None:
         results, _, _, _, _ = self.run_case(exit_seconds=100, retention=1000)
-        self.assertEqual(results.failed, ["expiry: the expired handle no longer reconnects"])
+        self.assertEqual(results.failed, [REFUSED_CHECK, "expiry: the expired handle no longer reconnects"])
+
+    def test_reconnects_with_another_lease_key_are_sent_until_the_expiry(self) -> None:
+        _, _, keeper, reset_at, _ = self.run_case()
+
+        expired_at = reset_at + DURABLE_TIMEOUT_SECONDS + 20
+        self.assertEqual(self.refused.refusals[0], keeper.reconnects[0])
+        self.assertGreaterEqual(self.refused.refusals[-1], expired_at - REFUSED_RECONNECT_SECONDS)
+        self.assertGreater(len(self.refused.refusals), 10)
+        # The last one, with the key the open was made with.
+        self.assertEqual(self.refused.reconnects, [expired_at])
+        self.refused.conns[1].disconnect.assert_called()
+
+    def test_a_refusal_that_restarts_the_timeout_fails(self) -> None:
+        results, _, _, _, _ = self.run_case(restarts=True)
+        self.assertEqual(results.failed, [REFUSED_CHECK])
+
+    def test_a_reconnect_with_another_lease_key_that_is_taken_fails(self) -> None:
+        results, _, _, _, _ = self.run_case(any_key=True)
+        self.assertEqual(results.failed, ["expiry: every reconnect with another lease key is refused"])
 
 
 GUID = b"\x11" * 16

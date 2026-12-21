@@ -16,6 +16,7 @@
 #define smb2srv_open_table_init regression_smb2_table_init
 #define smb2srv_open_lookup regression_smb2_lookup
 #define smbXsrv_open_purge_replay_cache regression_purge_replay_cache
+#define smbXsrv_open_set_replay_cache regression_set_replay_cache
 #define smb2srv_open_lookup_replay_cache regression_lookup_replay_cache
 #define smb2srv_open_recreate regression_open_recreate
 #define smbXsrv_open_global_traverse regression_open_global_traverse

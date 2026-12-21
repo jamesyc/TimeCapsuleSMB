@@ -134,13 +134,14 @@
 # A shutdown close from a dropped connection or a bare SMB2 LOGOFF runs from
 # whatever working directory the last request left, which is "/" after any tree
 # disconnect (close_cnum) or another share's root; a tree disconnect itself
-# changes into its share first. Delete on close then finds no parent directory
+# changes into its share first. So does an SMB2 CLOSE that waited for pending
+# I/O on its handle. Delete on close then finds no parent directory
 # and leaves the file (upstream's wide-links check stops it resolving anywhere
 # else), and 0029's by-name stat refuses the durable cookie. Change into the
-# file's own share root first. A disk 0041 finds revoked stays safe even when
-# Apple remounted it at the same path: both steps fstat the old descriptor
-# before any lookup by name, and that fails on a revoked vnode.
-0062-smbd-shutdown-close-share-root.patch|shutdown closes resolve names from the file's share root
+# file's own share root before every close. A disk 0041 finds revoked stays
+# safe even when Apple remounted it at the same path: both steps fstat the old
+# descriptor before any lookup by name, and that fails on a revoked vnode.
+0062-smbd-close-share-root.patch|closes resolve names from the file's share root
 # The parent waits for a new scavenger's hello with no time limit, and serves
 # nothing meanwhile (no new connections, no reaping): a child that never says
 # hello stops the parent for good. Wait at most 30 seconds
@@ -161,12 +162,6 @@
 # completes, so every ignored frame's buffer stays allocated until then. Free
 # each one when its frame is ignored.
 0079-smbd-ignored-frame-free-buffer.patch|free each ignored frame's buffer
-# brl_reconnect_disconnected() frees br_lck on each of its four failure
-# returns, but its caller, share_mode_do_locked_brl_fn(), owns br_lck: after a
-# failed reconnect it reads br_lck->modified from the freed memory, then frees
-# br_lck again, and talloc aborts with "Bad talloc magic value". Leave br_lck
-# to its owner.
-0080-locking-reconnect-br-lck-double-free.patch|leave br_lck to its owner after a failed reconnect
 # share_mode_forall_entries() drops stale share entries: disconnected opens and
 # opens of a dead smbd that another open finds, and the opens the scavenger
 # expires. Each keeps its lease in leases.tdb for good. On the appliance the
@@ -177,18 +172,14 @@
 # open's lease itself; drop that, or it would find the lease already gone and,
 # for a durable open, warn and report failure.
 0081-locking-stale-entry-lease.patch|a share entry dropped as stale takes its lease with it
-# A durable reconnect that fails after smb2srv_open_recreate() stores its open
-# back with disconnect time 0 and no expiry, and keeps the lease and the
-# byte-range locks it has taken over, so nothing expires or releases them.
-# Store the open disconnected with its own disconnect time and schedule the
-# scavenger, as close_durable() does; give up the locks it took over
-# (brl_drop_reconnected()) and remove its lease unless another open holds it.
-# The scavenger finds the share mode entry by the record's file id, which stock
-# leaves zero for a file the open created: fsp_bind_smb() stores the record
-# before the file has an id. smbd_smb2_create_after_exec() stores the file's id
-# with the rest of a durable open's record (cleanup_ph() and net serverid read
-# it too).
-0082-durable-failed-reconnect-cleanup.patch|a failed durable reconnect stores its open disconnected and gives back its locks and lease
+# A durable reconnect whose checks fail after brl_reconnect_disconnected()
+# deletes its share mode entry, so nothing can reconnect the open again, but it
+# keeps the byte-range locks it has taken over, which now belong to a live smbd,
+# and its lease. Nothing releases either while the connection lasts, and the
+# lease record stays for good. Give up the locks (brl_drop_reconnected()) and
+# remove the lease unless another open holds it. Stock stores the open's record
+# disconnected again and has the scavenger expire it.
+0082-durable-failed-reconnect-cleanup.patch|a failed durable reconnect gives back its locks and lease
 # Only an entry's own smbd removes its open records, so an smbd that crashed or
 # was killed leaves them until smbd restarts, and a reconnect refuses such a
 # record. After an unclean exit cleanupd asks the scavenger (an empty
@@ -196,9 +187,9 @@
 # smbds; brl_cleanup_disconnected() and
 # cleanup_disconnected_share_mode_entry_fn() accept an owner that no longer
 # exists. Clean exits, ordinary reconnects included, trigger no walk. An open
-# whose record has no file id (a non-durable open of a file it created, 0082)
-# loses only its record; its share mode entry goes when another open finds it
-# stale. scavenger_cleanup() logs NT_STATUS_CANNOT_DELETE (an open still in
+# whose record has no file id (stock stores a new file's only for a durable
+# open) loses only its record; its share mode entry goes when another open finds
+# it stale. scavenger_cleanup() logs NT_STATUS_CANNOT_DELETE (an open still in
 # use, such as one reconnected before its timer fired) at debug level, where
 # stock logs a warning, and the scavenger ignores a message of the wrong size.
 0077-smbd-release-orphaned-durable-opens.patch|release durable opens left by dead smbds
@@ -210,6 +201,13 @@
 # value into its sign bit, which is undefined (UBSan reports it on every read
 # that checks a lock). Compute it unsigned.
 0085-locking-posix-max-lock-offset.patch|largest positive off_t without a signed overflow
+# With "fruit:encoding = native", string_replace.c turns the U+F029 a Mac sends
+# for the last dot of a name into ".", also when nothing or only a dot is left
+# before it. The name U+F029 became "." and the name "." U+F029 became "..",
+# after smbd had checked the client's path for both, so the second one named the
+# directory above. Keep the code point in those two names, as macOS never sends
+# them for "." and "..".
+0087-string-replace-keep-dot-names.patch|a mapped last dot never makes "." or ".."
 
 # 2. Upstream proposals.
 # Changes upstream would have to agree to; they need no appliance patch.
@@ -255,6 +253,19 @@
 # a busy helper is freed. A helper stuck in a hung read keeps its slot
 # until the read returns, as a pool thread would.
 0031-aio-fork-max-children.patch|bounded aio_fork helpers with FIFO backpressure
+# A Mac sends the last dot or space of a name as U+F029 or U+F028. With
+# "fruit:encoding = native" Samba stores the real character (upstream bug
+# 11255), as AFP does, but it used to store the code point itself, and disks
+# hold names of both kinds. A Mac cannot tell them apart: it lists a folder
+# stored the old way and then fails to open it, and saving an old file or
+# creating an old folder again makes a second one beside it. Such a name means
+# the code point if one is stored with it, else, as for a new name, the real
+# character. This patch only finds them; 0088 renames them. If a folder holds
+# both spellings of a name, the code point's opens, as it did before Samba
+# mapped the character, so an update never changes which file a name means; 0088
+# says what becomes of the other. Only paths with a component
+# ending in one of the two cost extra lookups, one for each.
+0086-catia-old-dot-space-names.patch|find names stored with a Mac's encoded last dot or space
 
 # 3. Build and toolchain.
 # Samba marks some generated tools as hostcc but still lets waf inherit
@@ -478,9 +489,7 @@
 # opens finish closing, but grant the timeout the client asked for, as upstream
 # does (at most 300 seconds, 60 for none): macOS fails Time Machine's reconnect
 # timeout setting unless the grant matches its request, and never uses the
-# grant to decide a reconnect. These retries can take an open over before the
-# scavenger hears it was disconnected, so its "not marked disconnected" line,
-# level 0 in stock, moves to level 3: that is a normal reconnect.
+# grant to decide a reconnect.
 0024-durable-open-live-retry.patch|defer live durable-open reconnects for up to 90 seconds
 # Workaround for a macOS bug: macOS sends each request through a kernel call
 # with a 5 s send timeout that reports success when the timeout cuts the send
@@ -644,6 +653,38 @@
 # upstream's regular-file check. Only non-Mac connections see
 # FILE_SUPPORTS_REPARSE_POINTS, so macOS keeps creating XSym.
 0060-smbd-native-links-convert-on-close.patch|new SMB links become native links when their creator closes them
+# 7d. Names as AFP stores them.
+# 0086 opens names stored with a Mac's code point for a last dot or space;
+# this renames them to the real character as they are saved, so that a disk
+# comes to hold only the names Apple's AFP server uses. Reading changes nothing.
+# A name is renamed, with every folder above it, once a save is complete: when
+# the client closes a file it stored data in, when its rename onto the name
+# succeeds, or when it makes a folder or a file there. Not at the open, which
+# can still be refused or never write; not after a failed write or a dropped
+# connection; and not for an attribute or resource fork, as macOS writes some
+# just from opening a document. The client sees no change: both spellings are
+# one name to it, and open handles stay open. A handle whose cached path was
+# renamed has it looked up again, which costs one lookup for each call on a
+# handle below a name not renamed yet. Two clients can save in one folder at
+# once: a lookup that another smbd's rename overtakes starts over, and what that
+# smbd just stored under the real name is not taken for AFP's.
+#
+# Only the last character changes. HFS finds a name whatever its case, so the
+# client's spelling can differ from the disk's, which getattrlist(2) gives:
+# Apple's kernels have that call (487), and it reads no folder. If it fails, the
+# old name stays until the next save.
+#
+# If the real name is taken, by something AFP stored, that is hidden: the code
+# point's opens, and a file stored both ways is listed once. Any change to the
+# one that opens deals with the hidden one, or it would turn up in its place. A
+# file is replaced by a save, and removed when the client removes or renames the
+# one that hid it: that one is in general the newer. A folder or a link is no
+# older version of anything: it is moved aside to "NAME (AFP)", or "NAME (AFP 2)"
+# and so on, where clients can open it for the first time. The log names each of
+# these (tc_rename_on_save, level 0). What was hidden is noted before the client's
+# own removal or rename, so that a file another client stores right after it is
+# not taken for AFP's. A rename that fails leaves the old name, which still opens.
+0088-catia-store-real-names-on-save.patch|a save renames names stored with a Mac's encoded last dot or space
 
 # 8. Diagnostics.
 # Log each step of a client's durable reconnect at level 3, prefixed

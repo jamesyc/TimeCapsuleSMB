@@ -108,9 +108,9 @@ diff --git a/lib/pthreadpool/pthreadpool_tevent.c b/lib/pthreadpool/pthreadpool_
  /*
   * glue destruction is only called with
   * glue_mutex already locked either from
-@@ -346,6 +362,15 @@ static int pthreadpool_tevent_register_ev(struct pthreadpool_tevent *pool,
+@@ -352,6 +368,15 @@ done:
  	}
- 	return 0;
+ 	return ret;
  }
 +#else
 +static int pthreadpool_tevent_register_ev(struct pthreadpool_tevent *pool,
@@ -124,7 +124,7 @@ diff --git a/lib/pthreadpool/pthreadpool_tevent.c b/lib/pthreadpool/pthreadpool_
  
  static void pthreadpool_tevent_job_fn(void *private_data);
  static void pthreadpool_tevent_job_done(struct tevent_context *ctx,
-@@ -427,16 +452,20 @@ struct tevent_req *pthreadpool_tevent_job_send(
+@@ -433,16 +458,20 @@ struct tevent_req *pthreadpool_tevent_job_send(
  	 */
  	talloc_set_destructor(state, pthreadpool_tevent_job_state_destructor);
  
@@ -145,7 +145,7 @@ diff --git a/lib/pthreadpool/pthreadpool_tevent.c b/lib/pthreadpool/pthreadpool_
  
  	return req;
  }
-@@ -456,8 +485,10 @@ static int pthreadpool_tevent_job_signal(int jobid,
+@@ -462,8 +491,10 @@ static int pthreadpool_tevent_job_signal(int jobid,
  	struct pthreadpool_tevent_job_state *state = talloc_get_type_abort(
  		job_private_data, struct pthreadpool_tevent_job_state);
  	struct tevent_threaded_context *tctx = NULL;
@@ -156,7 +156,7 @@ diff --git a/lib/pthreadpool/pthreadpool_tevent.c b/lib/pthreadpool/pthreadpool_
  
  	if (state->pool == NULL) {
  		/* The pthreadpool_tevent is already gone */
-@@ -510,17 +541,23 @@ static void pthreadpool_tevent_job_done(struct tevent_context *ctx,
+@@ -516,17 +547,23 @@ static void pthreadpool_tevent_job_done(struct tevent_context *ctx,
  		private_data, struct pthreadpool_tevent_job_state);
  
  	if (state->pool != NULL) {

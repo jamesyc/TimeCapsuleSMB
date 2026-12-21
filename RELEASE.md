@@ -2,22 +2,52 @@
 
 TimeCapsuleSMB releases contain the macOS app bundle, the Python CLI, boot scripts, and checked-in static NetBSD binaries used by deploy. The release process should make it clear which artifacts were shipped and how to verify them.
 
-## Samba 4.25.1
+## Samba 4.25.4
 
-The current Samba build is pinned to `samba-4.25.1`. 4.25.0 brought in upstream
-stream parent-directory resolution and AFP_AfpInfo stat fixes. 4.25.1 is a
-bug-fix release, and most of its fixes are in parts we do not build (CTDB,
-`vfs_ceph_rgw`). Two touch modules we use, and neither changes what the
-device does. The `vfs_acl_xattr` crash needs an `flistxattr` call with a
-zero-length buffer, and nothing above `acl_xattr` in our VFS stack sends one. The rename
-fix (bug 16261) keeps the existing spelling when a rename with replace targets
-a name that differs only in case. On case-insensitive HFS, smbd's lookup finds
-the file under the client's spelling, so the file still takes the name the
-client sent; `dir_device.py`'s `replace-case` case checks this. The downstream
-series fixes NetBSD stream extent error handling, so deleting a file or directory
-with metadata does not fail after removing only its primary stream. It also
-preserves lookup and I/O failures instead of reporting false success. 4.25.1
-does not include the extent fix, so the series still carries it.
+The current Samba build is pinned to `samba-4.25.4`. 4.25.3 and 4.25.4 are
+security releases. Most of their fixes are in the AD domain controller and in
+RPC services we do not build. The changes since 4.25.1 that matter most on the
+device:
+
+- An SMB session can no longer be reauthenticated as another user
+  (CVE-2026-120972, 4.25.3).
+- AES-128-GMAC signing is gone (CVE-2026-126983, 4.25.3), so
+  `server smb3 signing algorithms` no longer lists it. Macs already signed with
+  AES-128-CMAC.
+- A failed `fork()` no longer uses up one of `max smbd processes`
+  (CVE-2026-135111, 4.25.2).
+- `fruit:encoding = native` stores the last dot or space of a name as itself
+  (bug 11255, 4.25.2). Earlier releases stored the code point a Mac sends for
+  it. Patch 0086 finds names stored either way. Patch 0088 renames an old one,
+  with every folder above it, once a save in it is complete, so a disk comes to
+  hold only the names AFP uses; names that are only read stay as they are. A
+  release up to v3.9.0 lists names saved with the real character but cannot open
+  them.
+- **An update can delete files stored over AFP.** A folder can hold one name in
+  both spellings: a file saved over AFP, or over SSH or rsync, and one saved
+  over SMB by a release up to v3.9.0. A Mac sees one name, and it opens the file
+  saved over SMB, as before. The first change to it over SMB (a save, a rename,
+  a move or a delete) also deletes the other file, even if that one was changed
+  later. The release notes have to say so. Folders are never deleted: the other
+  one is renamed to `NAME (AFP)`. `smbd`'s log names what it deletes or renames
+  this way (`tc_rename_on_save`), but it is capped at 128 KiB and holds only the
+  latest. `dir_device.py`'s `dot-space-names`, `rename-on-save` and
+  `hidden-names` cases check all this. The disk's own spelling of a name comes
+  from a system call only Apple's kernels have (`getattrlist`), so run these
+  cases on a NetBSD 4 and a NetBSD 6 device before a release.
+- Failed durable reconnects give the handle back (bugs 16390 and 16464, 4.25.2).
+  Our patch 0080 is upstream now and is dropped. 0082 keeps only the release of
+  the byte-range locks and the lease.
+- Deleting a folder while another client opens files no longer crashes `smbd`
+  (bug 16463, 4.25.2).
+- talloc's array functions no longer truncate large element counts to 32 bits
+  (CVE-2026-151236, 4.25.4).
+- Builds without robust mutexes no longer log "mutexes requested but not
+  available" (bug 16236, 4.25.2).
+
+The series still fixes NetBSD stream extent error handling, so deleting a file
+or directory with metadata does not fail after removing only its primary stream,
+and lookup and I/O failures are reported instead of false success.
 
 The existing NetBSD SDKs are retained. A const-preserving charset fallback
 supports their older GCC versions, and the embedded srvsvc and durable-cookie

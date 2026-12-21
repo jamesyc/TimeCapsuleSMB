@@ -44,7 +44,7 @@ diff --git a/source3/modules/util_reparse.c b/source3/modules/util_reparse.c
 diff --git a/source3/modules/vfs_fruit.c b/source3/modules/vfs_fruit.c
 --- a/source3/modules/vfs_fruit.c
 +++ b/source3/modules/vfs_fruit.c
-@@ -929,6 +929,8 @@ static NTSTATUS check_aapl(vfs_handle_struct *handle,
+@@ -930,6 +930,8 @@ static NTSTATUS check_aapl(vfs_handle_struct *handle,
  				      blob);
  	if (NT_STATUS_IS_OK(status)) {
  		global_fruit_config.nego_aapl = true;
@@ -128,7 +128,7 @@ diff --git a/source3/smbd/filename.c b/source3/smbd/filename.c
 diff --git a/source3/smbd/files.c b/source3/smbd/files.c
 --- a/source3/smbd/files.c
 +++ b/source3/smbd/files.c
-@@ -882,7 +882,13 @@ NTSTATUS read_symlink_reparse(TALLOC_CTX *mem_ctx,
+@@ -888,7 +888,13 @@ NTSTATUS read_symlink_reparse(TALLOC_CTX *mem_ctx,
  		goto fail;
  	}
  
@@ -232,7 +232,7 @@ diff --git a/source3/smbd/proto.h b/source3/smbd/proto.h
 diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
 --- a/source3/smbd/smb2_create.c
 +++ b/source3/smbd/smb2_create.c
-@@ -1407,7 +1407,9 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
+@@ -1403,7 +1403,9 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
  
  		mode_t mode = state->result->fsp_name->st.st_ex_mode;
  
@@ -243,7 +243,7 @@ diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
  			/*
  			 * Only open files and dirs without
  			 * FILE_OPEN_REPARSE_POINT
-@@ -1875,7 +1877,8 @@ static void smbd_smb2_create_after_exec(struct tevent_req *req)
+@@ -1902,7 +1904,8 @@ static void smbd_smb2_create_after_exec(struct tevent_req *req)
  	state->out_file_attributes = fdos_mode(state->result);
  
  	if ((state->out_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) &&

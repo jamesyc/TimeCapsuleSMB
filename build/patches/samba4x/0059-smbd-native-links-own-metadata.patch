@@ -1,7 +1,7 @@
 diff --git a/source3/modules/vfs_catia.c b/source3/modules/vfs_catia.c
 --- a/source3/modules/vfs_catia.c
 +++ b/source3/modules/vfs_catia.c
-@@ -1016,6 +1016,33 @@ catia_fstreaminfo(struct vfs_handle_struct *handle,
+@@ -1144,6 +1144,33 @@ catia_fstreaminfo(struct vfs_handle_struct *handle,
  	*_num_streams = 0;
  	*_streams = NULL;
  
@@ -32,10 +32,10 @@ diff --git a/source3/modules/vfs_catia.c b/source3/modules/vfs_catia.c
 +		goto translate;
 +	}
 +
- 	ret = catia_string_replace_allocate(handle->conn,
- 					    smb_fname->base_name,
- 					    &mapped_name,
-@@ -1049,6 +1076,8 @@ catia_fstreaminfo(struct vfs_handle_struct *handle,
+ 	ret = catia_path_to_unix(
+ 		handle, handle->conn->cwd_fsp, smb_fname, &mapped_name);
+ 	if (ret != 0) {
+@@ -1175,6 +1202,8 @@ catia_fstreaminfo(struct vfs_handle_struct *handle,
  		return status;
  	}
  
@@ -44,7 +44,7 @@ diff --git a/source3/modules/vfs_catia.c b/source3/modules/vfs_catia.c
  	/*
  	 * Translate stream names just like the base names
  	 */
-@@ -1203,6 +1232,7 @@ static ssize_t catia_fgetxattr(struct vfs_handle_struct *handle,
+@@ -1329,6 +1358,7 @@ static ssize_t catia_fgetxattr(struct vfs_handle_struct *handle,
  			       void *value,
  			       size_t size)
  {
@@ -52,7 +52,7 @@ diff --git a/source3/modules/vfs_catia.c b/source3/modules/vfs_catia.c
  	char *mapped_xattr_name = NULL;
  	ssize_t result;
  	int ret;
-@@ -1216,9 +1246,21 @@ static ssize_t catia_fgetxattr(struct vfs_handle_struct *handle,
+@@ -1342,9 +1372,21 @@ static ssize_t catia_fgetxattr(struct vfs_handle_struct *handle,
  		return -1;
  	}
  
@@ -74,7 +74,7 @@ diff --git a/source3/modules/vfs_catia.c b/source3/modules/vfs_catia.c
  	TALLOC_FREE(mapped_xattr_name);
  
  	return result;
-@@ -1249,6 +1291,7 @@ static int catia_fremovexattr(struct vfs_handle_struct *handle,
+@@ -1375,6 +1417,7 @@ static int catia_fremovexattr(struct vfs_handle_struct *handle,
  			      struct files_struct *fsp,
  			      const char *name)
  {
@@ -82,7 +82,7 @@ diff --git a/source3/modules/vfs_catia.c b/source3/modules/vfs_catia.c
  	char *mapped_name = NULL;
  	int ret;
  
-@@ -1261,8 +1304,15 @@ static int catia_fremovexattr(struct vfs_handle_struct *handle,
+@@ -1387,8 +1430,15 @@ static int catia_fremovexattr(struct vfs_handle_struct *handle,
  		return -1;
  	}
  
@@ -98,7 +98,7 @@ diff --git a/source3/modules/vfs_catia.c b/source3/modules/vfs_catia.c
  	TALLOC_FREE(mapped_name);
  
  	return ret;
-@@ -1275,6 +1325,7 @@ static int catia_fsetxattr(struct vfs_handle_struct *handle,
+@@ -1401,6 +1451,7 @@ static int catia_fsetxattr(struct vfs_handle_struct *handle,
  			   size_t size,
  			   int flags)
  {
@@ -106,7 +106,7 @@ diff --git a/source3/modules/vfs_catia.c b/source3/modules/vfs_catia.c
  	char *mapped_xattr_name = NULL;
  	int ret;
  
-@@ -1287,9 +1338,16 @@ static int catia_fsetxattr(struct vfs_handle_struct *handle,
+@@ -1413,9 +1464,16 @@ static int catia_fsetxattr(struct vfs_handle_struct *handle,
  		return -1;
  	}
  
@@ -251,7 +251,7 @@ diff --git a/source3/modules/vfs_default.c b/source3/modules/vfs_default.c
 diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_xattr.c
 --- a/source3/modules/vfs_streams_xattr.c
 +++ b/source3/modules/vfs_streams_xattr.c
-@@ -688,9 +688,19 @@ static int streams_xattr_fstat(vfs_handle_struct *handle, files_struct *fsp,
+@@ -689,9 +689,19 @@ static int streams_xattr_fstat(vfs_handle_struct *handle, files_struct *fsp,
  		return -1;
  	}
  

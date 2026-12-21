@@ -91,7 +91,7 @@ diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_x
  	if (size < 1) {
  		errno = EINVAL;
  		return -1;
-@@ -883,6 +923,7 @@ static int streams_xattr_openat(struct vfs_handle_struct *handle,
+@@ -884,6 +924,7 @@ static int streams_xattr_openat(struct vfs_handle_struct *handle,
  	char *raw_stream_name = NULL;
  	int fakefd = -1;
  	bool set_empty_xattr = false;
@@ -99,7 +99,7 @@ diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_x
  	int ret;
  	bool is_default = false;
  
-@@ -951,6 +992,8 @@ static int streams_xattr_openat(struct vfs_handle_struct *handle,
+@@ -952,6 +993,8 @@ static int streams_xattr_openat(struct vfs_handle_struct *handle,
  
  	TALLOC_FREE(val);
  
@@ -108,7 +108,7 @@ diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_x
  	if (how->flags & O_TRUNC) {
  		set_empty_xattr = true;
  	}
-@@ -1019,6 +1062,8 @@ static int streams_xattr_openat(struct vfs_handle_struct *handle,
+@@ -1020,6 +1063,8 @@ static int streams_xattr_openat(struct vfs_handle_struct *handle,
  	sio->fsp_name_ptr = fsp->fsp_name;
  	sio->handle = handle;
  	sio->fsp = fsp;
@@ -117,7 +117,7 @@ diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_x
  
  	return fakefd;
  
-@@ -1501,6 +1546,7 @@ static int streams_xattr_connect(vfs_handle_struct *handle,
+@@ -1502,6 +1547,7 @@ static int streams_xattr_connect(vfs_handle_struct *handle,
  		return -1;
  	}
  	config->max_extents = max_xattrs - 1;
@@ -125,7 +125,7 @@ diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_x
  
  	SMB_VFS_HANDLE_SET_DATA(handle, config,
  				NULL, struct stream_xattr_config,
-@@ -1509,6 +1555,74 @@ static int streams_xattr_connect(vfs_handle_struct *handle,
+@@ -1510,6 +1556,74 @@ static int streams_xattr_connect(vfs_handle_struct *handle,
  	return 0;
  }
  
@@ -200,7 +200,7 @@ diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_x
  static ssize_t streams_xattr_pwrite(vfs_handle_struct *handle,
  				    files_struct *fsp, const void *data,
  				    size_t n, off_t offset)
-@@ -1563,6 +1677,7 @@ static ssize_t streams_xattr_pwrite(vfs_handle_struct *handle,
+@@ -1564,6 +1678,7 @@ static ssize_t streams_xattr_pwrite(vfs_handle_struct *handle,
  			"filesystem manpages prior to increasing this limit.\n",
  			sio->xattr_name, sio->base);
  		errno = EOVERFLOW;
@@ -208,7 +208,7 @@ diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_x
  		return -1;
  	}
  
-@@ -1606,8 +1721,12 @@ static ssize_t streams_xattr_pwrite(vfs_handle_struct *handle,
+@@ -1607,8 +1722,12 @@ static ssize_t streams_xattr_pwrite(vfs_handle_struct *handle,
  	TALLOC_FREE(val);
  
  	if (ret == -1) {
@@ -221,7 +221,7 @@ diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_x
  
  	return n;
  }
-@@ -1887,6 +2006,23 @@ static int streams_xattr_ftruncate(struct vfs_handle_struct *handle,
+@@ -1888,6 +2007,23 @@ static int streams_xattr_ftruncate(struct vfs_handle_struct *handle,
  		return -1;
  	}
  
@@ -245,7 +245,7 @@ diff --git a/source3/modules/vfs_streams_xattr.c b/source3/modules/vfs_streams_x
  	tmp = talloc_realloc_zero(talloc_tos(), val, char, offset + 1);
  	if (tmp == NULL) {
  		TALLOC_FREE(val);
-@@ -1906,8 +2042,12 @@ static int streams_xattr_ftruncate(struct vfs_handle_struct *handle,
+@@ -1907,8 +2043,12 @@ static int streams_xattr_ftruncate(struct vfs_handle_struct *handle,
  	TALLOC_FREE(val);
  
  	if (ret == -1) {

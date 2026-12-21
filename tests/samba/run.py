@@ -70,7 +70,7 @@ NATIVE_LINKS_CASES = ("apple_format", "format_limits", "parse_rejects", "convert
                       "convert_refused", "sole_open", "commit_races", "commit_failures", "rollback_races",
                       "metadata", "read_xsym", "write_xsym", "reparse_created", "reparse_refused", "capabilities",
                       "dos_mode", "nofollow_errno")
-CATIA_LINKS_CASES = ("catia_links",)
+CATIA_LINKS_CASES = ("catia_links", "dot_space_names", "rename_on_save", "hidden_names")
 AT_EMULATION_CASES = ("calls", "absolute", "errors", "flags", "renamed", "rename", "long_paths",
                       "cross_directory", "listing_changes", "fds", "times", "time_range", "time_conversion", "fdopendir")
 FILE_GROWTH_CASES = ("unchecked", "stale_size", "fits", "exceeds", "boundary", "not_hfs", "no_volume",
@@ -146,7 +146,7 @@ def stage(source: Path) -> None:
     # The expiry of one open (patch 0077), which the walk calls.
     head = "static bool scavenger_cleanup(const struct scavenger_message *msg)"
     (modules / "tc_scavenger_cleanup.inc").write_text(cut(scavenger, head, head) + "\n")
-    # The durable reconnect's byte-range lock steps (patches 0080 and 0082),
+    # The durable reconnect's byte-range lock steps (patch 0082),
     # with the record parse and store and the locked-record wrapper that owns
     # their br_lck, for tc_durable_reconnect_test. Each piece is in the order
     # its callers need; brl_parse_data()'s definition, not its declaration.

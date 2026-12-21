@@ -351,6 +351,17 @@ A disk operation on the device has waited for minutes without finishing, such as
 
 Apple's disk checker (`fsck_hfs`) ended with a crash signal, such as SIGBUS (exit status 138), before it finished. It usually crashes at the same place on the same volume, so another Disk Repair on the device will not get further; file sharing comes back with the restart that follows the repair. To repair the volume, connect the disk to a Mac (an internal disk through a SATA-to-USB adapter) and run First Aid in Disk Utility.
 
+#### A folder with "(AFP)" in its name appeared
+
+Nothing is wrong, and nothing in the folder was deleted. This happens only to names that end in a dot or a space.
+
+TimeCapsuleSMB up to v3.9.0 stored such names differently from Apple's own file sharing (AFP). A disk used with both can hold two folders that both appear as `Notes.`, and a Mac could only open the one saved with TimeCapsuleSMB. The first time something is saved in that folder, or it is renamed, moved or deleted, the other one is renamed to `Notes. (AFP)`, so you can open it too. Finder can cause this without you changing anything, because it saves a hidden `.DS_Store` file in folders it shows.
+
+What to do: look inside the `(AFP)` folder, move anything you want to keep into the normal folder, and delete the rest.
+
+- Files are different. If a file was stored both ways, the first save, rename, move or delete of the one you can open also deletes the AFP copy.
+- Deleting a folder that contains such a pair of folders can fail the first time, because the `(AFP)` folder has just appeared in it. Delete it again.
+
 #### SSH does not turn on
 
 Turning on SSH restarts the device. When that fails, Configure and “Enable SSH” tell three cases apart:
@@ -363,7 +374,7 @@ Turning on SSH restarts the device. When that fails, Configure and “Enable SSH
 
 #### Is this secure?
 
-It's *probably* fine for a home network, but if you're very sensitive about security this is not the software for you. Use at your own risk. It's using a build of Samba 4.25.1 currently.
+It's *probably* fine for a home network, but if you're very sensitive about security this is not the software for you. Use at your own risk. It's using a build of Samba 4.25.4 currently.
 
 #### Can I keep separate private folders for different Time Capsule users?
 

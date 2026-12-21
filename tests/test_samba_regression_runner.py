@@ -523,7 +523,7 @@ def test_stock_sections_are_sections_1_and_2_in_order(tmp_path):
 
 def test_stock_sections_of_this_series():
     names = run.stock_sections(run.ROOT / "build/patches/samba4x/series")
-    assert names[0].startswith("0063-") and names[-1].startswith("0031-")
+    assert names[0].startswith("0063-") and names[-1].startswith("0086-")
     assert any(n.startswith("0084-") for n in names) and any(n.startswith("0085-") for n in names)
     assert not any(n.startswith(("0001-", "0038-", "0072-")) for n in names)
 

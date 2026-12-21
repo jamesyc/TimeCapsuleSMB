@@ -12,7 +12,7 @@ diff --git a/source3/librpc/idl/open_files.idl b/source3/librpc/idl/open_files.i
 diff --git a/source3/smbd/files.c b/source3/smbd/files.c
 --- a/source3/smbd/files.c
 +++ b/source3/smbd/files.c
-@@ -2288,9 +2288,20 @@ bool file_find_subpath(files_struct *dir_fsp)
+@@ -2299,9 +2299,20 @@ bool file_find_subpath(files_struct *dir_fsp)
  		if (fsp == dir_fsp) {
  			continue;
  		}
@@ -352,7 +352,7 @@ diff --git a/source3/smbd/smb2_reply.c b/source3/smbd/smb2_reply.c
  /****************************************************************************
   We need to check if the source path is a parent directory of the destination
   (ie. a rename of /foo/bar/baz -> /foo/bar/baz/bibble/bobble. If so we must
-@@ -1618,6 +1846,14 @@ inform_others:
+@@ -1636,6 +1864,14 @@ inform_others:
  
  		TALLOC_FREE(lck);
  

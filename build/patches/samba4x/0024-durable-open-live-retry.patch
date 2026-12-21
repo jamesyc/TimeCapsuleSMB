@@ -22,27 +22,10 @@ diff --git a/source3/smbd/proto.h b/source3/smbd/proto.h
  bool defer_smb1_sharing_violation(struct smb_request *req);
  NTSTATUS create_directory(connection_struct *conn,
  			  struct smb_request *req,
-diff --git a/source3/smbd/scavenger.c b/source3/smbd/scavenger.c
---- a/source3/smbd/scavenger.c
-+++ b/source3/smbd/scavenger.c
-@@ -836,7 +836,12 @@ static void scavenger_add_timer(struct smbd_scavenger_state *state,
- 	if (global != NULL) {
- 		if (!global->persistent) {
- 			if (!server_id_is_disconnected(&global->server_id)) {
--				DBG_ERR("Open [0x%"PRIx64"] fileid [%s] is "
-+				/*
-+				 * A reconnect can take the open over before
-+				 * this message arrives; it is live again, with
-+				 * nothing to expire.
-+				 */
-+				DBG_NOTICE("Open [0x%"PRIx64"] fileid [%s] is "
- 					"not marked disconnected\n",
- 					msg->open_persistent_id,
- 					file_id_str_buf(msg->file_id, &idbuf));
 diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
 --- a/source3/smbd/smb2_create.c
 +++ b/source3/smbd/smb2_create.c
-@@ -702,6 +702,7 @@ struct smbd_smb2_create_state {
+@@ -701,6 +701,7 @@ struct smbd_smb2_create_state {
  	bool update_open;
  	bool durable_requested;
  	uint32_t durable_timeout_msec;
@@ -50,7 +33,7 @@ diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
  	bool do_durable_reconnect;
  	uint64_t persistent_id;
  	bool persistent_requested;
-@@ -1130,6 +1131,32 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
+@@ -1142,6 +1143,32 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
  					       lease_key,
  					       now,
  					       &state->op);
@@ -83,7 +66,7 @@ diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
  		if (tevent_req_nterror(req, status)) {
  			DBG_NOTICE("smb2srv_open_recreate failed: %s\n",
  				   nt_errstr(status));
-@@ -1508,6 +1535,16 @@ static void smbd_smb2_cc_before_exec_dhc2q(struct tevent_req *req)
+@@ -1527,6 +1554,16 @@ static void smbd_smb2_cc_before_exec_dhc2q(struct tevent_req *req)
  		 */
  		state->durable_timeout_msec = (60*1000);
  	}
@@ -100,7 +83,7 @@ diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
  
  	if ((durable_v2_flags & SMB2_DHANDLE_FLAG_PERSISTENT) &&
  	    (server_caps & SMB2_CAP_PERSISTENT_HANDLES) &&
-@@ -2020,7 +2057,7 @@ static void smbd_smb2_create_after_exec(struct tevent_req *req)
+@@ -2049,7 +2086,7 @@ static void smbd_smb2_create_after_exec(struct tevent_req *req)
  			durable_v2_response_flags = SMB2_DHANDLE_FLAG_PERSISTENT;
  		}
  
@@ -112,7 +95,7 @@ diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
 diff --git a/source3/smbd/smbXsrv_open.c b/source3/smbd/smbXsrv_open.c
 --- a/source3/smbd/smbXsrv_open.c
 +++ b/source3/smbd/smbXsrv_open.c
-@@ -1294,10 +1294,20 @@ static void smb2srv_open_recreate_fn(
+@@ -1344,10 +1344,20 @@ static void smb2srv_open_recreate_fn(
  	TDB_DATA key = dbwrap_record_get_key(rec);
  	struct smbXsrv_open_global *global = NULL;
  	struct GUID_txt_buf buf1, buf2;
@@ -134,7 +117,7 @@ diff --git a/source3/smbd/smbXsrv_open.c b/source3/smbd/smbXsrv_open.c
  		DBG_WARNING("smbXsrv_open_global_verify_record for %s "
  			    "failed: %s\n",
  			    tdb_data_dbg(key),
-@@ -1349,6 +1359,23 @@ static void smb2srv_open_recreate_fn(
+@@ -1399,6 +1409,23 @@ static void smb2srv_open_recreate_fn(
  		goto not_found;
  	}
  
