@@ -22,7 +22,7 @@ let package = Package(
     dependencies: [
         // The app's updater. Exact, so a release builds the version its
         // packaging and signing were checked against; Dependabot proposes bumps.
-        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1")
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.11.0")
     ],
     targets: [
         .target(
