@@ -3043,10 +3043,9 @@ def _doctor_check_deployed_version(target: DoctorTarget, remote: RemoteAccess, s
 
 def _setting_value_text(flash_key: str, value: str | int) -> str:
     text = str(value)
-    if flash_key in ("ATA_IDLE_SECONDS", "ATA_STANDBY"):
-        # atactl setidle 0 / setstandby 0 turn the timer off; no standby value
-        # leaves the disk's own.
-        return "unchanged" if not text else "off" if text == "0" else f"{text} s"
+    if flash_key == "ATA_IDLE_SECONDS":
+        # atactl setidle 0 turns the timer off.
+        return "off" if text == "0" else f"{text} s"
     return "on" if text == "1" else "off"
 
 

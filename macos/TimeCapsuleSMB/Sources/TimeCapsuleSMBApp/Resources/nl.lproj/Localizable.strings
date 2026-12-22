@@ -60,7 +60,6 @@
 "app_settings.appearance" = "Uiterlijk";
 "app_settings.default_bonjour_timeout" = "Time-out voor apparaatdetectie (seconden)";
 "app_settings.error.ata_idle" = "De ATA-inactiviteitstijd moet een niet-negatief aantal seconden zijn, hoogstens 86400.";
-"app_settings.error.ata_standby" = "De ATA-stand-bytijd moet leeg zijn of een niet-negatief aantal seconden zijn.";
 "app_settings.error.bonjour_timeout" = "De time-out voor apparaatdetectie moet minstens 5 seconden zijn.";
 "app_settings.error.corrupt" = "App-instellingen konden niet worden gelezen: %@";
 "app_settings.error.mount_wait" = "De wachttijd voor koppelen moet een niet-negatief geheel getal zijn.";
@@ -668,7 +667,6 @@
 "overview.discovery.waiting" = "Apparaatdetectie begint zodra de app-runtime gereed is.";
 "operation.error.already_running" = "Er is al een andere bewerking actief.";
 "workflow.error.ata_idle_seconds_invalid" = "De ATA-inactiviteitstijd moet een niet-negatief aantal seconden zijn, hoogstens 86400.";
-"workflow.error.ata_standby_invalid" = "De ATA-stand-bytijd moet leeg zijn of een niet-negatief aantal seconden zijn.";
 "workflow.error.deploy_options_invalid" = "De opties voor installeren / bijwerken zijn ongeldig.";
 "workflow.error.flash_backup_required" = "Maak een back-up en controleer de firmware voordat u flashbewerkingen plant.";
 "workflow.error.flash_plan_required" = "Plan het geselecteerde schrijven naar flash voordat u het uitvoert.";
@@ -727,7 +725,6 @@
 "profile_editor.error.duplicate_host" = "Een ander opgeslagen apparaat maakt al gebruik van deze host.";
 "profile_editor.error.host_required" = "Host is vereist.";
 "profile_editor.error.ata_idle_seconds_invalid" = "De ATA-inactiviteitstijd moet een niet-negatief aantal seconden zijn, hoogstens 86400.";
-"profile_editor.error.ata_standby_invalid" = "De ATA-stand-bytijd moet leeg zijn of een niet-negatief aantal seconden zijn.";
 "profile_editor.error.mount_wait_invalid" = "De wachttijd voor koppelen moet een niet-negatief geheel getal zijn.";
 "profile_editor.error.password_required" = "Een opgeslagen wachtwoord is vereist om de host te wijzigen.";
 "profile_editor.reset" = "Resetten";
@@ -1842,15 +1839,11 @@
 
 "settings.seconds" = "seconden";
 
-"settings.unchanged" = "Ongewijzigd";
-
 "profile_editor.details" = "Profieldetails";
 
 "settings.note.mount" = "Wachttijd per koppelpoging tijdens installatie.";
 
-"settings.note.idle" = "0 schakelt de inactiviteitstimer uit.";
-
-"settings.note.standby" = "Laat leeg om de huidige instelling te behouden; 0 schakelt stand-by uit.";
+"settings.note.idle" = "0 schakelt de inactiviteitstimer uit. De Apple-firmware kan een inactieve schijf na ongeveer 3 minuten toch stoppen.";
 
 "settings.note.nbns" = "Apples ingebouwde NetBIOS-detectie start automatisch.";
 
@@ -1877,8 +1870,6 @@
 "settings.mount" = "Wachttijd voor koppelen";
 
 "settings.idle" = "ATA-inactiviteit";
-
-"settings.standby" = "ATA-stand-by";
 
 // Discovery validation and permission recovery.
 "discovery.permission_unknown" = "Toegang tot het lokale netwerk kon niet worden bevestigd. Apparaatdetectie gaat door.";

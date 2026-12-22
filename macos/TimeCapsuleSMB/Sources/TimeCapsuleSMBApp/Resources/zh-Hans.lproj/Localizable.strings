@@ -60,7 +60,6 @@
 "app_settings.appearance" = "外观";
 "app_settings.default_bonjour_timeout" = "发现超时（秒）";
 "app_settings.error.ata_idle" = "ATA 空闲时间必须为不超过 86400 的非负秒数。";
-"app_settings.error.ata_standby" = "ATA 待机时间必须留空或为非负秒数。";
 "app_settings.error.bonjour_timeout" = "发现超时必须至少为 5 秒。";
 "app_settings.error.corrupt" = "无法读取应用设置：%@";
 "app_settings.error.mount_wait" = "挂载等待时间必须是非负整数。";
@@ -668,7 +667,6 @@
 "overview.discovery.waiting" = "应用运行环境就绪后将开始发现设备。";
 "operation.error.already_running" = "已有另一个操作正在运行。";
 "workflow.error.ata_idle_seconds_invalid" = "ATA 空闲时间必须为不超过 86400 的非负秒数。";
-"workflow.error.ata_standby_invalid" = "ATA 待机时间必须留空或为非负秒数。";
 "workflow.error.deploy_options_invalid" = "安装 / 更新选项无效。";
 "workflow.error.flash_backup_required" = "规划闪存工作前，请先备份并检查固件。";
 "workflow.error.flash_plan_required" = "运行前请先规划所选闪存写入。";
@@ -727,7 +725,6 @@
 "profile_editor.error.duplicate_host" = "另一个保存的设备已使用此主机。";
 "profile_editor.error.host_required" = "主机为必填。";
 "profile_editor.error.ata_idle_seconds_invalid" = "ATA 空闲时间必须为不超过 86400 的非负秒数。";
-"profile_editor.error.ata_standby_invalid" = "ATA 待机时间必须留空或为非负秒数。";
 "profile_editor.error.mount_wait_invalid" = "挂载等待时间必须是非负整数。";
 "profile_editor.error.password_required" = "更改主机需要保存的密码。";
 "profile_editor.reset" = "重置";
@@ -1842,15 +1839,11 @@
 
 "settings.seconds" = "秒";
 
-"settings.unchanged" = "保持不变";
-
 "profile_editor.details" = "配置详情";
 
 "settings.note.mount" = "安装时每次挂载尝试的等待时间。";
 
-"settings.note.idle" = "设为 0 可禁用空闲计时器。";
-
-"settings.note.standby" = "留空以保留当前设置；设为 0 可禁用待机。";
+"settings.note.idle" = "设为 0 可禁用空闲计时器。苹果固件仍可能在约 3 分钟后停止空闲的磁盘。";
 
 "settings.note.nbns" = "苹果内置的 NetBIOS 发现服务会自动运行。";
 
@@ -1877,8 +1870,6 @@
 "settings.mount" = "挂载等待";
 
 "settings.idle" = "ATA 空闲";
-
-"settings.standby" = "ATA 待机";
 
 // Discovery validation and permission recovery.
 "discovery.permission_unknown" = "无法确认本地网络访问权限。发现将继续。";

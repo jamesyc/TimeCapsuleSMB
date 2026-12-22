@@ -1211,7 +1211,7 @@ MaSt = (
         self.assertIn("VFS_AIO_FORK_ENABLED=1\n", rendered)
         self.assertIn("DISKD_USE_VOLUME_ATTEMPTS=2\n", rendered)
         self.assertIn("ATA_IDLE_SECONDS=300\n", rendered)
-        self.assertIn("ATA_STANDBY=''\n", rendered)
+        self.assertNotIn("ATA_STANDBY", rendered)
         self.assertNotIn("NBNS_ENABLED=", rendered)
         self.assertIn("RSYNC_ENABLED=0\n", rendered)
         self.assertIn("SMBD_DEBUG_LOGGING=1\n", rendered)
@@ -1494,12 +1494,7 @@ MaSt = (
                 self.assertIn(f"\nVFS_AIO_FORK_ENABLED={expected}\n", rendered)
 
     def test_flash_runtime_config_uses_drive_settings_from_config(self) -> None:
-        config = AppConfig.from_values(
-            {
-                "TC_ATA_IDLE_SECONDS": "0",
-                "TC_ATA_STANDBY": "0",
-            }
-        )
+        config = AppConfig.from_values({"TC_ATA_IDLE_SECONDS": "0"})
 
         rendered = render_flash_runtime_config(
             config,
@@ -1508,7 +1503,6 @@ MaSt = (
         )
 
         self.assertIn("ATA_IDLE_SECONDS=0\n", rendered)
-        self.assertIn("ATA_STANDBY=0\n", rendered)
 
 
     def test_deployment_plan_uses_flash_pointer_and_single_private_payload(self) -> None:

@@ -14,7 +14,6 @@ struct DeviceAdvancedSettingsFields: View {
     @Binding var debugLogging: Bool
     @Binding var mountWaitSeconds: String
     @Binding var ataIdleSeconds: String
-    @Binding var ataStandby: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -22,8 +21,6 @@ struct DeviceAdvancedSettingsFields: View {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                     timing("settings.mount", note: "settings.note.mount", text: $mountWaitSeconds)
                     timing("settings.idle", note: "settings.note.idle", text: $ataIdleSeconds)
-                    timing("settings.standby", note: "settings.note.standby", text: $ataStandby,
-                           placeholder: L10n.string("settings.unchanged"))
                 }
             }
             group("settings.group.sharing") {
@@ -81,12 +78,12 @@ struct DeviceAdvancedSettingsFields: View {
         }
     }
 
-    private func timing(_ title: String, note key: String, text: Binding<String>, placeholder: String = "") -> some View {
+    private func timing(_ title: String, note key: String, text: Binding<String>) -> some View {
         GridRow(alignment: .firstTextBaseline) {
             Text(L10n.string(title)).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    TextField(placeholder, text: text)
+                    TextField("", text: text)
                         .accessibilityLabel(L10n.string(title))
                         .frame(width: 110)
                     Text(L10n.string("settings.seconds")).foregroundStyle(.secondary)

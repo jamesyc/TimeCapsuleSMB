@@ -60,7 +60,6 @@
 "app_settings.appearance" = "Aussehen";
 "app_settings.default_bonjour_timeout" = "Zeitlimit für die Gerätesuche (Sekunden)";
 "app_settings.error.ata_idle" = "Die ATA-Leerlaufzeit muss eine nicht negative Zahl von Sekunden bis höchstens 86400 sein.";
-"app_settings.error.ata_standby" = "Die ATA-Standby-Zeit muss leer oder eine nicht negative Zahl von Sekunden sein.";
 "app_settings.error.bonjour_timeout" = "Das Zeitlimit für die Gerätesuche muss mindestens 5 Sekunden betragen.";
 "app_settings.error.corrupt" = "App-Einstellungen konnten nicht gelesen werden: %@";
 "app_settings.error.mount_wait" = "Die Wartezeit beim Einbinden muss eine nicht negative ganze Zahl sein.";
@@ -668,7 +667,6 @@
 "overview.discovery.waiting" = "Die Gerätesuche beginnt, sobald die App-Laufzeitumgebung bereit ist.";
 "operation.error.already_running" = "Ein anderer Vorgang wird bereits ausgeführt.";
 "workflow.error.ata_idle_seconds_invalid" = "Die ATA-Leerlaufzeit muss eine nicht negative Zahl von Sekunden bis höchstens 86400 sein.";
-"workflow.error.ata_standby_invalid" = "Die ATA-Standby-Zeit muss leer oder eine nicht negative Zahl von Sekunden sein.";
 "workflow.error.deploy_options_invalid" = "Die Optionen für Installation / Aktualisierung sind ungültig.";
 "workflow.error.flash_backup_required" = "Sichern und prüfen Sie die Firmware, bevor Sie Flash-Vorgänge planen.";
 "workflow.error.flash_plan_required" = "Planen Sie den ausgewählten Flash-Schreibvorgang vor der Ausführung.";
@@ -727,7 +725,6 @@
 "profile_editor.error.duplicate_host" = "Ein anderes gespeichertes Gerät verwendet diesen Host bereits.";
 "profile_editor.error.host_required" = "Host ist erforderlich.";
 "profile_editor.error.ata_idle_seconds_invalid" = "Die ATA-Leerlaufzeit muss eine nicht negative Zahl von Sekunden bis höchstens 86400 sein.";
-"profile_editor.error.ata_standby_invalid" = "Die ATA-Standby-Zeit muss leer oder eine nicht negative Zahl von Sekunden sein.";
 "profile_editor.error.mount_wait_invalid" = "Die Wartezeit beim Einbinden muss eine nicht negative ganze Zahl sein.";
 "profile_editor.error.password_required" = "Zum Wechseln des Hosts ist ein gespeichertes Passwort erforderlich.";
 "profile_editor.reset" = "Zurücksetzen";
@@ -1842,15 +1839,11 @@
 
 "settings.seconds" = "Sekunden";
 
-"settings.unchanged" = "Unverändert";
-
 "profile_editor.details" = "Profildetails";
 
 "settings.note.mount" = "Wartezeit je Einbindungsversuch bei der Installation.";
 
-"settings.note.idle" = "0 deaktiviert den Leerlauf-Timer.";
-
-"settings.note.standby" = "Leer lassen, um die aktuelle Einstellung beizubehalten; 0 deaktiviert Standby.";
+"settings.note.idle" = "0 deaktiviert den Leerlauf-Timer. Die Apple-Firmware kann eine inaktive Festplatte trotzdem nach etwa 3 Minuten anhalten.";
 
 "settings.note.nbns" = "Apples integrierte NetBIOS-Erkennung läuft automatisch.";
 
@@ -1877,8 +1870,6 @@
 "settings.mount" = "Wartezeit beim Einbinden";
 
 "settings.idle" = "ATA-Leerlauf";
-
-"settings.standby" = "ATA-Standby";
 
 // Discovery validation and permission recovery.
 "discovery.permission_unknown" = "Der Zugriff auf das lokale Netzwerk konnte nicht bestätigt werden. Die Gerätesuche wird fortgesetzt.";

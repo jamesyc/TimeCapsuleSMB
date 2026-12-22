@@ -60,7 +60,6 @@
 "app_settings.appearance" = "Внешний вид";
 "app_settings.default_bonjour_timeout" = "Время ожидания обнаружения (секунды)";
 "app_settings.error.ata_idle" = "Время простоя ATA должно быть неотрицательным числом секунд, не больше 86400.";
-"app_settings.error.ata_standby" = "Время ожидания ATA должно быть пустым или неотрицательным числом секунд.";
 "app_settings.error.bonjour_timeout" = "Время ожидания обнаружения должно составлять не менее 5 секунд.";
 "app_settings.error.corrupt" = "Не удалось прочитать настройки приложения: %@";
 "app_settings.error.mount_wait" = "Ожидание монтирования должно быть неотрицательным целым числом.";
@@ -668,7 +667,6 @@
 "overview.discovery.waiting" = "Обнаружение начинается после подготовки среды выполнения приложения.";
 "operation.error.already_running" = "Другая операция уже выполняется.";
 "workflow.error.ata_idle_seconds_invalid" = "Время простоя ATA должно быть неотрицательным числом секунд, не больше 86400.";
-"workflow.error.ata_standby_invalid" = "Время ожидания ATA должно быть пустым или неотрицательным числом секунд.";
 "workflow.error.deploy_options_invalid" = "Недопустимые параметры установки / обновления.";
 "workflow.error.flash_backup_required" = "Создайте резервную копию и проверьте прошивку перед планированием операций с флеш-памятью.";
 "workflow.error.flash_plan_required" = "Спланируйте выбранную запись во флеш-память перед выполнением.";
@@ -727,7 +725,6 @@
 "profile_editor.error.duplicate_host" = "Другое сохраненное устройство уже использует этот хост.";
 "profile_editor.error.host_required" = "Требуется хост.";
 "profile_editor.error.ata_idle_seconds_invalid" = "Время простоя ATA должно быть неотрицательным числом секунд, не больше 86400.";
-"profile_editor.error.ata_standby_invalid" = "Время ожидания ATA должно быть пустым или неотрицательным числом секунд.";
 "profile_editor.error.mount_wait_invalid" = "Ожидание монтирования должно быть неотрицательным целым числом.";
 "profile_editor.error.password_required" = "Для смены хоста необходим сохраненный пароль.";
 "profile_editor.reset" = "Сброс";
@@ -1842,15 +1839,11 @@
 
 "settings.seconds" = "секунд";
 
-"settings.unchanged" = "Без изменений";
-
 "profile_editor.details" = "Сведения о профиле";
 
 "settings.note.mount" = "Ожидание каждой попытки монтирования при установке.";
 
-"settings.note.idle" = "0 отключает таймер простоя.";
-
-"settings.note.standby" = "Пустое поле сохраняет настройку; 0 отключает режим ожидания.";
+"settings.note.idle" = "0 отключает таймер простоя. Прошивка Apple все равно может остановить неиспользуемый диск примерно через 3 минуты.";
 
 "settings.note.nbns" = "Встроенная служба обнаружения NetBIOS от Apple работает автоматически.";
 
@@ -1877,8 +1870,6 @@
 "settings.mount" = "Ожидание монтирования";
 
 "settings.idle" = "Простой ATA";
-
-"settings.standby" = "Ожидание ATA";
 
 // Discovery validation and permission recovery.
 "discovery.permission_unknown" = "Не удалось подтвердить доступ к локальной сети. Обнаружение продолжится.";

@@ -21,7 +21,6 @@ final class DeviceProfileEditorStoreTests: XCTestCase {
             "duplicateHost",
             "mountWaitInvalid",
             "ataIdleSecondsInvalid",
-            "ataStandbyInvalid",
             "passwordRequired"
         ])
     }
@@ -57,18 +56,6 @@ final class DeviceProfileEditorStoreTests: XCTestCase {
             draft.ataIdleSeconds = invalid
             XCTAssertThrowsError(try draft.validatedSettings()) { error in
                 XCTAssertEqual(error as? DeviceProfileEditorValidationError, .ataIdleSecondsInvalid)
-            }
-        }
-
-        draft.ataIdleSeconds = "300"
-        draft.ataStandby = ""
-        XCTAssertNil(try draft.validatedSettings().ataStandby)
-        draft.ataStandby = "0"
-        XCTAssertEqual(try draft.validatedSettings().ataStandby, 0)
-        for invalid in ["-1", "1.5", "abc"] {
-            draft.ataStandby = invalid
-            XCTAssertThrowsError(try draft.validatedSettings()) { error in
-                XCTAssertEqual(error as? DeviceProfileEditorValidationError, .ataStandbyInvalid)
             }
         }
     }
@@ -138,7 +125,6 @@ final class DeviceProfileEditorStoreTests: XCTestCase {
         store.draft.debugLogging = true
         store.draft.mountWaitSeconds = "45"
         store.draft.ataIdleSeconds = "0"
-        store.draft.ataStandby = "0"
 
         await store.save(profile: profile)
         try await waitUntilStoreState { store.state == .saved }
@@ -158,8 +144,7 @@ final class DeviceProfileEditorStoreTests: XCTestCase {
             vfsAIOForkEnabled: true,
             debugLogging: true,
             mountWaitSeconds: 45,
-            ataIdleSeconds: 0,
-            ataStandby: 0
+            ataIdleSeconds: 0
         ))
         let call = try XCTUnwrap(fixture.runner.calls.first)
         XCTAssertEqual(call.operation, "update-config-settings")
@@ -173,7 +158,7 @@ final class DeviceProfileEditorStoreTests: XCTestCase {
         for (name, edit, cleared) in [
             ("advertise AFP", { (store: DeviceProfileEditorStore) in store.draft.mdnsAdvertiseAFP.toggle() }, true),
             ("rsync", { (store: DeviceProfileEditorStore) in store.draft.rsyncEnabled.toggle() }, true),
-            ("ATA standby", { (store: DeviceProfileEditorStore) in store.draft.ataStandby = "120" }, true),
+            ("ATA idle", { (store: DeviceProfileEditorStore) in store.draft.ataIdleSeconds = "120" }, true),
             ("display name", { (store: DeviceProfileEditorStore) in store.draft.displayName = "Renamed" }, false),
             ("mount wait", { (store: DeviceProfileEditorStore) in store.draft.mountWaitSeconds = "45" }, false),
         ] {
@@ -358,10 +343,9 @@ final class DeviceProfileEditorStoreTests: XCTestCase {
         store.draft.host = first.host
         store.draft.mountWaitSeconds = "bad"
         store.draft.ataIdleSeconds = "also-bad"
-        store.draft.ataStandby = "still-bad"
         await store.save(profile: first)
         XCTAssertEqual(store.state, .invalid)
-        XCTAssertEqual(store.validationErrors, [.mountWaitInvalid, .ataIdleSecondsInvalid, .ataStandbyInvalid])
+        XCTAssertEqual(store.validationErrors, [.mountWaitInvalid, .ataIdleSecondsInvalid])
         XCTAssertEqual(fixture.runner.calls, [])
     }
 
@@ -465,7 +449,6 @@ final class DeviceProfileEditorStoreTests: XCTestCase {
         store.draft.debugLogging = true
         store.draft.mountWaitSeconds = "60"
         store.draft.ataIdleSeconds = "0"
-        store.draft.ataStandby = "0"
 
         await store.save(profile: profile)
 
@@ -491,7 +474,6 @@ final class DeviceProfileEditorStoreTests: XCTestCase {
         XCTAssertEqual(call.params["vfs_aio_fork_enabled"], .bool(true))
         XCTAssertEqual(call.params["debug_logging"], .bool(true))
         XCTAssertEqual(call.params["ata_idle_seconds"], .number(0))
-        XCTAssertEqual(call.params["ata_standby"], .number(0))
 
         let saved = try XCTUnwrap(fixture.registry.profile(id: profile.id))
         XCTAssertEqual(saved.id, profile.id)
@@ -511,8 +493,7 @@ final class DeviceProfileEditorStoreTests: XCTestCase {
             vfsAIOForkEnabled: true,
             debugLogging: true,
             mountWaitSeconds: 60,
-            ataIdleSeconds: 0,
-            ataStandby: 0
+            ataIdleSeconds: 0
         ))
     }
 

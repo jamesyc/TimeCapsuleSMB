@@ -325,7 +325,6 @@ class CliConfigureTests(CliTestCase):
         self.assertEqual(fake_values["TC_DISABLE_SMB_ENCRYPTION"], "false")
         self.assertEqual(fake_values["TC_FRUIT_METADATA_NETATALK"], "true")
         self.assertEqual(fake_values["TC_ATA_IDLE_SECONDS"], "300")
-        self.assertEqual(fake_values["TC_ATA_STANDBY"], "")
         uuid.UUID(fake_values["TC_CONFIGURE_ID"])
         telemetry_values = result.mocks.telemetry_factory.call_args.args[0].values
         self.assertEqual(telemetry_values["TC_CONFIGURE_ID"], fake_values["TC_CONFIGURE_ID"])
@@ -640,9 +639,9 @@ class CliConfigureTests(CliTestCase):
                 self.assertEqual(disabled.rc, 0)
                 self.assertEqual(disabled.values[config_key], "false")
 
-    def test_configure_hidden_ata_args_write_drive_settings(self) -> None:
+    def test_configure_hidden_ata_idle_arg_writes_the_drive_timer(self) -> None:
         result = self.run_configure_cli(
-            ["--ata-idle-seconds", "0", "--ata-standby", "0"],
+            ["--ata-idle-seconds", "0"],
             prompt_side_effect=self.configure_prompt_defaults(),
             probe_state=self.make_probe_state(self.make_probe_result_unreachable()),
             confirm=True,
@@ -650,7 +649,6 @@ class CliConfigureTests(CliTestCase):
         )
         self.assertEqual(result.rc, 0)
         self.assertEqual(result.values["TC_ATA_IDLE_SECONDS"], "0")
-        self.assertEqual(result.values["TC_ATA_STANDBY"], "0")
 
     def test_configure_refuses_an_idle_time_the_device_would_run_as_300(self) -> None:
         stderr = io.StringIO()
@@ -867,13 +865,10 @@ class CliConfigureTests(CliTestCase):
         self.assertNotIn(password, telemetry_error)
         result.mocks.write_env_file.assert_not_called()
 
-    def test_configure_preserves_existing_ata_settings(self) -> None:
+    def test_configure_preserves_the_existing_ata_idle_time(self) -> None:
         result = self.run_configure_cli(
             [],
-            existing_values={
-                "TC_ATA_IDLE_SECONDS": "42",
-                "TC_ATA_STANDBY": "0",
-            },
+            existing_values={"TC_ATA_IDLE_SECONDS": "42"},
             prompt_side_effect=self.configure_prompt_defaults(),
             probe_state=self.make_probe_state(self.make_probe_result_unreachable()),
             confirm=True,
@@ -881,9 +876,8 @@ class CliConfigureTests(CliTestCase):
         )
         self.assertEqual(result.rc, 0)
         self.assertEqual(result.values["TC_ATA_IDLE_SECONDS"], "42")
-        self.assertEqual(result.values["TC_ATA_STANDBY"], "0")
 
-    def test_configure_saves_default_ata_settings_when_existing_env_lacks_them(self) -> None:
+    def test_configure_saves_the_default_ata_idle_time_when_existing_env_lacks_it(self) -> None:
         result = self.run_configure_cli(
             [],
             existing_values={
@@ -899,9 +893,8 @@ class CliConfigureTests(CliTestCase):
 
         self.assertEqual(result.rc, 0)
         self.assertEqual(result.values["TC_ATA_IDLE_SECONDS"], DEFAULTS["TC_ATA_IDLE_SECONDS"])
-        self.assertEqual(result.values["TC_ATA_STANDBY"], DEFAULTS["TC_ATA_STANDBY"])
         self.assertIn("TC_ATA_IDLE_SECONDS=300", rendered)
-        self.assertIn("TC_ATA_STANDBY=''", rendered)
+        self.assertNotIn("TC_ATA_STANDBY", rendered)
 
     def test_configure_airport_extreme_keeps_hidden_internal_share_root_default(self) -> None:
         def fake_prompt(label, default, _secret):

@@ -57,7 +57,6 @@ COMMON_PARAMS = frozenset({
 MANAGED_SETTING_PARAMS = frozenset({
     "any_protocol",
     "ata_idle_seconds",
-    "ata_standby",
     "debug_logging",
     "disable_smb_encryption",
     "fruit_metadata_netatalk",

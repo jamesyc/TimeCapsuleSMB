@@ -226,10 +226,12 @@ import os,sys,json
 from pathlib import Path
 # NetBSD resolves bare wdN names to the raw disk. An absolute block-device
 # path fails to open while its HFS volume is mounted (issue #360).
-result=1 if sys.argv[1].startswith('/dev/') else 0
+# It refuses a timer of 1-4 s or over 5.5 hours.
+root=Path(os.environ['TC_TEST_ROOT']);seconds=int(sys.argv[3])
+result=1 if sys.argv[1].startswith('/dev/') or 0<seconds<5 or seconds>19800 or (root/'atactl-fails').exists() else 0
 with (Path(os.environ['TC_TEST_ROOT'])/'events').open('a') as out:
     out.write(json.dumps(dict(kind='command',role='ata',args=sys.argv[1:],result=result))+'\\n')
-if result:print('atactl: '+sys.argv[1]+': Device busy',file=sys.stderr)
+if result:print('atactl: '+sys.argv[1]+': refused',file=sys.stderr)
 sys.exit(result)
 ''')
     executable('acp','''
@@ -3626,23 +3628,52 @@ def test_ata_tuning_runs_at_start_and_preference_change_not_healthy_rechecks(man
     (root/'config').write_text('TELEMETRY=1\n');process.send_signal(signal.SIGHUP)
     wait(started('telemetry'))
     assert len([e for e in events() if e['role']=='ata'])==1
-    (root/'config').write_text('TELEMETRY=1\nATA_IDLE_SECONDS=900\nATA_STANDBY=1800\n')
+    (root/'config').write_text('TELEMETRY=1\nATA_IDLE_SECONDS=1800\n')
     process.send_signal(signal.SIGHUP)
-    wait(lambda rows:len([e for e in rows if e['role']=='ata'])==3)
+    wait(lambda rows:len([e for e in rows if e['role']=='ata'])==2)
     assert [e['args'] for e in events() if e['role']=='ata'][-2:]==[
-        ['wd0','setidle','900'],['wd0','setstandby','1800']]
+        ['wd0','setidle','300'],['wd0','setidle','1800']]
 
 
-@pytest.mark.parametrize('disk,idle,standby', [('wd0',100,100),('wd1',0,0)])
-def test_mounted_ata_disk_timer_commands_succeed(manager,disk,idle,standby):
+@pytest.mark.parametrize('disk,idle,timer', [
+    ('wd0','100','100'),('wd1','0','0'),('sd0','100','100'),('sd0','0','0'),
+    # atactl refuses 1-4 s and more than 5.5 hours.
+    ('sd0','1','5'),('sd0','4','5'),('sd0','5','5'),
+    ('sd0','19800','19800'),('sd0','19801','19800'),('sd0','86400','19800')])
+def test_mounted_ata_disk_gets_a_timer_atactl_accepts(manager,disk,idle,timer):
     root,start,events,wait,inventory,volumes=manager
     volumes[0]['deviceName']=disk;inventory(volumes)
-    (root/'config').write_text(f'ATA_IDLE_SECONDS={idle}\nATA_STANDBY={standby}\n')
+    (root/'config').write_text(f'ATA_IDLE_SECONDS={idle}\n')
     start();wait(started('smbd'))
     commands=[e for e in events() if e['role']=='ata']
-    assert len(commands)==2 and all(e['result']==0 for e in commands)
-    assert [e['args'] for e in commands]==[
-        [disk,'setidle',str(idle)],[disk,'setstandby',str(standby)]]
+    assert [(e['args'],e['result']) for e in commands]==[([disk,'setidle',timer],0)]
+
+
+def test_failed_ata_timer_is_logged_and_does_not_stop_samba(manager):
+    root,start,events,wait,inventory,volumes=manager
+    (root/'atactl-fails').touch()
+    start();wait(started('smbd'))
+    until(root,lambda:f'command {root}/atactl failed or timed out (exit=1' in runtime_log(root))
+
+
+def test_ata_timers_skip_usb_disks(manager):
+    """A USB disk is sdN like the internal disk of some models (issue #468):
+    only the internal one is tuned, even when both are mounted."""
+    root,start,events,wait,inventory,volumes=manager
+    assert (volumes[0]['deviceName'],volumes[1]['deviceName'])==('sd0','sd1')
+    (root/'config').write_text('ATA_IDLE_SECONDS=600\n')
+    start();wait(started('smbd'))
+    assert [e['args'] for e in events() if e['role']=='ata']==[
+        ['sd0','setidle','600']]
+
+
+def test_ata_timers_skip_a_device_with_only_a_usb_disk(manager):
+    root,start,events,wait,inventory,volumes=manager
+    inventory(volumes[1:])
+    usb=root/'dk3/.samba4';(usb/'private').mkdir(parents=True)
+    (usb/'smbd').write_bytes((root/'dk2/.samba4/smbd').read_bytes());(usb/'smbd').chmod(0o755)
+    start();wait(started('smbd'))
+    assert not [e for e in events() if e['role']=='ata']
 
 
 def test_manager_death_cancels_inventory_job_and_its_acp(manager):

@@ -148,7 +148,6 @@ class ConfigureFlowRequest:
     vfs_aio_fork_enabled: bool | None = None
     debug_logging: bool | None = None
     ata_idle_seconds: object | None = None
-    ata_standby: object | None = None
     probe: Callable[[SshConnection], ProbedDeviceState] | None = None
     write_env: Callable[[Path, Mapping[str, str]], None] | None = None
 
@@ -395,7 +394,6 @@ def run_configure_flow(
         vfs_aio_fork_enabled=request.vfs_aio_fork_enabled,
         debug_logging=request.debug_logging,
         ata_idle_seconds=request.ata_idle_seconds,
-        ata_standby=request.ata_standby,
     )
 
     callbacks.stage("ssh_probe")
@@ -659,7 +657,6 @@ def build_configure_env_values(
     vfs_aio_fork_enabled: bool | None = None,
     debug_logging: bool | None = None,
     ata_idle_seconds: object | None = None,
-    ata_standby: object | None = None,
 ) -> dict[str, str]:
     values = build_managed_config_env_values(
         existing,
@@ -674,7 +671,6 @@ def build_configure_env_values(
         vfs_aio_fork_enabled=vfs_aio_fork_enabled,
         debug_logging=debug_logging,
         ata_idle_seconds=ata_idle_seconds,
-        ata_standby=ata_standby,
     )
     values.update({
         "TC_HOST": host,
@@ -699,7 +695,6 @@ def build_managed_config_env_values(
     vfs_aio_fork_enabled: bool | None = None,
     debug_logging: bool | None = None,
     ata_idle_seconds: object | None = None,
-    ata_standby: object | None = None,
 ) -> dict[str, str]:
     """Apply profile-managed settings without changing device identity or credentials."""
     smb = effective_smb_security(
@@ -752,11 +747,6 @@ def build_managed_config_env_values(
             )
             if ata_idle_seconds is None
             else _ata_idle_config_value(ata_idle_seconds)
-        ),
-        "TC_ATA_STANDBY": (
-            existing_config_value_or_default(existing, "TC_ATA_STANDBY", "ATA standby timer")
-            if ata_standby is None
-            else _optional_unsigned_config_value(ata_standby, "TC_ATA_STANDBY")
         ),
     })
     return values

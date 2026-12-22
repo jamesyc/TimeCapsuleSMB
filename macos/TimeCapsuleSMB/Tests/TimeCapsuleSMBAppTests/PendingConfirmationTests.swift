@@ -26,7 +26,6 @@ final class PendingConfirmationTests: XCTestCase {
             noWait: true,
             debugLogging: true,
             ataIdleSeconds: 0,
-            ataStandby: 0,
             mountWait: 45
         )
 
@@ -37,7 +36,6 @@ final class PendingConfirmationTests: XCTestCase {
         XCTAssertNil(params["no_reboot"])
         XCTAssertEqual(params["debug_logging"], .bool(true))
         XCTAssertEqual(params["ata_idle_seconds"], .number(0))
-        XCTAssertEqual(params["ata_standby"], .number(0))
         XCTAssertEqual(params["mount_wait"], .number(45))
         XCTAssertEqual(params["no_wait"], .bool(true))
         XCTAssertEqual(params["internal_share_use_disk_root"], .bool(false))
@@ -64,7 +62,6 @@ final class PendingConfirmationTests: XCTestCase {
             vfsAIOForkEnabled: true,
             debugLogging: false,
             ataIdleSeconds: 0,
-            ataStandby: nil,
             mountWait: 30
         )
 
@@ -79,7 +76,6 @@ final class PendingConfirmationTests: XCTestCase {
         XCTAssertEqual(params["vfs_aio_fork_enabled"], .bool(true))
         XCTAssertEqual(params["debug_logging"], .bool(false))
         XCTAssertEqual(params["ata_idle_seconds"], .number(0))
-        XCTAssertEqual(params["ata_standby"], .string(""))
         XCTAssertNil(params["credentials"])
     }
 
@@ -102,9 +98,7 @@ final class PendingConfirmationTests: XCTestCase {
             anyProtocol: true,
             fruitMetadataNetatalk: true,
             vfsAIOForkEnabled: true,
-            ataIdleSeconds: 0,
-            ataStandby: nil,
-            includeAtaStandby: true
+            ataIdleSeconds: 0
         )
 
         XCTAssertNil(params["host"])
@@ -118,7 +112,6 @@ final class PendingConfirmationTests: XCTestCase {
         XCTAssertEqual(params["fruit_metadata_netatalk"], .bool(true))
         XCTAssertEqual(params["vfs_aio_fork_enabled"], .bool(true))
         XCTAssertEqual(params["ata_idle_seconds"], .number(0))
-        XCTAssertEqual(params["ata_standby"], .string(""))
     }
 
     func testConfigureParamsDefaultBareManualHostToRootUser() {
@@ -161,8 +154,7 @@ final class PendingConfirmationTests: XCTestCase {
             vfsAIOForkEnabled: true,
             debugLogging: true,
             mountWaitSeconds: 45,
-            ataIdleSeconds: 0,
-            ataStandby: nil
+            ataIdleSeconds: 0
         )
 
         let params = OperationParams.Configure.updateSettings(settings)
@@ -177,7 +169,6 @@ final class PendingConfirmationTests: XCTestCase {
         XCTAssertEqual(params["vfs_aio_fork_enabled"], .bool(true))
         XCTAssertEqual(params["debug_logging"], .bool(true))
         XCTAssertEqual(params["ata_idle_seconds"], .number(0))
-        XCTAssertEqual(params["ata_standby"], .string(""))
         XCTAssertNil(params["rsync_enabled"])
         XCTAssertNil(params["mount_wait"])
     }

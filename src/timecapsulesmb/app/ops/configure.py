@@ -125,7 +125,6 @@ def update_config_settings_operation(
             vfs_aio_fork_enabled=optional_bool_param(params, "vfs_aio_fork_enabled"),
             debug_logging=optional_bool_param(params, "debug_logging"),
             ata_idle_seconds=params.get("ata_idle_seconds") if "ata_idle_seconds" in params else None,
-            ata_standby=params.get("ata_standby") if "ata_standby" in params else None,
         )
     except ValueError as exc:
         raise AppOperationError(str(exc), code=ErrorCode.VALIDATION_FAILED) from exc
@@ -265,7 +264,6 @@ def configure_operation(params: dict[str, object], context: AppOperationContext)
                     parse_bool(existing.get("TC_DEBUG_LOGGING", DEFAULTS["TC_DEBUG_LOGGING"])),
                 ),
                 ata_idle_seconds=params.get("ata_idle_seconds") if "ata_idle_seconds" in params else None,
-                ata_standby=params.get("ata_standby") if "ata_standby" in params else None,
                 probe=probe_for_context,
             ),
             callbacks=context.to_operation_callbacks(),

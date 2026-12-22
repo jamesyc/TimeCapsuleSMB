@@ -20,6 +20,10 @@ import Foundation
 ///   deploy and runtime summaries saved before summary keys existed, given
 ///   their keys.
 ///
+/// - 1 to 2: the removed ATA standby time. A drive has one timer, and older
+///   versions set it from the standby time last, so a saved one that atactl
+///   accepted (0, or 5 to 19800 seconds) becomes the idle time.
+///
 /// The profile's .env is not brought up to date: app versions before v3.0.0
 /// never wrote the settings there, and every operation that uses them
 /// (configure, update-config-settings, deploy, Checkup) gets all of them
@@ -27,7 +31,7 @@ import Foundation
 /// backend accepts what older versions saved there, such as an idle time
 /// past the limit, which it reads as the device does (300).
 enum DeviceProfileMigrations {
-    static let currentVersion = 1
+    static let currentVersion = 2
     /// The copy of devices.json kept before the first write that migrates it.
     static let backupFileName = "devices.json.before-format-1"
 
@@ -50,10 +54,10 @@ enum DeviceProfileMigrations {
 
     /// Brings saved `DeviceProfileSettings` JSON to the current keys: the old
     /// name of "turn off SMB encryption", the ignored opt-in aio_fork key,
-    /// combinations the device refuses, and an idle time past
-    /// `ValueParsers.maxAtaIdleSeconds`, which the device runs as 300: the
+    /// combinations the device refuses, an idle time past
+    /// `ValueParsers.maxAtaIdleSeconds`, which the device runs as 300 (the
     /// app no longer accepts one, and a Checkup would warn after every
-    /// install. App settings keep their default
+    /// install), and the removed ATA standby time. App settings keep their default
     /// device settings in the same form (AppSettingsRepository.load), so
     /// both run it; it can run any number of times.
     static func migrateSettings(_ settings: inout [String: Any]) {
@@ -68,6 +72,13 @@ enum DeviceProfileMigrations {
         }
         if let idle = settings["ataIdleSeconds"] as? Int, idle > ValueParsers.maxAtaIdleSeconds {
             settings["ataIdleSeconds"] = deviceAtaIdleFallbackSeconds
+        }
+        // Older profiles hold a number or its text. atactl refused the other
+        // values, so they never set the timer.
+        if let standby = settings.removeValue(forKey: "ataStandby"),
+           let seconds = ValueParsers.nonNegativeInteger("\(standby)"),
+           seconds == 0 || (5...19_800).contains(seconds) {
+            settings["ataIdleSeconds"] = seconds
         }
     }
 

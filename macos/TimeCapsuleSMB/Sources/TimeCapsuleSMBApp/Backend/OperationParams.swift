@@ -61,8 +61,6 @@ enum OperationParams {
             fruitMetadataNetatalk: Bool? = nil,
             vfsAIOForkEnabled: Bool? = nil,
             ataIdleSeconds: Int? = nil,
-            ataStandby: Int? = nil,
-            includeAtaStandby: Bool = false,
             localNetworkPreflight: LocalNetworkPreflightResult? = nil,
             addressSource: AddressSource? = nil,
             savedAirportMACs: [String] = []
@@ -93,9 +91,7 @@ enum OperationParams {
                 disableSMBEncryption: disableSMBEncryption,
                 fruitMetadataNetatalk: fruitMetadataNetatalk,
                 vfsAIOForkEnabled: vfsAIOForkEnabled,
-                ataIdleSeconds: ataIdleSeconds,
-                ataStandby: ataStandby,
-                includeAtaStandby: includeAtaStandby
+                ataIdleSeconds: ataIdleSeconds
             )) { _, new in new }
             params.merge(localNetworkPreflight?.telemetryFields ?? [:]) { _, new in new }
             return params
@@ -113,9 +109,7 @@ enum OperationParams {
                 disableSMBEncryption: settings.disableSMBEncryption,
                 fruitMetadataNetatalk: settings.fruitMetadataNetatalk,
                 vfsAIOForkEnabled: settings.vfsAIOForkEnabled,
-                ataIdleSeconds: settings.ataIdleSeconds,
-                ataStandby: settings.ataStandby,
-                includeAtaStandby: true
+                ataIdleSeconds: settings.ataIdleSeconds
             )
         }
 
@@ -130,9 +124,7 @@ enum OperationParams {
             disableSMBEncryption: Bool?,
             fruitMetadataNetatalk: Bool?,
             vfsAIOForkEnabled: Bool?,
-            ataIdleSeconds: Int?,
-            ataStandby: Int?,
-            includeAtaStandby: Bool
+            ataIdleSeconds: Int?
         ) -> [String: JSONValue] {
             var params: [String: JSONValue] = [:]
             let booleans: [(String, Bool?)] = [
@@ -154,11 +146,6 @@ enum OperationParams {
             }
             if let ataIdleSeconds {
                 params["ata_idle_seconds"] = .number(Double(ataIdleSeconds))
-            }
-            if let ataStandby {
-                params["ata_standby"] = .number(Double(ataStandby))
-            } else if includeAtaStandby {
-                params["ata_standby"] = .string("")
             }
             return params
         }
@@ -205,7 +192,6 @@ enum OperationParams {
             vfsAIOForkEnabled: Bool = DeviceProfileSettings.default.vfsAIOForkEnabled,
             debugLogging: Bool,
             ataIdleSeconds: Int,
-            ataStandby: Int?,
             mountWait: Double
         ) -> [String: JSONValue] {
             var params: [String: JSONValue] = [
@@ -224,11 +210,6 @@ enum OperationParams {
                 "mount_wait": .number(mountWait)
             ]
             params["ata_idle_seconds"] = .number(Double(ataIdleSeconds))
-            if let ataStandby {
-                params["ata_standby"] = .number(Double(ataStandby))
-            } else {
-                params["ata_standby"] = .string("")
-            }
             return params
         }
     }

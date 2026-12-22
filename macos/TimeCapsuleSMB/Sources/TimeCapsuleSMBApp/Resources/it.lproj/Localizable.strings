@@ -60,7 +60,6 @@
 "app_settings.appearance" = "Aspetto";
 "app_settings.default_bonjour_timeout" = "Timeout di rilevamento (secondi)";
 "app_settings.error.ata_idle" = "Il tempo di inattività ATA deve essere un numero non negativo di secondi, al massimo 86400.";
-"app_settings.error.ata_standby" = "Il tempo di standby ATA deve essere vuoto o un numero non negativo di secondi.";
 "app_settings.error.bonjour_timeout" = "Il timeout di rilevamento deve essere di almeno 5 secondi.";
 "app_settings.error.corrupt" = "Impossibile leggere le impostazioni dell’app: %@";
 "app_settings.error.mount_wait" = "L’attesa di montaggio deve essere un numero intero non negativo.";
@@ -668,7 +667,6 @@
 "overview.discovery.waiting" = "Il rilevamento inizia quando l’ambiente di esecuzione dell’app è pronto.";
 "operation.error.already_running" = "Un’altra operazione è già in esecuzione.";
 "workflow.error.ata_idle_seconds_invalid" = "Il tempo di inattività ATA deve essere un numero non negativo di secondi, al massimo 86400.";
-"workflow.error.ata_standby_invalid" = "Il tempo di standby ATA deve essere vuoto o un numero non negativo di secondi.";
 "workflow.error.deploy_options_invalid" = "Le opzioni di installazione / aggiornamento non sono valide.";
 "workflow.error.flash_backup_required" = "Esegui il backup e verifica il firmware prima di pianificare operazioni sulla memoria flash.";
 "workflow.error.flash_plan_required" = "Pianifica la scrittura flash selezionata prima di eseguirla.";
@@ -727,7 +725,6 @@
 "profile_editor.error.duplicate_host" = "Un altro dispositivo salvato utilizza già questo host.";
 "profile_editor.error.host_required" = "L’host è obbligatorio.";
 "profile_editor.error.ata_idle_seconds_invalid" = "Il tempo di inattività ATA deve essere un numero non negativo di secondi, al massimo 86400.";
-"profile_editor.error.ata_standby_invalid" = "Il tempo di standby ATA deve essere vuoto o un numero non negativo di secondi.";
 "profile_editor.error.mount_wait_invalid" = "L’attesa di montaggio deve essere un numero intero non negativo.";
 "profile_editor.error.password_required" = "Per modificare l’host è necessaria una password salvata.";
 "profile_editor.reset" = "Ripristina";
@@ -1842,15 +1839,11 @@
 
 "settings.seconds" = "secondi";
 
-"settings.unchanged" = "Invariato";
-
 "profile_editor.details" = "Dettagli del profilo";
 
 "settings.note.mount" = "Attesa per tentativo di montaggio durante l’installazione.";
 
-"settings.note.idle" = "0 disattiva il timer di inattività.";
-
-"settings.note.standby" = "Lascia vuoto per mantenere l’impostazione attuale; 0 disattiva lo standby.";
+"settings.note.idle" = "0 disattiva il timer di inattività. Il firmware Apple può comunque arrestare un disco inattivo dopo circa 3 minuti.";
 
 "settings.note.nbns" = "Il rilevamento NetBIOS integrato di Apple è automatico.";
 
@@ -1877,8 +1870,6 @@
 "settings.mount" = "Attesa montaggio";
 
 "settings.idle" = "Inattività ATA";
-
-"settings.standby" = "Standby ATA";
 
 // Discovery validation and permission recovery.
 "discovery.permission_unknown" = "Non è stato possibile confermare l’accesso alla rete locale. Il rilevamento continuerà.";

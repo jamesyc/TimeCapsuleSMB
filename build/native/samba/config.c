@@ -34,7 +34,6 @@ int tc_runtime_config_load(struct tc_runtime_config *config) {
                                   {"DISKD_USE_VOLUME_MOUNT_TIMEOUT_SECONDS", "", 0},
                                   {"DISKD_USE_VOLUME_MOUNT_POLL_SECONDS", "", 0},
                                   {"ATA_IDLE_SECONDS", "", 0},
-                                  {"ATA_STANDBY", "", 0},
                                   {"REQUIRE_SMB_SIGNING", "", 0}};
     struct utsname system;
     memset(config, 0, sizeof(*config));
@@ -63,13 +62,7 @@ int tc_runtime_config_load(struct tc_runtime_config *config) {
     config->mount_timeout = number(&items[13], 31, 0, 3600);
     config->mount_poll = number(&items[14], 3, 1, 60);
     config->ata_idle = number(&items[15], 300, 0, 86400);
-    config->require_signing = boolean(&items[17], 0);
-    if (items[16].present) {
-        if (strlen(items[16].value) >= sizeof(config->ata_standby) ||
-            strspn(items[16].value, "0123456789") != strlen(items[16].value))
-            return -1;
-        strcpy(config->ata_standby, items[16].value);
-    }
+    config->require_signing = boolean(&items[16], 0);
     if (config->telemetry < 0 || config->rsync < 0 || config->internal_root < 0 ||
         config->browse_compatibility < 0 || config->any_protocol < 0 || config->require_signing < 0 ||
         config->require_encryption < 0 || config->disable_encryption < 0 || config->netatalk < 0 ||

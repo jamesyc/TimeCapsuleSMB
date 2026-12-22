@@ -35,8 +35,6 @@ final class OperationParamsContractTests: XCTestCase {
             durationMilliseconds: 12,
             serviceType: "_smb._tcp"
         )
-        var settingsWithoutStandby = DeviceProfileSettings.default
-        settingsWithoutStandby.ataStandby = nil
         return [
             ("version-check", OperationParams.Readiness.versionCheck()),
             ("set-telemetry", OperationParams.Readiness.setTelemetry(enabled: true)),
@@ -59,23 +57,20 @@ final class OperationParamsContractTests: XCTestCase {
                 fruitMetadataNetatalk: true,
                 vfsAIOForkEnabled: true,
                 ataIdleSeconds: 600,
-                ataStandby: 5,
                 localNetworkPreflight: preflight,
                 savedAirportMACs: ["02:aa:bb:cc:dd:ee"]
             )),
             ("configure", OperationParams.Configure.save(
                 selectedRecord: .object(["name": .string("Time Capsule")]),
                 password: "pw",
-                debugLogging: false,
-                includeAtaStandby: true
+                debugLogging: false
             )),
             ("update-config-settings", OperationParams.Configure.updateSettings(.default)),
-            ("update-config-settings", OperationParams.Configure.updateSettings(settingsWithoutStandby)),
             ("doctor", OperationParams.Doctor.run(skipSSH: true, skipBonjour: true, skipSMB: true)),
             ("doctor", OperationParams.Doctor.run(localNetworkPreflight: preflight)),
-            ("doctor", OperationParams.Doctor.run(settings: settingsWithoutStandby, localNetworkPreflight: preflight)),
-            ("deploy", OperationParams.Deploy.params(noWait: true, debugLogging: true, ataIdleSeconds: 600, ataStandby: 5, mountWait: 30)),
-            ("deploy", OperationParams.Deploy.params(noWait: false, debugLogging: false, ataIdleSeconds: 600, ataStandby: nil, mountWait: 30)),
+            ("doctor", OperationParams.Doctor.run(settings: .default, localNetworkPreflight: preflight)),
+            ("deploy", OperationParams.Deploy.params(noWait: true, debugLogging: true, ataIdleSeconds: 600, mountWait: 30)),
+            ("deploy", OperationParams.Deploy.params(noWait: false, debugLogging: false, ataIdleSeconds: 600, mountWait: 30)),
             ("activate", OperationParams.Activation.params()),
             ("uninstall", OperationParams.Uninstall.params(noReboot: true, noWait: true, mountWait: 30)),
             ("fsck", OperationParams.Fsck.listVolumes(mountWait: 30)),

@@ -234,8 +234,6 @@ final class DeviceSetupWorkflow: ObservableObject {
                 fruitMetadataNetatalk: settings.fruitMetadataNetatalk,
                 vfsAIOForkEnabled: settings.vfsAIOForkEnabled,
                 ataIdleSeconds: settings.ataIdleSeconds,
-                ataStandby: settings.ataStandby,
-                includeAtaStandby: true,
                 localNetworkPreflight: localNetworkPreflight,
                 addressSource: addressSource,
                 savedAirportMACs: savedAirportMACs

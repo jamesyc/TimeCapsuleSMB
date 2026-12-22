@@ -60,7 +60,6 @@ final class DoctorStoreTests: XCTestCase {
         var settings = DeviceProfileSettings.default
         settings.mdnsAdvertiseAFP = true
         settings.rsyncEnabled = true
-        settings.ataStandby = nil
         let profile = DeviceProfile(
             id: "tc", displayName: "Time Capsule", host: "root@10.0.0.2", bonjourName: nil, bonjourFullname: nil,
             hostname: nil, addresses: [], syap: nil, model: nil, osName: nil, osRelease: nil, arch: nil,
@@ -75,7 +74,6 @@ final class DoctorStoreTests: XCTestCase {
         // The same values deploy sends, so Checkup compares the device with them.
         let params = try XCTUnwrap(runner.calls.first?.params)
         XCTAssertEqual(params["mdns_advertise_afp"], .bool(true))
-        XCTAssertEqual(params["ata_standby"], .string(""))
         XCTAssertEqual(params["ata_idle_seconds"], .number(Double(settings.ataIdleSeconds)))
         XCTAssertEqual(params["require_smb_signing"], .bool(settings.requireSMBSigning))
         // rsync is sent apart from the saved settings, as deploy sends it.

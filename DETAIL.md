@@ -481,7 +481,6 @@ The `service` image on flash also computes NT password hashes, prints `--print-*
 - `TC_VFS_AIO_FORK_DISABLED`
 - `TC_DEBUG_LOGGING`
 - `TC_ATA_IDLE_SECONDS`
-- `TC_ATA_STANDBY`
 - `TC_CONFIGURE_ID`
 
 `.bootstrap` values:
@@ -660,8 +659,7 @@ Hidden advanced arguments:
 - `--netatalk` / `--no-netatalk`: write `TC_FRUIT_METADATA_NETATALK=true|false`
 - `--enable-vfs-aio-fork` / `--disable-vfs-aio-fork`: write `TC_VFS_AIO_FORK_DISABLED=false|true`
 - `--debug-logging` / `--no-debug-logging`: turn debug logging on or off
-- `--ata-idle-seconds SECONDS`: write `TC_ATA_IDLE_SECONDS`, a whole number up to `86400`; `0` turns the ATA idle timer off
-- `--ata-standby SECONDS`: write `TC_ATA_STANDBY`, a whole number; `0` turns standby off, and a blank saved value leaves standby as it is
+- `--ata-idle-seconds SECONDS`: write `TC_ATA_IDLE_SECONDS`, a whole number up to `86400`; `0` turns the disk timer off
 
 `TC_ANY_PROTOCOL=true` and `TC_DISABLE_SMB_ENCRYPTION=true` each conflict with `TC_REQUIRE_SMB_ENCRYPTION=true`. Configure refuses either combination before writing `.env`.
 
@@ -884,7 +882,6 @@ Defaults and fixed values:
 - `TC_VFS_AIO_FORK_DISABLED=false`
 - `TC_DEBUG_LOGGING=false`
 - `TC_ATA_IDLE_SECONDS=300`
-- `TC_ATA_STANDBY=`, which leaves the standby timer as it is; `0` turns standby off
 - `TC_SSH_OPTS` includes the old SSH algorithms AirPort firmware needs
 - the docs use the SMB username `admin`
 - the payload directory is always `.samba4`
@@ -897,8 +894,8 @@ Validation:
 - `TC_SSH_OPTS` is written by `configure` with the old SSH options AirPort firmware needs.
 - The share, browsing, AFP, protocol and security, Netatalk metadata, `vfs_aio_fork` and debug settings above must be `true` or `false`.
 - Required encryption cannot be combined with `TC_ANY_PROTOCOL=true` or `TC_DISABLE_SMB_ENCRYPTION=true`.
-- `TC_ATA_IDLE_SECONDS` is an optional whole number up to `86400` (one day), `300` by default; `0` turns the ATA idle timer off with `atactl setidle 0`. The device runs a larger value as `300`. configure and the app refuse one; deploy and doctor read one saved by an older release as `300`, and the next configure saves it that way. On 5th generation models `boot.sh` also stops Apple's statsd, which would otherwise wake the disk about once an hour ([why](#how-we-use-apples-mdnsresponder)).
-- `TC_ATA_STANDBY` is an optional whole number; blank leaves standby as it is, and `0` turns it off with `atactl setstandby 0`.
+- `TC_ATA_IDLE_SECONDS` is an optional whole number up to `86400` (one day), `300` by default; `0` turns the timer off. configure and the app refuse a larger one. Deploy and doctor read one saved by an older release as `300`, as the device does, and the next configure saves it that way. [When the internal disk stops](#when-the-internal-disk-stops) has what each model does with it.
+- Releases up to v3.9.0 also had `TC_ATA_STANDBY`, which set the same drive timer after `TC_ATA_IDLE_SECONDS` did. A saved standby time that worked (`0`, or `5` to `19800`) is read as `TC_ATA_IDLE_SECONDS`; any other is ignored. The next configure drops the old key.
 - `TC_CONFIGURE_ID` is a local revision ID and is not checked.
 
 How `configure` works:
@@ -910,6 +907,29 @@ How `configure` works:
 - It checks the `.env` values before writing them, and `deploy`, `activate` and `doctor` stop early on invalid values.
 
 The binaries and build tooling are in the repo, so you can swap binaries, rebuild them, or trace the boot and runtime layout yourself.
+
+#### When the internal disk stops
+
+Two things can stop an idle internal disk:
+
+- The drive's own timer, which TimeCapsuleSMB sets from `TC_ATA_IDLE_SECONDS` when it starts, with `atactl setidle`. That command takes 5 to 19800 seconds (5.5 hours), so a longer time runs as `19800` and 1 to 4 as `5`.
+- Apple's `diskd`, which checks every 20 seconds and stops a disk that has gone without transfers for as long as the ACP property `diSD` says. That is 180 seconds on both of our test devices. TimeCapsuleSMB does not change it.
+
+Any access to the disk starts both counts again. Which one stops the disk depends on the model. We measured one Time Capsule of each kind:
+
+| | NetBSD 4 (4th generation, WD20EARS disk) | NetBSD 6 (5th generation, ST2000DM001 disk) |
+|---|---|---|
+| Internal disk | `sd0` | `wd0` |
+| Apple's 180-second limit | stops the disk | did not stop the disk in runs of 210 to 231 seconds; we do not know why |
+| Timer at `0` | stopped after 185 seconds | still running after 231 seconds |
+| Timer at `60` | still running after 120 seconds | stopped after 60 seconds |
+| Timer at `240` | stopped after 201 seconds | not measured |
+| Timer at `300`, the default | stopped after 366 seconds | not measured |
+| What `TC_ATA_IDLE_SECONDS` does | no effect we could measure; `0` does not keep the disk running | decides when the disk stops |
+
+We do not know why the 300-second run on NetBSD 4 took longer than Apple's limit; something may have used the disk in between. The 1st to 3rd generation also run NetBSD 4 and were not measured, and a different disk may follow the timer. Their internal disk is `wd0` on the 1st and 2nd generation and `sd0` on the 3rd.
+
+On the 5th generation `boot.sh` also stops Apple's statsd, which would otherwise wake the disk about once an hour ([why](#how-we-use-apples-mdnsresponder)).
 
 ## Host-side architecture
 

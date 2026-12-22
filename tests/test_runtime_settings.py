@@ -28,7 +28,7 @@ def written(values: dict[str, str], **settings: object) -> dict[str, str]:
 
 class SettingsNotAppliedTests(unittest.TestCase):
     def test_nothing_differs_right_after_a_deploy_from_the_same_settings(self) -> None:
-        values = {"TC_MDNS_ADVERTISE_AFP": "true", "TC_ATA_STANDBY": "", "TC_ATA_IDLE_SECONDS": "600"}
+        values = {"TC_MDNS_ADVERTISE_AFP": "true", "TC_ATA_IDLE_SECONDS": "600"}
         wanted = managed_flash_values(AppConfig.from_values(values))
         self.assertEqual(settings_not_applied(wanted, written(values)), [])
 
@@ -38,11 +38,11 @@ class SettingsNotAppliedTests(unittest.TestCase):
         self.assertEqual([setting.setting_id for setting in settings_not_applied(wanted, installed)],
                          ["mdns_advertise_afp"])
 
-    def test_disk_timers_compare_as_the_device_stores_them(self) -> None:
-        installed = written({"TC_ATA_STANDBY": ""})
-        for standby, changed in (("", False), (0, True), ("120", True)):
-            with self.subTest(standby=standby):
-                wanted = managed_flash_values(AppConfig.from_values({}), ManagedSettings(ata_standby=standby))
+    def test_the_disk_timer_compares_as_the_device_stores_it(self) -> None:
+        installed = written({"TC_ATA_IDLE_SECONDS": "300"})
+        for idle, changed in ((None, False), ("0300", False), (0, True), ("120", True)):
+            with self.subTest(idle=idle):
+                wanted = managed_flash_values(AppConfig.from_values({}), ManagedSettings(ata_idle_seconds=idle))
                 self.assertEqual(bool(settings_not_applied(wanted, installed)), changed)
 
     def test_a_key_the_device_lacks_or_one_not_compared_is_not_reported(self) -> None:

@@ -60,7 +60,6 @@
 "app_settings.appearance" = "Išvaizda";
 "app_settings.default_bonjour_timeout" = "Paieškos skirtojo laiko sekundės";
 "app_settings.error.ata_idle" = "ATA neveiklos laikas turi būti neneigiamas sekundžių skaičius, ne didesnis kaip 86400.";
-"app_settings.error.ata_standby" = "ATA budėjimo laikas turi būti tuščias arba neneigiamas sekundžių skaičius.";
 "app_settings.error.bonjour_timeout" = "Paieškos skirtasis laikas turi būti bent 5 sekundės.";
 "app_settings.error.corrupt" = "Nepavyko nuskaityti programos nustatymų: %@";
 "app_settings.error.mount_wait" = "Prijungimo laukimo laikas turi būti neneigiamas sveikasis skaičius.";
@@ -668,7 +667,6 @@
 "overview.discovery.waiting" = "Paieška prasideda, kai programos aplinka bus paruošta.";
 "operation.error.already_running" = "Kita operacija jau vykdoma.";
 "workflow.error.ata_idle_seconds_invalid" = "ATA neveiklos laikas turi būti neneigiamas sekundžių skaičius, ne didesnis kaip 86400.";
-"workflow.error.ata_standby_invalid" = "ATA budėjimo laikas turi būti tuščias arba neneigiamas sekundžių skaičius.";
 "workflow.error.deploy_options_invalid" = "Diegimo parinktys yra netinkamos.";
 "workflow.error.flash_backup_required" = "Prieš planuodami flash darbus sukurkite atsarginę kopiją ir patikrinkite programinę įrangą.";
 "workflow.error.flash_plan_required" = "Prieš vykdant planuokite pasirinktą flash įrašymą.";
@@ -727,7 +725,6 @@
 "profile_editor.error.duplicate_host" = "Kitas išsaugotas įrenginys jau naudoja šį kompiuterio pavadinimą.";
 "profile_editor.error.host_required" = "Kompiuterio pavadinimas būtinas.";
 "profile_editor.error.ata_idle_seconds_invalid" = "ATA neveiklos laikas turi būti neneigiamas sekundžių skaičius, ne didesnis kaip 86400.";
-"profile_editor.error.ata_standby_invalid" = "ATA budėjimo laikas turi būti tuščias arba neneigiamas sekundžių skaičius.";
 "profile_editor.error.mount_wait_invalid" = "Prijungimo laukimo laikas turi būti neneigiamas sveikasis skaičius.";
 "profile_editor.error.password_required" = "Norint pakeisti kompiuterio pavadinimą, būtinas išsaugotas slaptažodis.";
 "profile_editor.reset" = "Atstatyti";
@@ -1842,15 +1839,11 @@
 
 "settings.seconds" = "sekundės";
 
-"settings.unchanged" = "Nekeisti";
-
 "profile_editor.details" = "Profilio informacija";
 
 "settings.note.mount" = "Laukimo laikas kiekvienam prijungimo bandymui diegiant.";
 
-"settings.note.idle" = "0 išjungia neveiklos laikmatį.";
-
-"settings.note.standby" = "Tuščia reikšmė nekeičia nuostatos; 0 išjungia budėjimą.";
+"settings.note.idle" = "0 išjungia neveiklos laikmatį. Apple programinė įranga vis tiek gali sustabdyti nenaudojamą diską maždaug po 3 minučių.";
 
 "settings.note.nbns" = "Integruota Apple NetBIOS aptikimo paslauga veikia automatiškai.";
 
@@ -1877,8 +1870,6 @@
 "settings.mount" = "Prijungimo laukimas";
 
 "settings.idle" = "ATA neveikla";
-
-"settings.standby" = "ATA budėjimas";
 
 // Discovery validation and permission recovery.
 "discovery.permission_unknown" = "Nepavyko patvirtinti prieigos prie vietinio tinklo. Paieška bus tęsiama.";

@@ -253,7 +253,6 @@ enum AppSettingsValidationError: Equatable, LocalizedError {
     case invalidBonjourTimeout
     case invalidMountWait
     case invalidAtaIdleSeconds
-    case invalidAtaStandby
 
     var errorDescription: String? {
         switch self {
@@ -263,8 +262,6 @@ enum AppSettingsValidationError: Equatable, LocalizedError {
             return L10n.string("app_settings.error.mount_wait")
         case .invalidAtaIdleSeconds:
             return L10n.string("app_settings.error.ata_idle")
-        case .invalidAtaStandby:
-            return L10n.string("app_settings.error.ata_standby")
         }
     }
 }
@@ -423,7 +420,6 @@ struct AppSettingsDraft: Equatable {
     var debugLogging: Bool
     var mountWaitSeconds: String
     var ataIdleSeconds: String
-    var ataStandby: String
     var telemetryEnabled: Bool
     var helperPathOverride: String
     var showRawBackendEventsByDefault: Bool
@@ -446,7 +442,6 @@ struct AppSettingsDraft: Equatable {
         debugLogging = settings.defaultDeviceSettings.debugLogging
         mountWaitSeconds = String(settings.defaultDeviceSettings.mountWaitSeconds)
         ataIdleSeconds = String(settings.defaultDeviceSettings.ataIdleSeconds)
-        ataStandby = settings.defaultDeviceSettings.ataStandby.map(String.init) ?? ""
         telemetryEnabled = settings.telemetryEnabled
         helperPathOverride = settings.helperPathOverride
         showRawBackendEventsByDefault = settings.showRawBackendEventsByDefault
@@ -462,15 +457,6 @@ struct AppSettingsDraft: Equatable {
         }
         guard let ataIdle = ValueParsers.ataIdleSeconds(ataIdleSeconds) else {
             throw AppSettingsValidationError.invalidAtaIdleSeconds
-        }
-        let trimmedAtaStandby = ataStandby.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parsedAtaStandby: Int?
-        if trimmedAtaStandby.isEmpty {
-            parsedAtaStandby = nil
-        } else if let value = ValueParsers.nonNegativeInteger(trimmedAtaStandby) {
-            parsedAtaStandby = value
-        } else {
-            throw AppSettingsValidationError.invalidAtaStandby
         }
 
         return AppSettings(
@@ -490,8 +476,7 @@ struct AppSettingsDraft: Equatable {
                 vfsAIOForkEnabled: vfsAIOForkEnabled,
                 debugLogging: debugLogging,
                 mountWaitSeconds: mountWait,
-                ataIdleSeconds: ataIdle,
-                ataStandby: parsedAtaStandby
+                ataIdleSeconds: ataIdle
             ),
             telemetryEnabled: telemetryEnabled,
             helperPathOverride: helperPathOverride.trimmingCharacters(in: .whitespacesAndNewlines),

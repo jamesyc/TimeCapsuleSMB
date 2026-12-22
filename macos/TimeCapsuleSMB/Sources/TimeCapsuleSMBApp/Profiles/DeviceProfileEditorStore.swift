@@ -41,7 +41,6 @@ enum DeviceProfileEditorValidationError: String, CaseIterable, Equatable, Locali
     case duplicateHost
     case mountWaitInvalid
     case ataIdleSecondsInvalid
-    case ataStandbyInvalid
     case passwordRequired
 
     var errorDescription: String? {
@@ -54,8 +53,6 @@ enum DeviceProfileEditorValidationError: String, CaseIterable, Equatable, Locali
             return L10n.string("profile_editor.error.mount_wait_invalid")
         case .ataIdleSecondsInvalid:
             return L10n.string("profile_editor.error.ata_idle_seconds_invalid")
-        case .ataStandbyInvalid:
-            return L10n.string("profile_editor.error.ata_standby_invalid")
         case .passwordRequired:
             return L10n.string("profile_editor.error.password_required")
         }
@@ -88,7 +85,6 @@ struct DeviceProfileEditorDraft: Equatable {
     var debugLogging: Bool
     var mountWaitSeconds: String
     var ataIdleSeconds: String
-    var ataStandby: String
 
     init(
         displayName: String,
@@ -105,8 +101,7 @@ struct DeviceProfileEditorDraft: Equatable {
         vfsAIOForkEnabled: Bool = DeviceProfileSettings.default.vfsAIOForkEnabled,
         debugLogging: Bool,
         mountWaitSeconds: String,
-        ataIdleSeconds: String = String(DeviceProfileSettings.default.ataIdleSeconds),
-        ataStandby: String = DeviceProfileSettings.default.ataStandby.map { String($0) } ?? ""
+        ataIdleSeconds: String = String(DeviceProfileSettings.default.ataIdleSeconds)
     ) {
         self.displayName = displayName
         self.host = host
@@ -123,7 +118,6 @@ struct DeviceProfileEditorDraft: Equatable {
         self.debugLogging = debugLogging
         self.mountWaitSeconds = mountWaitSeconds
         self.ataIdleSeconds = ataIdleSeconds
-        self.ataStandby = ataStandby
     }
 
     init(profile: DeviceProfile) {
@@ -142,8 +136,7 @@ struct DeviceProfileEditorDraft: Equatable {
             vfsAIOForkEnabled: profile.settings.vfsAIOForkEnabled,
             debugLogging: profile.settings.debugLogging,
             mountWaitSeconds: String(profile.settings.mountWaitSeconds),
-            ataIdleSeconds: String(profile.settings.ataIdleSeconds),
-            ataStandby: profile.settings.ataStandby.map { String($0) } ?? ""
+            ataIdleSeconds: String(profile.settings.ataIdleSeconds)
         )
     }
 
@@ -173,16 +166,6 @@ struct DeviceProfileEditorDraft: Equatable {
         if ataIdle == nil {
             errors.append(.ataIdleSecondsInvalid)
         }
-        let trimmedAtaStandby = ataStandby.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parsedAtaStandby: Int?
-        if trimmedAtaStandby.isEmpty {
-            parsedAtaStandby = nil
-        } else if let value = ValueParsers.nonNegativeInteger(trimmedAtaStandby) {
-            parsedAtaStandby = value
-        } else {
-            errors.append(.ataStandbyInvalid)
-            parsedAtaStandby = nil
-        }
         guard errors.isEmpty, let mountWait, let ataIdle else {
             return DeviceProfileEditorSettingsValidation(settings: nil, errors: errors)
         }
@@ -199,8 +182,7 @@ struct DeviceProfileEditorDraft: Equatable {
             vfsAIOForkEnabled: vfsAIOForkEnabled,
             debugLogging: debugLogging,
             mountWaitSeconds: mountWait,
-            ataIdleSeconds: ataIdle,
-            ataStandby: parsedAtaStandby
+            ataIdleSeconds: ataIdle
         )
         return DeviceProfileEditorSettingsValidation(settings: settings, errors: [])
     }
@@ -536,8 +518,6 @@ final class DeviceProfileEditorStore: ObservableObject {
             fruitMetadataNetatalk: draft.fruitMetadataNetatalk,
             vfsAIOForkEnabled: draft.vfsAIOForkEnabled,
             ataIdleSeconds: settings.ataIdleSeconds,
-            ataStandby: settings.ataStandby,
-            includeAtaStandby: true,
             localNetworkPreflight: localNetworkPreflight,
             addressSource: addressSource
         )

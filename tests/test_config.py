@@ -203,8 +203,35 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("TC_VFS_AIO_FORK_DISABLED=false", rendered)
         self.assertIn("TC_DEBUG_LOGGING=false", rendered)
         self.assertIn("TC_ATA_IDLE_SECONDS=300", rendered)
-        self.assertIn("TC_ATA_STANDBY=''", rendered)
+        self.assertNotIn("TC_ATA_STANDBY", rendered)
         self.assertIn("TC_CONFIGURE_ID=12345678-1234-1234-1234-123456789012", rendered)
+
+    def test_parse_env_file_reads_a_saved_standby_time_as_the_idle_time(self) -> None:
+        # Older releases set the drive's one timer from the standby time last.
+        for saved, idle in (
+            ("TC_ATA_IDLE_SECONDS=300\nTC_ATA_STANDBY=1800\n", "1800"),
+            ("TC_ATA_STANDBY='0'\nTC_ATA_IDLE_SECONDS=300\n", "0"),
+            ("TC_ATA_STANDBY=0600\n", "600"),
+            ("TC_ATA_IDLE_SECONDS=900\nTC_ATA_STANDBY=5\n", "5"),
+            ("TC_ATA_IDLE_SECONDS=900\nTC_ATA_STANDBY=19800\n", "19800"),
+            # Blank left the idle time in force; atactl refused the rest.
+            ("TC_ATA_IDLE_SECONDS=900\nTC_ATA_STANDBY=''\n", "900"),
+            ("TC_ATA_IDLE_SECONDS=900\nTC_ATA_STANDBY=1\n", "900"),
+            ("TC_ATA_IDLE_SECONDS=900\nTC_ATA_STANDBY=4\n", "900"),
+            ("TC_ATA_IDLE_SECONDS=900\nTC_ATA_STANDBY=19801\n", "900"),
+            ("TC_ATA_IDLE_SECONDS=900\nTC_ATA_STANDBY=86400\n", "900"),
+            # A digit to str.isdigit() but not to int(), and one int() refuses.
+            ("TC_ATA_IDLE_SECONDS=900\nTC_ATA_STANDBY=²\n", "900"),
+            ("TC_ATA_IDLE_SECONDS=900\nTC_ATA_STANDBY=" + "9" * 5000 + "\n", "900"),
+            ("TC_ATA_IDLE_SECONDS=900\nTC_ATA_STANDBY=bad\n", "900"),
+            ("TC_ATA_IDLE_SECONDS=900\n", "900"),
+            ("TC_ATA_STANDBY=\n", None),
+        ):
+            with self.subTest(saved=saved), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / ".env"
+                path.write_text(saved)
+                values = parse_env_file(path)
+                self.assertEqual(values, {} if idle is None else {"TC_ATA_IDLE_SECONDS": idle})
 
     def test_render_env_text_preserves_custom_settings_but_omits_deprecated_keys(self) -> None:
         values = dict(DEFAULTS)
@@ -591,7 +618,6 @@ class ConfigTests(unittest.TestCase):
         values["TC_VFS_AIO_FORK_DISABLED"] = "not-bool"
         values["TC_DEBUG_LOGGING"] = "not-bool"
         values["TC_ATA_IDLE_SECONDS"] = "bad"
-        values["TC_ATA_STANDBY"] = "bad"
         config = AppConfig.from_values(values, file_values=values)
 
         self.assertEqual(validate_app_config(config, profile="flash"), [])

@@ -763,7 +763,6 @@ static int samba_settings_equal(const struct tc_samba_settings *a, const struct 
         /* smb.conf does not depend on these. */
         c->telemetry = c->discovery_debug = c->rsync = 0;
         c->mount_attempts = c->mount_timeout = c->mount_poll = c->ata_idle = 0;
-        memset(c->ata_standby, 0, sizeof(c->ata_standby));
     }
     return !memcmp(&first, &second, sizeof(first));
 }
@@ -831,8 +830,7 @@ static void pump_settings(struct manager *m, long long now) {
                     !m->have_settings ||
                     m->settings.config.internal_root != m->settings_result.config.internal_root ||
                     m->settings.config.advertise_afp != m->settings_result.config.advertise_afp;
-                if (!m->have_settings || m->settings.config.ata_idle != m->settings_result.config.ata_idle ||
-                    strcmp(m->settings.config.ata_standby, m->settings_result.config.ata_standby)) {
+                if (!m->have_settings || m->settings.config.ata_idle != m->settings_result.config.ata_idle) {
                     m->tune_ata = 1;
                     storage_changed = 1;
                 }

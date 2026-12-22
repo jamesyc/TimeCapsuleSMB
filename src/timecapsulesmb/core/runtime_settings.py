@@ -48,7 +48,6 @@ COMPARED_SETTINGS: tuple[ComparedSetting, ...] = (
     ComparedSetting("FRUIT_METADATA_NETATALK", "fruit_metadata_netatalk", "Use Netatalk metadata"),
     ComparedSetting("VFS_AIO_FORK_ENABLED", "vfs_aio_fork_enabled", "Enable vfs_aio_fork"),
     ComparedSetting("ATA_IDLE_SECONDS", "ata_idle_seconds", "ATA idle"),
-    ComparedSetting("ATA_STANDBY", "ata_standby", "ATA standby"),
     ComparedSetting("RSYNC_ENABLED", "rsync_enabled", "Enable rsync", app_only=True),
     # MDNS_DEBUG_LOGGING always holds the same value.
     ComparedSetting("SMBD_DEBUG_LOGGING", "debug_logging", "Enable debug logging", app_only=True),
@@ -71,7 +70,6 @@ class ManagedSettings:
     fruit_metadata_netatalk: bool | None = None
     vfs_aio_fork_enabled: bool | None = None
     ata_idle_seconds: str | int | None = None
-    ata_standby: str | int | None = None
     # Never in the .env: deploy's flag or the app's profile. None is off.
     rsync_enabled: bool | None = None
 
@@ -194,11 +192,6 @@ def managed_flash_values(config: AppConfig, settings: ManagedSettings = ManagedS
         "FRUIT_METADATA_NETATALK": 1 if _bool_setting(config, "TC_FRUIT_METADATA_NETATALK", settings.fruit_metadata_netatalk) else 0,
         "VFS_AIO_FORK_ENABLED": 1 if vfs_aio_fork_enabled else 0,
         "ATA_IDLE_SECONDS": ata_idle_seconds_value(config, settings.ata_idle_seconds),
-        "ATA_STANDBY": (
-            runtime_unsigned_config_value(config, "TC_ATA_STANDBY", DEFAULTS["TC_ATA_STANDBY"])
-            if settings.ata_standby is None
-            else runtime_unsigned_override_value(settings.ata_standby)
-        ),
         "RSYNC_ENABLED": 1 if settings.rsync_enabled else 0,
         "SMBD_DEBUG_LOGGING": 1 if debug_logging else 0,
         "MDNS_DEBUG_LOGGING": 1 if debug_logging else 0,

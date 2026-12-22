@@ -193,7 +193,6 @@ final class DeviceProfileTests: XCTestCase {
         XCTAssertEqual(settings.debugLogging, true)
         XCTAssertEqual(settings.mountWaitSeconds, 45)
         XCTAssertEqual(settings.ataIdleSeconds, 300)
-        XCTAssertNil(settings.ataStandby)
     }
 
     /// Settings JSON as an older app saved it, after DeviceProfileMigrations.
@@ -321,15 +320,13 @@ final class DeviceProfileTests: XCTestCase {
           "nbnsEnabled": true,
           "debugLogging": false,
           "mountWaitSeconds": 45,
-          "ataIdleSeconds": "0",
-          "ataStandby": "120"
+          "ataIdleSeconds": "0"
         }
         """.utf8)
 
         let settings = try JSONDecoder().decode(DeviceProfileSettings.self, from: data)
 
         XCTAssertEqual(settings.ataIdleSeconds, 0)
-        XCTAssertEqual(settings.ataStandby, 120)
     }
 
     func testProfileSettingsInvalidLegacyAtaValuesFallbackSafely() throws {
@@ -338,15 +335,13 @@ final class DeviceProfileTests: XCTestCase {
           "nbnsEnabled": true,
           "debugLogging": false,
           "mountWaitSeconds": 45,
-          "ataIdleSeconds": "bad",
-          "ataStandby": "bad"
+          "ataIdleSeconds": "bad"
         }
         """.utf8)
 
         let settings = try JSONDecoder().decode(DeviceProfileSettings.self, from: data)
 
         XCTAssertEqual(settings.ataIdleSeconds, 300)
-        XCTAssertNil(settings.ataStandby)
     }
 
     func testTraitsClassifyNetBSD4NetBSD6AndUnsupportedDevices() {

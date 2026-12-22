@@ -38,15 +38,15 @@
     },
     "service": {
       "path": "bin/service/service",
-      "sha256": "c30503b9d8f7c52c73d22a613d96239d5225ddc301d8dd2e4e2210043e2cde1c"
+      "sha256": "edcd66a25b98806108b96eeab827dd471b3576aed7a42f41e0f3477c78a5deee"
     },
     "service-netbsd4le": {
       "path": "bin/service-netbsd4le/service",
-      "sha256": "a1642f64bf2ba7b649eb2bf8de3eabec8527e5ead547d59f1aa223bbd1f3a0b7"
+      "sha256": "73ebc3b3a179a637d8de73f8bf9e3c5da2fe9eb9669663bf48d07afb907e5cc6"
     },
     "service-netbsd4be": {
       "path": "bin/service-netbsd4be/service",
-      "sha256": "c8d484e7a6845be56d12585e793071b7b5eefa2cab2eaac5c9c118deb3196f79"
+      "sha256": "bb1c529d8560aaaf98befe6d9f9d7bd51ce3367843777c8865f522d552e7145b"
     }
   }
 }

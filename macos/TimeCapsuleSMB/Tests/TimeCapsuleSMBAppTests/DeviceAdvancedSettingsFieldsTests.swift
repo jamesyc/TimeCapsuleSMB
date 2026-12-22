@@ -69,7 +69,6 @@ private final class Model: ObservableObject {
     @Published var debugLogging = false
     @Published var mountWaitSeconds = "30"
     @Published var ataIdleSeconds = "300"
-    @Published var ataStandby = ""
 
     init(
         anyProtocol: Bool = false,
@@ -101,8 +100,7 @@ private struct Harness: View {
             vfsAIOForkEnabled: $model.vfsAIOForkEnabled,
             debugLogging: $model.debugLogging,
             mountWaitSeconds: $model.mountWaitSeconds,
-            ataIdleSeconds: $model.ataIdleSeconds,
-            ataStandby: $model.ataStandby
+            ataIdleSeconds: $model.ataIdleSeconds
         )
     }
 }

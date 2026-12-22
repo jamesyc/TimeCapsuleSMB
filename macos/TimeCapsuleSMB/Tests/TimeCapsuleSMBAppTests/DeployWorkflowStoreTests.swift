@@ -48,7 +48,6 @@ final class DeployWorkflowStoreTests: XCTestCase {
         store.vfsAIOForkEnabled = true
         store.debugLogging = true
         store.ataIdleSeconds = "0"
-        store.ataStandby = "0"
 
         store.runDeploy(password: "pw")
 
@@ -77,7 +76,6 @@ final class DeployWorkflowStoreTests: XCTestCase {
         XCTAssertEqual(runner.calls[0].params["vfs_aio_fork_enabled"], .bool(true))
         XCTAssertEqual(runner.calls[0].params["debug_logging"], .bool(true))
         XCTAssertEqual(runner.calls[0].params["ata_idle_seconds"], .number(0))
-        XCTAssertEqual(runner.calls[0].params["ata_standby"], .number(0))
         XCTAssertEqual(runner.calls[0].params["mount_wait"], .number(45))
         XCTAssertEqual(runner.calls[0].params["credentials"], .object(["password": .string("pw")]))
     }
@@ -166,15 +164,6 @@ final class DeployWorkflowStoreTests: XCTestCase {
 
         XCTAssertEqual(store.state, .deployFailed)
         XCTAssertEqual(store.error?.code, "ata_idle_seconds_invalid")
-        XCTAssertEqual(runner.calls, [])
-
-        store.ataIdleSeconds = "300"
-        store.ataStandby = "bad"
-        store.runDeploy(password: "pw")
-
-        XCTAssertEqual(store.state, .deployFailed)
-        XCTAssertEqual(store.error?.code, "ata_standby_invalid")
-        XCTAssertEqual(store.error?.message, "ATA standby time must be blank or a non-negative number of seconds.")
         XCTAssertEqual(runner.calls, [])
     }
 

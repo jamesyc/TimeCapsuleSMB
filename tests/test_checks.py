@@ -1561,20 +1561,20 @@ class CheckTests(unittest.TestCase):
 
     def test_doctor_settings_warning_lists_every_changed_setting_and_skips_unknown_ones(self) -> None:
         values = self.valid_doctor_values(TC_MDNS_INSTANCE_NAME="Home", TC_MDNS_HOST_LABEL="home",
-                                          TC_ATA_IDLE_SECONDS="300", TC_ATA_STANDBY="")
-        # A Flash config edited by hand without ATA_STANDBY: that one is
+                                          TC_ATA_IDLE_SECONDS="300")
+        # A Flash config edited by hand without ANY_PROTOCOL: that one is
         # unknown, not changed.
-        installed = self.installed_settings(values, without=("ATA_STANDBY",), REQUIRE_SMB_SIGNING="1", ATA_IDLE_SECONDS="600")
+        installed = self.installed_settings(values, without=("ANY_PROTOCOL",), REQUIRE_SMB_SIGNING="1", ATA_IDLE_SECONDS="600")
         run, debug, _browse, _ = self.run_selected_bonjour(
             self.adisk_snapshot("0x82"), values=values, deployed_version=installed,
-            settings_source=SettingsSource.app_profile(ManagedSettings(ata_standby=120)),
+            settings_source=SettingsSource.app_profile(ManagedSettings(any_protocol=True)),
         )
         warning = next(r for r in run.results if (r.details or {}).get("code") == "settings_not_applied")
         self.assertEqual(warning.status, "WARN")
         self.assertEqual(warning.details["settings"], ["require_smb_signing", "ata_idle_seconds"])
         self.assertIn("Require SMB signing (this Mac: off, device: on)", warning.message)
         self.assertIn("ATA idle (this Mac: 300 s, device: 600 s)", warning.message)
-        self.assertNotIn("ATA standby", warning.message)
+        self.assertNotIn("Allow any SMB protocol", warning.message)
         self.assertFalse(run.fatal)
 
     def test_doctor_compares_the_disk_timers_the_device_runs_with(self) -> None:
@@ -1595,7 +1595,7 @@ class CheckTests(unittest.TestCase):
         ):
             with self.subTest(wanted=wanted, written=written):
                 values = self.valid_doctor_values(TC_MDNS_INSTANCE_NAME="Home", TC_MDNS_HOST_LABEL="home",
-                                                  TC_ATA_IDLE_SECONDS=wanted, TC_ATA_STANDBY="")
+                                                  TC_ATA_IDLE_SECONDS=wanted)
                 stored = dict(self.installed_settings(values, ATA_IDLE_SECONDS=written).installed_settings)
                 probed = parse_deployed_version(
                     f"release_tag={RELEASE_TAG}\ncli_version_code={CLI_VERSION_CODE}\n"

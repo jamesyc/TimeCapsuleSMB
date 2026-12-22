@@ -93,7 +93,7 @@ class ProbeTests(unittest.TestCase):
             if config_text is not None:
                 config.write_text(config_text)
             script = probe.deployed_version_script().replace(probe.FLASH_RUNTIME_CONFIG, str(config))
-            env = {"PATH": "/usr/bin:/bin", "MDNS_ADVERTISE_AFP": "stale", "ATA_STANDBY": "stale"}
+            env = {"PATH": "/usr/bin:/bin", "MDNS_ADVERTISE_AFP": "stale", "ATA_IDLE_SECONDS": "stale"}
             proc = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, env=env, check=True)
         return probe.parse_deployed_version(proc.stdout)
 
@@ -101,7 +101,7 @@ class ProbeTests(unittest.TestCase):
         from timecapsulesmb.core.runtime_settings import COMPARED_FLASH_KEYS
         from timecapsulesmb.services.deploy import render_flash_runtime_config
 
-        config = AppConfig.from_values({"TC_HOST": "root@10.0.0.2", "TC_ATA_STANDBY": ""})
+        config = AppConfig.from_values({"TC_HOST": "root@10.0.0.2"})
         text = render_flash_runtime_config(config, None, mdns_advertise_afp=True, require_smb_signing=True)
 
         result = self.run_deployed_version_script(text)
@@ -110,8 +110,6 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(set(result.installed), set(COMPARED_FLASH_KEYS))
         self.assertEqual(result.installed["MDNS_ADVERTISE_AFP"], "1")
         self.assertEqual(result.installed["REQUIRE_SMB_SIGNING"], "1")
-        # Blank is a value (leave the disk's standby as it is), not a missing key.
-        self.assertEqual(result.installed["ATA_STANDBY"], "")
         self.assertEqual(result.installed["ATA_IDLE_SECONDS"], "300")
 
     def test_deployed_version_script_leaves_out_settings_the_config_lacks(self) -> None:
@@ -131,7 +129,6 @@ class ProbeTests(unittest.TestCase):
             # number() runs the disk with 300 for a value it ignores.
             "ATA_IDLE_SECONDS": [("300", "300"), ("0300", "300"), ("0", "0"), ("86400", "86400"),
                                  ("86401", "300"), ("", "300"), ("soon", "300")],
-            "ATA_STANDBY": [("", ""), ("0120", "120")],
         }
         for key, pairs in cases.items():
             for written, read in pairs:
@@ -144,7 +141,7 @@ class ProbeTests(unittest.TestCase):
             "release_tag=v3.8.7\ncli_version_code=30807\nsetting.MDNS_ADVERTISE_AFP=1\n"
             "setting.TELEMETRY=true\nsetting.ATA_STANDBY=\n"
         )
-        self.assertEqual(result.installed, {"MDNS_ADVERTISE_AFP": "1", "ATA_STANDBY": ""})
+        self.assertEqual(result.installed, {"MDNS_ADVERTISE_AFP": "1"})
         # Hashable, as a frozen result should be.
         self.assertIsInstance(hash(result), int)
 

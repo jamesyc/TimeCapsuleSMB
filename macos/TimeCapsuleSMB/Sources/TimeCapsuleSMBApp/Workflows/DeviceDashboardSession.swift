@@ -500,7 +500,6 @@ final class DeviceDashboardSession: ObservableObject, Identifiable {
         deployStore.vfsAIOForkEnabled = settings.vfsAIOForkEnabled
         deployStore.debugLogging = settings.debugLogging
         deployStore.ataIdleSeconds = String(settings.ataIdleSeconds)
-        deployStore.ataStandby = settings.ataStandby.map { String($0) } ?? ""
         deployStore.mountWait = String(settings.mountWaitSeconds)
         maintenanceStore.mountWait = String(settings.mountWaitSeconds)
     }

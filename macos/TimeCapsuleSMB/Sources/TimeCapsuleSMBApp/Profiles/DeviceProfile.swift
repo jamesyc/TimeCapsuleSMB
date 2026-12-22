@@ -56,7 +56,6 @@ struct DeviceProfileSettings: Codable, Equatable {
     var debugLogging: Bool
     var mountWaitSeconds: Int
     var ataIdleSeconds: Int
-    var ataStandby: Int?
 
     static let `default` = DeviceProfileSettings(
         rsyncEnabled: false,
@@ -71,8 +70,7 @@ struct DeviceProfileSettings: Codable, Equatable {
         vfsAIOForkEnabled: true,
         debugLogging: false,
         mountWaitSeconds: 30,
-        ataIdleSeconds: 300,
-        ataStandby: nil
+        ataIdleSeconds: 300
     )
 
     init(
@@ -88,8 +86,7 @@ struct DeviceProfileSettings: Codable, Equatable {
         vfsAIOForkEnabled: Bool = true,
         debugLogging: Bool,
         mountWaitSeconds: Int,
-        ataIdleSeconds: Int = 300,
-        ataStandby: Int? = nil
+        ataIdleSeconds: Int = 300
     ) {
         self.rsyncEnabled = rsyncEnabled
         self.internalShareUseDiskRoot = internalShareUseDiskRoot
@@ -107,7 +104,6 @@ struct DeviceProfileSettings: Codable, Equatable {
         self.debugLogging = debugLogging
         self.mountWaitSeconds = mountWaitSeconds
         self.ataIdleSeconds = ataIdleSeconds
-        self.ataStandby = ataStandby
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -126,7 +122,6 @@ struct DeviceProfileSettings: Codable, Equatable {
         case debugLogging
         case mountWaitSeconds
         case ataIdleSeconds
-        case ataStandby
     }
 
     init(from decoder: Decoder) throws {
@@ -150,7 +145,6 @@ struct DeviceProfileSettings: Codable, Equatable {
             forKey: .ataIdleSeconds,
             defaultValue: Self.default.ataIdleSeconds
         )
-        ataStandby = Self.decodeOptionalNonNegativeInteger(from: container, forKey: .ataStandby)
     }
 
     private static func decodeNonNegativeInteger(
@@ -166,23 +160,6 @@ struct DeviceProfileSettings: Codable, Equatable {
             return parsed
         }
         return defaultValue
-    }
-
-    private static func decodeOptionalNonNegativeInteger(
-        from container: KeyedDecodingContainer<CodingKeys>,
-        forKey key: CodingKeys
-    ) -> Int? {
-        if let value = try? container.decodeIfPresent(Int.self, forKey: key), value >= 0 {
-            return value
-        }
-        if let text = try? container.decodeIfPresent(String.self, forKey: key) {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                return nil
-            }
-            return ValueParsers.nonNegativeInteger(trimmed)
-        }
-        return nil
     }
 }
 
@@ -202,7 +179,6 @@ extension DeviceProfileSettings {
             "fruit_metadata_netatalk": String(fruitMetadataNetatalk),
             "vfs_aio_fork_enabled": String(vfsAIOForkEnabled),
             "ata_idle_seconds": String(ataIdleSeconds),
-            "ata_standby": ataStandby.map(String.init) ?? "",
             "rsync_enabled": String(rsyncEnabled),
             "debug_logging": String(debugLogging),
         ]

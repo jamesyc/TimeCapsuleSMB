@@ -380,7 +380,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         negative_flags=("--no-debug-logging",),
     )
     parser.add_argument("--ata-idle-seconds", type=ata_idle_seconds_arg, metavar="SECONDS", help=argparse.SUPPRESS)
-    parser.add_argument("--ata-standby", type=non_negative_integer_arg, metavar="SECONDS", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.json and not no_input_enabled(args):
         parser.error("--json requires --no-input")
@@ -651,7 +650,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                         vfs_aio_fork_enabled=vfs_aio_fork_enabled,
                         debug_logging=args.debug_logging,
                         ata_idle_seconds=args.ata_idle_seconds,
-                        ata_standby=args.ata_standby,
                         probe=probe_for_context,
                         write_env=lambda path, output: write_configure_env_file(path, output, persist_password=True),
                     ),

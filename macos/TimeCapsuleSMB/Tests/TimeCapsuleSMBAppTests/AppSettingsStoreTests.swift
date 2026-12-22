@@ -33,8 +33,7 @@ final class AppSettingsStoreTests: XCTestCase {
                 vfsAIOForkEnabled: true,
                 debugLogging: true,
                 mountWaitSeconds: 45,
-                ataIdleSeconds: 600,
-                ataStandby: 900
+                ataIdleSeconds: 600
             ),
             telemetryEnabled: false,
             helperPathOverride: "/tmp/tcapsule",
@@ -171,12 +170,6 @@ final class AppSettingsStoreTests: XCTestCase {
         }
         draft.ataIdleSeconds = "86400"
         XCTAssertEqual(try draft.validatedSettings().defaultDeviceSettings.ataIdleSeconds, 86400)
-
-        draft = AppSettingsDraft(settings: .default)
-        draft.ataStandby = "abc"
-        XCTAssertThrowsError(try draft.validatedSettings()) { error in
-            XCTAssertEqual(error as? AppSettingsValidationError, .invalidAtaStandby)
-        }
 
         draft = AppSettingsDraft(settings: .default)
         draft.language = .simplifiedChinese

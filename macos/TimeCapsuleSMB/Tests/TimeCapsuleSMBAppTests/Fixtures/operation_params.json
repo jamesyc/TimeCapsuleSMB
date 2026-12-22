@@ -13,7 +13,6 @@
   "doctor_compared_settings": [
     "any_protocol",
     "ata_idle_seconds",
-    "ata_standby",
     "debug_logging",
     "disable_smb_encryption",
     "fruit_metadata_netatalk",
@@ -34,7 +33,6 @@
       "address_source",
       "any_protocol",
       "ata_idle_seconds",
-      "ata_standby",
       "debug_logging",
       "disable_smb_encryption",
       "enable_ssh",
@@ -59,7 +57,6 @@
       "allow_unsupported",
       "any_protocol",
       "ata_idle_seconds",
-      "ata_standby",
       "debug_logging",
       "disable_smb_encryption",
       "dry_run",
@@ -87,7 +84,6 @@
     "doctor": [
       "any_protocol",
       "ata_idle_seconds",
-      "ata_standby",
       "bonjour_timeout",
       "debug_logging",
       "disable_smb_encryption",
@@ -153,7 +149,6 @@
     "update-config-settings": [
       "any_protocol",
       "ata_idle_seconds",
-      "ata_standby",
       "debug_logging",
       "disable_smb_encryption",
       "fruit_metadata_netatalk",

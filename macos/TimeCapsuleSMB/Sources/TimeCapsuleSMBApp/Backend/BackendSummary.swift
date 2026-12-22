@@ -248,7 +248,6 @@ extension DoctorCheckPayload {
         "fruit_metadata_netatalk": "toggle.use_netatalk_metadata",
         "vfs_aio_fork_enabled": "toggle.enable_vfs_aio_fork",
         "ata_idle_seconds": "settings.idle",
-        "ata_standby": "settings.standby",
         "rsync_enabled": "toggle.enable_rsync",
         "debug_logging": "toggle.force_debug_logging",
     ]

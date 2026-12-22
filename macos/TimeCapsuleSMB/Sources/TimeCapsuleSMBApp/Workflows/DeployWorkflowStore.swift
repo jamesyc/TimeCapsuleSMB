@@ -15,7 +15,6 @@ struct DeployOptions: Equatable {
     let vfsAIOForkEnabled: Bool
     let debugLogging: Bool
     let ataIdleSeconds: Int
-    let ataStandby: Int?
     let mountWait: Int
 
     init(
@@ -32,7 +31,6 @@ struct DeployOptions: Equatable {
         vfsAIOForkEnabled: Bool = DeviceProfileSettings.default.vfsAIOForkEnabled,
         debugLogging: Bool,
         ataIdleSeconds: Int = DeviceProfileSettings.default.ataIdleSeconds,
-        ataStandby: Int? = DeviceProfileSettings.default.ataStandby,
         mountWait: Int
     ) {
         self.rsyncEnabled = rsyncEnabled
@@ -48,7 +46,6 @@ struct DeployOptions: Equatable {
         self.vfsAIOForkEnabled = vfsAIOForkEnabled
         self.debugLogging = debugLogging
         self.ataIdleSeconds = ataIdleSeconds
-        self.ataStandby = ataStandby
         self.mountWait = mountWait
     }
 }
@@ -112,7 +109,6 @@ final class DeployWorkflowStore: ObservableObject {
     @Published var vfsAIOForkEnabled = DeviceProfileSettings.default.vfsAIOForkEnabled
     @Published var debugLogging = false
     @Published var ataIdleSeconds = String(DeviceProfileSettings.default.ataIdleSeconds)
-    @Published var ataStandby = DeviceProfileSettings.default.ataStandby.map { String($0) } ?? ""
     @Published var mountWait = "30"
 
     @Published private(set) var state: DeployWorkflowState = .idle
@@ -230,7 +226,6 @@ final class DeployWorkflowStore: ObservableObject {
                 vfsAIOForkEnabled: options.vfsAIOForkEnabled,
                 debugLogging: options.debugLogging,
                 ataIdleSeconds: options.ataIdleSeconds,
-                ataStandby: options.ataStandby,
                 mountWait: Double(options.mountWait)
             ),
             context: profile?.runtimeContext,
@@ -275,7 +270,7 @@ final class DeployWorkflowStore: ObservableObject {
     }
 
     private var currentOptions: DeployOptions? {
-        guard let mountWaitValue, let ataIdleSecondsValue, hasValidAtaStandby else {
+        guard let mountWaitValue, let ataIdleSecondsValue else {
             return nil
         }
         return DeployOptions(
@@ -292,7 +287,6 @@ final class DeployWorkflowStore: ObservableObject {
             vfsAIOForkEnabled: vfsAIOForkEnabled,
             debugLogging: debugLogging,
             ataIdleSeconds: ataIdleSecondsValue,
-            ataStandby: ataStandbyValue,
             mountWait: mountWaitValue
         )
     }
@@ -301,27 +295,12 @@ final class DeployWorkflowStore: ObservableObject {
         ValueParsers.ataIdleSeconds(ataIdleSeconds)
     }
 
-    private var ataStandbyValue: Int? {
-        let trimmed = ataStandby.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return nil
-        }
-        return ValueParsers.nonNegativeInteger(trimmed)
-    }
-
-    private var hasValidAtaStandby: Bool {
-        ataStandby.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ataStandbyValue != nil
-    }
-
     private var deployOptionsValidationError: WorkflowLocalError? {
         if mountWaitValue == nil {
             return .mountWaitInvalid
         }
         if ataIdleSecondsValue == nil {
             return .ataIdleSecondsInvalid
-        }
-        if !hasValidAtaStandby {
-            return .ataStandbyInvalid
         }
         return nil
     }

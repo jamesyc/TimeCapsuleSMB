@@ -19,7 +19,6 @@ OPTION_KEYS = frozenset({
     "allow_unsupported",
     "any_protocol",
     "ata_idle_seconds",
-    "ata_standby",
     "bonjour_timeout",
     "debug_logging",
     "disable_smb_encryption",

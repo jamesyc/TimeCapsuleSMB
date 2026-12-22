@@ -162,8 +162,7 @@ private struct DeviceProfileAdvancedSettingsView: View {
                     vfsAIOForkEnabled: $store.draft.vfsAIOForkEnabled,
                     debugLogging: $store.draft.debugLogging,
                     mountWaitSeconds: $store.draft.mountWaitSeconds,
-                    ataIdleSeconds: $store.draft.ataIdleSeconds,
-                    ataStandby: $store.draft.ataStandby
+                    ataIdleSeconds: $store.draft.ataIdleSeconds
                 )
             }
             .frame(maxWidth: 680, alignment: .leading)

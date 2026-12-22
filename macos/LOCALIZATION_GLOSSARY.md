@@ -112,7 +112,6 @@ Base forms; inflect them naturally rather than splicing them into sentences.
 | Warning | Warnung | Waarschuwing | Avertissement | Advertencia |
 | Failed | Fehlgeschlagen (label) / ist fehlgeschlagen (sentence) | Mislukt (label) / is mislukt (sentence) | Échec (label) / a échoué (sentence) | Error (label) / falló (sentence) |
 | Idle | Leerlauf | Inactief (status) / inactiviteit (ATA timer) | Inactif (status) / inactivité (ATA timer) | Inactivo (status) / inactividad (ATA timer) |
-| Standby | Standby | stand-by | veille | modo de espera |
 | Reachable | erreichbar | bereikbaar | accessible | accesible |
 | Enable / disable | aktivieren / deaktivieren | inschakelen / uitschakelen | activer / désactiver | habilitar / deshabilitar |
 | Reboot / restart | Neustart (noun) / neu starten (verb) | herstart (noun) / opnieuw opstarten (verb) | redémarrage (noun) / redémarrer (verb) | reinicio (noun) / reiniciar (verb) |
@@ -154,7 +153,6 @@ Base forms; inflect them naturally rather than splicing them into sentences.
 | Warning | Avviso | Aviso | Предупреждение | 警告 | Įspėjimas |
 | Failed | Non riuscito (label) / non è riuscito (sentence) | Falha (label) / falhou (sentence) | Ошибка (label) / не удалось (sentence) | 失败 | Nepavyko |
 | Idle | Inattivo (status) / inattività (ATA timer) | Inativo (status) / inatividade (ATA timer) | В режиме ожидания (status) / простой (ATA timer) | 空闲 | Laukiama (status) / neveikla (ATA timer) |
-| Standby | standby | modo de espera | режим ожидания | 待机 | budėjimas |
 | Reachable | raggiungibile | acessível | доступен | 可达 (network status sentences) / 可访问 (short status value) | pasiekiamas |
 | Enable / disable | abilitare / disabilitare | ativar / desativar | включить / отключить | 启用 / 禁用 (a feature or setting) / 关闭 or 停用 (other software the user runs, such as a VPN) | įjungti / išjungti |
 | Reboot / restart | riavvio (noun) / riavviare (verb) | reinicialização (noun) / reiniciar (verb) | перезагрузка (noun) / перезагрузить (verb) | 重启 | paleidimas iš naujo (noun) / paleisti iš naujo (verb) |
@@ -224,7 +222,7 @@ Base forms; inflect them naturally rather than splicing them into sentences.
 | firmware bank | A firmware storage bank or slot; not a financial bank, a disk partition or a memory bank. Keep primary/inactive/active distinct. |
 | checksum | A firmware bank's own checksum, which decides whether the device can start from it: German *Prüfsumme*, Dutch *controlesom*, French *somme de contrôle*, Spanish *suma de comprobación*, Italian *checksum*, Portuguese *soma de verificação*, Russian *контрольная сумма*, Chinese 校验和, Lithuanian *kontrolinė suma*. A bank passes or fails it; French says its checksum *est correcte* or *incorrecte*, never that the bank *échoue à* it. Failing it is damage; matching nothing in Apple's catalog is not. |
 | advertise | Announce a network service: German *ankündigen*, Dutch *aankondigen*, French *annoncer*, Spanish *anunciar*, Italian *annunciare*, Portuguese *anunciar*, Russian *объявлять*, Chinese 广播. Never a commercial advertising verb. |
-| idle | An inactive or waiting status. The ATA idle timer and ATA standby timer are separate settings; never one sleep timer. |
+| idle | An inactive or waiting status. The ATA idle timer stops the disk; it does not put the device to sleep. |
 | root | Filesystem root: the local term. The Unix account: literal `root`. A root certificate: the certificate term. `ShareRoot`: literal. |
 | plan / dry run | A preview of actions, not running or activating a "plan". Keep planning, confirming and writing distinct. |
 | repair / restore / reset | Repair damage; restore an earlier or original state; reset editable values. Never one verb for all three. A device that "resets itself" goes back to factory settings: where the plain verb can read as recovering, name them (Italian *ripristina da solo le impostazioni di fabbrica*, Lithuanian *pats atkuria pradinius nustatymus*). |

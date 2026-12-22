@@ -29,15 +29,6 @@ LOCAL_NETWORK_PREFLIGHT_PARAM_KEYS = (
 )
 
 
-def optional_unsigned_int_override_param(params: dict[str, object], name: str) -> int | str | None:
-    if name not in params or params.get(name) is None:
-        return None
-    value = params.get(name)
-    if isinstance(value, str) and value.strip() == "":
-        return ""
-    return int_param(params, name, 0)
-
-
 def _sent_bool_param(params: dict[str, object], name: str) -> bool | None:
     """A boolean the request sends, or None when it leaves it out. A null or
     empty value is refused, not taken as left out."""
@@ -74,7 +65,6 @@ def managed_setting_params(params: dict[str, object]) -> ManagedSettings:
         fruit_metadata_netatalk=_sent_bool_param(params, "fruit_metadata_netatalk"),
         vfs_aio_fork_enabled=_sent_bool_param(params, "vfs_aio_fork_enabled"),
         ata_idle_seconds=_ata_idle_seconds_param(params),
-        ata_standby=optional_unsigned_int_override_param(params, "ata_standby"),
         rsync_enabled=_sent_bool_param(params, "rsync_enabled"),
     )
 

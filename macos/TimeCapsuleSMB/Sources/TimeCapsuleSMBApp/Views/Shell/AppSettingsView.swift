@@ -63,8 +63,7 @@ struct AppSettingsView: View {
                         vfsAIOForkEnabled: $editor.draft.vfsAIOForkEnabled,
                         debugLogging: $editor.draft.debugLogging,
                         mountWaitSeconds: $editor.draft.mountWaitSeconds,
-                        ataIdleSeconds: $editor.draft.ataIdleSeconds,
-                        ataStandby: $editor.draft.ataStandby
+                        ataIdleSeconds: $editor.draft.ataIdleSeconds
                     )
                 }
 

@@ -60,7 +60,6 @@
 "app_settings.appearance" = "Appearance";
 "app_settings.default_bonjour_timeout" = "Discovery timeout (seconds)";
 "app_settings.error.ata_idle" = "ATA idle time must be a non-negative number of seconds, up to 86400.";
-"app_settings.error.ata_standby" = "ATA standby time must be blank or a non-negative number of seconds.";
 "app_settings.error.bonjour_timeout" = "Discovery timeout must be at least 5 seconds.";
 "app_settings.error.corrupt" = "App settings could not be read: %@";
 "app_settings.error.mount_wait" = "Mount wait time must be a non-negative integer.";
@@ -723,7 +722,6 @@
 "overview.discovery.waiting" = "Discovery starts after the app runtime is ready.";
 "operation.error.already_running" = "Another operation is already running.";
 "workflow.error.ata_idle_seconds_invalid" = "ATA idle time must be a non-negative number of seconds, up to 86400.";
-"workflow.error.ata_standby_invalid" = "ATA standby time must be blank or a non-negative number of seconds.";
 "workflow.error.deploy_options_invalid" = "Install / Update options are invalid.";
 "workflow.error.flash_backup_required" = "Back up and inspect firmware before planning flash work.";
 "workflow.error.flash_plan_required" = "Plan the selected flash write before running it.";
@@ -782,7 +780,6 @@
 "profile_editor.error.duplicate_host" = "Another saved device already uses this host.";
 "profile_editor.error.host_required" = "Host is required.";
 "profile_editor.error.ata_idle_seconds_invalid" = "ATA idle time must be a non-negative number of seconds, up to 86400.";
-"profile_editor.error.ata_standby_invalid" = "ATA standby time must be blank or a non-negative number of seconds.";
 "profile_editor.error.mount_wait_invalid" = "Mount wait time must be a non-negative integer.";
 "profile_editor.error.password_required" = "A saved password is required to change the host.";
 "profile_editor.reset" = "Reset";
@@ -1992,15 +1989,12 @@
 
 "settings.seconds" = "seconds";
 
-"settings.unchanged" = "Unchanged";
-
 "profile_editor.details" = "Profile details";
 
 "settings.note.mount" = "Wait per mount attempt during installation.";
 
-"settings.note.idle" = "0 disables the idle timer.";
-
-"settings.note.standby" = "Blank keeps the current setting; 0 disables standby.";
+// Shown for every model: on 1st to 4th generation ones Apple's diskd was seen stopping the disk (DETAIL.md, "When the internal disk stops").
+"settings.note.idle" = "0 disables the idle timer. Apple's firmware can still stop an idle disk after about 3 minutes.";
 
 "settings.note.nbns" = "Apple's built-in NetBIOS discovery runs automatically.";
 
@@ -2027,8 +2021,6 @@
 "settings.mount" = "Mount wait";
 
 "settings.idle" = "ATA idle";
-
-"settings.standby" = "ATA standby";
 
 // Discovery validation and permission recovery.
 "discovery.permission_unknown" = "Local Network access could not be confirmed. Discovery will continue.";

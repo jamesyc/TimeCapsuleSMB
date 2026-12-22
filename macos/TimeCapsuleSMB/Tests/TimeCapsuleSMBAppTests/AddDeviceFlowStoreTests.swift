@@ -770,8 +770,7 @@ final class AddDeviceFlowStoreTests: XCTestCase {
             vfsAIOForkEnabled: true,
             debugLogging: true,
             mountWaitSeconds: 45,
-            ataIdleSeconds: 600,
-            ataStandby: 900
+            ataIdleSeconds: 600
         )
         var appSettings = AppSettings.default
         appSettings.defaultDeviceSettings = defaultSettings
@@ -792,7 +791,6 @@ final class AddDeviceFlowStoreTests: XCTestCase {
         XCTAssertEqual(fixture.runner.calls[0].params["fruit_metadata_netatalk"], .bool(true))
         XCTAssertEqual(fixture.runner.calls[0].params["vfs_aio_fork_enabled"], .bool(true))
         XCTAssertEqual(fixture.runner.calls[0].params["ata_idle_seconds"], .number(600))
-        XCTAssertEqual(fixture.runner.calls[0].params["ata_standby"], .number(900))
     }
 
     func testExistingProfileSettingsAreNotClobberedByAppDefaults() async throws {
@@ -815,8 +813,7 @@ final class AddDeviceFlowStoreTests: XCTestCase {
             vfsAIOForkEnabled: false,
             debugLogging: false,
             mountWaitSeconds: 99,
-            ataIdleSeconds: 111,
-            ataStandby: nil
+            ataIdleSeconds: 111
         )
         _ = try await fixture.registry.updateProfile(editedExisting)
         var appSettings = AppSettings.default
@@ -829,8 +826,7 @@ final class AddDeviceFlowStoreTests: XCTestCase {
             vfsAIOForkEnabled: true,
             debugLogging: true,
             mountWaitSeconds: 1,
-            ataIdleSeconds: 2,
-            ataStandby: 3
+            ataIdleSeconds: 2
         )
         fixture.store.applyAppSettings(appSettings)
         fixture.store.startManualEntry()
@@ -849,7 +845,6 @@ final class AddDeviceFlowStoreTests: XCTestCase {
         XCTAssertEqual(fixture.runner.calls[0].params["fruit_metadata_netatalk"], .bool(false))
         XCTAssertEqual(fixture.runner.calls[0].params["vfs_aio_fork_enabled"], .bool(false))
         XCTAssertEqual(fixture.runner.calls[0].params["ata_idle_seconds"], .number(111))
-        XCTAssertEqual(fixture.runner.calls[0].params["ata_standby"], .string(""))
     }
 
     func testConfigureRejectedWhileAnotherOperationRunsSavesNothing() async throws {

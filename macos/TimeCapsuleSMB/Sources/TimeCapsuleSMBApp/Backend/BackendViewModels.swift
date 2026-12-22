@@ -61,7 +61,6 @@ enum WorkflowLocalError: Equatable {
     case operationCouldNotStart
     case deployOptionsInvalid
     case ataIdleSecondsInvalid
-    case ataStandbyInvalid
     case mountWaitInvalid
     case fsckTargetRequired
     case fsckPlanStale
@@ -81,8 +80,6 @@ enum WorkflowLocalError: Equatable {
             return "deploy_options_invalid"
         case .ataIdleSecondsInvalid:
             return "ata_idle_seconds_invalid"
-        case .ataStandbyInvalid:
-            return "ata_standby_invalid"
         case .mountWaitInvalid:
             return "mount_wait_invalid"
         case .fsckTargetRequired:

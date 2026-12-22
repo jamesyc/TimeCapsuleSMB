@@ -479,7 +479,6 @@ class DeployRuntimeConfig:
     fruit_metadata_netatalk: bool | None = None
     vfs_aio_fork_enabled: bool | None = None
     ata_idle_seconds: str | int | None = None
-    ata_standby: str | int | None = None
 
     @classmethod
     def from_settings(cls, settings: ManagedSettings, *, telemetry_enabled: bool) -> DeployRuntimeConfig:
@@ -497,7 +496,6 @@ class DeployRuntimeConfig:
             fruit_metadata_netatalk=settings.fruit_metadata_netatalk,
             vfs_aio_fork_enabled=settings.vfs_aio_fork_enabled,
             ata_idle_seconds=settings.ata_idle_seconds,
-            ata_standby=settings.ata_standby,
         )
 
 
@@ -1690,7 +1688,6 @@ def upload_and_verify_deployment_payload(
         fruit_metadata_netatalk=runtime_config.fruit_metadata_netatalk,
         vfs_aio_fork_enabled=runtime_config.vfs_aio_fork_enabled,
         ata_idle_seconds=runtime_config.ata_idle_seconds,
-        ata_standby=runtime_config.ata_standby,
     )
     # What the device will run, whether saved or overridden for this deploy:
     # the CLI's option fields only show the flags that were passed.
@@ -2098,7 +2095,6 @@ def render_flash_runtime_config(
     fruit_metadata_netatalk: bool | None = None,
     vfs_aio_fork_enabled: bool | None = None,
     ata_idle_seconds: str | int | None = None,
-    ata_standby: str | int | None = None,
     diskd_use_volume_attempts: int = DEFAULT_DISKD_USE_VOLUME_ATTEMPTS,
 ) -> str:
     """The device's /mnt/Flash/tcapsulesmb.conf. Each managed setting is the
@@ -2116,7 +2112,6 @@ def render_flash_runtime_config(
         fruit_metadata_netatalk=fruit_metadata_netatalk,
         vfs_aio_fork_enabled=vfs_aio_fork_enabled,
         ata_idle_seconds=ata_idle_seconds,
-        ata_standby=ata_standby,
         rsync_enabled=rsync_enabled,
     ))
     values: list[tuple[str, str | int]] = [
@@ -2136,7 +2131,6 @@ def render_flash_runtime_config(
         )),
         ("DISKD_USE_VOLUME_ATTEMPTS", diskd_use_volume_attempts),
         ("ATA_IDLE_SECONDS", managed["ATA_IDLE_SECONDS"]),
-        ("ATA_STANDBY", managed["ATA_STANDBY"]),
         ("RSYNC_ENABLED", managed["RSYNC_ENABLED"]),
         ("SMBD_DEBUG_LOGGING", managed["SMBD_DEBUG_LOGGING"]),
         ("MDNS_DEBUG_LOGGING", managed["MDNS_DEBUG_LOGGING"]),

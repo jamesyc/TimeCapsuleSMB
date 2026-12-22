@@ -263,7 +263,6 @@ struct DiagnosticsExportBuilder {
         append("\(prefix) Debug Logging", value: settings.debugLogging, to: &lines)
         append("\(prefix) Mount Wait", value: settings.mountWaitSeconds, to: &lines)
         append("\(prefix) ATA Idle", value: settings.ataIdleSeconds, to: &lines)
-        append("\(prefix) ATA Standby", value: settings.ataStandby.map(String.init) ?? "device default", to: &lines)
     }
 
     private func eventSummary(_ event: BackendEvent) -> String {

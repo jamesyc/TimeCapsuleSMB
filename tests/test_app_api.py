@@ -3860,14 +3860,16 @@ class AppApiTests(unittest.TestCase):
                 )
 
             values = parse_env_file(config_path)
+            config_text = config_path.read_text()
 
         self.assertEqual(rc, 0)
         self.assertEqual(values["TC_HOST"], "root@10.0.0.2")
         self.assertEqual(values["TC_PASSWORD"], "")
         self.assertEqual(values["TC_CUSTOM_SETTING"], "keep me")
         self.assertEqual(values["TC_DEBUG_LOGGING"], "true")
-        self.assertEqual(values["TC_ATA_IDLE_SECONDS"], "42")
-        self.assertEqual(values["TC_ATA_STANDBY"], "0")
+        # The saved standby time, which the drive ran with, is now the idle time.
+        self.assertEqual(values["TC_ATA_IDLE_SECONDS"], "0")
+        self.assertNotIn("TC_ATA_STANDBY", config_text)
         self.assertNotIn("TC_SAMBA_USER", values)
         self.assertNotIn("TC_PAYLOAD_DIR_NAME", values)
 
@@ -3967,7 +3969,6 @@ class AppApiTests(unittest.TestCase):
                             "vfs_aio_fork_enabled": True,
                             "debug_logging": True,
                             "ata_idle_seconds": 0,
-                            "ata_standby": "",
                         },
                     },
                     collector.sink,
@@ -3991,7 +3992,6 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(values["TC_VFS_AIO_FORK_DISABLED"], "false")
         self.assertEqual(values["TC_DEBUG_LOGGING"], "true")
         self.assertEqual(values["TC_ATA_IDLE_SECONDS"], "0")
-        self.assertEqual(values["TC_ATA_STANDBY"], "")
         self.assertEqual(
             [event["stage"] for event in collector.events_of_type("stage")],
             ["load_existing_config", "write_env"],
@@ -4202,7 +4202,7 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("cannot be used with Turn Off SMB Encryption", collector.events_of_type("error")[0]["message"])
 
-    def test_configure_ata_params_write_drive_timer_settings(self) -> None:
+    def test_configure_ata_idle_param_writes_the_drive_timer(self) -> None:
         collector = CollectingSink()
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / ".env"
@@ -4215,7 +4215,6 @@ class AppApiTests(unittest.TestCase):
                             "host": "root@10.0.0.2",
                             "password": "goodpw",
                             "ata_idle_seconds": 0,
-                            "ata_standby": 0,
                         },
                     },
                     collector.sink,
@@ -4225,9 +4224,8 @@ class AppApiTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertEqual(values["TC_ATA_IDLE_SECONDS"], "0")
-        self.assertEqual(values["TC_ATA_STANDBY"], "0")
 
-    def test_configure_blank_ata_standby_clears_existing_timer_setting(self) -> None:
+    def test_configure_ata_idle_param_replaces_a_saved_standby_time(self) -> None:
         collector = CollectingSink()
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / ".env"
@@ -4240,7 +4238,7 @@ class AppApiTests(unittest.TestCase):
                             "config": str(config_path),
                             "host": "root@10.0.0.2",
                             "password": "goodpw",
-                            "ata_standby": "",
+                            "ata_idle_seconds": 600,
                         },
                     },
                     collector.sink,
@@ -4249,8 +4247,7 @@ class AppApiTests(unittest.TestCase):
             values = parse_env_file(config_path)
 
         self.assertEqual(rc, 0)
-        self.assertEqual(values["TC_ATA_IDLE_SECONDS"], "300")
-        self.assertEqual(values["TC_ATA_STANDBY"], "")
+        self.assertEqual(values["TC_ATA_IDLE_SECONDS"], "600")
 
     def test_configure_requires_confirmation_before_enabling_ssh(self) -> None:
         collector = CollectingSink()
@@ -6281,7 +6278,7 @@ class AppApiTests(unittest.TestCase):
         # The profile says AFP on and the .env says off. Doctor takes the
         # profile's, as the app's deploy does.
         rc, _collector, seen = self.run_doctor_with_params(
-            {"mdns_advertise_afp": True, "ata_standby": "", "ata_idle_seconds": 600},
+            {"mdns_advertise_afp": True, "ata_idle_seconds": 600},
             {"TC_MDNS_ADVERTISE_AFP": "false", "TC_REQUIRE_SMB_SIGNING": "true"},
         )
         self.assertEqual(rc, 0)
@@ -6290,7 +6287,6 @@ class AppApiTests(unittest.TestCase):
         settings = source.settings
         self.assertIs(settings.mdns_advertise_afp, True)
         self.assertEqual(settings.ata_idle_seconds, 600)
-        self.assertEqual(settings.ata_standby, "")
         # A setting the app left out comes from the .env, as in deploy.
         self.assertIs(settings.require_smb_signing, True)
         # rsync is never in the .env: off unless the app sends it.
@@ -7092,30 +7088,19 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(error["code"], "validation_failed")
         self.assertIn("mount_wait must be an integer", error["message"])
 
-    def test_deploy_rejects_invalid_ata_overrides_before_remote_connection(self) -> None:
-        for field, value, expected in (
-            ("ata_idle_seconds", "bad", "ata_idle_seconds must be an integer"),
-            ("ata_standby", "bad", "ata_standby must be an integer"),
-        ):
-            with self.subTest(field=field):
-                collector = CollectingSink()
-                with mock.patch("timecapsulesmb.app.ops.common.load_env_config") as load_config:
-                    rc = service.run_api_request(
-                        {
-                            "operation": "deploy",
-                            "params": {
-                                "dry_run": True,
-                                field: value,
-                            },
-                        },
-                        collector.sink,
-                    )
+    def test_deploy_rejects_an_invalid_ata_idle_time_before_remote_connection(self) -> None:
+        collector = CollectingSink()
+        with mock.patch("timecapsulesmb.app.ops.common.load_env_config") as load_config:
+            rc = service.run_api_request(
+                {"operation": "deploy", "params": {"dry_run": True, "ata_idle_seconds": "bad"}},
+                collector.sink,
+            )
 
-                self.assertEqual(rc, 1)
-                load_config.assert_not_called()
-                error = self.assert_single_terminal_event(collector, "error")
-                self.assertEqual(error["code"], "validation_failed")
-                self.assertIn(expected, error["message"])
+        self.assertEqual(rc, 1)
+        load_config.assert_not_called()
+        error = self.assert_single_terminal_event(collector, "error")
+        self.assertEqual(error["code"], "validation_failed")
+        self.assertIn("ata_idle_seconds must be an integer", error["message"])
 
     def test_deploy_rejects_a_null_or_empty_setting_before_reading_the_config(self) -> None:
         for value in (None, ""):
@@ -7156,7 +7141,6 @@ class AppApiTests(unittest.TestCase):
             "vfs_aio_fork_enabled": True,
             "debug_logging": False,
             "ata_idle_seconds": 0,
-            "ata_standby": 0,
         }
         params["confirmation_id"] = self.confirmation_id_for(
             "deploy",
@@ -7222,7 +7206,6 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(render_runtime.call_args.kwargs["vfs_aio_fork_enabled"], True)
         self.assertEqual(render_runtime.call_args.kwargs["debug_logging"], False)
         self.assertEqual(render_runtime.call_args.kwargs["ata_idle_seconds"], 0)
-        self.assertEqual(render_runtime.call_args.kwargs["ata_standby"], 0)
         # The checksums the device checks its RAM copies against are of the
         # very files uploaded, and go into the payload with them.
         self.assertEqual(render_checksums.call_args.kwargs["smbd_path"], upload_sources["binary:smbd"])

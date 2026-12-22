@@ -255,20 +255,28 @@ out:
     return result;
 }
 
+/* The longest and shortest timers atactl accepts; it refuses others. */
+#define ATA_TIMER_MAX 19800
+#define ATA_TIMER_MIN 5
+
+/* atactl's setidle and setstandby set the same timer, but setstandby also stops
+ * the disk at once, just before smbd is copied from it. */
 static void tune_disk(const struct tc_volume *volume, const struct tc_runtime_config *config) {
-    char idle[24];
-    /* Let atactl resolve wdN to the raw disk. /dev/wdN selects the block
+    char timer[24];
+    unsigned seconds = config->ata_idle;
+    /* The internal SATA disk is wdN behind an AHCI controller and sdN behind
+     * the Marvell one of some NetBSD 4 models, whose driver attaches it as
+     * SCSI. A USB disk is sdN too: builtin tells them apart. Let atactl
+     * resolve the bare name to the raw disk: /dev/wdN selects the block
      * device, which cannot be opened while its HFS volume is mounted. */
-    char *argv[] = {TC_ATACTL_PATH, (char *)volume->disk, "setidle", idle, NULL};
-    if (!volume->builtin || strncmp(volume->disk, "wd", 2) || !isdigit((unsigned char)volume->disk[2]))
+    char *argv[] = {TC_ATACTL_PATH, (char *)volume->disk, "setidle", timer, NULL};
+    if (!volume->builtin || (strncmp(volume->disk, "wd", 2) && strncmp(volume->disk, "sd", 2)) ||
+        !isdigit((unsigned char)volume->disk[2]))
         return;
-    snprintf(idle, sizeof(idle), "%u", config->ata_idle);
-    (void)tc_command_run(argv, 20);
-    if (*config->ata_standby) {
-        argv[2] = "setstandby";
-        argv[3] = (char *)config->ata_standby;
-        (void)tc_command_run(argv, 20);
-    }
+    if (seconds > ATA_TIMER_MAX) seconds = ATA_TIMER_MAX;
+    if (seconds && seconds < ATA_TIMER_MIN) seconds = ATA_TIMER_MIN;
+    snprintf(timer, sizeof(timer), "%u", seconds);
+    (void)tc_command_run(argv, 20); /* logs a failure; the share works without the timer */
 }
 
 static void storage_error(const struct tc_volume *volume, const char *stage) {

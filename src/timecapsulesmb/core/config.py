@@ -62,7 +62,6 @@ DEFAULTS = {
     "TC_VFS_AIO_FORK_DISABLED": "false",
     "TC_DEBUG_LOGGING": "false",
     "TC_ATA_IDLE_SECONDS": "300",
-    "TC_ATA_STANDBY": "",
 }
 
 ENV_FILE_KEYS = [
@@ -80,7 +79,6 @@ ENV_FILE_KEYS = [
     "TC_VFS_AIO_FORK_DISABLED",
     "TC_DEBUG_LOGGING",
     "TC_ATA_IDLE_SECONDS",
-    "TC_ATA_STANDBY",
     "TC_CONFIGURE_ID",
     # The AirPort MAC configure confirmed, so commands find the device again
     # after DHCP moves it (services.locate).
@@ -315,6 +313,13 @@ def parse_env_file(path: Path) -> dict[str, str]:
         if old in values:
             # A value saved under the new name wins.
             values.setdefault(new, values.pop(old))
+    # A drive has one timer and older releases set it from the standby time
+    # last, so a saved standby time becomes the idle time. atactl refused 1-4
+    # and more than 19800, and the device a longer text: those never set the
+    # timer, so they leave the idle time as it is.
+    standby = values.pop("TC_ATA_STANDBY", "").strip()
+    if re.fullmatch("[0-9]{1,31}", standby) and (int(standby) == 0 or 5 <= int(standby) <= 19800):
+        values["TC_ATA_IDLE_SECONDS"] = str(int(standby))
     return values
 
 
@@ -443,14 +448,6 @@ def validate_bool(value: str, field_name: str) -> Optional[str]:
     return None
 
 
-def validate_optional_unsigned_integer(value: str, field_name: str) -> Optional[str]:
-    if value == "":
-        return None
-    if not value.isdigit():
-        return f"{field_name} must be a non-negative integer."
-    return None
-
-
 def validate_unsigned_integer(value: str, field_name: str) -> Optional[str]:
     if not value.isdigit():
         return f"{field_name} must be a non-negative integer."
@@ -517,7 +514,6 @@ CONFIG_VALIDATORS: dict[str, Callable[[str, str], Optional[str]]] = {
     "TC_VFS_AIO_FORK_DISABLED": validate_bool,
     "TC_DEBUG_LOGGING": validate_bool,
     "TC_ATA_IDLE_SECONDS": validate_unsigned_integer,
-    "TC_ATA_STANDBY": validate_optional_unsigned_integer,
 }
 
 
@@ -542,7 +538,6 @@ CONFIGURE_VALIDATED_KEYS = (
     "TC_VFS_AIO_FORK_DISABLED",
     "TC_DEBUG_LOGGING",
     "TC_ATA_IDLE_SECONDS",
-    "TC_ATA_STANDBY",
 )
 MANAGED_VALIDATED_KEYS = (
     "TC_HOST",
@@ -558,7 +553,6 @@ MANAGED_VALIDATED_KEYS = (
     "TC_VFS_AIO_FORK_DISABLED",
     "TC_DEBUG_LOGGING",
     "TC_ATA_IDLE_SECONDS",
-    "TC_ATA_STANDBY",
 )
 MANAGED_REQUIRED_FILE_KEYS = (
     "TC_HOST",

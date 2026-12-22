@@ -2804,13 +2804,11 @@ def read_deployed_version_conn(connection: SshConnection) -> DeployedVersionProb
 def _installed_setting_value(key: str, value: str) -> str:
     """A Flash config value as the device reads it, in the form deploy
     writes: a boolean config_bool_value (common/config.c) accepts as 1 or 0,
-    a disk timer's digits without leading zeros, and the idle timer's
-    fallback for a value the device ignores. Anything the device would
+    and the idle timer's digits without leading zeros, or its fallback for a
+    value the device ignores. Anything the device would
     refuse stays as written, so it differs from every setting."""
     if key == "ATA_IDLE_SECONDS":
         return device_ata_idle_seconds(value)
-    if key == "ATA_STANDBY":
-        return str(int(value)) if value.isdigit() else value
     lowered = value.lower()
     if lowered in ("1", "true", "yes"):
         return "1"

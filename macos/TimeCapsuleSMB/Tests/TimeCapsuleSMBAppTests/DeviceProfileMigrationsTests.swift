@@ -49,6 +49,30 @@ final class DeviceProfileMigrationsTests: XCTestCase {
         }
     }
 
+    func testASavedStandbyTimeBecomesTheIdleTime() {
+        // Older versions set the drive's one timer from the standby time last.
+        let cases: [(idle: Any, standby: Any, migrated: Int)] = [
+            (300, 1800, 1800), (300, 0, 0), (0, "600", 600), (900, 5, 5), (900, 19_800, 19_800), (100_000, 120, 120),
+            // Blank left the idle time in force; atactl refused the rest.
+            (900, "", 900), (900, NSNull(), 900), (900, 1, 900), (900, 4, 900), (900, 19_801, 900),
+            (900, 86_400, 900), (900, -1, 900), (900, "bad", 900), (900, "²", 900),
+        ]
+        for (idle, standby, migrated) in cases {
+            var settings: [String: Any] = ["ataIdleSeconds": idle, "ataStandby": standby]
+            DeviceProfileMigrations.migrateSettings(&settings)
+            XCTAssertEqual(settings["ataIdleSeconds"] as? Int, migrated, "\(standby)")
+            XCTAssertNil(settings["ataStandby"], "\(standby)")
+        }
+    }
+
+    func testAProfileInTheFirstFormatIsMigratedForItsStandbyTime() throws {
+        var profile: [String: Any] = ["formatVersion": 1, "settings": ["ataIdleSeconds": 300, "ataStandby": 0]]
+        XCTAssertTrue(DeviceProfileMigrations.migrate(&profile))
+        XCTAssertEqual(profile["formatVersion"] as? Int, 2)
+        let settings = try XCTUnwrap(profile["settings"] as? [String: Any])
+        XCTAssertEqual(settings["ataIdleSeconds"] as? Int, 0)
+    }
+
     func testTextWithoutAKnownKeyIsLeftAsSaved() throws {
         var profile: [String: Any] = ["lastDeployState": ["summary": "PASS 3, WARN 1, FAIL 0"]]
         XCTAssertTrue(DeviceProfileMigrations.migrate(&profile))
