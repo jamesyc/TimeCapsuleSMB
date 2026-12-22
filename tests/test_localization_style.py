@@ -147,6 +147,38 @@ class LocalizationStyleTests(unittest.TestCase):
             with check_translation(self, key=key):
                 self.assertNotRegex(text, r"\b(esta|la|una|otra|nueva) Mac\b")
 
+    def test_words_the_vocabulary_rules_out_stay_out(self) -> None:
+        # Activate alone uses activar and attivare: SSH turns on and off with
+        # habilitar and abilitare. Closing the window leaves the app running,
+        # so the steps that need it restarted never say close.
+        ruled_out = {
+            "es": r"SSH[^.]{0,20}\b(des)?activ(ó|ad[oa])\b",
+            "it": r"SSH[^.]{0,25}\b(dis)?attiv(o|at[oa])\b",
+            "nl": r"AirPort-dienst\b",
+            "ru": r"(?i)закройте TimeCapsuleSMB",
+            "lt": r"(?i)uždarykite [^.]*TimeCapsuleSMB",
+            "zh-Hans": r"这台 ?Mac",
+        }
+        for language, pattern in ruled_out.items():
+            for key, text in catalog_texts(language):
+                with check_translation(self, language=language, key=key):
+                    self.assertIsNone(re.search(pattern, text), text)
+
+    def test_a_repeated_recovery_line_has_one_translation(self) -> None:
+        # Labels may differ by gender or context; a step or a finding that
+        # English repeats word for word reads the same on every card.
+        lines: dict[str, list[str]] = {}
+        for key, text in catalog_texts("en"):
+            if key.startswith(("backend.recovery.", "doctor.check.")):
+                lines.setdefault(text, []).append(key)
+        repeated = {text: keys for text, keys in lines.items() if len(keys) > 1}
+        self.assertGreater(len(repeated), 50)
+        for language in LANGUAGES:
+            strings = dict(catalog_texts(language))
+            for text, keys in repeated.items():
+                with check_translation(self, language=language, text=text):
+                    self.assertEqual(len({strings[key] for key in keys}), 1, {key: strings[key] for key in keys})
+
     def test_lithuanian_keeps_apple_names_unquoted(self) -> None:
         for key, text in catalog_texts("lt"):
             for name in ("„Apple“", "„Mac“"):
