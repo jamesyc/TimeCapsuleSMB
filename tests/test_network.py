@@ -16,18 +16,16 @@ import ipaddress
 from types import SimpleNamespace
 
 from timecapsulesmb.checks.network import (
-    ClosedSshPort,
     LocalInterfaceNetwork,
     NetworkLinkResult,
     NetworkPlace,
     classify_network_link,
     compare_place,
     local_interface_networks,
-    macos_may_hold_this_process,
     network_display,
     read_network_place,
     reportable_network,
-    terminal_may_be_held,
+    link_local_interface_gone,
 )
 from timecapsulesmb.transport.local import Router
 from timecapsulesmb.core.net import RouteSelection, select_route_to_address
@@ -326,13 +324,23 @@ class ComparePlaceTests(unittest.TestCase):
         self.assertEqual(now.router_toward(DEVICE), Router("en0", "192.168.1.1", HOME))
 
     def test_reading_the_place_leaves_out_vpn_and_virtual_routers(self) -> None:
-        networks = (LocalInterfaceNetwork("en0", "192.168.1.20", ipaddress.ip_network("192.168.1.0/24")),)
-        routers = (Router("en0", "192.168.1.1", HOME), Router("utun4", "100.64.0.1", NEIGHBOUR),
-                   Router("bridge100", "192.168.64.1", NEIGHBOUR))
+        # A virtual machine's bridge has no default router; a VPN can have one.
+        here = place(("en0", "192.168.1.0/24", HOME), ("utun4", "100.64.0.0/10", NEIGHBOUR))
+        machines = LocalInterfaceNetwork("bridge100", "192.168.64.1", ipaddress.ip_network("192.168.64.0/24"))
 
-        result = read_network_place(networks=lambda: networks, routers=lambda: routers)
+        result = read_network_place(networks=lambda: (*here.networks, machines), routers=lambda: here.routers)
 
-        self.assertEqual(result, NetworkPlace(networks, (Router("en0", "192.168.1.1", HOME),)))
+        self.assertEqual(result, place(("en0", "192.168.1.0/24", HOME)))
+
+    def test_a_bridge_with_the_default_router_is_the_computer_s_own_network(self) -> None:
+        # A Linux server's only bridge, or a Mac's Thunderbolt Bridge.
+        for name in ("bridge0", "br-lan"):
+            here = place((name, "192.168.1.0/24", HOME))
+            containers = LocalInterfaceNetwork("docker0", "172.17.0.1", ipaddress.ip_network("172.17.0.0/16"))
+            with self.subTest(name):
+                self.assertEqual(
+                    read_network_place(networks=lambda: (*here.networks, containers), routers=lambda: here.routers), here,
+                )
 
     def test_an_unreadable_interface_list_is_no_place(self) -> None:
         def broken():
@@ -341,53 +349,40 @@ class ComparePlaceTests(unittest.TestCase):
         self.assertIsNone(read_network_place(networks=broken, routers=lambda: ()))
 
 
-class HeldTerminalTests(unittest.TestCase):
-    """macOS's Local Network access holds apps and every terminal app but
-    Terminal: such a process's connects get no route and its .local lookups
-    fail while the device is up, so outside the app they are not silence."""
+class LinkLocalInterfaceGoneTests(unittest.TestCase):
+    """A saved fe80:: address names an interface: an unplugged USB Ethernet
+    adapter takes it away, and its connects then get no route."""
 
-    ITERM = {"TERM_PROGRAM": "iTerm.app"}
+    def gone(self, host: str, *, scope_index: int | None, addresses: tuple[str, ...]) -> str | None:
+        with mock.patch("timecapsulesmb.checks.network.ipv6_scope_index", return_value=scope_index):
+            return link_local_interface_gone(host, addresses)
 
-    def test_which_processes_macos_may_hold(self) -> None:
-        cases = (
-            ("iTerm2", "darwin", self.ITERM, False, True),
-            ("Visual Studio Code", "darwin", {"TERM_PROGRAM": "vscode"}, False, True),
-            ("no terminal at all", "darwin", {}, False, True),
-            ("Terminal", "darwin", {"TERM_PROGRAM": "Apple_Terminal"}, False, False),
-            ("an SSH session", "darwin", {**self.ITERM, "SSH_CONNECTION": "10.0.0.9 5 10.0.0.20 22"}, False, False),
-            ("the app", "darwin", {"TERM_PROGRAM": "Apple_Terminal"}, True, True),
-            ("Linux", "linux", self.ITERM, False, False),
-        )
-        for name, platform, environ, in_app, held in cases:
-            with self.subTest(name), mock.patch("timecapsulesmb.checks.network.running_in_app", return_value=in_app):
-                self.assertEqual(macos_may_hold_this_process(platform=platform, environ=environ), held)
+    def test_an_interface_this_computer_no_longer_has_is_named(self) -> None:
+        self.assertEqual(self.gone("root@fe80::f299:bfff:fe08:fb07%en8", scope_index=None, addresses=("10.0.0.50",)), "en8")
 
-    def test_only_what_a_held_terminal_gets_is_unproven_outside_the_app(self) -> None:
-        cases = (
-            ("no route", ["[Errno 65] No route to host"], True),
-            ("an unresolved name", ["[Errno 8] nodename nor servname provided, or not known"], True),
-            ("one address of several with no route", ["timed out; [Errno 65] No route to host"], True),
-            ("timeouts", ["timed out"], False),
-            ("host down", ["[Errno 64] Host is down"], False),
-            ("no errors", [None], False),
-        )
-        for name, errors, unproven in cases:
-            with self.subTest(name), mock.patch("timecapsulesmb.checks.network.running_in_app", return_value=False):
-                self.assertEqual(terminal_may_be_held(errors, platform="darwin", environ=self.ITERM), unproven)
-                # Terminal is not held, and Linux holds nothing.
-                self.assertFalse(terminal_may_be_held(errors, platform="darwin", environ={"TERM_PROGRAM": "Apple_Terminal"}))
-                self.assertFalse(terminal_may_be_held(errors, platform="linux", environ=self.ITERM))
-        # The app proves or rules out its own block before judging silence.
-        with mock.patch("timecapsulesmb.checks.network.running_in_app", return_value=True):
-            self.assertFalse(terminal_may_be_held(["[Errno 65] No route to host"], platform="darwin", environ=self.ITERM))
+    def test_an_interface_without_an_ipv6_link_local_address_is_gone_too(self) -> None:
+        # It is listed (a bridge with nothing behind it) but has no fe80 address.
+        addresses = ("192.168.1.50", "fe80::1%en0")
+        self.assertEqual(self.gone("fe80::f299:bfff:fe08:fb07%en8", scope_index=12, addresses=addresses), "en8")
 
-    def test_a_closed_port_seen_from_a_held_terminal_is_not_silent(self) -> None:
-        closed = ClosedSshPort("10.0.0.2", "[Errno 65] No route to host")
-        with mock.patch("timecapsulesmb.checks.network.macos_may_hold_this_process", return_value=True):
-            self.assertFalse(closed.silent)
-            self.assertTrue(ClosedSshPort("10.0.0.2", "timed out").silent)
-        with mock.patch("timecapsulesmb.checks.network.macos_may_hold_this_process", return_value=False):
-            self.assertTrue(closed.silent)
+    def test_an_interface_still_on_the_link_is_not_gone(self) -> None:
+        addresses = ("192.168.1.50", "fe80::aede:48ff:fe00:1122%en8")
+        self.assertIsNone(self.gone("[fe80::f299:bfff:fe08:fb07%en8]", scope_index=12, addresses=addresses))
+
+    def test_unreadable_interfaces_say_nothing(self) -> None:
+        self.assertIsNone(self.gone("fe80::f299:bfff:fe08:fb07%en8", scope_index=12, addresses=()))
+
+    def test_other_addresses_are_never_gone(self) -> None:
+        for host in ("192.168.1.10", "root@10.0.0.2", "fd00::2", "fe80::1", "Office-TC.local"):
+            with self.subTest(host=host):
+                self.assertIsNone(self.gone(host, scope_index=None, addresses=()))
+
+    def test_a_numeric_scope_names_its_interface(self) -> None:
+        with mock.patch("timecapsulesmb.checks.network.socket.if_indextoname", side_effect=OSError("no such index")):
+            self.assertEqual(link_local_interface_gone("fe80::1%9", ()), "9")
+        with mock.patch("timecapsulesmb.checks.network.socket.if_indextoname", return_value="en8"), \
+                mock.patch("timecapsulesmb.checks.network.ipv6_scope_index", return_value=9):
+            self.assertIsNone(link_local_interface_gone("fe80::1%9", ("fe80::2%en8",)))
 
 
 if __name__ == "__main__":

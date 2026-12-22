@@ -78,7 +78,7 @@ final class OperationTimelineBuilderTests: XCTestCase {
         XCTAssertEqual(timeline.count, 1)
         XCTAssertEqual(
             timeline[0].detail,
-            "This Mac left the device's network (Wi-Fi \u{201C}Apple Network 619b7d\u{201D}). Reconnect it; the device is still restarting."
+            "This Mac left the device's network (Wi-Fi \u{201C}Apple Network 619b7d\u{201D}). Reconnect it, and this continues."
         )
         // Without the device's Wi-Fi name, the device's network.
         let unnamed = BackendEvent(type: "progress", operation: "deploy", stage: "wait_for_reboot_up", clientAway: true, networkName: "")

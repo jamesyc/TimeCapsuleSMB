@@ -47,7 +47,7 @@ def text(raw: str) -> str:
 
 def recovery_entries() -> list[recovery.RecoveryInfo]:
     tables = (recovery._DEFAULTS, recovery._OPERATION_CODE_RECOVERY, recovery._STAGE_RECOVERY,
-              recovery._NO_INTERNAL_DISK_RECOVERY)
+              recovery._NO_INTERNAL_DISK_RECOVERY, recovery._NO_UNPLUG_RECOVERY)
     # One entry can serve several stages.
     entries = {id(info): info for table in tables for info in table.values()}
     return [*entries.values(), recovery._SSH_TIMEOUT_SLOW_DEVICE_RECOVERY]
@@ -97,6 +97,9 @@ class RecoveryCatalogTests(unittest.TestCase):
             # Adding a device and turning SSH on show the same off-network guidance.
             (("configure", "device_off_network", None), "device_off_network"),
             (("set-ssh", "device_off_network", None), "device_off_network"),
+            (("configure", "client_offline", None), "client_offline"),
+            (("configure", "remote_error", "ssh_probe"), "configure.remote_error"),
+            (("configure", "remote_error", "acp_port_probe"), "configure.remote_error.acp_port_probe"),
         )
         for (operation, code, stage), key in cases:
             with self.subTest(key=key):

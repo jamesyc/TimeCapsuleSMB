@@ -34,8 +34,11 @@ from timecapsulesmb.core.errors import missing_dependency_message, missing_requi
 from timecapsulesmb.core.install import tcapsule_command
 from timecapsulesmb.core.paths import resolve_app_paths
 from timecapsulesmb.identity import ensure_install_id
+from timecapsulesmb.checks.connection import Attempt, Verdict, diagnose
+from timecapsulesmb.checks.home import home_of
 from timecapsulesmb.services import configure as configure_service
 from timecapsulesmb.services.configure import build_configure_env_values, write_configure_env_file
+from timecapsulesmb.services.set_ssh import ssh_unanswered_question
 from timecapsulesmb.services.configure_target import (
     ConfigureTargetError,
     reachable_record_host,
@@ -556,22 +559,32 @@ def main(argv: Optional[list[str]] = None) -> int:
             apply_probe_to_context(connection, probed_state)
             return probed_state
 
-        def before_enable_ssh(_connection: SshConnection, _probed_state: ProbedDeviceState) -> None:
+        def before_enable_ssh(connection: SshConnection, probed_state: ProbedDeviceState) -> ProbedDeviceState | None:
             if args.no_enable_ssh:
-                raise configure_service.ConfigureFlowError(
-                    "SSH is not reachable and --no-enable-ssh was provided.",
-                    code=ErrorCode.SSH_UNREACHABLE,
-                )
-            if no_input_enabled(args) and not args.enable_ssh:
-                raise configure_service.ConfigureFlowError(
-                    "SSH is not reachable. In non-interactive mode, use --enable-ssh --yes to enable SSH via ACP.",
-                    code=ErrorCode.SSH_UNREACHABLE,
-                )
-            if no_input_enabled(args) and not args.yes:
-                raise configure_service.ConfigureFlowError(
-                    "configure --enable-ssh in non-interactive mode requires --yes.",
-                    code=ErrorCode.SSH_UNREACHABLE,
-                )
+                refusal = "SSH is not reachable and --no-enable-ssh was provided."
+            elif no_input_enabled(args) and not args.enable_ssh:
+                refusal = "SSH is not reachable. In non-interactive mode, use --enable-ssh --yes to enable SSH via ACP."
+            elif no_input_enabled(args) and not args.yes:
+                refusal = "configure --enable-ssh in non-interactive mode requires --yes."
+            else:
+                return None  # What follows finds out whether SSH is off.
+            # SSH may well be on when this computer is what kept its port closed.
+            ssh = Attempt(probed_state.probe_result.ssh_port_error or "connection failed")
+            found = diagnose(connection.host, home_of(connection), ssh=ssh, say=progress)
+            if found.verdict is Verdict.WORKS_NOW:
+                return probe_connection_state(connection, ssh_works=True)
+            command_context.add_debug_fields(connection=found.telemetry)
+            if found.own_fault:
+                raise configure_service.ConfigureFlowError(found.message, code=found.code, detail=found.detail)
+            raise configure_service.ConfigureFlowError(refusal, code=ErrorCode.SSH_UNREACHABLE)
+
+        def confirm_enable_ssh(acp_host: str, unanswered: bool) -> None:
+            # SSH that is off is turned on as the lines above it say.
+            if not unanswered or args.yes or confirm(ssh_unanswered_question(acp_host), default_no=True):
+                return
+            raise configure_service.ConfigureFlowError(
+                "SSH did not answer, so it may be on already. Nothing was changed.", code=ErrorCode.SSH_NOT_ANSWERING,
+            )
 
         def save_without_authentication(probed_state: ProbedDeviceState, password_not_applied: bool) -> bool:
             if no_input_enabled(args):
@@ -646,6 +659,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     hooks=configure_service.ConfigureFlowHooks(
                         after_probe=apply_probe_to_context,
                         before_enable_ssh=before_enable_ssh,
+                        confirm_enable_ssh=confirm_enable_ssh,
                         save_without_authentication=save_without_authentication,
                     ),
                 )

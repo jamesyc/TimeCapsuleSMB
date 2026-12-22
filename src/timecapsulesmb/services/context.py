@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from timecapsulesmb.services.callbacks import OperationProgress
 from timecapsulesmb.telemetry.debug import debug_summary, render_debug_mapping
 from timecapsulesmb.telemetry.execution import ExecutionTelemetryRecorder
 
@@ -119,6 +120,7 @@ class OperationContext:
         self.operation_name = operation_name
         self.values = values
         self.config = config
+        self.work = OperationProgress()
         self.finish_fields: dict[str, object] = {}
         self.error_lines: list[str] = []
         self.preflight_error: str | None = None

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 import socket
 import struct
 import zlib
 
 from timecapsulesmb.core.error_codes import CodedError, ErrorCode
+from timecapsulesmb.core.net import ipv4_literal, ipv6_literal
+from timecapsulesmb.transport import deadline
+from timecapsulesmb.transport.local import connect_error_text, numeric_address
 
 
 ACP_PORT = 5009
@@ -47,6 +51,15 @@ class ACPError(CodedError, RuntimeError):
 
 class ACPConnectionError(ACPError):
     """Raised when the device cannot be reached or closes the ACP connection."""
+
+
+class ACPConnectError(ACPConnectionError):
+    """The connection could not be made, so nothing was sent. `error` is why
+    (transport.local.connect_error_text)."""
+
+    def __init__(self, message: str, *, error: str) -> None:
+        super().__init__(message)
+        self.error = error
 
 
 class ACPAuthError(ACPError):
@@ -253,6 +266,8 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes:
     remaining = size
     while remaining:
         try:
+            if deadline.bounded():
+                sock.settimeout(deadline.cap(None))
             chunk = sock.recv(remaining)
         except OSError as exc:
             raise ACPConnectionError(f"ACP receive failed: {exc}") from exc
@@ -263,13 +278,45 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes:
     return b"".join(chunks)
 
 
+def _connect_by_name(host: str, port: int, timeout: float) -> socket.socket:
+    """To the first of the name's addresses that connects. create_connection
+    keeps only the last address's error and not which address gave it, so a
+    device that is off would look like a Mac that refuses the connection
+    (connect_error_text). It fails with every address's, as
+    transport.local.tcp_peer does."""
+    # A lookup cannot be cut short, so it is not charged to a time limit: a
+    # slow one would leave a device that answers no time at all.
+    with deadline.outside():
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    errors: list[str] = []
+    for i, (family, kind, proto, _, address) in enumerate(addresses):
+        # Within a limit, leave time for the other family on a black-holed route.
+        remaining = deadline.cap(None)
+        sock = None
+        try:
+            sock = socket.socket(family, kind, proto)
+            sock.settimeout(timeout if remaining is None else min(timeout, remaining / (len(addresses) - i)))
+            sock.connect(address)
+            return sock
+        except OSError as exc:
+            if sock is not None:
+                sock.close()
+            errors.append(connect_error_text(exc, numeric_address(address)))
+    raise OSError("; ".join(dict.fromkeys(errors)) or "No address for ACP")
+
+
 def _open_connection(host: str, *, timeout: float, port: int = ACP_PORT) -> socket.socket:
+    literal = ipv4_literal(host) or ipv6_literal(host)
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
+        if literal:
+            sock = socket.create_connection((host, port), timeout=deadline.cap(timeout))
+        else:
+            sock = _connect_by_name(host, port, timeout)
         sock.settimeout(timeout)
         return sock
     except OSError as exc:
-        raise ACPConnectionError(f"Could not connect to ACP on {host}:{port}: {exc}") from exc
+        error = connect_error_text(exc, host if literal else None)
+        raise ACPConnectError(f"Could not connect to ACP on {host}:{port}: {error}", error=error) from exc
 
 
 def _send_message(
@@ -279,16 +326,23 @@ def _send_message(
     payload: bytes,
     *,
     flags: int = 0,
+    on_sending: Callable[[], None] | None = None,
     timeout: float,
     port: int = ACP_PORT,
 ) -> socket.socket:
     sock = _open_connection(host, timeout=timeout, port=port)
     try:
+        if on_sending:
+            on_sending()
+        sock.settimeout(deadline.cap(timeout))
         sock.sendall(_compose_message(command, password, payload, flags=flags))
         return sock
     except OSError as exc:
         sock.close()
         raise ACPConnectionError(f"ACP send failed: {exc}") from exc
+    except BaseException:
+        sock.close()
+        raise
 
 
 def _read_reply_header(sock: socket.socket, *, expected_command: int, refused: str | None = None) -> ACPMessageHeader:
@@ -359,9 +413,10 @@ def set_property_int(
     value: int,
     *,
     timeout: float = 25.0,
+    on_sending: Callable[[], None] | None = None,
 ) -> None:
     payload = _compose_property_element(name, value)
-    sock = _send_message(host, password, COMMAND_SETPROP, payload, timeout=timeout)
+    sock = _send_message(host, password, COMMAND_SETPROP, payload, timeout=timeout, on_sending=on_sending)
     try:
         header = _read_reply_header(sock, expected_command=COMMAND_SETPROP)
         results = _read_property_results(sock, header)
@@ -371,6 +426,12 @@ def set_property_int(
             raise ACPProtocolError("ACP set-property response body did not contain a property result")
     finally:
         sock.close()
+
+
+class Properties(dict):
+    """Retain the peer that answered this read for the following ACP write."""
+
+    peer: str | None = None
 
 
 def get_properties(
@@ -395,11 +456,16 @@ def get_properties(
     """
     payload = b"".join(_compose_property_element(name, None) for name in names)
     sock = _send_message(host, password, COMMAND_GETPROP, payload, flags=4, timeout=timeout, port=port)
+    peer = host if ipv4_literal(host) or ipv6_literal(host) else None
     try:
+        if peer is None:
+            with suppress(OSError):  # A reset connection has no peer any more.
+                peer = numeric_address(sock.getpeername())
         header = _read_reply_header(sock, expected_command=COMMAND_GETPROP)
         # A reply streams its elements unless the header gives a body size.
         body = None if header.body_size in (-1, 0) else _read_reply_body(sock, header)
-        values: dict[str, bytes | ACPPropertyError] = {}
+        values = Properties()
+        values.peer = peer
         offset = 0
         while body is None or offset < len(body):
             if body is None:
@@ -472,6 +538,7 @@ def set_dbug(
     password: str,
     value_hex: str | int,
     *,
+    on_sending: Callable[[], None] | None = None,
     log: LogCallback | None = None,
     verbose: bool = False,
     timeout: float = 25.0,
@@ -479,7 +546,7 @@ def set_dbug(
     logger = _resolve_log(log, verbose)
     value = int(value_hex, 0) if isinstance(value_hex, str) else value_hex
     _emit(logger, f"Setting ACP dbug={value:#x} on {host}")
-    set_property_int(host, password, "dbug", value, timeout=timeout)
+    set_property_int(host, password, "dbug", value, timeout=timeout, on_sending=on_sending)
 
 
 def reboot(
@@ -489,7 +556,8 @@ def reboot(
     log: LogCallback | None = None,
     verbose: bool = False,
     timeout: float = 25.0,
+    on_sending: Callable[[], None] | None = None,
 ) -> None:
     logger = _resolve_log(log, verbose)
     _emit(logger, f"Sending ACP reboot request to {host}")
-    set_property_int(host, password, "acRB", 0, timeout=timeout)
+    set_property_int(host, password, "acRB", 0, timeout=timeout, on_sending=on_sending)

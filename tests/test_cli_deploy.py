@@ -8,16 +8,18 @@ import unittest
 from contextlib import ExitStack
 from dataclasses import replace
 from contextlib import redirect_stderr, redirect_stdout
+from itertools import product
 from types import SimpleNamespace
 from unittest import mock
 from timecapsulesmb.cli import deploy
 from timecapsulesmb.device.wipe import GptVerdict
 from timecapsulesmb.services.deploy import (
-    DEPLOY_ACPD_STOPPED_ACTIVATE_MESSAGE,
-    DEPLOY_ACPD_STOPPED_MESSAGE,
+    UPDATE_STARTS_NOTE,
+    update_waits_note,
     DEPLOY_REBOOT_NO_DOWN_MESSAGE,
     RSYNC_ENABLED_WARNING,
 )
+from timecapsulesmb.services.reboot import ACPD_STOPPED_MESSAGE
 from timecapsulesmb.services.runtime import AIRPORT_ADMIN_PASSWORD_REJECTED_MESSAGE, WIFI_LINK_SLOW_MESSAGE
 from timecapsulesmb.core.config import MANAGED_PAYLOAD_DIR_NAME
 from timecapsulesmb.device.compat import DeviceCompatibility, classify_device_compatibility
@@ -148,7 +150,6 @@ class CliDeployTests(CliTestCase):
                 compatibility=deploy_compatibility,
             )
             deploy_target = SimpleNamespace(
-                router_mac=None,
                 connection=SshConnection("root@10.0.0.2", "pw", "-o foo"),
                 probe_state=deploy_probe_state,
             )
@@ -1236,21 +1237,26 @@ class CliDeployTests(CliTestCase):
         )
 
         self.assertEqual(result.rc, 1)
-        self.assertIn(DEPLOY_ACPD_STOPPED_MESSAGE, result.text)
+        self.assertIn(f"{ACPD_STOPPED_MESSAGE} {UPDATE_STARTS_NOTE}", result.text)
         self.assertEqual(result.mocks.device.calls.count("request"), 1)
         result.mocks.verify_managed_runtime.assert_not_called()
         self.assertEqual(self.telemetry_payload("deploy_finished")["result"], "failure")
 
-    def test_the_unplug_message_names_activate_only_where_nothing_starts_at_boot(self) -> None:
+    def test_a_restart_that_never_came_back_names_activate_only_where_nothing_starts_at_boot(self) -> None:
+        # Whatever ended the wait: the update is on the device.
+        stopped = dict(acpd_hangs=True)
+        refused_here = dict(kernel_after=10_000.0, down_read_error="[Errno 65] No route to host, without looking for the device")
         cases = (
             ("NetBSD 4 without the startup hook", "smbd-netbsd4le", self.make_supported_netbsd4_compatibility(), False,
-             DEPLOY_ACPD_STOPPED_ACTIVATE_MESSAGE),
+             update_waits_note()),
             ("NetBSD 4 with the startup hook", "smbd-netbsd4le", self.make_supported_netbsd4_compatibility(), True,
-             DEPLOY_ACPD_STOPPED_MESSAGE),
-            ("NetBSD 6", "smbd", None, False, DEPLOY_ACPD_STOPPED_MESSAGE),
+             UPDATE_STARTS_NOTE),
+            ("NetBSD 6", "smbd", None, False, UPDATE_STARTS_NOTE),
         )
-        for name, artifact, compatibility, autostart, message in cases:
-            with self.subTest(name):
+        for (name, artifact, compatibility, autostart, note), (cause, device) in product(
+            cases, ((ACPD_STOPPED_MESSAGE, stopped), ("did not let tcapsule connect to 10.0.0.2.", refused_here)),
+        ):
+            with self.subTest(name, cause=cause):
                 result = self.run_deploy_cli(
                     ["--yes"],
                     artifacts=[(artifact, True, "ok"), ("discovery", True, "ok")],
@@ -1258,13 +1264,11 @@ class CliDeployTests(CliTestCase):
                     login_autostart_enabled=autostart,
                     patch_actions=True,
                     patch_upload=True,
-                    device=FakeAcpDevice(acpd_hangs=True),
+                    device=FakeAcpDevice(**device),
                     verify_runtime=self.managed_runtime_probe(True),
                 )
                 self.assertEqual(result.rc, 1)
-                self.assertIn(message, result.text)
-                other = DEPLOY_ACPD_STOPPED_MESSAGE if message != DEPLOY_ACPD_STOPPED_MESSAGE else DEPLOY_ACPD_STOPPED_ACTIVATE_MESSAGE
-                self.assertNotIn(other, result.text)
+                self.assertIn(f"{cause} {note}", result.text)
 
     def test_deploy_reboot_timeout_returns_failure(self) -> None:
         result = self.run_deploy_cli(
@@ -1605,7 +1609,7 @@ class CliDeployTests(CliTestCase):
 
         self.assertEqual(result.rc, 0)
         upload_connection = result.mocks.upload_deployment_payload.call_args.kwargs["connection"]
-        self.assertEqual(set(vars(upload_connection)), {"host", "password", "ssh_opts"})
+        self.assertEqual(set(vars(upload_connection)), {"host", "password", "ssh_opts", "home"})
 
     def test_deploy_netbsd6_uses_transport_neutral_connection(self) -> None:
         result = self.run_deploy_cli(
@@ -1617,7 +1621,7 @@ class CliDeployTests(CliTestCase):
 
         self.assertEqual(result.rc, 0)
         upload_connection = result.mocks.upload_deployment_payload.call_args.kwargs["connection"]
-        self.assertEqual(set(vars(upload_connection)), {"host", "password", "ssh_opts"})
+        self.assertEqual(set(vars(upload_connection)), {"host", "password", "ssh_opts", "home"})
 
     def test_deploy_netbsd4_yes_waits_when_firmware_autostarts_runtime(self) -> None:
         result = self.run_deploy_cli(

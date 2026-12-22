@@ -1069,8 +1069,9 @@ struct MaintenanceResultPayload: Decodable, Equatable {
     }
 }
 
-/// What the helper diagnosed about macOS blocking the app: shown on the
-/// block's own card, or possible on a card for a device that did not answer.
+/// What the helper diagnosed about macOS blocking the app: proven on a card
+/// for this Mac refusing the connection, or possible on a card for a device
+/// that did not answer.
 enum LocalNetworkBlockKind: String, Decodable, Equatable {
     case proven
     case possible

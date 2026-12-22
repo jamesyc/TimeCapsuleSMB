@@ -65,6 +65,7 @@ from timecapsulesmb.checks.doctor_steps import (
 from timecapsulesmb.checks.models import DOMAIN_COMPUTER, CheckResult
 from timecapsulesmb.core.smb_config import parse_active_share_names
 from timecapsulesmb.core.config import AppConfig
+from timecapsulesmb.core.install import running_in_app
 from timecapsulesmb.core.runtime_settings import SettingsSource
 from timecapsulesmb.device.probe import AirportAcpReading, ManagerVerdicts, ProbedDeviceState
 from timecapsulesmb.transport.ssh import SshConnection
@@ -190,7 +191,7 @@ def run_doctor_checks(
         _doctor_check_local_smbclient(inputs, sink)
         if remote.device_unreachable:
             _doctor_report_unanswered_device(inputs, target, sink)
-        elif sink.local_network_blocked:
+        elif sink.local_network_blocked and running_in_app():
             _doctor_report_blocked_network(target, sink)
         elif not _doctor_check_unshared_network(remote, link_plan, sink):
             network = DoctorNetworkProbe(target, remote, sink.debug_fields)

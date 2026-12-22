@@ -19,7 +19,11 @@ from timecapsulesmb.core.paths import resolve_app_paths
 from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.identity import ensure_install_id
 from timecapsulesmb.services.app import AppOperationError, OperationResult, config_path
-from timecapsulesmb.services.runtime import load_optional_env_config, ssh_login_rejection, wifi_link_error
+from timecapsulesmb.services.runtime import (
+    recovery_decision,
+    load_optional_env_config,
+    ssh_login_rejection,
+)
 from timecapsulesmb.telemetry import TelemetryClient
 from timecapsulesmb.telemetry.operation import (
     OperationTelemetrySession,
@@ -28,7 +32,7 @@ from timecapsulesmb.telemetry.operation import (
     telemetry_details_from_payload,
     telemetry_options_from_params,
 )
-from timecapsulesmb.transport.errors import bare_timeout, transport_error_code, TransportError
+from timecapsulesmb.transport.errors import transport_error_code, TransportError
 
 
 # The result of an operation that exits cleanly without emitting its own.
@@ -225,12 +229,13 @@ def run_api_request(request: dict[str, object], sink: EventSink) -> int:
         # keeps that code wherever an operation let it through.
         code = (exc.code if isinstance(exc, CodedError) else None) or ErrorCode.OPERATION_FAILED
         message = str(exc) if code != ErrorCode.OPERATION_FAILED else f"{type(exc).__name__}: {exc}"
+        code, recovery = _failure_card(exc, context, operation, code)
         sink.error(
             operation,
             message,
             code=code,
             debug=context.failure_debug(exc, include_traceback=True),
-            recovery=recovery_for(operation, code, stage=context.current_stage),
+            recovery=recovery,
         )
         _finish_api_telemetry(
             telemetry_session,
@@ -302,20 +307,16 @@ def _failure_card(
     exc: BaseException, context: AppOperationContext, operation: str, code: ErrorCode | str,
     recovery: object | None = None,
 ) -> tuple[ErrorCode | str, object]:
-    """The code and card for the error an operation ends with: the Wi-Fi
-    card for the device's Wi-Fi link (services.runtime.wifi_link_error),
-    the timeout card for an SSH timeout no error in its chain names a cause
-    for, wrapped or not (transport.errors.bare_timeout), else `recovery` or
-    the code's own card: on a device the probe shows has no internal disk
-    (an AirPort Extreme), the one that offers no Wipe Internal Disk, which
-    refuses it."""
-    if wifi_link_error(exc, known=context.finish_fields.get("wifi_client")):
-        return ErrorCode.WIFI_LINK_SLOW, recovery_for(operation, ErrorCode.WIFI_LINK_SLOW, stage=context.current_stage)
-    if recovery is None and bare_timeout(exc):
+    decision = recovery_decision(exc, context.connection, context.diagnostics.work, context.finish_fields)
+    if decision.code is not None:
+        return decision.code, recovery_for(operation, decision.code, stage=context.current_stage, no_unplug=True)
+    if recovery is None and decision.slow_timeout:
         return code, ssh_timeout_slow_device_recovery(device_name=context.known_airport_display_name())
     state = context.probe_state
     no_internal_disk = state is not None and device_has_no_internal_disk(state.compatibility)
-    return code, recovery or recovery_for(operation, code, stage=context.current_stage, no_internal_disk=no_internal_disk)
+    return code, recovery or recovery_for(
+        operation, code, stage=context.current_stage, no_internal_disk=no_internal_disk, no_unplug=not decision.unplug,
+    )
 
 
 def _finish_api_telemetry(

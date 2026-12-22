@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, Union
 
+from timecapsulesmb.transport import deadline as transport_deadline
 from timecapsulesmb.core.runtime_settings import COMPARED_FLASH_KEYS
 from timecapsulesmb.core.smb_config import parse_active_payload_dir
 from timecapsulesmb.device.compat import compatibility_from_probe_result
@@ -48,8 +49,9 @@ from timecapsulesmb.transport.errors import (
     SshLocalNetworkFilteredError,
     SshClientError,
     TransportError,
+    ssh_connection_failed,
 )
-from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, run_ssh
+from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, close_ssh_masters, run_ssh
 from timecapsulesmb.core.config import (
     AIRPORT_IDENTITIES_BY_MODEL,
     AIRPORT_IDENTITIES_BY_SYAP,
@@ -61,6 +63,7 @@ from timecapsulesmb.discovery.models import normalize_airport_mac
 
 if TYPE_CHECKING:
     from timecapsulesmb.device.compat import DeviceCompatibility
+    from timecapsulesmb.services.home_wait import HomeWait
 
 
 RUNTIME_RAM_ROOT = "/mnt/Memory/samba4"
@@ -413,6 +416,8 @@ class ProbeResult:
     # For CLOSED: transport.local.tcp_connect_error's text for port 22. A
     # refused connect is SSH off; one that timed out may be a slow device.
     ssh_port_error: str | None = None
+    # For CLOSED: the error that says why, once services.runtime looked into it.
+    closed_port_error: Exception | None = field(default=None, hash=False, compare=False)
 
     @property
     def ssh_port_reachable(self) -> bool:
@@ -566,9 +571,13 @@ class RuntimeNamingIdentityProbeResult:
     system_dns_name: str | None = None
 
 
-def probe_device_conn(connection: SshConnection) -> ProbeResult:
+def probe_device_conn(connection: SshConnection, *, ssh_works: bool = False) -> ProbeResult:
+    """What SSH shows of the device. Port 22 is tried first, so one that is
+    closed or silent does not cost a login's timeout; `ssh_works` leaves that
+    out when a login has just got through. This program's own connects may be
+    refused where ssh's are not (checks.connection)."""
     probe_host = connection.host.split("@", 1)[1] if "@" in connection.host else connection.host
-    port_error = tcp_connect_error(probe_host, 22)
+    port_error = None if ssh_works else tcp_connect_error(probe_host, 22)
     if port_error is not None:
         return ProbeResult(
             ssh_status=SshAccessStatus.CLOSED,
@@ -652,8 +661,8 @@ def probe_device_conn(connection: SshConnection) -> ProbeResult:
     )
 
 
-def probe_connection_state(connection: SshConnection) -> ProbedDeviceState:
-    probe_result = probe_device_conn(connection)
+def probe_connection_state(connection: SshConnection, *, ssh_works: bool = False) -> ProbedDeviceState:
+    probe_result = probe_device_conn(connection, ssh_works=ssh_works)
     compatibility = compatibility_from_probe_result(probe_result)
     return ProbedDeviceState(probe_result=probe_result, compatibility=compatibility)
 
@@ -679,9 +688,6 @@ class AirportAcpReading:
     `password_matches` is None when ACP did not answer either read.
     `airport_mac` is None when the device answered but could not read waMA;
     the names are None when the device has none or could not read them.
-    `listed_by_bonjour`: a lookup by the saved MAC after this read failed
-    found the device's record still listing this address
-    (services.runtime.confirm_device_address).
     `saved_mac`: for a read that failed there, the MAC of the device the
     command is for, so a later read at this address can tell another one.
     `release_held`: a DHCPv6 release of Apple's held ACPd's listener when the
@@ -694,9 +700,9 @@ class AirportAcpReading:
     error: str | None = None
     airport_name: str | None = None
     airport_dns_name: str | None = None
-    listed_by_bonjour: bool = False
     saved_mac: str | None = None
     release_held: bool = False
+    peer: str | None = field(default=None, compare=False)
 
     @property
     def unanswered(self) -> bool:
@@ -719,7 +725,7 @@ def read_airport_acp(host: str, password: str, *, attempts: int = 2) -> AirportA
     error: str | None = None
     for attempt in range(attempts):
         if attempt:
-            time.sleep(ACP_IDENTITY_RETRY_DELAY_SECONDS)
+            transport_deadline.sleep(ACP_IDENTITY_RETRY_DELAY_SECONDS, time.sleep)
         try:
             values = acp.get_properties(target, password, AIRPORT_IDENTITY_PROPERTIES,
                                         timeout=ACP_IDENTITY_READ_TIMEOUT_SECONDS)
@@ -732,6 +738,7 @@ def read_airport_acp(host: str, password: str, *, attempts: int = 2) -> AirportA
         return AirportAcpReading(
             password_matches=True,
             airport_mac=normalize_airport_mac(mac.hex(":")) if isinstance(mac, bytes) else None,
+            peer=getattr(values, "peer", None),
             airport_name=_acp_text(values.get("syNm")),
             airport_dns_name=_acp_text(values.get("syDN")),
         )
@@ -772,9 +779,10 @@ def probe_ssh_command_conn(
     *,
     timeout: int = 30,
     expected_stdout_suffix: str | None = None,
+    logs_in: bool = True,
 ) -> SshCommandProbeResult:
     try:
-        proc = run_ssh(connection, command, check=False, timeout=timeout)
+        proc = run_ssh(connection, command, check=False, timeout=timeout, logs_in=logs_in)
     except TransportError as exc:
         return SshCommandProbeResult(ok=False, detail=str(exc), error=exc)
     if proc.returncode == 0:
@@ -1323,7 +1331,7 @@ def _run_timed_probe_step(
             connection,
             f"/bin/sh -c {shlex.quote(script)}",
             check=False,
-            timeout=timeout_seconds,
+            timeout=transport_deadline.cap(timeout_seconds),
         )
     except SshCommandTimeout:
         return (
@@ -1409,11 +1417,11 @@ exit "$status"
             connection,
             f"/bin/sh -c {shlex.quote(script)}",
             check=False,
-            timeout=timeout_seconds,
+            timeout=transport_deadline.cap(timeout_seconds),
         )
     except SshCommandTimeout:
-        lines = ("FAIL:managed smbd readiness probe timed out",)
-        return _readiness_result_from_lines(ready=False, lines=lines, default_detail="managed smbd not ready")
+        detail = "managed smbd readiness probe timed out"
+        return ReadinessProbeResult(False, detail, (ProbeStepResult("smbd", "timeout", detail),))
     lines = _probe_lines(proc.stdout)
     if proc.returncode == 0:
         return _readiness_result_from_lines(ready=True, lines=lines, default_detail="managed smbd ready")
@@ -2055,14 +2063,11 @@ exit "$status"
             connection,
             f"/bin/sh -c {shlex.quote(script)}",
             check=False,
-            timeout=timeout_seconds,
+            timeout=transport_deadline.cap(timeout_seconds),
         )
     except SshCommandTimeout:
-        return _readiness_result_from_lines(
-            ready=False,
-            lines=("FAIL:managed rsync readiness probe timed out",),
-            default_detail="managed rsync not ready",
-        )
+        detail = "managed rsync readiness probe timed out"
+        return ReadinessProbeResult(False, detail, (ProbeStepResult("rsync", "timeout", detail),))
     lines = _probe_lines(proc.stdout)
     return _readiness_result_from_lines(
         ready=proc.returncode == 0,
@@ -2203,12 +2208,12 @@ def probe_managed_runtime_once_conn(
 ) -> ManagedRuntimeProbeResult:
     smbd = probe_managed_smbd_conn(connection, timeout_seconds=smbd_timeout_seconds)
     if not smbd.ready and smbd_mdns_stagger_seconds > 0:
-        time.sleep(smbd_mdns_stagger_seconds)
+        transport_deadline.sleep(smbd_mdns_stagger_seconds, time.sleep)
     mdns = probe_managed_mdns_conn(connection, native_nbns="advisory", bonjour_registrations="advisory")
     rsync = probe_managed_rsync_conn(connection)
 
     if smbd.ready and mdns.ready:
-        time.sleep(mdns_settle_seconds)
+        transport_deadline.sleep(mdns_settle_seconds, time.sleep)
         settled_mdns = probe_managed_mdns_conn(connection, native_nbns="advisory", bonjour_registrations="advisory")
         if settled_mdns.ready:
             settled = (
@@ -2435,7 +2440,7 @@ def read_manager_state(connection: SshConnection) -> ManagerState | None:
     before). ps only: the startup-age probe also execs the service for a clock
     reading this does not need."""
     try:
-        proc = run_ssh(connection, PROCESS_SNAPSHOT_COMMAND, check=False, timeout=REMOTE_STATE_PROBE_TIMEOUT_SECONDS)
+        proc = run_ssh(connection, PROCESS_SNAPSHOT_COMMAND, check=False, timeout=transport_deadline.cap(REMOTE_STATE_PROBE_TIMEOUT_SECONDS))
     except SshCommandTimeout:
         return None
     if proc.returncode != 0:
@@ -2585,6 +2590,7 @@ def probe_managed_runtime_conn(
     smbd_mdns_stagger_seconds: float = 1.0,
     mdns_settle_seconds: float = 3.0,
     final_attempts: int = RUNTIME_READINESS_FINAL_ATTEMPTS,
+    wait: HomeWait | None = None,
 ) -> ManagedRuntimeProbeResult:
     final_attempts = max(0, final_attempts)
     deadline = time.monotonic() + timeout_seconds
@@ -2593,6 +2599,8 @@ def probe_managed_runtime_conn(
     verdicts = ManagerVerdicts()
     phase: RuntimeProbeAttemptPhase = "soft_window"
     finals_left = final_attempts
+    lost: TransportError | None = None
+    told = False
 
     def finish(result: ManagedRuntimeProbeResult) -> ManagedRuntimeProbeResult:
         return _runtime_result_with_attempts(
@@ -2606,34 +2614,84 @@ def probe_managed_runtime_conn(
     # back to back. Each attempt in either ends the same way (_runtime_outcome),
     # except that in the soft window a verdict the manager may still clear
     # (ManagerVerdicts.lasting) does not end it.
+    # The service supplies one clock for the whole verification. A dropped
+    # connection interrupts a single pass, never the whole polling window.
+    def remaining() -> float:
+        return wait.remaining() if wait else deadline - time.monotonic()
+
     while True:
-        if phase == "soft_window" and time.monotonic() >= deadline:
+        if wait and wait.away():
+            close_ssh_masters(endpoint_host(connection.host))
+            verdicts, last_result = ManagerVerdicts(), None
+            if not wait.until_home():
+                break
+        if phase == "soft_window" and remaining() <= 0:
             phase = "final_check"
         if phase == "final_check":
-            if not finals_left:
+            if not finals_left or (wait and wait.limit() <= 0):
                 break
             finals_left -= 1
-        result, summary = _run_runtime_probe_attempt(
-            connection,
-            index=len(attempts) + 1,
-            phase=phase,
-            smbd_mdns_stagger_seconds=smbd_mdns_stagger_seconds,
-            mdns_settle_seconds=mdns_settle_seconds,
-        )
-        attempts.append(summary)
+        start = wait.begin() if wait else None
+        try:
+            result, summary = _run_runtime_probe_attempt(
+                connection,
+                index=len(attempts) + 1,
+                phase=phase,
+                smbd_mdns_stagger_seconds=smbd_mdns_stagger_seconds,
+                mdns_settle_seconds=mdns_settle_seconds,
+            )
+            attempts.append(summary)
+            try:
+                manager = read_manager_state(connection)
+            except transport_deadline.Expired:
+                # The pass is complete, and only its result decides.
+                manager = None
+            ended, lost = "complete", None
+        except transport_deadline.Expired:
+            if not wait:
+                raise
+            ended = "cut"
+        except TransportError as exc:
+            if not wait or not ssh_connection_failed(exc):
+                raise
+            ended, lost = "lost", exc
+        # A complete pass counts however late it is, and one cut off by the
+        # time leaves what the ones before it found. This computer's move or
+        # sleep, or a lost connection, voids that too.
+        if wait and wait.interrupted(start):
+            ended = "moved"
+        if ended == "cut":
+            continue
+        if ended != "complete":
+            verdicts, last_result = ManagerVerdicts(), None
+            close_ssh_masters(endpoint_host(connection.host))
+            if lost and not told:
+                told = True
+                wait.callbacks.message("The connection to the device was lost. Trying again...")
+            if not wait.pause() and finals_left:
+                # The connection gets a moment before the last passes too.
+                time.sleep(min(poll_interval_seconds, max(0.0, wait.limit())))
+            continue
         last_result = result
-        # Every attempt: listeners with no manager behind them are not ready.
-        verdicts.update_state(read_manager_state(connection))
+        verdicts.update_state(manager)
         outcome = _runtime_outcome(result, verdicts if phase == "final_check" else verdicts.lasting())
         if outcome is not None:
             return finish(outcome)
-        if phase == "soft_window":
+        if wait and phase == "soft_window":
+            wait.pause(max(0, poll_interval_seconds - summary.duration_seconds))
+        elif phase == "soft_window":
             _sleep_until_next_runtime_attempt(
                 attempt_duration_seconds=summary.duration_seconds,
                 poll_interval_seconds=poll_interval_seconds,
                 deadline=deadline,
             )
 
+    if last_result is None and lost:
+        raise lost
+    if last_result is None and wait:
+        detail = "The device did not answer the service checks in time."
+        silent = ReadinessProbeResult(False, detail, (ProbeStepResult("runtime", "timeout", detail),))
+        last_result = ManagedRuntimeProbeResult(False, detail, silent, silent)
     if last_result is None:
         last_result = ManagedRuntimeProbeResult(
             ready=False,

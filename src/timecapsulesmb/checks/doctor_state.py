@@ -72,9 +72,9 @@ class DoctorSink:
     # Called with a stage name and, when the stage starts a wait, a line for
     # people watching (the CLI prints it; the app shows the stage).
     on_stage: Callable[[str, str | None], None] | None = None
-    # macOS refuses this computer's connections to the device although SSH
-    # reaches it (network.local_network_block): the checks of the device over
-    # the network would only fail the same way.
+    # This Mac refuses this program's connections to a device that is up
+    # (connection.Verdict.REFUSED_HERE). In the app the checks of the device
+    # over the network are then skipped; a command leaves out only port 445.
     local_network_blocked: bool = False
 
     def stage(self, stage: str, detail: str | None = None) -> None:
@@ -121,9 +121,6 @@ class DoctorTarget:
     connection: SshConnection
     host: str
     smb_password: str
-    # This computer's router toward the device when it last reached it
-    # (checks.network.saved_router_mac).
-    router_mac: str | None = None
 
 
 @dataclass(frozen=True)

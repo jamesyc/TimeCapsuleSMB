@@ -1,9 +1,21 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Literal
 
 from timecapsulesmb.core.summaries import Summary
+
+
+Delivery = Literal["unsent", "uncertain", "rejected", "accepted"]
+
+
+@dataclass
+class OperationProgress:
+    """A pending setting and the request to apply it are independent."""
+    setting: Delivery | None = None
+    restart: Delivery | None = None
+    boot_observed: bool = False
 
 
 @dataclass(frozen=True)
@@ -22,6 +34,8 @@ class OperationCallbacks:
     checkpoint: Callable[[], None] | None = None
     # Receives (stage, fields) for how far a long stage has got.
     report_progress: Callable[..., None] | None = None
+
+    work: OperationProgress = field(default_factory=OperationProgress, compare=False)
 
     def stage(self, stage: str) -> None:
         if self.set_stage is not None:

@@ -37,8 +37,15 @@ from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.probe import AirportAcpReading, ProbeResult, ProbedDeviceState, SshAccessStatus
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.deploy import DeployDeviceError, require_supported_payload
-from timecapsulesmb.transport.errors import SshCommandTimeout, SshConnectTimeout, SshError
+from timecapsulesmb.transport.errors import (
+    SshAuthenticationError,
+    SshCommandTimeout,
+    SshConnectTimeout,
+    SshError,
+    SshLocalNetworkFilteredError,
+)
 from timecapsulesmb.transport.ssh import SshConnection
+from timecapsulesmb.checks.home import HomeNetwork
 from timecapsulesmb.checks.network import LocalInterfaceNetwork, NetworkPlace
 from timecapsulesmb.transport.local import Router
 
@@ -48,7 +55,7 @@ from timecapsulesmb.services.credentials import overlay_request_airport_mac, sav
 from timecapsulesmb.services.locate import LocateResult
 from timecapsulesmb.device.acpd import RestartVerdict
 from tests.release_world import Release, ReleaseWorld
-from tests.reboot_support import DEVICE_AIRPORT_MAC, RecordingCallbacks, acp_password_answer, acp_reading
+from tests.reboot_support import DEVICE_AIRPORT_MAC, RecordingCallbacks, acp_password_answer, acp_reading, ssh_off_connect
 
 
 class RuntimeTests(unittest.TestCase):
@@ -344,22 +351,26 @@ if __name__ == "__main__":
 
 class ProbeFailureErrorTests(unittest.TestCase):
     @staticmethod
-    def failed_probe(status: SshAccessStatus, error: str = "SSH is not reachable yet.") -> ProbeResult:
-        return ProbeResult(ssh_status=status, error=error, os_name="", os_release="", arch="", elf_endianness="unknown")
+    def failed_probe(status: SshAccessStatus, error: str = "SSH is not reachable yet.", port_error: str | None = None) -> ProbeResult:
+        return ProbeResult(ssh_status=status, error=error, os_name="", os_release="", arch="", elf_endianness="unknown",
+                           ssh_port_error=port_error)
 
     @staticmethod
     def probe_failure_with(args, connect):
         """probe_failure_error for (probe, saved host)."""
         probe, host = args
-        with mock.patch("timecapsulesmb.checks.network.tcp_connect_error", connect):
+        with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", connect):
             return service_runtime.probe_failure_error(probe, SshConnection(host, "pw", ""))
 
     def test_closed_ssh_with_acp_answering_means_ssh_is_turned_off(self) -> None:
-        acp_probe = mock.Mock(return_value=None)
+        acp_probe = mock.Mock(side_effect=ssh_off_connect)
+        closed = self.failed_probe(SshAccessStatus.CLOSED, port_error="[Errno 61] Connection refused")
 
-        error = self.probe_failure_with((self.failed_probe(SshAccessStatus.CLOSED), "root@10.0.0.2"), acp_probe)
+        error = self.probe_failure_with((closed, "root@10.0.0.2"), acp_probe)
 
-        acp_probe.assert_called_once_with("10.0.0.2", 5009, PORT_CHECK_TIMEOUT_SECONDS)
+        # The probe's refusal may be from before this computer moved: an answer
+        # is asked for again.
+        self.assertEqual(acp_probe.call_args_list, [mock.call("10.0.0.2", port, PORT_CHECK_TIMEOUT_SECONDS) for port in (22, 5009)])
         self.assertIsInstance(error, DeviceError)
         self.assertEqual(error.code, "ssh_disabled")
         self.assertEqual(error.message, "SSH is turned off on the device.")
@@ -384,18 +395,17 @@ class ProbeFailureErrorTests(unittest.TestCase):
             (home, home, "device_silent", "The device is not answering on this network.",
              "is on the same network as when it last reached the device"),
             (home, other, "device_off_network", "is on a different network than when it last reached the device",
-             "although the addresses look alike"),
+             ""),
             (None, home, "device_unreachable", "The device is not answering.", ""),
             (home, None, "device_unreachable", "The device is not answering.", ""),
         )
         for saved, now, code, message, detail in cases:
             with self.subTest(saved=saved, now=now):
                 place = NetworkPlace(networks, (Router("en0", "10.0.0.1", now),))
-                with mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value="timed out"), \
-                        mock.patch("timecapsulesmb.checks.network.read_network_place", return_value=place):
+                with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="timed out"), \
+                        mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=place):
                     error = service_runtime.probe_failure_error(
-                        self.failed_probe(SshAccessStatus.CLOSED), SshConnection("root@10.0.0.2", "pw", ""),
-                        router_mac=saved,
+                        self.failed_probe(SshAccessStatus.CLOSED), SshConnection("root@10.0.0.2", "pw", "", HomeNetwork(saved)),
                     )
                 self.assertEqual(error.code, code)
                 self.assertIn(message, error.message)
@@ -408,61 +418,68 @@ class ProbeFailureErrorTests(unittest.TestCase):
         # still being this computer's does not tell those apart, so no unplug.
         networks = (LocalInterfaceNetwork("en0", "10.0.0.20", ipaddress.ip_network("10.0.0.0/24")),)
         place = NetworkPlace(networks, (Router("en0", "10.0.0.1", "aa:00:00:00:00:01"),))
-        with mock.patch("timecapsulesmb.checks.network.tcp_connect_error",
+        with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error",
                         return_value="[Errno 8] nodename nor servname provided, or not known"), \
-                mock.patch("timecapsulesmb.checks.network.resolve_host_ips", side_effect=OSError("not known")), \
-                mock.patch("timecapsulesmb.checks.network.read_network_place", return_value=place):
+                mock.patch("timecapsulesmb.checks.network.resolve_host_ips", return_value=()), \
+                mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=place):
             error = service_runtime.probe_failure_error(
-                self.failed_probe(SshAccessStatus.CLOSED), SshConnection("root@Time-Capsule.local", "pw", ""),
-                router_mac="aa:00:00:00:00:01",
+                self.failed_probe(SshAccessStatus.CLOSED), SshConnection("root@Time-Capsule.local", "pw", "", HomeNetwork("aa:00:00:00:00:01")),
             )
         self.assertEqual(error.code, "device_unreachable")
 
-    def test_a_terminal_app_macos_may_hold_gets_no_silence_verdict(self) -> None:
-        # Its connects get no route and its .local lookups fail while the
-        # device is up: nothing outside the app can prove that block, so the
-        # error stays generic and its card names the terminal app.
+    def test_a_program_this_mac_refuses_is_never_told_to_unplug_the_device(self) -> None:
+        # Its connects fail at once while the device is up. Every other
+        # silence, on the network where the device was last reached, is the
+        # device's.
         networks = (LocalInterfaceNetwork("en0", "10.0.0.20", ipaddress.ip_network("10.0.0.0/24")),)
         place = NetworkPlace(networks, (Router("en0", "10.0.0.1", "aa:00:00:00:00:01"),))
-        for host, error_text in (
-            ("10.0.0.2", "[Errno 65] No route to host"),
-            ("Time-Capsule.local", "[Errno 8] nodename nor servname provided, or not known"),
+        for failure, code in (
+            ("[Errno 65] No route to host, without looking for the device", "acp_no_route"),
+            ("[Errno 65] No route to host, for an unknown reason", "device_unreachable"),
+            ("[Errno 65] No route to host", "device_silent"),
+            ("[Errno 64] Host is down", "device_silent"),
+            ("timed out", "device_silent"),
         ):
-            with self.subTest(host=host), \
-                    mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=error_text), \
-                    mock.patch("timecapsulesmb.checks.network.resolve_host_ips", side_effect=OSError("not known")), \
-                    mock.patch("timecapsulesmb.checks.network.macos_may_hold_this_process", return_value=True), \
-                    mock.patch("timecapsulesmb.checks.network.read_network_place", return_value=place) as read:
+            with self.subTest(failure=failure), \
+                    mock.patch("timecapsulesmb.checks.connection.on_a_mac", return_value=True), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=failure), \
+                    mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=place):
                 error = service_runtime.probe_failure_error(
-                    self.failed_probe(SshAccessStatus.CLOSED), SshConnection(f"root@{host}", "pw", ""),
-                    router_mac="aa:00:00:00:00:01",
+                    self.failed_probe(SshAccessStatus.CLOSED), SshConnection("root@10.0.0.2", "pw", "", HomeNetwork("aa:00:00:00:00:01")),
                 )
-                self.assertEqual(error.code, "device_unreachable")
-                read.assert_not_called()
+                self.assertEqual(error.code, code)
+                # The words leave out the errno; the cause keeps it for telemetry.
+                self.assertIn(failure, str(error.__cause__))
+
+    def test_a_link_local_address_on_a_missing_interface_says_so_before_any_connect(self) -> None:
+        connect = mock.Mock(side_effect=AssertionError("nothing to connect to"))
+        with mock.patch("timecapsulesmb.checks.connection.link_local_interface_gone", return_value="en8"):
+            error = self.probe_failure_with(
+                (self.failed_probe(SshAccessStatus.CLOSED), "root@fe80::f299:bfff:fe08:fb07%en8"), connect)
+        self.assertEqual(error.code, "link_local_interface_gone")
+        self.assertIn("(en8)", error.message)
 
     def test_a_refused_acp_port_is_a_host_that_is_up_not_a_silent_device(self) -> None:
         # The device with ACPd gone, or another device on the address: neither
         # is off or unplugged, so no place verdict and no unplug.
         networks = (LocalInterfaceNetwork("en0", "10.0.0.20", ipaddress.ip_network("10.0.0.0/24")),)
         place = NetworkPlace(networks, (Router("en0", "10.0.0.1", "aa:00:00:00:00:01"),))
-        with mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value="Connection refused"), \
-                mock.patch("timecapsulesmb.checks.network.read_network_place", return_value=place) as read:
+        with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="Connection refused"), \
+                mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=place):
             error = service_runtime.probe_failure_error(
-                self.failed_probe(SshAccessStatus.CLOSED), SshConnection("root@10.0.0.2", "pw", ""),
-                router_mac="aa:00:00:00:00:01",
+                self.failed_probe(SshAccessStatus.CLOSED), SshConnection("root@10.0.0.2", "pw", "", HomeNetwork("aa:00:00:00:00:01")),
             )
         self.assertEqual(error.code, "device_unreachable")
-        self.assertEqual(error.message, "The device is not answering.")
-        read.assert_not_called()
+        self.assertIn("Something answers at the device's address", error.message)
+        self.assertNotIn("nplug", str(error))
 
     def test_a_silent_device_with_this_computer_off_every_network_says_so(self) -> None:
-        with mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value="timed out"), \
-                mock.patch("timecapsulesmb.checks.network.read_network_place", return_value=NetworkPlace((), ())):
+        with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="timed out"), \
+                mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=NetworkPlace((), ())):
             error = service_runtime.probe_failure_error(
-                self.failed_probe(SshAccessStatus.CLOSED), SshConnection("root@10.0.0.2", "pw", ""),
-                router_mac="aa:00:00:00:00:01",
+                self.failed_probe(SshAccessStatus.CLOSED), SshConnection("root@10.0.0.2", "pw", "", HomeNetwork("aa:00:00:00:00:01")),
             )
-        self.assertEqual(error.code, "device_unreachable")
+        self.assertEqual(error.code, "client_offline")
         self.assertIn("has no network connection", error.message)
 
     def test_acp_check_targets_ipv6_and_hostname_devices_too(self) -> None:
@@ -583,10 +600,11 @@ class ProbeFailureErrorTests(unittest.TestCase):
 
     def test_no_probe_failure_is_reported_as_an_unsupported_model(self) -> None:
         codes = {
-            self.probe_failure_with((self.failed_probe(status), "root@10.0.0.2"), mock.Mock(return_value=acp_error)).code
+            self.probe_failure_with((self.failed_probe(status, port_error=port_error), "root@10.0.0.2"),
+                                    mock.Mock(side_effect=lambda _host, port, _timeout, errors=(port_error, acp_error): errors[port == 5009])).code
             for status in SshAccessStatus
             if status != SshAccessStatus.OPEN_AUTHENTICATED
-            for acp_error in (None, "timed out")
+            for port_error, acp_error in (("Connection refused", None), ("timed out", "timed out"))
         }
         self.assertNotIn("unsupported_device", codes)
         self.assertEqual(
@@ -605,10 +623,10 @@ class ProbeFailureErrorTests(unittest.TestCase):
         )
 
     def test_connection_compatibility_raises_the_coded_error_when_ssh_did_not_log_in(self) -> None:
-        state = ProbedDeviceState(probe_result=self.failed_probe(SshAccessStatus.CLOSED), compatibility=None)
+        state = ProbedDeviceState(self.failed_probe(SshAccessStatus.CLOSED, port_error="Connection refused"), compatibility=None)
         # The closed-port recheck has its own tests; this is the state it ends in.
         with mock.patch.object(service_runtime, "probe_managed_connection_state", return_value=state):
-            with mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=None):
+            with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect):
                 with self.assertRaises(service_runtime.DeviceAccessError) as raised:
                     service_runtime.require_connection_compatibility(SshConnection("root@10.0.0.2", "pw", ""))
 
@@ -648,80 +666,187 @@ class ProbeManagedConnectionStateTests(unittest.TestCase):
             return ProbedDeviceState(result, classify_device_compatibility("NetBSD", "6.0", "earmv4", "little"))
         return ProbedDeviceState(ProbeResult(status, error, "", "", "", "unknown"), compatibility=None)
 
-    def run_probe(self, probe: mock.Mock, tcp_open: mock.Mock, clock: FakeClock, connection: SshConnection | None = None):
-        return service_runtime.probe_managed_connection_state(
-            connection or self.connection,
-            probe=probe,
-            tcp_open_func=tcp_open,
-            sleep_func=clock.sleep,
-            monotonic_func=clock.monotonic,
-        )
+    def run_probe(self, probe: mock.Mock, recheck: mock.Mock, clock: FakeClock, connection: SshConnection | None = None,
+                  *, connect=lambda _host, _port, _timeout: "timed out", say=None):
+        with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", connect):
+            return service_runtime.probe_managed_connection_state(
+                connection or self.connection,
+                say=say,
+                probe=probe,
+                tcp_connect_error_func=recheck,
+                sleep_func=clock.sleep,
+                monotonic_func=clock.monotonic,
+            )
+
+    def test_only_a_login_says_which_network_is_the_device_s(self) -> None:
+        # The router saved with it may have been replaced since.
+        lan = (LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)
+        here = NetworkPlace(lan, (Router("en0", "10.0.0.1", "bb:00:00:00:00:09"),))
+        for status, router in ((SshAccessStatus.OPEN_AUTHENTICATED, "bb:00:00:00:00:09"), (SshAccessStatus.AUTH_REJECTED, "aa:00:00:00:00:01")):
+            connection = replace(self.connection, home=HomeNetwork("aa:00:00:00:00:01"))
+            with self.subTest(status=status), mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=here):
+                self.run_probe(mock.Mock(return_value=self.state(status)), mock.Mock(), FakeClock(), connection)
+                self.assertEqual(connection.home.router_mac, router)
+
+    def test_a_port_that_stays_closed_is_explained_once(self) -> None:
+        # The probe's error is the diagnosis: the caller does not make another.
+        refused = self.state(SshAccessStatus.CLOSED)
+        refused = replace(refused, probe_result=replace(refused.probe_result, ssh_port_error="[Errno 61] Connection refused"))
+        state = self.run_probe(mock.Mock(return_value=refused), mock.Mock(return_value="Connection refused"), FakeClock(),
+                               connect=ssh_off_connect)
+        with mock.patch("timecapsulesmb.services.runtime.diagnose", side_effect=AssertionError("diagnosed twice")):
+            error = service_runtime.probe_failure_error(state.probe_result, self.connection)
+        self.assertEqual(error.code, "ssh_disabled")
+
+    def test_a_port_that_cannot_open_by_waiting_is_not_waited_for(self) -> None:
+        for error, code in (
+            ("[Errno 65] No route to host, without looking for the device", "acp_no_route"),
+            ("[Errno 1] Operation not permitted", "local_network_filtered"),
+            ("[Errno 8] nodename nor servname provided, or not known", "device_unreachable"),
+        ):
+            with self.subTest(error=error):
+                closed = self.state(SshAccessStatus.CLOSED)
+                closed = replace(closed, probe_result=replace(closed.probe_result, ssh_port_error=error))
+                recheck, clock = mock.Mock(), FakeClock()
+                state = self.run_probe(mock.Mock(return_value=closed), recheck, clock,
+                                       connect=lambda _host, _port, _timeout, error=error: error)
+                self.assertEqual(state.probe_result.closed_port_error.code, code)
+                self.assertEqual(clock.sleeps, [])
+                recheck.assert_not_called()
+
+    def test_ssh_that_gets_in_where_this_program_does_not_is_used(self) -> None:
+        # A rule in a firewall for this program's connects to port 22 only.
+        from timecapsulesmb.checks.connection import SshAnswer
+
+        closed = self.state(SshAccessStatus.CLOSED)
+        closed = replace(closed, probe_result=replace(closed.probe_result, ssh_port_error="[Errno 1] Operation not permitted"))
+        logged_in = self.state(SshAccessStatus.OPEN_AUTHENTICATED)
+        with mock.patch("timecapsulesmb.checks.connection.ask_ssh", return_value=(SshAnswer.REACHED, "")), \
+                mock.patch("timecapsulesmb.services.runtime.probe_connection_state", return_value=logged_in) as by_ssh:
+            state = self.run_probe(mock.Mock(return_value=closed), mock.Mock(), FakeClock(),
+                                   connect=lambda _host, _port, _timeout: None)
+        self.assertIs(state, logged_in)
+        by_ssh.assert_called_once_with(self.connection, ssh_works=True)
 
     def test_a_probe_that_reached_ssh_is_not_rechecked(self) -> None:
         for status in (SshAccessStatus.OPEN_AUTHENTICATED, SshAccessStatus.AUTH_REJECTED, SshAccessStatus.TRANSPORT_FAILED):
             with self.subTest(status=status):
                 first = self.state(status, "error")
                 probe = mock.Mock(return_value=first)
-                tcp_open = mock.Mock()
+                recheck = mock.Mock()
                 clock = FakeClock()
 
-                state = self.run_probe(probe, tcp_open, clock)
+                state = self.run_probe(probe, recheck, clock)
 
                 self.assertIs(state, first)
                 probe.assert_called_once_with(self.connection)
-                tcp_open.assert_not_called()
+                recheck.assert_not_called()
                 self.assertEqual(clock.sleeps, [])
 
     def test_a_port_that_opens_on_a_recheck_is_probed_again(self) -> None:
         logged_in = self.state(SshAccessStatus.OPEN_AUTHENTICATED)
         probe = mock.Mock(side_effect=[self.state(SshAccessStatus.CLOSED, "SSH is not reachable yet."), logged_in])
-        tcp_open = mock.Mock(side_effect=[False, True])
+        recheck = mock.Mock(side_effect=["Connection refused", None])
         clock = FakeClock()
 
-        state = self.run_probe(probe, tcp_open, clock)
+        state = self.run_probe(probe, recheck, clock)
 
         self.assertIs(state, logged_in)
         self.assertEqual(probe.call_count, 2)
-        self.assertEqual(tcp_open.call_args_list, [mock.call("10.0.0.2", 22)] * 2)
+        self.assertEqual(recheck.call_args_list, [mock.call("10.0.0.2", 22)] * 2)
         self.assertEqual(clock.sleeps, [service_runtime.CLOSED_SSH_RECHECK_INTERVAL_SECONDS] * 2)
 
-    def test_a_port_that_stays_closed_keeps_the_first_answer_after_the_window(self) -> None:
+    def test_a_port_that_opens_and_fails_again_is_diagnosed(self) -> None:
+        # A link that loses packets: the recheck connects, the new probe does
+        # not. ssh, which waits longer, then decides.
+        from timecapsulesmb.checks.connection import SshAnswer
+
         closed = self.state(SshAccessStatus.CLOSED, "SSH is not reachable yet.")
-        probe = mock.Mock(return_value=closed)
-        tcp_open = mock.Mock(return_value=False)
+        closed = replace(closed, probe_result=replace(closed.probe_result, ssh_port_error="timed out"))
+        logged_in = self.state(SshAccessStatus.OPEN_AUTHENTICATED)
+        for answer, connect, code in (
+            (SshAnswer.REACHED, lambda _host, _port, _timeout: None, None),
+            (SshAnswer.NONE, lambda _host, _port, _timeout: None, "ssh_not_answering"),
+            (SshAnswer.NONE, lambda _host, _port, _timeout: "timed out", "device_unreachable"),
+        ):
+            probe, recheck, clock, said = mock.Mock(return_value=closed), mock.Mock(return_value=None), FakeClock(), []
+            with self.subTest(answer=answer, code=code), \
+                    mock.patch("timecapsulesmb.checks.connection.ask_ssh", return_value=(answer, "")), \
+                    mock.patch("timecapsulesmb.services.runtime.probe_connection_state", return_value=logged_in):
+                state = self.run_probe(probe, recheck, clock, connect=connect, say=said.append)
+                self.assertEqual(probe.call_count, 2)
+                recheck.assert_called_once()
+                if code is None:
+                    self.assertIs(state, logged_in)
+                    self.assertEqual(said, ["Checking whether ssh reaches the device..."])
+                else:
+                    self.assertEqual(state.probe_result.closed_port_error.code, code)
+
+    def test_a_device_that_answers_by_the_time_it_is_diagnosed_is_not_called_silent(self) -> None:
+        with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=None):
+            error = service_runtime.probe_failure_error(self.state(SshAccessStatus.CLOSED).probe_result, self.connection)
+        self.assertEqual(error.message, "The device answers now, although it did not a moment ago.")
+        self.assertNotIn("Neither", str(error))
+
+    def test_a_local_block_after_a_refusal_lets_ssh_try_without_waiting_out_the_window(self) -> None:
+        from timecapsulesmb.checks.connection import SshAnswer
+
+        closed = self.state(SshAccessStatus.CLOSED)
+        closed = replace(closed, probe_result=replace(closed.probe_result, ssh_port_error="Connection refused"))
+        recheck = mock.Mock(return_value="[Errno 65] No route to host, without looking for the device")
         clock = FakeClock()
+        logged_in = self.state(SshAccessStatus.OPEN_AUTHENTICATED)
+        with mock.patch("timecapsulesmb.checks.connection.ask_ssh", return_value=(SshAnswer.REACHED, "")) as ask, \
+                mock.patch.object(service_runtime, "probe_connection_state", return_value=logged_in) as by_ssh:
+            state = self.run_probe(mock.Mock(return_value=closed), recheck, clock, connect=lambda _host, _port, _timeout: None)
 
-        state = self.run_probe(probe, tcp_open, clock)
+        self.assertIs(state, logged_in)
+        recheck.assert_called_once_with("10.0.0.2", 22)
+        ask.assert_called_once()
+        by_ssh.assert_called_once_with(self.connection, ssh_works=True)
+        self.assertEqual(clock.sleeps, [service_runtime.CLOSED_SSH_RECHECK_INTERVAL_SECONDS])
 
-        self.assertIs(state, closed)
+    def test_a_port_that_stays_closed_uses_the_last_error_after_the_window(self) -> None:
+        closed = self.state(SshAccessStatus.CLOSED, "SSH is not reachable yet.")
+        closed = replace(closed, probe_result=replace(closed.probe_result, ssh_port_error="timed out"))
+        probe = mock.Mock(return_value=closed)
+        clock = FakeClock()
+        deadline = clock.now + service_runtime.CLOSED_SSH_RECHECK_WINDOW_SECONDS
+        recheck = mock.Mock(side_effect=lambda _host, _port: "timed out" if clock.now < deadline else "Connection refused")
+
+        state = self.run_probe(probe, recheck, clock, connect=ssh_off_connect)
+
+        self.assertIs(state.probe_result.ssh_status, SshAccessStatus.CLOSED)
+        self.assertEqual(state.probe_result.ssh_port_error, "Connection refused")
+        self.assertEqual(state.probe_result.closed_port_error.code, "ssh_disabled")
         probe.assert_called_once()
         self.assertEqual(sum(clock.sleeps), service_runtime.CLOSED_SSH_RECHECK_WINDOW_SECONDS)
         expected_checks = service_runtime.CLOSED_SSH_RECHECK_WINDOW_SECONDS / service_runtime.CLOSED_SSH_RECHECK_INTERVAL_SECONDS
-        self.assertEqual(tcp_open.call_count, expected_checks)
+        self.assertEqual(recheck.call_count, expected_checks)
 
     def test_slow_connect_timeouts_do_not_stretch_the_window(self) -> None:
         clock = FakeClock()
         start = clock.now
 
-        def timing_out(_host: str, _port: int) -> bool:
+        def timing_out(_host: str, _port: int) -> str:
             clock.now += 2.0
-            return False
+            return "timed out"
 
-        tcp_open = mock.Mock(side_effect=timing_out)
-        state = self.run_probe(mock.Mock(return_value=self.state(SshAccessStatus.CLOSED)), tcp_open, clock)
+        recheck = mock.Mock(side_effect=timing_out)
+        state = self.run_probe(mock.Mock(return_value=self.state(SshAccessStatus.CLOSED)), recheck, clock)
 
         self.assertEqual(state.probe_result.ssh_status, SshAccessStatus.CLOSED)
         # The last check may start just before the deadline and take one timeout.
         self.assertLessEqual(clock.now - start, service_runtime.CLOSED_SSH_RECHECK_WINDOW_SECONDS + 2.0)
-        self.assertEqual(tcp_open.call_count, 2)
+        self.assertEqual(recheck.call_count, 2)
 
     def test_recheck_targets_the_ipv6_endpoint(self) -> None:
-        tcp_open = mock.Mock(return_value=True)
+        recheck = mock.Mock(return_value=None)
         probe = mock.Mock(side_effect=[self.state(SshAccessStatus.CLOSED), self.state(SshAccessStatus.OPEN_AUTHENTICATED)])
 
-        self.run_probe(probe, tcp_open, FakeClock(), SshConnection("root@[2001:db8::2]", "pw", ""))
+        self.run_probe(probe, recheck, FakeClock(), SshConnection("root@[2001:db8::2]", "pw", ""))
 
-        tcp_open.assert_called_once_with("2001:db8::2", 22)
+        recheck.assert_called_once_with("2001:db8::2", 22)
 
     def test_deploy_target_and_compatibility_checks_recheck_a_closed_port(self) -> None:
         config = app_config(valid_env())
@@ -732,7 +857,7 @@ class ProbeManagedConnectionStateTests(unittest.TestCase):
                     self.state(SshAccessStatus.OPEN_AUTHENTICATED),
                 ])
                 with mock.patch("timecapsulesmb.services.runtime.probe_connection_state", probe), \
-                        mock.patch("timecapsulesmb.services.runtime.tcp_open", return_value=True), \
+                        mock.patch("timecapsulesmb.services.runtime.tcp_connect_error", return_value=None), \
                         mock.patch("timecapsulesmb.services.runtime.CLOSED_SSH_RECHECK_INTERVAL_SECONDS", 0.0):
                     if name == "resolve_validated_managed_target":
                         target = service_runtime.resolve_validated_managed_target(
@@ -851,6 +976,7 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
         "  119 1 2 Sl 0 kqueue 0:00.00 ACPd",
         "  352 119 2 S 1 nanoslp 0:00.00 ACPd",
     ))
+    ELSEWHERE = NetworkPlace((LocalInterfaceNetwork("en0", "192.168.5.20", ipaddress.ip_network("192.168.5.0/24")),), ())
 
     def gate(
         self,
@@ -859,13 +985,16 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
         listing: str = "",
         never_happened: bool = False,
         reading=None,
-        off_network=None,
+        place=None,
+        later_path: str | None = "timed out",
         network_answers: bool = True,
         world: ReleaseWorld | None = None,
         read_again=None,
         restarts: bool = True,
     ):
-        """`world`: the device's releases and how it answers, on its clock;
+        """`place`: this computer's networks; `later_path`: what a connect to
+        ACP's port gets once the device's own checks passed. `world`: the
+        device's releases and how it answers, on its clock;
         `read_again` is what a read from this computer gives once it answers."""
         debug: dict[str, object] = {}
         self.messages: list[object] = []
@@ -882,13 +1011,16 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
                 return reading
             return read_again
 
+        # Each gate is a separate command, including its learned identity.
+        self.CONNECTION.home = None
         with mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=answers) as answer, \
                 mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing) as processes, \
                 mock.patch("timecapsulesmb.device.acpd.restart_verdict", return_value=RestartVerdict("hung" if never_happened else "none")), \
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers_network", return_value=network_answers) as network, \
                 mock.patch("timecapsulesmb.device.probe.read_airport_acp", side_effect=read) as again, \
                 (world.patched() if world is not None else nullcontext()), \
-                mock.patch("timecapsulesmb.services.runtime.client_networks_if_off_network", return_value=off_network):
+                mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=place), \
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=later_path):
             try:
                 service_runtime.require_acpd_ready(
                     self.CONNECTION, callbacks, reading=reading or acp_reading(True), restarts=restarts)
@@ -1337,18 +1469,16 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
     def test_a_silent_listener_is_named_off_this_computers_network_too(self) -> None:
         # Off the network or not, ACPd does not answer even through SSH.
         unanswered = AirportAcpReading(password_matches=None, error="No route to host")
-        networks = [ipaddress.ip_network("192.168.5.0/24")]
-        error, debug, _answer, _processes = self.gate(reading=unanswered, off_network=networks, network_answers=False)
+        error, debug, _answer, _processes = self.gate(reading=unanswered, place=self.ELSEWHERE, network_answers=False)
         self.assertEqual(error.code, "acpd_network_silent")
         self.assertEqual(debug["acpd_problems"], ["network_silent"])
 
     def test_an_unanswered_network_read_off_this_computers_network_says_so(self) -> None:
         unanswered = AirportAcpReading(password_matches=None, error="No route to host")
-        networks = [ipaddress.ip_network("192.168.5.0/24")]
-        with mock.patch("timecapsulesmb.services.runtime.device_off_network", return_value=("off network", "facts")) as message:
-            error, _debug, _answer, _processes = self.gate(reading=unanswered, off_network=networks)
-        self.assertEqual((error.code, error.message, error.detail), ("device_off_network", "off network", "facts"))
-        message.assert_called_once_with("10.0.0.2", networks)
+        error, _debug, _answer, _processes = self.gate(reading=unanswered, place=self.ELSEWHERE)
+        self.assertEqual(error.code, "device_off_network")
+        self.assertIn("10.0.0.2 is not on this", error.detail)
+        self.assertIn("(192.168.5.0/24)", error.detail)
 
     def test_an_ssh_failure_asking_acpd_is_raised_not_blamed_on_acpd(self) -> None:
         # A slow device or a dropped session is not Apple's fault: the SSH
@@ -1385,7 +1515,7 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
         updates: list[dict[str, object]] = []
         callbacks = OperationCallbacks(update_fields=lambda **fields: updates.append(fields))
         with mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value="Connection refused") as port, \
-                mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=None) as connect, \
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect) as connect, \
                 mock.patch("timecapsulesmb.device.acpd.read_processes", processes), \
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers", answers):
             with self.assertRaises(service_runtime.DeviceAccessError) as raised:
@@ -1397,20 +1527,22 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
         # The device that answered is still reported, so the app confirms which
         # one was reset.
         self.assertIn(DEVICE_AIRPORT_MAC, [fields.get("airport_mac") for fields in updates])
-        # Only ACP's port is tried here: port 22's refusal is already known.
-        connect.assert_called_once_with("10.0.0.2", 5009, mock.ANY)
+        self.assertEqual([call.args[1] for call in connect.call_args_list], [22, 5009])
 
-    def test_an_ssh_port_seen_refused_is_not_tried_again(self) -> None:
-        # ACP unanswered and port 22 refused: ACPd is stuck. The refusal the
-        # preflight saw decides it; a second, shorter connect to port 22 could
-        # time out on a slow link and call the device silent instead.
+    def test_a_stuck_acpd_is_said_only_when_seen_twice(self) -> None:
+        # ACP unanswered and port 22 refused, and the same again: ACPd is
+        # stuck, and its fix is an unplug. A slow link that loses the second
+        # refusal calls the device neither stuck nor silent.
         unanswered = AirportAcpReading(password_matches=None, error="ACP receive failed: timed out")
-        with mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value="Connection refused"), \
-                mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value="timed out") as connect:
-            with self.assertRaises(service_runtime.DeviceAccessError) as raised:
-                service_runtime.require_acpd_ready(self.CONNECTION, OperationCallbacks(), reading=unanswered)
-        self.assertEqual(raised.exception.code, "acpd_broken")
-        connect.assert_called_once_with("10.0.0.2", 5009, mock.ANY)
+        for port_22, code, tries in (("Connection refused", "acpd_broken", [22, 22, 5009, 5009]), ("timed out", "device_unreachable", [22, 5009])):
+            with self.subTest(port_22=port_22), \
+                    mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value="Connection refused"), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error",
+                               side_effect=lambda _host, port, _timeout: port_22 if port == 22 else "timed out") as connect:
+                with self.assertRaises(service_runtime.DeviceAccessError) as raised:
+                    service_runtime.require_acpd_ready(self.CONNECTION, OperationCallbacks(), reading=unanswered)
+                self.assertEqual(raised.exception.code, code)
+                self.assertEqual(sorted(call.args[1] for call in connect.call_args_list), tries)
 
     def test_the_router_is_read_only_for_a_read_taken_here(self) -> None:
         # A read passed in came from confirm_device_address, which reported
@@ -1434,10 +1566,10 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
         # guidance. Only beside an ACP read that went unanswered too is the
         # device judged silent.
         with mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value="timed out"), \
-                mock.patch("timecapsulesmb.services.runtime.closed_port_error") as closed, \
+                mock.patch("timecapsulesmb.services.runtime.diagnose") as diagnosed, \
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=True) as answers:
             service_runtime.require_acpd_ready(self.CONNECTION, OperationCallbacks(), reading=acp_reading(True))
-        closed.assert_not_called()
+        diagnosed.assert_not_called()
         answers.assert_called_once_with(self.CONNECTION)
 
     def test_a_rejected_password_is_reported_before_the_ssh_port(self) -> None:
@@ -1448,30 +1580,34 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "auth_failed")
         port.assert_not_called()
 
-    def test_a_blocked_app_whose_ssh_port_looks_closed_gets_the_local_network_card(self) -> None:
-        # macOS refuses the app's own connect to port 22 while /usr/bin/ssh
-        # reaches the device: the block, not SSH off and not a silent device.
-        from timecapsulesmb.device.probe import SshCommandProbeResult
-
-        no_route = "[Errno 65] No route to host"
-        here = (LocalInterfaceNetwork("en0", "10.0.0.20", ipaddress.ip_network("10.0.0.0/24")),)
-        unanswered = AirportAcpReading(password_matches=None, error=no_route)
-        with mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value="[Errno 65] No route to host"), \
-                mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=no_route), \
-                mock.patch("timecapsulesmb.checks.network.running_in_app", return_value=True), \
-                mock.patch("timecapsulesmb.checks.network.local_lan_networks", return_value=here), \
-                mock.patch("timecapsulesmb.services.runtime.probe_ssh_command_conn",
-                           return_value=SshCommandProbeResult(ok=True, detail="ok")):
+    def test_a_program_this_mac_refuses_is_told_so_before_any_ssh_check(self) -> None:
+        # Not SSH off, and not a silent device.
+        turned_down = "[Errno 65] No route to host, without looking for the device"
+        unanswered = AirportAcpReading(password_matches=None, error=turned_down)
+        with mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value=turned_down), \
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=turned_down), \
+                mock.patch("timecapsulesmb.device.acpd.read_processes", side_effect=AssertionError("asked the device")):
             with self.assertRaises(service_runtime.DeviceAccessError) as raised:
                 service_runtime.require_acpd_ready(self.CONNECTION, OperationCallbacks(), reading=unanswered)
         self.assertEqual(raised.exception.code, "acp_no_route")
+
+    def test_a_path_that_works_by_now_lets_the_command_go_on(self) -> None:
+        # The read failed, the device's own checks passed, and by then ACP's
+        # port opens: the password is read once more before going on.
+        unanswered = AirportAcpReading(password_matches=None, error="timed out")
+        for again, code in ((acp_reading(True), None), (acp_reading(False), "auth_failed"), (unanswered, "acp_unreachable")):
+            with self.subTest(code=code), \
+                    mock.patch("timecapsulesmb.services.runtime.read_admin_password", return_value=again) as read:
+                error, _debug, _answer, _processes = self.gate(reading=unanswered, later_path=None)
+                self.assertEqual(None if error is None else error.code, code)
+                read.assert_called_once_with(self.CONNECTION)
 
     def test_a_device_that_answers_neither_acp_nor_ssh_is_reported_as_silent_not_as_acpd(self) -> None:
         # Uninstall, Disk Repair, Wipe, flash and SSH Access check ACPd through
         # SSH first: with nothing answering, those reads would blame ACPd or
         # this computer's ACP traffic. Where this computer is decides instead.
         unanswered = AirportAcpReading(password_matches=None, error="ACP receive failed: timed out")
-        connection = SshConnection("root@10.0.0.2", "pw", "")
+        connection = SshConnection("root@10.0.0.2", "pw", "", HomeNetwork("aa:00:00:00:00:01"))
         place = NetworkPlace(
             (LocalInterfaceNetwork("en0", "10.0.0.20", ipaddress.ip_network("10.0.0.0/24")),),
             (Router("en0", "10.0.0.1", "aa:00:00:00:00:01"),),
@@ -1482,12 +1618,12 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
             with self.subTest(router_now=router_now):
                 now = NetworkPlace(place.networks, (Router("en0", "10.0.0.1", router_now),))
                 with mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value="timed out"), \
-                        mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value="timed out"), \
-                        mock.patch("timecapsulesmb.checks.network.read_network_place", return_value=now), \
+                        mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="timed out"), \
+                        mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=now), \
                         mock.patch("timecapsulesmb.device.acpd.read_processes", processes):
                     with self.assertRaises(service_runtime.DeviceAccessError) as raised:
                         service_runtime.require_acpd_ready(
-                            connection, OperationCallbacks(), reading=unanswered, router_mac="aa:00:00:00:00:01",
+                            connection, OperationCallbacks(), reading=unanswered,
                         )
                 self.assertEqual(raised.exception.code, code)
         processes.assert_not_called()
@@ -2028,12 +2164,12 @@ class ConfirmDeviceAddressTests(unittest.TestCase):
             "unanswered": (acp_reading(None), None, ("root@10.0.0.2", replace(acp_reading(None), saved_mac=DEVICE_AIRPORT_MAC))),
             # The record still listing this address shows the device is up there.
             "unanswered, listed": (
-                acp_reading(None), LocateResult("not_moved", listed=True),
-                ("root@10.0.0.2", replace(acp_reading(None), listed_by_bonjour=True, saved_mac=DEVICE_AIRPORT_MAC)),
+                acp_reading(None), LocateResult("not_moved"),
+                ("root@10.0.0.2", replace(acp_reading(None), saved_mac=DEVICE_AIRPORT_MAC)),
             ),
             # A saved hostname is taken as current without a browse: nothing listed it.
             "unanswered, hostname": (
-                acp_reading(None), LocateResult("not_moved", listed=False),
+                acp_reading(None), LocateResult("not_moved"),
                 ("root@10.0.0.2", replace(acp_reading(None), saved_mac=DEVICE_AIRPORT_MAC)),
             ),
         }
@@ -2205,6 +2341,64 @@ class LanRouterReportTests(unittest.TestCase):
                 self.assertEqual(overlay_request_airport_mac(config, params).get("TC_LAN_ROUTER_MAC"), "aa:00:00:00:00:01")
 
 
+class LeftNetworkErrorTests(unittest.TestCase):
+    """What an SSH failure means once this computer is elsewhere, for the app
+    and the CLI."""
+
+    HOME, OTHER = "aa:00:00:00:00:01", "bb:00:00:00:00:09"
+    LOST = SshError("Connecting to the device failed, SSH error: Connection reset by peer")
+
+    def ask(self, exc: BaseException, router: str | None = OTHER, *, connection: object = "saved", **kwargs):
+        lan = (LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)
+        place = NetworkPlace(lan, (Router("en0", "10.0.0.1", router),)) if router else NetworkPlace((), ())
+        if connection == "saved":
+            connection = SshConnection("root@10.0.0.2", "pw", "", home=HomeNetwork(self.HOME))
+        with mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=place):
+            return service_runtime.left_network_error(exc, connection, **kwargs)
+
+    def test_a_failure_of_the_connection_is_this_computer_s_once_it_is_elsewhere(self) -> None:
+        wrapped = DeviceError("Could not read the disk.")
+        wrapped.__cause__ = self.LOST
+        coded = DeviceError("ssh", code=ErrorCode.REMOTE_ERROR)
+        coded.__cause__ = self.LOST
+        for exc in (self.LOST, wrapped, coded, SshCommandTimeout("Timed out waiting for ssh command to finish: ps"),
+                    SshConnectTimeout("Timed out connecting to the device over SSH")):
+            with self.subTest(exc=type(exc).__name__):
+                error = self.ask(exc)
+                self.assertEqual(error.code, "device_off_network")
+                self.assertNotIn("nplug", str(error))
+                self.assertIsNone(self.ask(exc, self.HOME))
+                self.assertIn("has no network connection", str(self.ask(exc, None)))
+
+    def test_what_names_its_own_cause_keeps_it(self) -> None:
+        dead_disk = DeviceError("The disk is not responding.", code=ErrorCode.DISK_NOT_RESPONDING)
+        dead_disk.__context__ = self.LOST
+        for exc in (dead_disk, SshAuthenticationError("denied"), SshLocalNetworkFilteredError("filtered"),
+                    DeviceError("The payload is damaged."), ValueError("bad")):
+            with self.subTest(exc=repr(exc)):
+                self.assertIsNone(self.ask(exc))
+        self.assertIsNone(self.ask(self.LOST, connection=None))
+
+    def test_after_the_restart_only_its_result_is_open(self) -> None:
+        error = self.ask(self.LOST, came_back=True)
+        self.assertEqual(error.code, "restart_not_checked")
+        self.assertIn("The device restarted, but its result could not be checked.", str(error))
+        for came_back in (None, False):
+            self.assertEqual(self.ask(self.LOST, came_back=came_back).code, "device_off_network")
+
+    def test_a_password_another_host_rejects_is_not_the_device_s(self) -> None:
+        # The AirPort service answers at home, or its router was replaced.
+        for matches, router, code in ((None, self.OTHER, "device_off_network"), (None, self.HOME, "auth_failed"),
+                                      (True, self.OTHER, "ssh_password_not_applied"), (False, self.OTHER, "auth_failed")):
+            lan = (LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)
+            with self.subTest(matches=matches, router=router), \
+                    mock.patch("timecapsulesmb.checks.home.read_network_place",
+                               return_value=NetworkPlace(lan, (Router("en0", "10.0.0.1", router),))):
+                error = service_runtime.ssh_password_error(
+                    SshConnection("root@10.0.0.2", "pw", "", home=HomeNetwork(self.HOME)), "Permission denied", reading=acp_reading(matches))
+                self.assertEqual(error.code, code)
+
+
 class FollowSavedDeviceTests(unittest.TestCase):
     """The saved device reached where it answers now, for the app and the CLI."""
 
@@ -2228,6 +2422,19 @@ class FollowSavedDeviceTests(unittest.TestCase):
         config, followed, device_reading, _confirm = self.follow(values, DEVICE_AIRPORT_MAC, host=values["TC_HOST"])
         self.assertIs(followed, config)
         self.assertEqual(device_reading, (values["TC_HOST"], acp_reading(True)))
+
+    def test_a_replaced_router_changes_only_this_commands_copy(self) -> None:
+        # The device answered as itself, so whichever router leads to it now
+        # is its network's. One that did not answer says nothing of it.
+        values = {**valid_env(), "TC_LAN_ROUTER_MAC": "aa:00:00:00:00:01"}
+        for matches, seen, router in ((True, "bb:00:00:00:00:09", "bb:00:00:00:00:09"), (True, None, "aa:00:00:00:00:01"),
+                                      (None, "bb:00:00:00:00:09", "aa:00:00:00:00:01")):
+            with self.subTest(matches=matches, seen=seen), \
+                    mock.patch("timecapsulesmb.services.runtime.router_mac_toward", return_value=seen):
+                config, followed, _reading, _confirm = self.follow(
+                    values, DEVICE_AIRPORT_MAC, host=values["TC_HOST"], reading=acp_reading(matches))
+                self.assertEqual(followed.get("TC_LAN_ROUTER_MAC"), router)
+                self.assertEqual(config.get("TC_LAN_ROUTER_MAC"), "aa:00:00:00:00:01")
 
     def test_a_moved_device_changes_only_this_commands_copy(self) -> None:
         config, followed, device_reading, _confirm = self.follow(valid_env(), DEVICE_AIRPORT_MAC, host="root@10.0.0.9")

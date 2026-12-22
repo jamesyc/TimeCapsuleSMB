@@ -417,11 +417,13 @@
 "doctor.check.mac_smb3_disabled" = "%@ turns off SMB 3 (protocol_vers_map), and Time Machine needs SMB 3. Delete that line, then remove the disk in Time Machine settings and add it again.";
 "doctor.check.mac_smb3_disabled_for_server" = "%1$@ turns off SMB 3 for the server [%2$@]. If that is this device, delete that line, then remove the disk in Time Machine settings and add it again.";
 "doctor.check.ssh_disabled" = "SSH is turned off on this device.";
+"doctor.check.ssh_not_answering" = "The device answers AirPort ACP, but SSH did not answer. SSH may be turned off, or the device or the connection may be slow.";
 "doctor.check.device_unreachable" = "The device isn't answering on SSH or AirPort ACP.";
 "doctor.check.device_silent" = "The device isn't answering on SSH or AirPort ACP, and this Mac is on the same network as when it last reached it. It may be off or unplugged, stuck partway through a restart, or at a new address.";
 "doctor.check.device_off_network" = "This Mac isn't on the device's network: the device's address isn't on it, or it is another network with the same addresses. Join the device's network by Wi-Fi or one of its LAN ports, then run “Checkup” again.";
 "doctor.check.device_restarting" = "The device is restarting, so it was not checked. Wait a few minutes, then run “Checkup” again.";
-"doctor.check.acp_no_route" = "macOS is refusing this Mac's connections to the device, although SSH reaches it. In “System Settings” > “Privacy & Security” > “Local Network”, turn TimeCapsuleSMB off and on, then quit and reopen TimeCapsuleSMB.";
+"doctor.check.acp_no_route" = "This Mac did not let TimeCapsuleSMB connect to the device. In “System Settings” > “Privacy & Security” > “Local Network”, turn TimeCapsuleSMB off and on, then quit and reopen TimeCapsuleSMB. Turn off any VPN or firewall that filters local network traffic, then try again.";
+"doctor.check.acp_unreachable" = "This Mac cannot reach AirPort ACP (port 5009) on the device, although the device's own ACP works. Until it can, updates and other operations that restart the device are not possible. Connect this Mac to the device's network by Wi-Fi or one of its LAN ports. Turn off any VPN or firewall that filters local network traffic, then try again.";
 "doctor.check.link_local_interface_gone" = "The device's saved address is a link-local address on a network connection this Mac no longer has, such as an unplugged USB Ethernet adapter. Reconnect it, or refresh discovery and reconnect the saved device.";
 "doctor.domain.this_mac" = "This Mac";
 "doctor.domain.device" = "Device";
@@ -527,6 +529,7 @@
 "backend.summary.reachability.no_candidates" = "No saved host candidates were available.";
 "backend.summary.settings_synchronized" = "Device profile settings synchronized.";
 "backend.summary.ssh.acp_reachable_ssh_closed" = "AirPort ACP is reachable, but SSH is closed.";
+"backend.summary.ssh.acp_reachable_ssh_unanswered" = "AirPort ACP is reachable, but SSH did not answer.";
 "backend.summary.ssh.already_disabled" = "SSH already disabled.";
 "backend.summary.ssh.already_enabled" = "SSH is already enabled.";
 "backend.summary.ssh.configured" = "SSH is configured.";
@@ -820,6 +823,11 @@
 "backend.recovery.deploy.reboot_not_finished.action.2" = "If this Mac is on the device's network, unplug the device, wait 10 seconds and plug it back in.";
 "backend.recovery.deploy.reboot_not_finished.action.3" = "On NetBSD 4 devices, run “Activate” once SSH is reachable; the install did not get far enough to activate Samba after the reboot.";
 "backend.recovery.deploy.reboot_not_finished.action.4" = "If your device resets itself, see https://github.com/jamesyc/TimeCapsuleSMB/issues/177.";
+"backend.recovery.deploy.reboot_not_finished.no_unplug.title" = "Reboot did not finish";
+"backend.recovery.deploy.reboot_not_finished.no_unplug.message" = "The installation files were copied and the restart was requested, but the device did not answer over SSH again in time. It may still be starting up, or it may have come back at a different IP address.";
+"backend.recovery.deploy.reboot_not_finished.no_unplug.action.1" = "Make sure you are connected to the same network or Wi-Fi as the device.";
+"backend.recovery.deploy.reboot_not_finished.no_unplug.action.2" = "On NetBSD 4 devices, run “Activate” once SSH is reachable; the install did not get far enough to activate Samba after the reboot.";
+"backend.recovery.deploy.reboot_not_finished.no_unplug.action.3" = "If your device resets itself, see https://github.com/jamesyc/TimeCapsuleSMB/issues/177.";
 "backend.recovery.deploy.restart_stuck.title" = "The device has not come back";
 "backend.recovery.deploy.restart_stuck.message" = "The installation files were copied and the restart was requested, but the device went off the network and has not come back, while this Mac stayed on that network. It may have stopped partway through the restart. If the network blocks Bonjour, it may instead be back at a new address.";
 "backend.recovery.deploy.restart_stuck.action.1" = "Unplug the device, wait 10 seconds and plug it back in.";
@@ -827,6 +835,9 @@
 "backend.recovery.deploy.restart_stuck.action.3" = "On NetBSD 4 devices, run “Activate” if the checkup says Samba is not running.";
 "backend.recovery.deploy.restart_stuck.action.4" = "If your network blocks Bonjour, the device may have come back at a new address: look for it in your router's list of connected devices.";
 "backend.recovery.deploy.restart_stuck.action.5" = "If your device resets itself, see https://github.com/jamesyc/TimeCapsuleSMB/issues/177.";
+"backend.recovery.configure.remote_error.title" = "The device reported an error";
+"backend.recovery.configure.remote_error.message" = "A step on the device did not finish as expected.";
+"backend.recovery.configure.remote_error.action.1" = "Make sure the device is turned on and on the same network as this Mac, then try again.";
 "backend.recovery.configure.remote_error.acp_port_probe.title" = "AirPort not reachable at this address";
 "backend.recovery.configure.remote_error.acp_port_probe.message" = "TimeCapsuleSMB could not reach the AirPort ACP service before enabling SSH. Backups or AirPort Utility may still work even when ACP is blocked.";
 "backend.recovery.configure.remote_error.acp_port_probe.action.1" = "Disable VPN or security software that routes local network traffic, then try again.";
@@ -886,6 +897,13 @@
 "backend.recovery.local_network_permission_denied.action.2" = "Enable TimeCapsuleSMB in “Local Network”.";
 "backend.recovery.local_network_permission_denied.action.3" = "Quit and reopen TimeCapsuleSMB, then try again.";
 "backend.recovery.local_network_permission_denied.action.4" = "If TimeCapsuleSMB is already on, turn it off and on again. If that doesn't help, delete other copies of TimeCapsuleSMB and restart the Mac.";
+"backend.recovery.acp_no_route.title" = "This Mac refused the connection";
+"backend.recovery.acp_no_route.message" = "This Mac did not let TimeCapsuleSMB connect to the device. macOS may be blocking TimeCapsuleSMB from your local network, or a VPN, firewall or security app may be filtering its traffic.";
+"backend.recovery.acp_no_route.action.1" = "Open “System Settings” > “Privacy & Security” > “Local Network”.";
+"backend.recovery.acp_no_route.action.2" = "Enable TimeCapsuleSMB in “Local Network”.";
+"backend.recovery.acp_no_route.action.3" = "Quit and reopen TimeCapsuleSMB, then try again.";
+"backend.recovery.acp_no_route.action.4" = "If TimeCapsuleSMB is already on, turn it off and on again. If that doesn't help, delete other copies of TimeCapsuleSMB and restart the Mac.";
+"backend.recovery.acp_no_route.action.5" = "Turn off any VPN or firewall that filters local network traffic, then try again.";
 // recovery.local_network.*: the app's own steps on cards where macOS may block it from the local
 // network, from what it sees on this Mac (other copies of the app, a copy on a mounted disk image,
 // an update a few minutes ago). They are not helper steps and have no .action.N; the helper marks
@@ -909,6 +927,9 @@
 "backend.recovery.device_off_network.title" = "Device not on this Mac's network";
 "backend.recovery.device_off_network.message" = "This Mac isn't on the device's network: the device's address isn't on it, or it is another network with the same addresses. Connect this Mac to the device's network by Wi-Fi or one of its LAN ports, then try again.";
 "backend.recovery.device_off_network.action.1" = "If you replaced the router on the device's network, make sure the device is plugged in and its status light is on, then try again.";
+"backend.recovery.client_offline.title" = "This Mac has no network connection";
+"backend.recovery.client_offline.message" = "TimeCapsuleSMB cannot reach the device while this Mac is offline.";
+"backend.recovery.client_offline.action.1" = "Connect this Mac to the device's network by Wi-Fi or one of its LAN ports, then try again.";
 // client_left_network and timeline.progress.client_away*: during a restart macOS joined another
 // network and stayed there. The Mac left and is reconnected to the device's network; the device's
 // Wi-Fi name, when known, follows as the device's (“(Wi-Fi “%@”)”), since the Mac may be on
@@ -939,6 +960,28 @@
 "backend.recovery.configure.client_left_network.message" = "Turning on SSH restarts the device. While it restarted, this Mac moved to another network and did not come back, so TimeCapsuleSMB could not see the device come back.";
 "backend.recovery.configure.client_left_network.action.1" = "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports.";
 "backend.recovery.configure.client_left_network.action.2" = "Then try again. If SSH turned on, adding the device does not restart it again.";
+"backend.recovery.configure.reboot_not_requested.title" = "The restart was not requested";
+"backend.recovery.configure.reboot_not_requested.message" = "TimeCapsuleSMB got no answer from AirPort ACP on the device just before the restart, so it did not ask the device to restart. The connection may be slow or blocked on this Mac, or Apple's AirPort service may be busy or no longer answer the network (a bug in Apple's firmware). SSH turns on when the device next restarts.";
+"backend.recovery.configure.reboot_not_requested.action.1" = "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in.";
+"backend.recovery.configure.reboot_not_requested.action.2" = "Wait 2 minutes for the device to start up, then try again.";
+"backend.recovery.configure.reboot_not_requested.no_unplug.title" = "The restart was not requested";
+"backend.recovery.configure.reboot_not_requested.no_unplug.message" = "This Mac could not reach the device just before the restart, so TimeCapsuleSMB did not ask the device to restart. This Mac may have left the device's network, or a VPN, firewall or security app may block the connection. SSH turns on when the device next restarts.";
+"backend.recovery.configure.reboot_not_requested.no_unplug.action.1" = "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports.";
+"backend.recovery.configure.reboot_not_requested.no_unplug.action.2" = "Try restarting the device in AirPort Utility.";
+"backend.recovery.configure.reboot_not_requested.no_unplug.action.3" = "Wait 2 minutes for the device to start up, then try again.";
+"backend.recovery.restart_not_checked.title" = "The result of the restart was not checked";
+"backend.recovery.restart_not_checked.message" = "The device restarted, but this Mac left its network before TimeCapsuleSMB could check the result.";
+"backend.recovery.restart_not_checked.action.1" = "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports.";
+"backend.recovery.restart_not_checked.action.2" = "Then run “Checkup”.";
+"backend.recovery.deploy.restart_not_checked.title" = "The result of the restart was not checked";
+"backend.recovery.deploy.restart_not_checked.message" = "The installation files were copied and the device restarted, but this Mac left its network before TimeCapsuleSMB could check the result.";
+"backend.recovery.deploy.restart_not_checked.action.1" = "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports.";
+"backend.recovery.deploy.restart_not_checked.action.2" = "Then run “Checkup”.";
+"backend.recovery.deploy.restart_not_checked.action.3" = "On NetBSD 4 devices, run “Activate” if the checkup says Samba is not running.";
+"backend.recovery.configure.restart_not_checked.title" = "The result of the restart was not checked";
+"backend.recovery.configure.restart_not_checked.message" = "The device restarted, but this Mac left its network before TimeCapsuleSMB could check the result.";
+"backend.recovery.configure.restart_not_checked.action.1" = "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports.";
+"backend.recovery.configure.restart_not_checked.action.2" = "Then try again. If SSH turned on, adding the device does not restart it again.";
 "backend.recovery.configure.device_probe_failed.title" = "Device check failed";
 "backend.recovery.configure.device_probe_failed.message" = "TimeCapsuleSMB logged in over SSH but could not read the device's system information.";
 "backend.recovery.configure.device_probe_failed.action.1" = "Try again.";
@@ -970,12 +1013,28 @@
 "backend.recovery.ssh_disabled.title" = "SSH is turned off";
 "backend.recovery.ssh_disabled.message" = "The device answers AirPort ACP, but its SSH port is closed. SSH turns off after a reset, or when it is disabled in “SSH Access”.";
 "backend.recovery.ssh_disabled.action.1" = "Open “SSH Access” and choose “Enable SSH”, then try again.";
+"backend.recovery.ssh_not_answering.title" = "SSH did not answer";
+"backend.recovery.ssh_not_answering.message" = "The device answers AirPort ACP, but SSH did not answer. SSH may be turned off, or the device or the connection may be slow.";
+"backend.recovery.ssh_not_answering.action.1" = "Wait 2 minutes, then try again.";
+"backend.recovery.ssh_not_answering.action.2" = "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in.";
+"backend.recovery.ssh_not_answering.no_unplug.title" = "SSH did not answer";
+"backend.recovery.ssh_not_answering.no_unplug.message" = "The device answers AirPort ACP, but SSH did not answer. SSH may be turned off, or the device or the connection may be slow.";
+"backend.recovery.ssh_not_answering.no_unplug.action.1" = "Wait 2 minutes, then try again.";
+"backend.recovery.ssh_not_answering.no_unplug.action.2" = "Try restarting the device in AirPort Utility.";
 "backend.recovery.device_unreachable.title" = "Device not reachable";
 "backend.recovery.device_unreachable.message" = "Neither SSH nor AirPort ACP answered at the device's saved address.";
 "backend.recovery.device_unreachable.action.1" = "Make sure the device is turned on and connected to the same network or Wi-Fi as this Mac.";
 "backend.recovery.device_unreachable.action.2" = "If the device is restarting, wait a few minutes, then try again.";
 "backend.recovery.device_unreachable.action.3" = "If this Mac is on the device's network, unplug the device, wait 10 seconds and plug it back in.";
 "backend.recovery.device_unreachable.action.4" = "If AirPort Utility can see the device but TimeCapsuleSMB cannot, macOS is blocking TimeCapsuleSMB: open “System Settings” > “Privacy & Security” > “Local Network”, then turn TimeCapsuleSMB off and on.";
+"backend.recovery.device_unreachable.no_unplug.title" = "Device not reachable";
+"backend.recovery.device_unreachable.no_unplug.message" = "Neither SSH nor AirPort ACP answered at the device's saved address.";
+"backend.recovery.device_unreachable.no_unplug.action.1" = "Make sure the device is turned on and connected to the same network or Wi-Fi as this Mac.";
+"backend.recovery.device_unreachable.no_unplug.action.2" = "If the device is restarting, wait a few minutes, then try again.";
+"backend.recovery.device_unreachable.no_unplug.action.3" = "If AirPort Utility can see the device but TimeCapsuleSMB cannot, macOS is blocking TimeCapsuleSMB: open “System Settings” > “Privacy & Security” > “Local Network”, then turn TimeCapsuleSMB off and on.";
+"backend.recovery.check_interrupted.title" = "The check was interrupted";
+"backend.recovery.check_interrupted.message" = "This Mac went to sleep, or its network changed, while the device was being checked.";
+"backend.recovery.check_interrupted.action.1" = "Try again.";
 // device_silent: nothing answers at the device's address and this Mac is on the network it last
 // reached the device on. The device is off, unplugged or stuck; device_unreachable is the same
 // without knowing where this Mac is, so its unplug step starts with "If this Mac is on the device's network".
@@ -1007,6 +1066,10 @@
 "backend.recovery.ssh_closed_after_restart.message" = "Turning on SSH restarted the device, and it came back, but SSH stayed off for 4 minutes after that. The device may not have kept the setting.";
 "backend.recovery.ssh_closed_after_restart.action.1" = "Try again.";
 "backend.recovery.ssh_closed_after_restart.action.2" = "If SSH still does not turn on, unplug the device, wait 10 seconds and plug it back in, then try again after 2 minutes.";
+"backend.recovery.ssh_enabled_not_checked.title" = "SSH is on, but the device was not checked";
+"backend.recovery.ssh_enabled_not_checked.message" = "The device restarted and SSH turned on, but the device did not answer in time to be checked. It may still be starting up. Trying again does not restart it again.";
+"backend.recovery.ssh_enabled_not_checked.action.1" = "Make sure you are connected to the same network or Wi-Fi as the device.";
+"backend.recovery.ssh_enabled_not_checked.action.2" = "Wait 2 minutes for the device to start up, then try again.";
 "backend.recovery.confirmation_required.title" = "Confirmation required";
 "backend.recovery.confirmation_required.message" = "This operation changes the device and needs explicit confirmation.";
 "backend.recovery.confirmation_required.action.1" = "Review the plan.";
@@ -1267,9 +1330,14 @@
 "backend.recovery.flash.flash_write_not_verified.action.3" = "To install the firmware again, select the device in AirPort Utility, hold Option and click its version number, then choose the newest version.";
 // The cause is backend.recovery.reboot_not_requested.message's first two sentences; the last sentence says what a verified restore leaves until the restart.
 "backend.recovery.flash.reboot_not_requested.title" = "The restart was not requested";
-"backend.recovery.flash.reboot_not_requested.message" = "The device did not answer AirPort ACP just before the restart, so TimeCapsuleSMB did not ask it to restart. The connection may be slow, or Apple's AirPort service may be busy or no longer answer the network (a bug in Apple's firmware). The primary bank holds Apple's firmware again, but the device still runs the firmware it started with until it restarts.";
+"backend.recovery.flash.reboot_not_requested.message" = "TimeCapsuleSMB got no answer from AirPort ACP on the device just before the restart, so it did not ask the device to restart. The connection may be slow or blocked on this Mac, or Apple's AirPort service may be busy or no longer answer the network (a bug in Apple's firmware). The primary bank holds Apple's firmware again, but the device still runs the firmware it started with until it restarts.";
 "backend.recovery.flash.reboot_not_requested.action.1" = "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in.";
 "backend.recovery.flash.reboot_not_requested.action.2" = "Then choose “Back Up and Inspect Again”: it shows whether the device still needs a restart.";
+"backend.recovery.flash.reboot_not_requested.no_unplug.title" = "The restart was not requested";
+"backend.recovery.flash.reboot_not_requested.no_unplug.message" = "This Mac could not reach the device just before the restart, so TimeCapsuleSMB did not ask the device to restart. This Mac may have left the device's network, or a VPN, firewall or security app may block the connection. The primary bank holds Apple's firmware again, but the device still runs the firmware it started with until it restarts.";
+"backend.recovery.flash.reboot_not_requested.no_unplug.action.1" = "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports.";
+"backend.recovery.flash.reboot_not_requested.no_unplug.action.2" = "Try restarting the device in AirPort Utility.";
+"backend.recovery.flash.reboot_not_requested.no_unplug.action.3" = "Then choose “Back Up and Inspect Again”: it shows whether the device still needs a restart.";
 "backend.recovery.flash.flash_secondary_write_not_verified.title" = "Backup firmware bank could not be rewritten";
 "backend.recovery.flash.flash_secondary_write_not_verified.message" = "Rewriting the secondary (backup) firmware bank could not be confirmed. The primary bank, the one the device starts from, was not changed.";
 "backend.recovery.flash.flash_secondary_write_not_verified.action.1" = "Choose “Back Up and Inspect Again”, then plan again.";
@@ -1343,19 +1411,34 @@
 "backend.recovery.reboot_not_started.action.1" = "Power-cycle the device.";
 "backend.recovery.reboot_not_started.action.2" = "Try again once the device is reachable.";
 "backend.recovery.reboot_not_requested.title" = "The restart was not requested";
-"backend.recovery.reboot_not_requested.message" = "The device did not answer AirPort ACP just before the restart, so TimeCapsuleSMB did not ask it to restart. The connection may be slow, or Apple's AirPort service may be busy or no longer answer the network (a bug in Apple's firmware). The work before the restart is finished; file sharing may stay off until the device restarts.";
+"backend.recovery.reboot_not_requested.message" = "TimeCapsuleSMB got no answer from AirPort ACP on the device just before the restart, so it did not ask the device to restart. The connection may be slow or blocked on this Mac, or Apple's AirPort service may be busy or no longer answer the network (a bug in Apple's firmware). The work before the restart is finished; file sharing may stay off until the device restarts.";
 "backend.recovery.reboot_not_requested.action.1" = "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in.";
 "backend.recovery.reboot_not_requested.action.2" = "Then run “Checkup”.";
+"backend.recovery.reboot_not_requested.no_unplug.title" = "The restart was not requested";
+"backend.recovery.reboot_not_requested.no_unplug.message" = "This Mac could not reach the device just before the restart, so TimeCapsuleSMB did not ask the device to restart. This Mac may have left the device's network, or a VPN, firewall or security app may block the connection. The work before the restart is finished; file sharing may stay off until the device restarts.";
+"backend.recovery.reboot_not_requested.no_unplug.action.1" = "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports.";
+"backend.recovery.reboot_not_requested.no_unplug.action.2" = "Try restarting the device in AirPort Utility.";
+"backend.recovery.reboot_not_requested.no_unplug.action.3" = "Then run “Checkup”.";
 "backend.recovery.deploy.reboot_not_requested.title" = "The restart was not requested";
-"backend.recovery.deploy.reboot_not_requested.message" = "The device did not answer AirPort ACP just before the restart, so TimeCapsuleSMB did not ask it to restart. The connection may be slow, or Apple's AirPort service may be busy or no longer answer the network (a bug in Apple's firmware). The work before the restart is finished; file sharing may stay off until the device restarts.";
+"backend.recovery.deploy.reboot_not_requested.message" = "TimeCapsuleSMB got no answer from AirPort ACP on the device just before the restart, so it did not ask the device to restart. The connection may be slow or blocked on this Mac, or Apple's AirPort service may be busy or no longer answer the network (a bug in Apple's firmware). The work before the restart is finished; file sharing may stay off until the device restarts.";
 "backend.recovery.deploy.reboot_not_requested.action.1" = "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in.";
 "backend.recovery.deploy.reboot_not_requested.action.2" = "Then run “Checkup”.";
 "backend.recovery.deploy.reboot_not_requested.action.3" = "On NetBSD 4 devices, run “Activate” if the checkup says Samba is not running.";
+"backend.recovery.deploy.reboot_not_requested.no_unplug.title" = "The restart was not requested";
+"backend.recovery.deploy.reboot_not_requested.no_unplug.message" = "This Mac could not reach the device just before the restart, so TimeCapsuleSMB did not ask the device to restart. This Mac may have left the device's network, or a VPN, firewall or security app may block the connection. The work before the restart is finished; file sharing may stay off until the device restarts.";
+"backend.recovery.deploy.reboot_not_requested.no_unplug.action.1" = "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports.";
+"backend.recovery.deploy.reboot_not_requested.no_unplug.action.2" = "Try restarting the device in AirPort Utility.";
+"backend.recovery.deploy.reboot_not_requested.no_unplug.action.3" = "Then run “Checkup”.";
+"backend.recovery.deploy.reboot_not_requested.no_unplug.action.4" = "On NetBSD 4 devices, run “Activate” if the checkup says Samba is not running.";
 "backend.recovery.reboot_not_finished.title" = "Reboot did not finish";
 "backend.recovery.reboot_not_finished.message" = "The device went offline or restarted, but did not come back in time. It may still be starting up, or it may have a new IP address.";
 "backend.recovery.reboot_not_finished.action.1" = "Make sure you are connected to the same network or Wi-Fi as the device.";
 "backend.recovery.reboot_not_finished.action.2" = "If this Mac is on the device's network, unplug the device, wait 10 seconds and plug it back in.";
 "backend.recovery.reboot_not_finished.action.3" = "Wait 2 minutes for the device to start up, then run “Checkup”.";
+"backend.recovery.reboot_not_finished.no_unplug.title" = "Reboot did not finish";
+"backend.recovery.reboot_not_finished.no_unplug.message" = "The device went offline or restarted, but did not come back in time. It may still be starting up, or it may have a new IP address.";
+"backend.recovery.reboot_not_finished.no_unplug.action.1" = "Make sure you are connected to the same network or Wi-Fi as the device.";
+"backend.recovery.reboot_not_finished.no_unplug.action.2" = "Wait 2 minutes for the device to start up, then run “Checkup”.";
 "backend.recovery.device_restarting.title" = "Device is restarting";
 "backend.recovery.device_restarting.message" = "The device is restarting, so nothing was done.";
 "backend.recovery.device_restarting.action.1" = "Wait a few minutes for the device to start up, then try again.";
@@ -1406,6 +1489,13 @@
 "backend.recovery.acp_unreachable.message" = "This Mac cannot reach AirPort ACP (port 5009) on the device, although the device's own ACP works.";
 "backend.recovery.acp_unreachable.action.1" = "Connect this Mac to the device's network by Wi-Fi or one of its LAN ports.";
 "backend.recovery.acp_unreachable.action.2" = "Turn off any VPN or firewall that filters local network traffic, then try again.";
+"backend.recovery.acp_stopped_answering.title" = "AirPort service stopped answering";
+"backend.recovery.acp_stopped_answering.message" = "The device's AirPort service stopped answering while SSH was being turned on.";
+"backend.recovery.acp_stopped_answering.action.1" = "Wait 2 minutes, then try again.";
+"backend.recovery.acp_stopped_answering.action.2" = "If it still does not answer, unplug the device, wait 10 seconds and plug it back in.";
+"backend.recovery.acp_connection_lost.title" = "Connection lost before SSH was turned on";
+"backend.recovery.acp_connection_lost.message" = "The connection to the device's AirPort service failed just before SSH was turned on, and works again now. Nothing was changed.";
+"backend.recovery.acp_connection_lost.action.1" = "Try again.";
 "backend.recovery.payload_missing_from_disk.title" = "Samba files are missing";
 "backend.recovery.payload_missing_from_disk.message" = "The TimeCapsuleSMB files are missing from every disk on the device, as after an Erase in AirPort Utility.";
 "backend.recovery.payload_missing_from_disk.action.1" = "Run “Install / Update Samba”.";
@@ -1602,6 +1692,10 @@
 "backend.recovery.ssh_still_enabled.message" = "The device restarted, but SSH was still enabled afterwards.";
 "backend.recovery.ssh_still_enabled.action.1" = "Disable SSH again in “SSH Access”.";
 "backend.recovery.ssh_still_enabled.action.2" = "If SSH stays enabled, restart the device, then try again.";
+"backend.recovery.ssh_disable_unconfirmed.title" = "Turning off SSH was not confirmed";
+"backend.recovery.ssh_disable_unconfirmed.message" = "The device did not answer when it was asked to turn off SSH, so it may or may not have made the change. SSH stays on until the device restarts.";
+"backend.recovery.ssh_disable_unconfirmed.action.1" = "Make sure you are connected to the same network or Wi-Fi as the device.";
+"backend.recovery.ssh_disable_unconfirmed.action.2" = "Disable SSH again in “SSH Access”.";
 "backend.recovery.deploy.remote_error.verify_runtime_reboot.title" = "Runtime not ready";
 "backend.recovery.deploy.remote_error.verify_runtime_reboot.message" = "The device rebooted, but the managed Samba runtime did not become healthy.";
 "backend.recovery.deploy.remote_error.verify_runtime_reboot.action.1" = "Run “Checkup” for details.";
@@ -1845,8 +1939,8 @@
 "timeline.fsck.phase.rechecking" = "Rechecking the volume";
 "timeline.progress.migration_files" = "Files checked: %lld";
 // See the note above backend.recovery.client_left_network.title.
-"timeline.progress.client_away" = "This Mac left the device's network. Reconnect it; the device is still restarting.";
-"timeline.progress.client_away_named" = "This Mac left the device's network (Wi-Fi “%@”). Reconnect it; the device is still restarting.";
+"timeline.progress.client_away" = "This Mac left the device's network. Reconnect it, and this continues.";
+"timeline.progress.client_away_named" = "This Mac left the device's network (Wi-Fi “%@”). Reconnect it, and this continues.";
 "timeline.progress.acpd_hung" = "Apple's AirPort service stopped without restarting the device. Unplug it, wait 10 seconds and plug it back in; this continues when it starts up.";
 // restart_stuck*: the restart wait suggests an unplug and goes on waiting. Silence is all it has seen,
 // so restart_stuck says "try" and that on a network that blocks Bonjour the device may be at a new

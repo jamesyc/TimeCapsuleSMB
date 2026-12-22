@@ -34,6 +34,7 @@ from timecapsulesmb.device.processes import (
 from timecapsulesmb.integrations import acp
 from timecapsulesmb.integrations.acp import ACP_PORT, DEVICE_ACP_PATH
 from timecapsulesmb.transport.errors import TransportError
+from timecapsulesmb.transport import deadline
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh, ssh_local_forward
 
 # A healthy device answers in under 1 s; a hung ACPd does not answer for
@@ -203,7 +204,7 @@ ACPD_RECHECK_SECONDS = 5.0
 
 
 def pause(seconds: float) -> None:
-    time.sleep(seconds)
+    time.sleep(deadline.cap(seconds))
 
 
 def acpd_answers(connection: SshConnection) -> bool:
@@ -236,9 +237,11 @@ def acpd_answers_network(connection: SshConnection) -> bool:
     """
     with ssh_local_forward(connection, remote_host="127.0.0.1", remote_port=ACP_PORT) as (local_host, local_port):
         try:
-            acp.get_properties(local_host, connection.password, ("syUT",),
-                               timeout=ACPD_READ_DEADLINE_SECONDS, port=local_port)
-        except acp.ACPConnectionError:
+            end = time.monotonic() + ACPD_READ_DEADLINE_SECONDS
+            with deadline.limit(lambda: end - time.monotonic()):
+                acp.get_properties(local_host, connection.password, ("syUT",),
+                                   timeout=ACPD_READ_DEADLINE_SECONDS, port=local_port)
+        except (acp.ACPConnectionError, deadline.Expired):
             # No reply in time, or the device refused the connection and the forward reset it.
             return False
         except acp.ACPError:

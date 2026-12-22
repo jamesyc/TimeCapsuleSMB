@@ -4,6 +4,7 @@ import json
 import plistlib
 import re
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -11,6 +12,7 @@ from tests.fixtures import summary_payloads
 from timecapsulesmb.app.context import AppOperationContext
 from timecapsulesmb.app.events import AppEvent, EventSink
 from timecapsulesmb.core.messages import NETBSD4_ACTIVATION_COMPLETED
+from timecapsulesmb.app.contracts import set_ssh_payload
 from timecapsulesmb.core.summaries import SUMMARY_KEYS, Summary
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.set_ssh import SetSshStatusResult, disable_set_ssh
@@ -26,6 +28,18 @@ STRING_LINE = re.compile(r'^"([^"]+)"\s*=\s*"((?:[^"\\]|\\.)*)";\s*$')
 # (%#@name@) is always an integer: tests/test_localization_plurals.py checks
 # that each one is declared with value type lld.
 PLACEHOLDER = re.compile(r"%(?:(\d+)\$)?(#@\w+@|l{0,2}[diu]|@)")
+
+
+@contextmanager
+def check_translation(case: unittest.TestCase, **location: object):
+    """Report every failing entry with its location. Sending a separate
+    success report to pytest-xdist for every string costs more than scanning
+    all the catalogs."""
+    try:
+        yield
+    except AssertionError:
+        with case.subTest(**location):
+            raise
 
 
 def catalog(language: str) -> dict[str, str]:
@@ -155,6 +169,7 @@ class SummaryProducerTests(unittest.TestCase):
         "version_unavailable": ("version_metadata_unavailable", [], "Version metadata is unavailable."),
         "ssh_status_reachable": ("ssh.reachable", [], "SSH is reachable."),
         "ssh_status_acp_only": ("ssh.acp_reachable_ssh_closed", [], "AirPort ACP is reachable, but SSH is closed."),
+        "ssh_status_unanswered": ("ssh.acp_reachable_ssh_unanswered", [], "AirPort ACP is reachable, but SSH did not answer."),
         "ssh_status_unreachable": ("ssh.unreachable", [], "AirPort ACP and SSH are not reachable."),
         "reachability_all": ("reachability.all_reachable", [], "SSH reachable; SMB port reachable."),
         "reachability_ssh_only": ("reachability.ssh_only", [], "SSH reachable, SMB port closed."),
@@ -372,16 +387,23 @@ class SummaryProducerTests(unittest.TestCase):
                     contracts.flash_backup_payload(raw)
 
     def test_ssh_status_summary_follows_port_state(self) -> None:
-        cases = {
-            (True, True): "ssh.reachable",
-            (False, True): "ssh.reachable",
-            (True, False): "ssh.acp_reachable_ssh_closed",
-            (False, False): "ssh.unreachable",
-        }
-        for (acp, ssh), key in cases.items():
-            with self.subTest(acp=acp, ssh=ssh):
-                status = SetSshStatusResult(host="10.0.0.2", acp_port_reachable=acp, ssh_port_reachable=ssh)
+        # Only a refusal says that SSH is off; the dashboard offers to turn it
+        # on by that flag.
+        for acp, ssh_error, key, likely_off in (
+            (True, None, "ssh.reachable", False),
+            (False, None, "ssh.reachable", False),
+            (True, "[Errno 61] Connection refused", "ssh.acp_reachable_ssh_closed", True),
+            (True, "timed out", "ssh.acp_reachable_ssh_unanswered", False),
+            (True, "[Errno 1] Operation not permitted", "ssh.acp_reachable_ssh_unanswered", False),
+            (False, "[Errno 61] Connection refused", "ssh.unreachable", False),
+            (False, "timed out", "ssh.unreachable", False),
+        ):
+            with self.subTest(acp=acp, ssh_error=ssh_error):
+                status = SetSshStatusResult(
+                    host="10.0.0.2", acp_port_reachable=acp, ssh_port_reachable=ssh_error is None, ssh_port_error=ssh_error)
                 self.assertEqual(status.summary.key, key)
+                self.assertIs(status.ssh_disabled_likely, likely_off)
+                self.assertIs(set_ssh_payload(status)["ssh_disabled_likely"], likely_off)
 
     def test_disable_paths_emit_their_keys(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import atexit
 import hashlib
@@ -18,7 +18,9 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from timecapsulesmb.transport import deadline
 from timecapsulesmb.core.install import this_computer
 from timecapsulesmb.core.net import endpoint_host
 from timecapsulesmb.transport.errors import (
@@ -37,6 +39,9 @@ from timecapsulesmb.transport.errors import (
     local_network_filtered_message,
 )
 
+if TYPE_CHECKING:
+    from timecapsulesmb.checks.home import HomeNetwork
+
 from timecapsulesmb.core.process import popen_process, run_process
 
 from .local import LOOPBACK_HOSTS, find_free_local_port, tcp_open
@@ -49,6 +54,9 @@ class SshConnection:
     host: str
     password: str
     ssh_opts: str
+    # The network the device was reached on (checks.home), which copies of the
+    # connection share.
+    home: HomeNetwork | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -91,8 +99,11 @@ LEGACY_AIRPORT_MACS = (
     "hmac-ripemd160",
 )
 
-# See SshLocalNetworkFilteredError for why EBADF means this computer dropped it.
-SSH_LOCAL_NETWORK_FILTERED_PATTERN = re.compile(r"^ssh: connect to host \S+ port \d+: Bad file descriptor$")
+# Match only the socket error. "Permission denied" during authentication
+# means the device answered. See SshLocalNetworkFilteredError for EBADF.
+SSH_LOCAL_NETWORK_FILTERED_PATTERN = re.compile(
+    r"ssh: connect to host \S+ port \d+: (?:Bad file descriptor|Operation not permitted|Permission denied)"
+)
 SSH_AUTH_FAILURE_PATTERNS = (
     re.compile(r"^Permission denied, please try again\.$", re.IGNORECASE),
     re.compile(r"^(?:.+:\s*)?Permission denied \([^\r\n()]+\)\.$", re.IGNORECASE),
@@ -860,6 +871,7 @@ def _run_ssh(
     shared: bool = True,
     tty: bool = False,
     on_line: Callable[[str], None] | None = None,
+    logs_in: bool = True,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run one remote command over the device's shared SSH connection.
 
@@ -868,7 +880,8 @@ def _run_ssh(
     \n. The terminal joins the command's stderr to its stdout, so ssh's own
     stderr ("Shared connection to ... closed.") stays apart even with
     `merge_stderr`. `on_line` receives each line of the joined output as it
-    arrives; it needs `merge_stderr` and no input.
+    arrives; it needs `merge_stderr` and no input. `logs_in=False` is for a
+    run meant to be turned away: `timeout` is all it gets.
 
     ssh sends it over the live master, or logs in itself and becomes the
     master (ControlMaster=auto), so the command runs once either way. A
@@ -883,7 +896,8 @@ def _run_ssh(
     )
     executable = require_local_ssh() if connection.password else "ssh"
     join_stderr = merge_stderr and not tty
-    timeout = _with_login_allowance(connection, timeout, shared=shared)
+    if logs_in:
+        timeout = _with_login_allowance(connection, timeout, shared=shared)
     attempt = 0
     while True:
         with _ssh_client_log_path() as client_log:
@@ -899,6 +913,7 @@ def _run_ssh(
                 connection.host,
                 _with_client_hosts_line(remote_cmd),
             ]
+            remaining = deadline.cap(timeout)
             try:
                 if on_line is None:
                     proc = run_process(
@@ -907,12 +922,12 @@ def _run_ssh(
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT if join_stderr else subprocess.PIPE,
                         env=_ssh_env(connection),
-                        timeout=timeout,
+                        timeout=remaining,
                         check=False,
                     )
                 else:
                     proc = _stream_process(
-                        cmd, env=_ssh_env(connection), timeout=timeout, on_line=on_line, join_stderr=join_stderr,
+                        cmd, env=_ssh_env(connection), timeout=remaining, on_line=on_line, join_stderr=join_stderr,
                     )
             except subprocess.TimeoutExpired as exc:
                 diagnostics = _read_ssh_client_diagnostics(client_log)
@@ -940,7 +955,7 @@ def _run_ssh(
         if not _should_retry_password_auth(connection, diagnostics, attempt):
             raise client_error
         attempt += 1
-        time.sleep(1)
+        deadline.sleep(1, time.sleep)
 
 
 def run_ssh(
@@ -951,11 +966,12 @@ def run_ssh(
     timeout: int = 120,
     tty: bool = False,
     on_line: Callable[[str], None] | None = None,
+    logs_in: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Run a command and return its stdout and stderr joined, as text.
 
-    `tty` and `on_line` are _run_ssh's: a program that buffers its output on
-    a pipe writes each line at once on a terminal.
+    `tty`, `on_line` and `logs_in` are _run_ssh's: a program that buffers its
+    output on a pipe writes each line at once on a terminal.
     """
     proc = _run_ssh(
         connection,
@@ -965,6 +981,7 @@ def run_ssh(
         timeout_message=f"Timed out waiting for ssh command to finish: {_summarize_remote_command(remote_cmd)}",
         tty=tty,
         on_line=on_line,
+        logs_in=logs_in,
     )
     stdout = proc.stdout.decode("utf-8", errors="replace")
     if check and proc.returncode != 0:
@@ -1018,6 +1035,7 @@ def ssh_local_forward(
 ) -> Iterator[tuple[str, int]]:
     """Forward a free port on this computer's loopback to remote_host:remote_port
     as the device sees it; yields (loopback address, port) to connect to."""
+    deadline.cap(None)
     try:
         local_port = find_free_local_port()
     except OSError as exc:
@@ -1046,7 +1064,7 @@ def ssh_local_forward(
             raise SshClientConfigError(f"Could not start local SSH client: {exc}") from exc
         try:
             # A tunnel always logs in on a connection of its own.
-            deadline = time.monotonic() + ready_timeout + SSH_LOGIN_SECONDS
+            ready_by = time.monotonic() + deadline.cap(ready_timeout + SSH_LOGIN_SECONDS)
             while True:
                 diagnostics = _read_ssh_client_diagnostics(client_log)
                 if diagnostics.error is not None:
@@ -1067,20 +1085,21 @@ def ssh_local_forward(
                 listening = _forward_listening_address(diagnostics, local_port)
                 if listening is not None:
                     break
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= ready_by:
                     # A timeout like a command's: the device did not answer the
                     # login in time, and gets the same guidance.
                     raise SshCommandTimeout(
                         "Timed out waiting for ssh tunnel to become ready: "
                         f"localhost:{local_port} -> {remote_host}:{remote_port} via {connection.host}"
                     )
-                time.sleep(0.2)
+                time.sleep(deadline.cap(0.2))
+            deadline.cap(None)
             yield listening, local_port
         finally:
             child.terminate()
             try:
-                child.wait(timeout=SSH_CONTROL_EXIT_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
+                child.wait(timeout=deadline.cap(SSH_CONTROL_EXIT_TIMEOUT_SECONDS))
+            except (subprocess.TimeoutExpired, deadline.Expired):
                 child.kill()
                 child.wait()
             if child.stderr is not None:

@@ -59,7 +59,7 @@ class DeployRebootStrategyTests(unittest.TestCase):
         device = FakeAcpDevice(request_error=ACPConnectionError("refused"))
 
         with device.patched():
-            with self.assertRaisesRegex(RebootFlowError, "ACP reboot request failed: refused") as raised:
+            with self.assertRaisesRegex(RebootFlowError, "ACP reboot request could not be confirmed: refused") as raised:
                 reboot_device("root@10.0.0.2", "pw", wait=False, callbacks=context.to_operation_callbacks())
 
         self.assertEqual(raised.exception.code, "remote_error")

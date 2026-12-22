@@ -317,7 +317,7 @@ class CliTestCase(unittest.TestCase):
         self._exit_stack.enter_context(
             mock.patch(
                 "timecapsulesmb.services.configure.enable_ssh_and_reprobe",
-                side_effect=lambda connection, **kwargs: (connection, self._configure_acp_probe_mock(connection, **kwargs)),
+                side_effect=lambda connection, **kwargs: (connection, self._configure_acp_probe_mock(connection, **kwargs), True),
             )
         )
         # No test may reach a real device's ACP. Every reboot goes to this

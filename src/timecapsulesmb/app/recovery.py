@@ -28,7 +28,9 @@ class RecoveryInfo:
     # Steps only the CLI has, after the app's own (cli_steps); never sent to
     # the app.
     cli_extra: tuple[str, ...] = ()
-    # The card for macOS's Local Network block.
+    # The card for macOS's Local Network block, or for a refusal it is the
+    # likeliest cause of: the app puts what it sees about its own copies and
+    # version first.
     local_network_block: bool = False
 
     def to_jsonable(self) -> dict[str, object]:
@@ -47,9 +49,9 @@ class RecoveryInfo:
         if self.localization_values:
             payload["localization_values"] = dict(self.localization_values)
         # Whether macOS blocks the app, which decides what the app adds about
-        # itself (LocalNetworkAppFacts): a block is proven on its own card, and
-        # possible on one whose step asks whether AirPort Utility sees the
-        # device.
+        # itself (LocalNetworkAppFacts): "proven" on a card for this Mac
+        # refusing the connection, and possible on one whose step asks whether
+        # AirPort Utility sees the device.
         if self.local_network_block:
             payload["local_network_block"] = "proven"
         elif _BLOCKED_IF_AIRPORT_UTILITY_SEES_IT in self.actions:
@@ -98,6 +100,17 @@ _UNPLUG_STEP = "Unplug the device, wait 10 seconds and plug it back in."
 _UNPLUG_IF_ON_NETWORK_STEP = (
     "If this Mac is on the device's network, unplug the device, wait 10 seconds and plug it back in."
 )
+_LOCAL_NETWORK_STEPS = (
+    "Open “System Settings” > “Privacy & Security” > “Local Network”.",
+    "Enable TimeCapsuleSMB in “Local Network”.",
+    "Quit and reopen TimeCapsuleSMB, then try again.",
+    # macOS can block a copy of the app that "Local Network" shows as allowed,
+    # as when several copies of the app are on the Mac.
+    "If TimeCapsuleSMB is already on, turn it off and on again. If that doesn't help, "
+    "delete other copies of TimeCapsuleSMB and restart the Mac.",
+)
+_VPN_OR_FIREWALL_STEP = "Turn off any VPN or firewall that filters local network traffic, then try again."
+_RECONNECT_STEP = "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports."
 _SAME_NETWORK_STEP = "Make sure you are connected to the same network or Wi-Fi as the device."
 _START_UP_THEN_RETRY_STEP = "Wait 2 minutes for the device to start up, then try again."
 _START_UP_THEN_CHECKUP_STEP = "Wait 2 minutes for the device to start up, then run “Checkup”."
@@ -124,6 +137,7 @@ _NETBSD4_ACTIVATE_STEP = "On NetBSD 4 devices, run “Activate” if the checkup
 # services.reboot.reboot_device: two ACP reads just before the request did
 # not answer, so nothing was requested. SSH answered moments before, so a
 # slow link and a busy or deaf ACPd are both possible.
+_RESTART_STEP = "Try restarting the device in AirPort Utility."
 _RESTART_OR_UNPLUG_STEP = "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in."
 # flash_boot's note on a damaged primary ends with this sentence, followed by
 # _REINSTALL_STEP's instructions.
@@ -138,9 +152,9 @@ _REINSTALL_STEP = (
     "then choose the newest version."
 )
 _REBOOT_NOT_REQUESTED_CAUSE = (
-    "The device did not answer AirPort ACP just before the restart, so TimeCapsuleSMB did not ask it to restart. "
-    "The connection may be slow, or Apple's AirPort service may be busy or no longer answer the network (a bug in "
-    "Apple's firmware)."
+    "TimeCapsuleSMB got no answer from AirPort ACP on the device just before the restart, so it did not ask the device "
+    "to restart. The connection may be slow or blocked on this Mac, or Apple's AirPort service may be busy or no longer "
+    "answer the network (a bug in Apple's firmware)."
 )
 _REBOOT_NOT_REQUESTED = RecoveryInfo(
     "The restart was not requested",
@@ -186,7 +200,7 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
     # text that is no IP address or hostname as the device's name
     # (services.configure_target). No single AirPort has that name; finding
     # none at all may also be another network or a Local Network block, which
-    # nothing here can prove (checks.network.local_network_block):
+    # a search by name does not see:
     ErrorCode.DEVICE_NAME_NOT_FOUND: RecoveryInfo(
         "Device not found by name",
         "What you entered is not an IP address or a hostname this Mac can find, so TimeCapsuleSMB searched for an "
@@ -244,17 +258,21 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
     ErrorCode.LOCAL_NETWORK_PERMISSION_DENIED: RecoveryInfo(
         "Local Network access blocked",
         "macOS is blocking TimeCapsuleSMB from accessing devices on your local network.",
-        (
-            "Open “System Settings” > “Privacy & Security” > “Local Network”.",
-            "Enable TimeCapsuleSMB in “Local Network”.",
-            "Quit and reopen TimeCapsuleSMB, then try again.",
-            # macOS can block a copy of the app that "Local Network" shows as
-            # allowed, as when several copies of the app are on the Mac.
-            "If TimeCapsuleSMB is already on, turn it off and on again. If that doesn't help, "
-            "delete other copies of TimeCapsuleSMB and restart the Mac.",
-        ),
+        _LOCAL_NETWORK_STEPS,
         # No suggested operation: Add Device, SSH Access and every command that
         # reaches the device show this card, and each retries its own operation.
+        retryable=True,
+        local_network_block=True,
+        action_ids=("open_system_settings", "retry"),
+    ),
+    # This Mac refused the connections before looking for the device
+    # (checks.connection), which Local Network access, a firewall and a VPN
+    # all look like: the setting first, as it is the most common.
+    ErrorCode.ACP_NO_ROUTE: RecoveryInfo(
+        "This Mac refused the connection",
+        "This Mac did not let TimeCapsuleSMB connect to the device. macOS may be blocking TimeCapsuleSMB from your "
+        "local network, or a VPN, firewall or security app may be filtering its traffic.",
+        (*_LOCAL_NETWORK_STEPS, _VPN_OR_FIREWALL_STEP),
         retryable=True,
         local_network_block=True,
         action_ids=("open_system_settings", "retry"),
@@ -262,7 +280,7 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
     # The helper's own message names the address and this Mac's networks.
     # The device's address is on none of this Mac's networks, or it is on
     # another network with the same addresses, which only its router told
-    # apart (checks.network.silent_device).
+    # apart (checks.connection).
     ErrorCode.DEVICE_OFF_NETWORK: RecoveryInfo(
         "Device not on this Mac's network",
         "This Mac isn't on the device's network: the device's address isn't on it, or it is another network with "
@@ -275,6 +293,13 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
             "then try again.",
             "If the device's network has a new router, run `tcapsule configure` again.",
         ),
+    ),
+    # Nothing was asked of the device (checks.connection's OFFLINE).
+    ErrorCode.CLIENT_OFFLINE: RecoveryInfo(
+        "This Mac has no network connection",
+        "TimeCapsuleSMB cannot reach the device while this Mac is offline.",
+        ("Connect this Mac to the device's network by Wi-Fi or one of its LAN ports, then try again.",),
+        retryable=True,
     ),
     # No step: the filtering app may be a VPN the user cannot turn off.
     ErrorCode.LOCAL_NETWORK_FILTERED: RecoveryInfo(
@@ -336,6 +361,18 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         retryable=True,
         action_ids=("open_ssh_access",),
     ),
+    # SSH answered neither this program nor ssh, while ACP answers
+    # (checks.connection): off, or on and slow or stuck. Never "turn SSH on"
+    # alone, as it may be on.
+    ErrorCode.SSH_NOT_ANSWERING: RecoveryInfo(
+        "SSH did not answer",
+        "The device answers AirPort ACP, but SSH did not answer. SSH may be turned off, or the device or the "
+        "connection may be slow.",
+        ("Wait 2 minutes, then try again.", _RESTART_OR_UNPLUG_STEP),
+        retryable=True,
+        suggested_operation="doctor",
+        action_ids=("run_checkup",),
+    ),
     # Nothing showed the device is up (services.runtime.probe_failure_error):
     # a device that is off or gone, or a block nothing could prove.
     ErrorCode.DEVICE_UNREACHABLE: RecoveryInfo(
@@ -348,10 +385,19 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
             _BLOCKED_IF_AIRPORT_UTILITY_SEES_IT,
         ),
         retryable=True,
-        cli_extra=("Run `tcapsule doctor` to see which AirPorts answer on this network.",),
+        # Not `doctor`, which needs a saved device: configure may have none yet.
+        cli_extra=("Run `tcapsule discover` to see which AirPorts answer on this network.",),
+    ),
+    # What was seen says nothing of the device (checks.connection's UNSETTLED
+    # and SLEPT).
+    ErrorCode.CHECK_INTERRUPTED: RecoveryInfo(
+        "The check was interrupted",
+        "This Mac went to sleep, or its network changed, while the device was being checked.",
+        ("Try again.",),
+        retryable=True,
     ),
     # Nothing answers at the device's address while this Mac is on the network
-    # it last reached the device on, by its router (checks.network.silent_device):
+    # it last reached the device on, by its router (checks.connection):
     # off, unplugged, or stopped partway through a restart.
     # A device that moved to another address, where Bonjour does not show it
     # or no MAC is saved to find it by, looks the same: Checkup lists the
@@ -376,7 +422,7 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         action_ids=("run_checkup",),
     ),
     # The saved address is a link-local one on an interface this Mac no longer
-    # has (checks.network.link_local_interface_gone): its connects get no route.
+    # has (checks.connection): its connects get no route.
     ErrorCode.LINK_LOCAL_INTERFACE_GONE: RecoveryInfo(
         "The saved address no longer works",
         (
@@ -453,6 +499,18 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         ),
         retryable=True,
     ),
+    # Configure: SSH opened after the restart that turns it on, and then no
+    # check of the device got through (services.configure). SSH is on, so
+    # nothing restarts the device again, and nothing is saved yet to run a
+    # Checkup on.
+    ErrorCode.SSH_ENABLED_NOT_CHECKED: RecoveryInfo(
+        "SSH is on, but the device was not checked",
+        "The device restarted and SSH turned on, but the device did not answer in time to be checked. It may still be "
+        "starting up. Trying again does not restart it again.",
+        (_SAME_NETWORK_STEP, _START_UP_THEN_RETRY_STEP),
+        retryable=True,
+        suggested_operation="configure",
+    ),
     ErrorCode.REBOOT_NOT_REQUESTED: _REBOOT_NOT_REQUESTED,
     # services.reboot.reboot_device: every reboot that does not finish.
     ErrorCode.REBOOT_NOT_STARTED: RecoveryInfo(
@@ -503,12 +561,42 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
             "TimeCapsuleSMB could not see whether the device restarted."
         ),
         (
-            "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports.",
+            _RECONNECT_STEP,
             "Then run “Checkup” to see whether the device came back.",
         ),
         retryable=True,
         suggested_operation="doctor",
         action_ids=("run_checkup",),
+    ),
+    # The new boot was seen, and then this Mac was off its network, so whether
+    # SSH or file sharing came back is not known (services.reboot,
+    # services.runtime.left_network_error).
+    ErrorCode.RESTART_NOT_CHECKED: RecoveryInfo(
+        "The result of the restart was not checked",
+        "The device restarted, but this Mac left its network before TimeCapsuleSMB could check the result.",
+        (_RECONNECT_STEP, "Then run “Checkup”."),
+        retryable=True,
+        suggested_operation="doctor",
+        action_ids=("run_checkup",),
+    ),
+    # ACPd took the connection and the request that turns SSH on, and then said
+    # nothing (services.acp_ssh): it may still act on it, or be stuck.
+    ErrorCode.ACP_STOPPED_ANSWERING: RecoveryInfo(
+        "AirPort service stopped answering",
+        "The device's AirPort service stopped answering while SSH was being turned on.",
+        (
+            "Wait 2 minutes, then try again.",
+            "If it still does not answer, unplug the device, wait 10 seconds and plug it back in.",
+        ),
+        retryable=True,
+    ),
+    # Nothing was sent, and the port opens again (services.acp_ssh).
+    ErrorCode.ACP_CONNECTION_LOST: RecoveryInfo(
+        "Connection lost before SSH was turned on",
+        "The connection to the device's AirPort service failed just before SSH was turned on, and works again now. "
+        "Nothing was changed.",
+        ("Try again.",),
+        retryable=True,
     ),
     # A restart TimeCapsuleSMB asked for, often by another command, was under
     # way (device.acpd.restart_verdict): commands refused before changing
@@ -542,7 +630,7 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
     # tore itself down without restarting the device, stopped answering
     # syUT (services.runtime.require_acpd_ready, services.reboot), or left its
     # port unanswered on a device that answers on port 22 (services.acp_ssh,
-    # checks.network.closed_ssh_port_error).
+    # checks.connection).
     ErrorCode.ACPD_BROKEN: RecoveryInfo(
         "Apple ACPd is broken",
         (
@@ -621,7 +709,7 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         "This Mac cannot reach AirPort ACP (port 5009) on the device, although the device's own ACP works.",
         (
             "Connect this Mac to the device's network by Wi-Fi or one of its LAN ports.",
-            "Turn off any VPN or firewall that filters local network traffic, then try again.",
+            _VPN_OR_FIREWALL_STEP,
         ),
         retryable=True,
     ),
@@ -1045,6 +1133,17 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         retryable=True,
         action_ids=("open_ssh_access",),
     ),
+    # The command that turns SSH off was cut short (services.set_ssh): the
+    # device may have taken it. Asking again is safe either way, and restarts
+    # the device, which applies it.
+    ErrorCode.SSH_DISABLE_UNCONFIRMED: RecoveryInfo(
+        "Turning off SSH was not confirmed",
+        "The device did not answer when it was asked to turn off SSH, so it may or may not have made the change. SSH "
+        "stays on until the device restarts.",
+        (_SAME_NETWORK_STEP, "Disable SSH again in “SSH Access”."),
+        retryable=True,
+        action_ids=("open_ssh_access",),
+    ),
     ErrorCode.CONFIRMATION_REQUIRED: RecoveryInfo(
         "Confirmation required",
         "This operation changes the device and needs explicit confirmation.",
@@ -1261,10 +1360,19 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         "The installation files were copied and the restart was requested, but this Mac moved to another network "
         "while the device restarted and did not come back, so TimeCapsuleSMB could not see the device finish.",
         (
-            "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports.",
+            _RECONNECT_STEP,
             "Then run “Checkup”.",
             _NETBSD4_ACTIVATE_STEP,
         ),
+        retryable=True,
+        suggested_operation="doctor",
+        action_ids=("run_checkup",),
+    ),
+    ("deploy", ErrorCode.RESTART_NOT_CHECKED): RecoveryInfo(
+        "The result of the restart was not checked",
+        "The installation files were copied and the device restarted, but this Mac left its network before "
+        "TimeCapsuleSMB could check the result.",
+        (_RECONNECT_STEP, "Then run “Checkup”.", _NETBSD4_ACTIVATE_STEP),
         retryable=True,
         suggested_operation="doctor",
         action_ids=("run_checkup",),
@@ -1364,7 +1472,7 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         retryable=True,
     ),
     # Nothing answers at an address being added while this Mac is on the
-    # device's network (acp_ssh._probe_acp_port, checks.network.silent_device:
+    # device's network (acp_ssh._probe_acp_port, checks.connection:
     # the device is this Mac's router, or the router an earlier Add Device
     # saved). Nothing is saved yet to run a Checkup on, and the address may
     # be a wrong or old one.
@@ -1390,9 +1498,30 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
             "come back, so TimeCapsuleSMB could not see the device come back."
         ),
         (
-            "Connect this Mac to the device's network again, by Wi-Fi or one of its LAN ports.",
+            _RECONNECT_STEP,
             "Then try again. If SSH turned on, adding the device does not restart it again.",
         ),
+        retryable=True,
+        suggested_operation="configure",
+    ),
+    # Adding a device saves it last, so none of its cards can suggest a Checkup.
+    ("configure", ErrorCode.REMOTE_ERROR): replace(
+        _DEFAULTS[ErrorCode.REMOTE_ERROR],
+        actions=_DEFAULTS[ErrorCode.REMOTE_ERROR].actions[:1],
+        suggested_operation="configure",
+        action_ids=(),
+    ),
+    ("configure", ErrorCode.REBOOT_NOT_REQUESTED): replace(
+        _REBOOT_NOT_REQUESTED,
+        message=f"{_REBOOT_NOT_REQUESTED_CAUSE} SSH turns on when the device next restarts.",
+        actions=(_RESTART_OR_UNPLUG_STEP, _START_UP_THEN_RETRY_STEP),
+        suggested_operation="configure",
+        action_ids=(),
+    ),
+    ("configure", ErrorCode.RESTART_NOT_CHECKED): RecoveryInfo(
+        "The result of the restart was not checked",
+        "The device restarted, but this Mac left its network before TimeCapsuleSMB could check the result.",
+        (_RECONNECT_STEP, "Then try again. If SSH turned on, adding the device does not restart it again."),
         retryable=True,
         suggested_operation="configure",
     ),
@@ -2061,8 +2190,7 @@ _STAGE_RECOVERY: dict[tuple[str, str, str], RecoveryInfo] = {
             "Check that the IP address is the Time Capsule or AirPort address.",
             "Confirm you are on the same network as the device.",
             "Use discovery or enter the current LAN IP address.",
-            # A typed address comes with nothing that could prove a block
-            # (checks.network.local_network_block), so the user checks.
+            # An older macOS, or a firewall, can block without saying so.
             _BLOCKED_IF_AIRPORT_UTILITY_SEES_IT,
         ),
         retryable=True,
@@ -2326,20 +2454,60 @@ _SSH_TIMEOUT_SLOW_DEVICE_RECOVERY = RecoveryInfo(
 )
 
 
-def _entry(operation: str, code: ErrorCode, stage: str | None, *, no_internal_disk: bool = False) -> RecoveryInfo:
+# The restart was not requested because of this computer: it left the device's
+# network, or something on it is in the way. The device is as it was, so the
+# steps are to get back to it and restart it in Apple's app.
+_NOT_REQUESTED_FROM_HERE_CAUSE = (
+    "This Mac could not reach the device just before the restart, so TimeCapsuleSMB did not ask the device to restart. "
+    "This Mac may have left the device's network, or a VPN, firewall or security app may block the connection."
+)
+_NOT_REQUESTED_FROM_HERE: dict[str, RecoveryInfo] = {
+    card.localization_key: replace(
+        card,
+        message=card.message.replace(_REBOOT_NOT_REQUESTED_CAUSE, _NOT_REQUESTED_FROM_HERE_CAUSE),
+        actions=(_RECONNECT_STEP, *(_RESTART_STEP if step == _RESTART_OR_UNPLUG_STEP else step for step in card.actions)),
+        localization_key=f"{card.localization_key}.no_unplug",
+    )
+    for card in (
+        _DEFAULTS[ErrorCode.REBOOT_NOT_REQUESTED], _OPERATION_CODE_RECOVERY[("deploy", ErrorCode.REBOOT_NOT_REQUESTED)],
+        _OPERATION_CODE_RECOVERY[("flash", ErrorCode.REBOOT_NOT_REQUESTED)],
+        _OPERATION_CODE_RECOVERY[("configure", ErrorCode.REBOOT_NOT_REQUESTED)],
+    )
+}
+
+# The same card where the failure may be this computer's own
+# (CodedError.unplug_may_help): unplugging a device that is up helps nobody.
+_NO_UNPLUG_RECOVERY: dict[str, RecoveryInfo] = _NOT_REQUESTED_FROM_HERE | {
+    card.localization_key: replace(
+        card,
+        actions=tuple(
+            _RESTART_STEP if step == _RESTART_OR_UNPLUG_STEP else step
+            for step in card.actions if step != _UNPLUG_IF_ON_NETWORK_STEP
+        ),
+        localization_key=f"{card.localization_key}.no_unplug",
+    )
+    for card in (
+        _DEFAULTS[ErrorCode.DEVICE_UNREACHABLE], _DEFAULTS[ErrorCode.SSH_NOT_ANSWERING],
+        _DEFAULTS[ErrorCode.REBOOT_NOT_FINISHED], _OPERATION_CODE_RECOVERY[("deploy", ErrorCode.REBOOT_NOT_FINISHED)],
+    )
+}
+
+
+def _entry(
+    operation: str, code: ErrorCode, stage: str | None, *, no_internal_disk: bool = False, no_unplug: bool = False,
+) -> RecoveryInfo:
     """The most specific card for the error; for a device with no internal
-    disk, its card that offers no Wipe Internal Disk where there is one."""
+    disk, its card that offers no Wipe Internal Disk where there is one; and
+    with `no_unplug` its card without that step, likewise."""
     entry = _table_entry(operation, code, stage)
+    if no_unplug:
+        return _NO_UNPLUG_RECOVERY.get(entry.localization_key or "", entry)
     if no_internal_disk:
         return _NO_INTERNAL_DISK_RECOVERY.get(entry.localization_key or "", entry)
     return entry
 
 
 def _table_entry(operation: str, code: ErrorCode, stage: str | None) -> RecoveryInfo:
-    if code == ErrorCode.ACP_NO_ROUTE:
-        # No route while something showed the device is up is, on this Mac,
-        # Local Network access (checks.network.local_network_block).
-        code = ErrorCode.LOCAL_NETWORK_PERMISSION_DENIED
     if stage:
         policy = _STAGE_RECOVERY.get((operation, code, stage))
         if policy is not None:
@@ -2353,8 +2521,9 @@ def recovery_for(
     *,
     stage: str | None = None,
     no_internal_disk: bool = False,
+    no_unplug: bool = False,
 ) -> dict[str, object]:
-    return _entry(operation, code, stage, no_internal_disk=no_internal_disk).to_jsonable()
+    return _entry(operation, code, stage, no_internal_disk=no_internal_disk, no_unplug=no_unplug).to_jsonable()
 
 
 # How the CLI says what a step tells the app's user to do. Each phrase must
@@ -2425,13 +2594,14 @@ _APP_ONLY_STEPS = frozenset({
 
 def cli_steps(
     operation: str, code: ErrorCode, *, stage: str | None = None, platform: str | None = None,
-    no_internal_disk: bool = False,
+    no_internal_disk: bool = False, no_unplug: bool = False,
 ) -> tuple[str, ...]:
     """The next steps the CLI prints for an error: the app's, in the CLI's
     words, then the entry's CLI-only steps. A step about macOS is left out
     on another `platform` (this computer's by default). `no_internal_disk`
-    picks the card for a device with no internal disk, as in the app."""
-    entry = _entry(operation, code, stage, no_internal_disk=no_internal_disk)
+    picks the card for a device with no internal disk and `no_unplug` the one
+    without that step, as in the app."""
+    entry = _entry(operation, code, stage, no_internal_disk=no_internal_disk, no_unplug=no_unplug)
     on_macos = (platform or sys.platform) == "darwin"
     steps = []
     for step in entry.actions:

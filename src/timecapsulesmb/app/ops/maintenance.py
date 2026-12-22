@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from timecapsulesmb.checks.network import saved_router_mac
 from timecapsulesmb.app.context import AppOperationContext
 from timecapsulesmb.app.contracts import (
     activation_plan_payload,
@@ -318,11 +317,12 @@ def fsck_operation(params: dict[str, object], context: AppOperationContext) -> O
     if not no_reboot:
         # Whether file sharing must be started after the reboot, read before
         # the reboot as deploy does.
-        probe_state = probe_managed_connection_state(connection)
+        probe_state = probe_managed_connection_state(
+            connection, say=context.to_operation_callbacks().message)
         context.apply_probe_state(probe_state)
         if probe_state.compatibility is None:
             raise device_operation_error(context, probe_failure_error(
-                probe_state.probe_result, connection, router_mac=saved_router_mac(context.config),
+                probe_state.probe_result, connection,
                 reading=context.reading_at(connection),
             ))
         netbsd4_autostart = installed_netbsd4_autostart(connection, probe_state, context.to_operation_callbacks())
@@ -426,11 +426,12 @@ def wipe_disk_operation(params: dict[str, object], context: AppOperationContext)
         if not plan.offer_install:
             # Whether file sharing must be started after the reboot, read
             # before the reboot as deploy does.
-            probe_state = probe_managed_connection_state(connection)
+            probe_state = probe_managed_connection_state(
+                connection, say=context.to_operation_callbacks().message)
             context.apply_probe_state(probe_state)
             if probe_state.compatibility is None:
                 raise device_operation_error(context, probe_failure_error(
-                    probe_state.probe_result, connection, router_mac=saved_router_mac(context.config),
+                    probe_state.probe_result, connection,
                     reading=context.reading_at(connection),
                 ))
             netbsd4_autostart = installed_netbsd4_autostart(connection, probe_state, callbacks)

@@ -76,7 +76,7 @@ class LocateAirportTests(unittest.TestCase):
         result, reads, follow = self.locate([airport_record("192.168.1.218", "fe80::82ea:96ff:fee6:5868%en0")])
 
         # The record listing it shows the device is up there.
-        self.assertEqual(result, LocateResult("not_moved", listed=True))
+        self.assertEqual(result, LocateResult("not_moved"))
         self.assertEqual(reads, [])
         self.assertEqual(follow["result"], "not_moved")
 
@@ -95,7 +95,7 @@ class LocateAirportTests(unittest.TestCase):
             [airport_record("192.168.1.218", "192.168.1.40")], {"192.168.1.40": acp_reading(None)},
         )
 
-        self.assertEqual(result, LocateResult("not_moved", listed=True))
+        self.assertEqual(result, LocateResult("not_moved"))
         self.assertEqual(reads, ["192.168.1.40"])
 
     def test_a_saved_hostname_is_taken_as_current_without_a_browse(self) -> None:
@@ -113,7 +113,7 @@ class LocateAirportTests(unittest.TestCase):
             )
 
         # Nothing was browsed, so nothing lists the device there.
-        self.assertEqual(result, LocateResult("not_moved", listed=False))
+        self.assertEqual(result, LocateResult("not_moved"))
         browse.assert_not_called()
         read.assert_not_called()
         self.assertEqual(

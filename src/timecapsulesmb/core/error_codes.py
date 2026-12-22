@@ -45,10 +45,13 @@ class ErrorCode(str, Enum):
     SSH_PASSWORD_NOT_APPLIED = "ssh_password_not_applied"
     DEVICE_UNREACHABLE = "device_unreachable"
     # Nothing answers at the device's address while this computer is on the
-    # network it last reached the device on (checks.network.silent_device):
+    # network it last reached the device on (checks.connection):
     # the device is off, unplugged, or stuck.
     DEVICE_SILENT = "device_silent"
     DEVICE_OFF_NETWORK = "device_off_network"
+    # This computer has no network connection at all
+    # (checks.connection.Verdict.OFFLINE).
+    CLIENT_OFFLINE = "client_offline"
     DEVICE_IDENTITY_MISMATCH = "device_identity_mismatch"
     # Text typed as an address that is none is taken as the device's name
     # (services.configure_target): no single AirPort on this computer's
@@ -63,6 +66,8 @@ class ErrorCode(str, Enum):
     DEVICE_ALREADY_SAVED = "device_already_saved"
     DEVICE_PROBE_FAILED = "device_probe_failed"
     ACP_UNREACHABLE = "acp_unreachable"
+    ACP_CONNECTION_LOST = "acp_connection_lost"
+    ACP_STOPPED_ANSWERING = "acp_stopped_answering"
     ACP_NO_ROUTE = "acp_no_route"
     LINK_LOCAL_INTERFACE_GONE = "link_local_interface_gone"
     ACPD_BROKEN = "acpd_broken"
@@ -80,11 +85,20 @@ class ErrorCode(str, Enum):
     SSH_COMPATIBILITY_FAILED = "ssh_compatibility_failed"
     SSH_TRANSPORT_FAILED = "ssh_transport_failed"
     SSH_DISABLED = "ssh_disabled"
+    # ACP answers and SSH answers nobody, so it may be off, or on and slow
+    # (checks.connection.Verdict.SSH_SILENT).
+    SSH_NOT_ANSWERING = "ssh_not_answering"
     # configure turns it into another code before the app sees it.
     SSH_UNREACHABLE = "ssh_unreachable"
     SSH_ENABLE_TIMEOUT = "ssh_enable_timeout"
     SSH_CLOSED_AFTER_RESTART = "ssh_closed_after_restart"
     SSH_STILL_ENABLED = "ssh_still_enabled"
+    # SSH opened after the restart that turns it on, but the device then did
+    # not answer its first checks in time (services.configure).
+    SSH_ENABLED_NOT_CHECKED = "ssh_enabled_not_checked"
+    # The command that turns SSH off was cut short, so it may have been taken
+    # (services.set_ssh).
+    SSH_DISABLE_UNCONFIRMED = "ssh_disable_unconfirmed"
     UNSUPPORTED_DEVICE = "unsupported_device"
 
     # Restarting the device.
@@ -96,6 +110,8 @@ class ErrorCode(str, Enum):
     # This Mac left the device's network during the restart wait and never
     # came back to it (services.reboot): whether the device restarted is unknown.
     CLIENT_LEFT_NETWORK = "client_left_network"
+    RESTART_NOT_CHECKED = "restart_not_checked"
+    CHECK_INTERRUPTED = "check_interrupted"
     # The device stayed silent through the restart wait while this computer
     # stayed on its network (services.reboot): the device may have stopped
     # partway through the restart, which only unplugging it ends.
@@ -267,6 +283,9 @@ class CodedError(Exception):
     """
 
     code: ErrorCode | None = None
+    # False where the failure may be this computer's own, so the steps shown
+    # for `code` must not suggest unplugging the device.
+    unplug_may_help: bool = True
 
     def __init__(
         self,
@@ -299,6 +318,11 @@ def exception_chain(exc: BaseException | None) -> Iterator[BaseException]:
             exc = None
         else:
             exc = exc.__context__
+
+
+def unplug_may_help(exc: BaseException | None) -> bool:
+    """CodedError.unplug_may_help for the error and its chain of causes."""
+    return all(getattr(error, "unplug_may_help", True) for error in exception_chain(exc))
 
 
 def coded_error_in(exc: BaseException | None) -> CodedError | None:

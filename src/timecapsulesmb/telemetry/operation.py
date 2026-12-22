@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -159,6 +160,15 @@ def client_from_environment(*, entrypoint: str) -> str:
     if value:
         return value
     return "terminal" if entrypoint == "cli" else entrypoint
+
+
+def terminal_from_environment() -> dict[str, object]:
+    """The app a command on a Mac was started from, which macOS holds
+    responsible for its connections: telemetry for why this Mac refused them
+    (checks.connection). Nothing is decided by it."""
+    if sys.platform != "darwin":
+        return {}
+    return {"terminal_bundle_id": os.getenv("__CFBundleIdentifier"), "terminal_over_ssh": "SSH_CONNECTION" in os.environ}
 
 
 def telemetry_options_from_params(params: Mapping[str, object]) -> dict[str, object]:

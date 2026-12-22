@@ -11,9 +11,11 @@ import unittest
 import uuid
 from contextlib import ExitStack
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from timecapsulesmb.checks.connection import SshAnswer
 from timecapsulesmb.cli import configure
 from timecapsulesmb.core.config import DEFAULTS, default_env_path, render_env_text
 from timecapsulesmb.device.probe import ProbeResult, ProbedDeviceState, SshAccessStatus
@@ -26,10 +28,14 @@ from timecapsulesmb.cli.util import ANSI_RED, ANSI_RESET
 from timecapsulesmb.integrations.acp import ACPAuthError, ACPConnectionError
 
 from timecapsulesmb.core.error_codes import ErrorCode
+from timecapsulesmb.services.acp_ssh import SshTurnedOn
 from timecapsulesmb.services.configure import ConfigureFlowError
 from timecapsulesmb.services.configure import enable_ssh_and_reprobe as real_enable_ssh_and_reprobe
 from tests.cli_support import CliTestCase, FakeCommandContext
 from tests.reboot_support import acp_reading
+
+# transport.local.connect_error_text of a connect this Mac refused itself.
+TURNED_DOWN = "[Errno 65] No route to host, without looking for the device"
 
 
 class CliConfigureTests(CliTestCase):
@@ -706,6 +712,7 @@ class CliConfigureTests(CliTestCase):
                 ["--no-input", "--host", "root@10.0.0.2", "--password-env", "TCAPSULE_TEST_PASSWORD"],
                 probe_state=self.make_probe_state(self.make_probe_result_unreachable()),
                 extra_patches={
+                    "timecapsulesmb.checks.connection.tcp_connect_error": mock.Mock(return_value="timed out"),
                     "timecapsulesmb.cli.configure.prompt": mock.Mock(side_effect=AssertionError("configure --no-input should not prompt")),
                 },
             )
@@ -3055,6 +3062,100 @@ class CliConfigureTests(CliTestCase):
         self.assertIn("Failed to enable SSH via ACP: Could not connect to ACP on 10.0.0.2:5009", error)
         self.assertIn("stage=ssh_probe", error)
 
+    def configure_closed(self, port_error: str, *arguments: str, acp_error: str | None = None, asked=SshAnswer.NONE):
+        """Port 22 does not let this program in (`port_error`); `asked` is what
+        ssh gets there and `acp_error` a connect to ACP's port."""
+        self._configure_acp_probe_mock.reset_mock()
+        self._configure_acp_probe_mock.side_effect = ACPConnectionError("Could not connect to ACP.")
+        with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error",
+                        side_effect=lambda _host, port, _timeout: port_error if port == 22 else acp_error), \
+                mock.patch("timecapsulesmb.checks.connection.on_a_mac", return_value=True), \
+                mock.patch("timecapsulesmb.checks.connection.ask_ssh", return_value=(asked, "")) as self.asked:
+            return self.run_configure_cli(
+                *([list(arguments)] if arguments else []),
+                prompt_side_effect=self.configure_prompt_defaults(),
+                extra_patches={"timecapsulesmb.cli.configure.probe_connection_state": self.probe_closed_port(port_error)},
+            )
+
+    def probe_closed_port(self, port_error: str) -> mock.Mock:
+        """probe_connection_state whose own connect fails, and which logs in
+        when told that SSH works."""
+        closed = self.make_probe_state(replace(self.make_probe_result_unreachable(), ssh_port_error=port_error))
+        logged_in = self.make_probe_state(self.make_probe_result_netbsd6())
+        return mock.Mock(side_effect=lambda _connection, *, ssh_works=False: logged_in if ssh_works else closed)
+
+    def test_a_configure_that_may_not_turn_ssh_on_says_when_this_mac_refused_the_look(self) -> None:
+        # SSH may well be on, so "SSH is not reachable" is this Mac's doing.
+        refused_flag = "SSH is not reachable and --no-enable-ssh was provided."
+        for port_error, acp_error, said, own in (
+            (TURNED_DOWN, TURNED_DOWN, "did not let tcapsule connect to 10.0.0.2.", True),
+            ("[Errno 65] No route to host", "[Errno 65] No route to host", refused_flag, False),
+            ("[Errno 61] Connection refused", None, refused_flag, False),
+        ):
+            with self.subTest(port_error=port_error):
+                result = self.configure_closed(port_error, "--no-enable-ssh", acp_error=acp_error)
+                self.assertEqual(result.rc, 1)
+                self._configure_acp_probe_mock.assert_not_called()
+                result.mocks.write_env_file.assert_not_called()
+                self.assertIn(said, result.text)
+                self.assertEqual("Things to check:" in result.text, own)
+                # What the port got reaches telemetry either way.
+                self.assertIn(port_error, self.configure_finished_error())
+
+    def test_a_configure_that_may_not_turn_ssh_on_goes_on_when_ssh_gets_in(self) -> None:
+        # A firewall rule for this program's connects to port 22 alone.
+        result = self.configure_closed("[Errno 1] Operation not permitted", "--no-enable-ssh", asked=SshAnswer.REACHED)
+        self.assertEqual(result.rc, 0)
+        self._configure_acp_probe_mock.assert_not_called()
+        result.mocks.write_env_file.assert_called_once()
+
+    def configure_with_acp_open(self, port_error: str, *arguments: str, agrees: bool | None = None):
+        """The real enable against the simulated device: ACP opens, port 22
+        gives `port_error` and ssh gets no answer. `agrees` answers the one
+        question; None expects none."""
+        self.device.calls.clear()
+        self.device.requested_at, self.device.ssh_open = None, False
+        self._configure_acp_probe_mock.side_effect = lambda connection, **kwargs: real_enable_ssh_and_reprobe(connection, **kwargs)[1]
+        asked = mock.Mock(return_value=agrees) if agrees is not None else mock.Mock(side_effect=AssertionError("asked"))
+        with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error",
+                        side_effect=lambda _host, port, _timeout: port_error if port == 22 else None), \
+                mock.patch("timecapsulesmb.services.configure.probe_connection_state",
+                           return_value=self.make_probe_state(self.make_probe_result_netbsd6())), \
+                mock.patch("timecapsulesmb.services.acp_ssh._record_port_probe_context"), \
+                mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as set_dbug:
+            result = self.run_configure_cli(
+                *([list(arguments)] if arguments else []),
+                prompt_side_effect=self.configure_prompt_defaults(),
+                probe_state=self.make_probe_state(replace(self.make_probe_result_unreachable(), ssh_port_error=port_error)),
+                extra_patches={"timecapsulesmb.cli.configure.confirm": asked},
+            )
+        return result, set_dbug.called and "request" in self.device.calls, asked
+
+    def test_configure_asks_before_restarting_a_device_whose_ssh_may_be_on(self) -> None:
+        for port_error, arguments, agrees, restarted in (
+            ("timed out", (), False, False), ("timed out", (), True, True), ("timed out", ("--yes",), None, True),
+            # Refused: SSH is off, and configure says what it does.
+            ("[Errno 61] Connection refused", (), None, True),
+        ):
+            with self.subTest(port_error=port_error, arguments=arguments, agrees=agrees):
+                result, changed, asked = self.configure_with_acp_open(port_error, *arguments, agrees=agrees)
+                self.assertEqual((result.rc, changed), (0 if restarted else 1, restarted), result.text)
+                if agrees is not None:
+                    self.assertIn("SSH on 10.0.0.2 did not answer.", asked.call_args.args[0])
+                    self.assertIs(asked.call_args.kwargs["default_no"], True)
+                if not restarted:
+                    self.assertIn("Nothing was changed.", result.text)
+                    self.assertIn("Wait 2 minutes, then try again.", result.text)
+                    result.mocks.write_env_file.assert_not_called()
+
+    def test_configure_leaves_that_question_to_the_port_probe_when_it_may_turn_ssh_on(self) -> None:
+        result = self.configure_closed(TURNED_DOWN, acp_error=TURNED_DOWN)
+        self._configure_acp_probe_mock.assert_called_once()
+        # Port 22's failed connect goes along, so it is not made again.
+        self.assertEqual(self._configure_acp_probe_mock.call_args.kwargs["ssh_error"], TURNED_DOWN)
+        self.asked.assert_not_called()
+        self.assertIn("Could not connect to ACP.", result.text)
+
     def test_a_configure_failure_prints_its_code_s_next_steps(self) -> None:
         from timecapsulesmb.services.configure import ConfigureFlowError
 
@@ -3103,12 +3204,34 @@ class CliConfigureTests(CliTestCase):
                 self.assertIn("SSH did not open after enabling via ACP.", self.configure_finished_error())
                 self.assertNotIn("Next steps", self.configure_finished_error())
 
+    def test_configure_that_could_not_check_the_device_says_ssh_is_on(self) -> None:
+        said = "SSH is on and the device restarted, but it did not answer in time to be checked."
+        for json_output in (True, False):
+            with self.subTest(json=json_output), mock.patch.dict(os.environ, {"TCAPSULE_TEST_PASSWORD": "pw"}):
+                self._configure_acp_probe_mock.side_effect = ConfigureFlowError(said, code=ErrorCode.SSH_ENABLED_NOT_CHECKED, detail="Timed out.")
+                result = self.run_configure_cli(
+                    ["--no-input", *(["--json"] if json_output else []), "--host", "root@10.0.0.2",
+                     "--password-env", "TCAPSULE_TEST_PASSWORD", "--enable-ssh", "--yes"],
+                    probe_state=self.make_probe_state(self.make_probe_result_unreachable()),
+                )
+                self.assertEqual(result.rc, 1)
+                result.mocks.write_env_file.assert_not_called()
+                if json_output:
+                    payload = json.loads(result.text)
+                    self.assertEqual((payload["ok"], payload["code"]), (False, "ssh_enabled_not_checked"))
+                    self.assertTrue(payload["error"].startswith(said))
+                else:
+                    self.assertIn(said, result.text)
+                    self.assertIn("Wait 2 minutes for the device to start up, then try again.", result.text)
+                for wrong in ("reboot the device", "doctor", "unplug"):
+                    self.assertNotIn(wrong, result.text)
+
     def test_configure_records_the_ssh_enable_reboot_cycle_in_telemetry(self) -> None:
         # The real enable-and-reboot runs against the simulated device; only the
         # ACP write is stubbed. SSH never opens on the new boot.
         self._configure_acp_probe_mock.side_effect = lambda connection, **kwargs: real_enable_ssh_and_reprobe(connection, **kwargs)[1]
         self.device.ssh_up_after_boot = None
-        with mock.patch("timecapsulesmb.services.configure.enable_ssh_with_port_preflight", side_effect=lambda host, *_args, **_kwargs: host):
+        with mock.patch("timecapsulesmb.services.configure.enable_ssh_with_port_preflight", side_effect=lambda host, *_args, **_kwargs: SshTurnedOn(host)):
             result = self.run_configure_cli(
                 prompt_side_effect=self.configure_prompt_defaults(),
                 probe_state=self.make_probe_state(self.make_probe_result_unreachable()),

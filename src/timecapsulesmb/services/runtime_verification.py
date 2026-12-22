@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from typing import TypeVar
 
+from timecapsulesmb.checks.home import home_of
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.errors import system_exit_message
 from timecapsulesmb.deploy.verify import render_managed_runtime_verification
+from timecapsulesmb.core.net import endpoint_host
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.diskd import StuckDiskd, handoff_log_fields, stuck_diskd
 from timecapsulesmb.device.disk_errors import (
@@ -31,6 +34,8 @@ from timecapsulesmb.device.probe import (
 )
 from timecapsulesmb.discovery.bonjour import BonjourQuery, BonjourServiceInstance
 from timecapsulesmb.services.callbacks import OperationCallbacks
+from timecapsulesmb.services.home_wait import HomeWait
+from timecapsulesmb.transport import deadline
 from timecapsulesmb.transport.ssh import SshConnection
 
 # How long deploy and Activate wait for the runtime. Each must outlast the
@@ -42,6 +47,27 @@ RUNTIME_NOT_ANSWERED_MESSAGE = (
     "The device did not answer the service checks in time, so it is not known whether file sharing started."
 )
 RUNTIME_REBOOT_WAIT_SECONDS = 240
+
+
+def runtime_not_answered(verification: ManagedRuntimeProbeResult) -> bool:
+    """Whether no check that failed answered, and smbd's checks did not pass:
+    a slow link, a device still starting and a computer off its network look
+    the same as services that did not start. Once smbd passed, file sharing
+    started, and the checks say what is missing."""
+    failures = [step for step in verification.steps
+                if step.status in ("fail", "timeout") and step.id != "runtime_timeout"]
+    return bool(failures) and not verification.smbd.ready and all(step.status == "timeout" for step in failures)
+
+
+T = TypeVar("T")
+
+# What the pass under way when the wait ends, and the final ones after it, may
+# take beyond it. A single pass can involve many SSH commands, so counting
+# passes alone is insufficient.
+RUNTIME_FINAL_SECONDS = 60
+# What the reads after the result may take, however long the wait for it took:
+# on a failure they say why.
+RUNTIME_DETAILS_SECONDS = 60
 
 
 def verify_managed_runtime_ready(
@@ -61,8 +87,6 @@ def verify_managed_runtime_ready(
     callbacks = callbacks or OperationCallbacks()
     if read_processes is None:
         read_processes = acpd.read_processes
-    if probe_runtime is None:
-        probe_runtime = probe_managed_runtime_conn
     if read_runtime_logs is None:
         read_runtime_logs = read_runtime_log_tails_conn
     if read_disk_errors is None:
@@ -71,8 +95,14 @@ def verify_managed_runtime_ready(
         read_start_state = probe_manager_startup_age_conn
     callbacks.stage(stage)
     started = time.monotonic()
+    wait = HomeWait(endpoint_host(connection.host), home_of(connection), timeout_seconds, callbacks, stage,
+                    password=connection.password, extra=RUNTIME_FINAL_SECONDS)
     try:
-        verification = probe_runtime(connection, timeout_seconds=timeout_seconds)
+        with deadline.limit(wait.limit):
+            if probe_runtime is None:
+                verification = probe_managed_runtime_conn(connection, timeout_seconds=timeout_seconds, wait=wait)
+            else:
+                verification = probe_runtime(connection, timeout_seconds=timeout_seconds)
     except Exception as exc:
         callbacks.measurement(
             "runtime_verification",
@@ -83,6 +113,8 @@ def verify_managed_runtime_ready(
             error_type=type(exc).__name__,
         )
         raise
+    finally:
+        wait.clear()
     callbacks.measurement(
         "runtime_verification",
         **_runtime_verification_measurement(
@@ -94,54 +126,66 @@ def verify_managed_runtime_ready(
     )
     for line in render_managed_runtime_verification(verification, heading=heading):
         callbacks.message(line)
-    # After the result is shown: this read adds an SSH command.
-    acpd_after_start = acpd_after_start_measurement(
-        connection, stage, read_start_state,
-        quit_confirmed=any(step.id == ACPD_QUIT_STEP for step in verification.steps),
-    )
-    callbacks.measurement("acpd_after_start", **acpd_after_start)
-    if (verification.ready or verification.samba_ready) and acpd_after_start["result"] == "quit":
-        # Samba started before ACPd quit, so it serves, but nothing else
-        # works until the device is unplugged; the next command's check of
-        # ACPd refuses it (services.runtime.require_acpd_ready).
-        callbacks.message(acpd.acpd_broken_message(acpd.ACPD_QUIT_WHAT, note=acpd.ACPD_QUIT_SERVING_NOTE))
-    if verification.ready or verification.samba_ready:
-        # File sharing serves, with rsync or without it: Time Machine finds
-        # the device through this Mac's copy of its _adisk record either way.
-        recheck_cached_adisk(connection, callbacks, stage=stage)
+    disk_errors, listing, manager = None, "", None
+
+    def read(name: str, look: Callable[[], T], otherwise: T) -> T:
+        """`look`'s answer. One that fails costs none of the others, and does
+        not turn a runtime that is ready into a failure."""
+        if wait.left_at is not None:
+            # This computer is not on the device's network.
+            return otherwise
+        try:
+            deadline.cap(None)
+            return look()
+        except Exception as exc:
+            callbacks.debug(**{f"{name}_error": system_exit_message(exc)[:200] or "no time left"})
+            return otherwise
+
+    # The result is in and shown. These reads have time of their own, as the
+    # wait may have used all of its, and the cause a user can act on is first.
+    details = HomeWait(wait.host, wait.home, RUNTIME_DETAILS_SECONDS, callbacks, stage)
+    with deadline.limit(details.remaining):
+        if not verification.ready:
+            disk_errors = read("disk_errors", lambda: read_disk_errors(connection), None)
+            # NetBSD 4's kernel log often keeps no line of a disk that stopped
+            # answering; a process stuck on it says so instead.
+            listing = read("process_listing", lambda: read_processes(connection), "")
+            if not any(step.id in (ACPD_QUIT_STEP, MANAGER_NOT_RUNNING_STEP) for step in verification.steps):
+                # The manager's disk-owner handoff and the device clock, read once the
+                # wait has ended: whether the handoff is what holds file sharing back,
+                # and for how long.
+                manager = read("manager_after_wait", lambda: read_start_state(connection), None)
+        acpd_after_start = read("acpd_after_start", lambda: acpd_after_start_measurement(
+            connection, stage, read_start_state,
+            quit_confirmed=any(step.id == ACPD_QUIT_STEP for step in verification.steps),
+        ), None)
+        if acpd_after_start is not None:
+            callbacks.measurement("acpd_after_start", **acpd_after_start)
+        if verification.ready or verification.samba_ready:
+            if acpd_after_start is not None and acpd_after_start["result"] == "quit":
+                # Samba started before ACPd quit, so it serves, but nothing else
+                # works until the device is unplugged; the next command's check of
+                # ACPd refuses it (services.runtime.require_acpd_ready).
+                callbacks.message(acpd.acpd_broken_message(acpd.ACPD_QUIT_WHAT, note=acpd.ACPD_QUIT_SERVING_NOTE))
+            # File sharing serves, with rsync or without it: Time Machine finds
+            # the device through this Mac's copy of its _adisk record either way.
+            read("adisk_recheck", lambda: recheck_cached_adisk(connection, callbacks, stage=stage), None)
+        if not verification.ready:
+            handoff = manager.handoff if manager is not None else None
+            if handoff is not None and not handoff.ready:
+                callbacks.debug(**read("diskd_handoff", lambda: handoff_pending_details(connection, listing), {}))
+            callbacks.debug(**read("remote_runtime_log_tail", lambda: read_runtime_logs(connection), {}))
     if verification.ready:
         return verification
-
-    try:
-        callbacks.debug(**read_runtime_logs(connection))
-    except Exception as exc:
-        callbacks.debug(remote_runtime_log_tail_error=system_exit_message(exc))
-
-    disk_errors = read_disk_errors(connection)
     if disk_errors:
         callbacks.debug(disk_error_lines=list(disk_errors[-5:]))
-    # NetBSD 4's kernel log often keeps no line of a disk that stopped
-    # answering; a process stuck on it says so instead.
-    listing = read_processes(connection)
     disk_stalls = tuple(disk_io_stalls(listing))
     if disk_stalls:
         callbacks.debug(disk_io_stalls=[stall.describe() for stall in disk_stalls])
-    stuck = stuck_diskd(listing)
-    manager = None
-    if not any(step.id in (ACPD_QUIT_STEP, MANAGER_NOT_RUNNING_STEP) for step in verification.steps):
-        # The manager's disk-owner handoff and the device clock, read once the
-        # wait has ended: whether the handoff is what holds file sharing back,
-        # and for how long.
-        try:
-            manager = read_start_state(connection)
-        except Exception as exc:
-            callbacks.debug(manager_after_wait_error=system_exit_message(exc)[:200])
-        if manager is not None and manager.handoff is not None:
-            callbacks.debug(diskd_handoff=manager.handoff.detail)
-            if not manager.handoff.ready:
-                callbacks.debug(**handoff_pending_details(connection, listing))
+    if handoff is not None:
+        callbacks.debug(diskd_handoff=handoff.detail)
     raise runtime_failure_error(verification, failure_message, disk_errors=disk_errors, disk_stalls=disk_stalls,
-                                stuck=stuck, manager=manager)
+                                stuck=stuck_diskd(listing), manager=manager)
 
 
 # The processes a pending handoff turns on: Apple's diskd and ACPd, ACPd's
@@ -168,6 +212,7 @@ def handoff_pending_details(connection: SshConnection, listing: str) -> dict[str
         details["acpd_problems_error"] = system_exit_message(exc)[:200]
     # Read whatever the problems' read gave: a silent listener is F19's sign.
     try:
+        deadline.cap(None)
         details["acpd_network_answers"] = acpd.acpd_answers_network(connection)
     except Exception as exc:
         details["acpd_network_error"] = system_exit_message(exc)[:200]
@@ -193,7 +238,7 @@ def acpd_after_start_measurement(
     try:
         state = read_start_state(connection)
         if state.acpd_running is False and not quit_confirmed:
-            acpd.pause(acpd.ACPD_RECHECK_SECONDS)
+            deadline.sleep(acpd.ACPD_RECHECK_SECONDS, acpd.pause)
             state = read_start_state(connection)
             fields["rechecked"] = True
     except Exception as exc:
@@ -276,13 +321,7 @@ def runtime_failure_error(
             "File sharing and Time Machine are running, but rsync is not.",
             detail=verification.detail.strip() or None,
         )
-    failures = [step for step in verification.steps
-                if step.status in ("fail", "timeout") and step.id != "runtime_timeout"]
-    if failures and not verification.smbd.ready and all(step.status == "timeout" for step in failures):
-        # No check that failed answered, and smbd's checks did not pass: a
-        # slow link or a device still starting looks the same as services
-        # that did not start. Once smbd passed, file sharing started, and
-        # the failure message with the timed-out check says what is missing.
+    if runtime_not_answered(verification):
         return DeviceError(
             RUNTIME_NOT_ANSWERED_MESSAGE, code=ErrorCode.RUNTIME_NOT_ANSWERED,
             detail=verification.detail.strip() or None,
@@ -322,6 +361,7 @@ def recheck_cached_adisk(
     try:
         identity = read_identity(connection)
         name = identity.mdns_instance_name
+        deadline.cap(None)
         counts = query().recheck_cached_txt(BonjourServiceInstance("_adisk._tcp.local.", name, "")) if name else None
         if not name:
             # acp prints a failed read on stderr and exits 0, which leaves the

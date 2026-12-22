@@ -199,6 +199,8 @@ class SSHTransportTests(unittest.TestCase):
         for line in (
             "ssh: connect to host 192.168.1.22 port 22: Bad file descriptor",
             "ssh: connect to host fe80::dea4:caff:feed:c031%en0 port 22: Bad file descriptor",
+            "ssh: connect to host 192.168.1.22 port 22: Operation not permitted",
+            "ssh: connect to host fe80::dea4:caff:feed:c031%en0 port 22: Permission denied",
         ):
             with self.subTest(line=line):
                 error = ssh_transport.parse_ssh_client_diagnostics(f"{line}\n").error
@@ -212,6 +214,7 @@ class SSHTransportTests(unittest.TestCase):
         cases = (
             ("ssh: connect to host 192.168.1.22 port 22: Connection refused", transport_errors.SshNetworkError),
             ("ssh: connect to host 192.168.1.22 port 22: No route to host", transport_errors.SshNetworkError),
+            ("root@192.168.1.22: Permission denied (publickey,password).", transport_errors.SshAuthenticationError),
             # The same errno from ssh-agent is not about the device connection.
             ("Error connecting to agent: Bad file descriptor", type(None)),
         )

@@ -48,19 +48,19 @@ from timecapsulesmb.checks import smb as local_smb
 from timecapsulesmb.checks.local_tools import check_required_artifacts, check_required_local_tools
 from timecapsulesmb.checks.models import DEVICE_NOT_CHECKED_CODE, DOMAIN_COMPUTER, DOMAIN_DEVICE, CheckResult
 from timecapsulesmb.checks.nsmb_conf import check_nsmb_conf
+from timecapsulesmb.checks.connection import Attempt, Verdict, check_ssh_login, diagnose
+from timecapsulesmb.checks.home import HomeNetwork, home_of
 from timecapsulesmb.checks.network import (
     saved_router_mac,
     CLI_TERMINAL_APP_BLOCKED,
     IpNetwork,
     NetworkLinkResult,
     check_smb_port,
-    check_ssh_login,
     classify_network_link,
     host_networks,
     local_interface_addresses,
     local_interface_networks,
     local_lan_networks,
-    local_network_block,
     network_display,
     reportable_network,
 )
@@ -221,7 +221,8 @@ from timecapsulesmb.discovery.bonjour import (
 from timecapsulesmb.discovery.devices import device_candidates_from_records
 from timecapsulesmb.discovery.models import normalize_airport_mac
 
-from timecapsulesmb.transport.local import scoped_tcp_connect_errors
+from timecapsulesmb.integrations.acp import ACP_PORT
+from timecapsulesmb.transport.local import connect_answered, scoped_tcp_connect_errors
 from timecapsulesmb.transport.errors import TransportError, transport_error_code
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, run_ssh, ssh_local_forward
 
@@ -2320,9 +2321,8 @@ def _add_authenticated_smb_results(
         return
     if _smb_listing_looks_like_local_route_failure(listing_result):
         # macOS refuses the connection itself when the app lacks Local Network
-        # permission, so the line names TimeCapsuleSMB only in the app. A
-        # terminal app macOS blocks has doctor's SSH refused too, which ends
-        # at the device's not-answering line instead. A warning only when the
+        # permission, so the line names TimeCapsuleSMB only in the app: a
+        # command does not know which app started it. A warning only when the
         # device's own SMB check passed: otherwise nothing showed that SMB
         # works at all.
         client = local_smb.local_smb_client()
@@ -2408,11 +2408,12 @@ def _build_doctor_target(inputs: DoctorInputs) -> DoctorTarget:
             password=inputs.config.get("TC_PASSWORD"),
             ssh_opts=inputs.config.get("TC_SSH_OPTS"),
         )
+    if connection.home is None:
+        connection.home = HomeNetwork(saved_router_mac(inputs.config))
     return DoctorTarget(
         connection=connection,
         host=endpoint_host(connection.host),
         smb_password=inputs.config.require("TC_PASSWORD"),
-        router_mac=saved_router_mac(inputs.config),
     )
 
 
@@ -2432,7 +2433,7 @@ def _doctor_check_ssh_login(
             active_smb_conf_reason="SSH check skipped",
         )
 
-    ssh_result = check_ssh_login(target.connection, router_mac=target.router_mac)
+    ssh_result = check_ssh_login(target.connection)
     if ssh_result.details.get("code") == "ssh_auth_rejected" and target.connection.password:
         endpoint = parse_endpoint(target.connection.host)
         if endpoint.user not in ("", "root"):
@@ -2467,26 +2468,27 @@ def _doctor_check_ssh_login(
         # has answers nothing either, and the AirPorts it sees show the one to use.
         device_unreachable=code in (
             ErrorCode.DEVICE_UNREACHABLE, ErrorCode.DEVICE_SILENT, ErrorCode.DEVICE_OFF_NETWORK,
-            ErrorCode.LINK_LOCAL_INTERFACE_GONE,
+            ErrorCode.CLIENT_OFFLINE, ErrorCode.LINK_LOCAL_INTERFACE_GONE,
         ),
     )
 
 
 def _doctor_report_blocked_network(target: DoctorTarget, sink: DoctorSink) -> None:
-    """macOS refuses this computer's connections to the device
+    """This Mac refuses the app's connections to the device
     (sink.local_network_blocked), so Bonjour, SMB and NBNS checks of it would
-    only fail the same way."""
+    only fail the same way. A command still runs them: those that use Apple's
+    own programs, such as dns-sd, get through."""
     sink.add(CheckResult(
         "SKIP",
-        f"Bonjour, SMB and NBNS checks skipped: macOS refuses this Mac's connections to {target.host}",
+        f"Bonjour, SMB and NBNS checks skipped: this Mac refuses TimeCapsuleSMB's connections to {target.host}",
         {"code": DOCTOR_CODE_NETWORK_NOT_CHECKED},
     ))
 
 
 def _terminal_app_hint() -> str:
     """The step after a Bonjour line that found no AirPort, for a command on a
-    Mac: a terminal app macOS blocks has ssh and Bonjour refused alike. The
-    app checks its own Local Network access before Checkup."""
+    Mac: macOS may be blocking its terminal app. The app checks its own Local
+    Network access before Checkup."""
     return f". {CLI_TERMINAL_APP_BLOCKED}" if sys.platform == "darwin" and not running_in_app() else ""
 
 
@@ -2784,6 +2786,40 @@ ACPD_RELEASE_HELD_ADVICE = (
 ACPD_GONE_ACTIVATE_NOTE = "On NetBSD 4 devices, run Activate if file sharing does not start."
 
 
+def _add_blocked_acp_result(target: DoctorTarget, sink: DoctorSink) -> None:
+    """ACPd answered the network through SSH, and this computer's own read
+    went unanswered: only the path from here is to blame, as when a firewall
+    blocks ACP's port alone. File sharing may work, but every command that
+    restarts the device refuses (services.runtime.require_acpd_ready). Not
+    when this Mac refuses every connection, which is reported already."""
+    if sink.local_network_blocked:
+        return
+    found = diagnose(target.connection.host, home_of(target.connection), needs=ACP_PORT, acpd_healthy=True)
+    if found.verdict is Verdict.WORKS_NOW:
+        home = home_of(target.connection)
+        started = home.observe()
+        reading = read_admin_password(target.connection)
+        if reading.password_matches and home.accept_read(target.connection.host, reading.airport_mac, started, peer=reading.peer):
+            return
+        reason = reading.error or ("admin password rejected" if reading.password_matches is False else "identity not confirmed")
+        with sink.in_section(DOMAIN_COMPUTER):
+            sink.add(CheckResult(
+                "WARN", f"AirPort ACP opened at {found.host}, but the device check failed ({reason}).",
+                {**found.details, "code": ErrorCode.ACP_UNREACHABLE, "acp_read_error": reason},
+            ))
+        return
+    details = {**found.details, "code": ErrorCode.ACP_UNREACHABLE}
+    with sink.in_section(DOMAIN_COMPUTER):
+        sink.add(CheckResult(
+            "WARN",
+            f"{this_computer(capitalized=True)} cannot reach AirPort ACP at {found.host} on port {ACP_PORT} "
+            f"({details.get('acp_port_error')}), although the device's own ACP works. Until it can, deploy and other commands "
+            f"that restart the device refuse to run: connect {this_computer()} to the device's network, or turn off any VPN "
+            "or firewall that filters local network traffic",
+            details,
+        ))
+
+
 def _doctor_check_apple_acpd(
     target: DoctorTarget,
     remote: RemoteAccess,
@@ -2826,6 +2862,8 @@ def _doctor_check_apple_acpd(
         return StepDecision(stop=_disk_stall_stops(disk_stalls, listing))
     except DeviceRestartingError as exc:
         return _add_restarting_result(sink, exc)
+    if not problems and network_reading is not None and network_reading.unanswered:
+        _add_blocked_acp_result(target, sink)
     if sink.debug_fields is not None:
         sink.debug_fields["acpd_problems"] = [problem.code for problem in problems]
         for problem in problems:
@@ -3541,7 +3579,9 @@ def _doctor_check_device_compatibility(inputs: DoctorInputs, target: DoctorTarge
         return None
 
     try:
-        probed_state = inputs.precomputed_probe_state or probe_connection_state(target.connection)
+        # The login check got through, so this program's own look at port 22
+        # has nothing to add; one that this Mac refuses would contradict it.
+        probed_state = inputs.precomputed_probe_state or probe_connection_state(target.connection, ssh_works=True)
         probe_result = probed_state.probe_result
         compatibility = probed_state.compatibility
         if sink.debug_fields is not None and probe_result.ssh_authenticated:
@@ -3627,14 +3667,13 @@ def _add_admin_password_result(connection: SshConnection, sink: DoctorSink, read
     match = reading.password_matches
     if sink.debug_fields is not None:
         sink.debug_fields.update(password_check_fields(reading))
-    if match is None and reading.error and (
-        block := local_network_block(endpoint_host(connection.host), (reading.error,), proof="ssh")
-    ) is not None:
-        # SSH logged in for this check: the ACP read refused with no route is
-        # macOS refusing this program's connections.
-        sink.add(CheckResult("FAIL", block.line, block.details))
-        sink.local_network_blocked = True
-        return None
+    if match is None and Attempt(reading.error).turned_down:
+        # SSH logged in, so this computer turned the read down, not the device.
+        found = diagnose(connection.host, home_of(connection), needs=ACP_PORT)
+        if found.verdict is Verdict.REFUSED_HERE:
+            sink.add(CheckResult("FAIL", found.line, found.details))
+            sink.local_network_blocked = True
+            return None
     if match is True:
         sink.add(CheckResult("PASS", "the saved password is the AirPort admin password"))
     elif match is False:
@@ -4205,7 +4244,17 @@ def _doctor_check_direct_smb_port(
     testable_families = {_smb_target_family(address) for address in testable_addresses}
     reachable_families = {_smb_target_family(address) for address in reachable_addresses}
 
-    if not testable_addresses:
+    if sink.local_network_blocked and testable_addresses and not any(
+        connect_answered(tcp_errors.get(address)) for address in testable_addresses
+    ):
+        # The same refusal as the block already reported. An address that
+        # refuses the port did answer, so its finding stands.
+        sink.add(CheckResult(
+            "SKIP",
+            f"SMB port 445 could not be checked at {', '.join(testable_addresses)}: this Mac did not let tcapsule connect to the device (see above)",
+            {"code": DOCTOR_CODE_NETWORK_NOT_CHECKED, "tcp_attempts": tcp_errors},
+        ))
+    elif not testable_addresses:
         sink.add(CheckResult(
             "FAIL",
             "SMB connectivity could not be tested; discovered addresses have no usable client route or IPv6 scope",
@@ -4336,7 +4385,7 @@ def _doctor_check_local_network_permission(inputs: DoctorInputs, sink: DoctorSin
     if permission == "allowed":
         # The app's check browses Bonjour, which macOS can allow while it
         # refuses this program's own connections to the device
-        # (network.local_network_block): it says only what it saw.
+        # (connection.Verdict.REFUSED_HERE): it says only what it saw.
         sink.add(CheckResult("PASS", "macOS lets TimeCapsuleSMB browse the local network"))
     elif permission == "denied":
         sink.add(CheckResult(

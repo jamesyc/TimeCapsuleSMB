@@ -5,7 +5,7 @@ import uuid
 from timecapsulesmb.app.context import AppOperationContext
 from timecapsulesmb.transport.local import normalize_hardware_address
 from timecapsulesmb.app.ops.common import refuse_if_local_network_denied
-from timecapsulesmb.app.confirmations import build_confirmation, require_confirmation
+from timecapsulesmb.app.confirmations import build_confirmation, require_ssh_confirmation
 from timecapsulesmb.app.contracts import configure_payload
 from timecapsulesmb.core.config import (
     DEFAULTS,
@@ -30,7 +30,7 @@ from timecapsulesmb.services.app import (
     string_param,
 )
 from timecapsulesmb.services import configure as configure_service
-from timecapsulesmb.services.acp_ssh import ACPDeviceOffNetworkError
+from timecapsulesmb.services.acp_ssh import ACPUnreachableError
 from timecapsulesmb.services.configure import (
     AIRPORT_ADMIN_PASSWORD_REJECTED_MESSAGE,
     AirportAlreadySavedError,
@@ -42,6 +42,7 @@ from timecapsulesmb.services.configure import (
 )
 from timecapsulesmb.services.configure_target import ConfigureTargetError, resolve_configure_target
 from timecapsulesmb.services.credentials import request_airport_mac, request_saved_airport_macs
+from timecapsulesmb.services.set_ssh import enable_failure_code, ssh_unanswered_question
 from timecapsulesmb.core.summaries import Summary
 
 
@@ -57,21 +58,17 @@ def selected_record_name(params: dict[str, object]) -> str:
 
 
 def require_enable_ssh_confirmation(
-    params: dict[str, object], *, host: str, unanswered: bool = False, device_name: str | None = None,
+    params: dict[str, object], *, host: str, unanswered: bool = False, device_name: str | None = None, airport_mac: str | None = None,
 ) -> None:
     """Ask before ACP turns SSH on and reboots. `unanswered`: SSH's port did
     not answer rather than refuse, so SSH may be on already. `device_name`:
     the name of the record the host came from, as a typed device name has."""
     device_name = device_name or selected_record_name(params) or endpoint_host(host)
     if unanswered:
-        message = (
-            f"SSH on {device_name} did not answer. It may be turned off, or the device or the connection may be "
-            "slow. Enable SSH using AirPort ACP and reboot this AirPort device? If SSH was already on, the "
-            "restart changes nothing."
-        )
+        message = ssh_unanswered_question(device_name)
     else:
         message = f"SSH is closed on {device_name}. Enable SSH using AirPort ACP and reboot this AirPort device?"
-    require_confirmation(
+    require_ssh_confirmation(
         params,
         build_confirmation(
             operation="configure",
@@ -82,6 +79,7 @@ def require_enable_ssh_confirmation(
             risk="reboot",
             summary="Enable SSH through AirPort ACP and reboot the AirPort device",
             context={
+                "ssh_action": "enable", "ssh_silent": unanswered, "airport_mac": airport_mac,
                 "host": host,
                 "device_name": device_name,
                 "requires_reboot": True,
@@ -203,7 +201,10 @@ def configure_operation(params: dict[str, object], context: AppOperationContext)
         context.stage("confirm_enable_ssh")
         located = host if acp_host == endpoint_host(host) else canonical_ssh_target(acp_host)
         record_name = target.selected_record.name if target.selected_record is not None else None
-        require_enable_ssh_confirmation(params, host=located, unanswered=unanswered, device_name=record_name)
+        require_enable_ssh_confirmation(
+            params, host=located, unanswered=unanswered, device_name=record_name,
+            airport_mac=context.connection.home.airport_mac if context.connection and context.connection.home else None,
+        )
 
     def probe_for_context(connection):
         context.connection = connection
@@ -286,36 +287,26 @@ def configure_operation(params: dict[str, object], context: AppOperationContext)
                 code=ErrorCode.AUTH_FAILED,
                 debug=exc.debug,
             ) from exc
-        if exc.code == ErrorCode.SSH_COMPATIBILITY_FAILED:
-            raise AppOperationError(str(exc), code=ErrorCode.SSH_COMPATIBILITY_FAILED) from exc
-        # The restart that turns SSH on: each ending has guidance of its own
-        # (services.reboot), which a generic remote_error would hide.
-        if exc.code in (
-            ErrorCode.SSH_ENABLE_TIMEOUT, ErrorCode.SSH_CLOSED_AFTER_RESTART, ErrorCode.RESTART_STUCK,
-            ErrorCode.CLIENT_LEFT_NETWORK, ErrorCode.REBOOT_NOT_STARTED, ErrorCode.REBOOT_NOT_REQUESTED,
-            ErrorCode.ACPD_BROKEN,
-        ):
-            raise AppOperationError(str(exc), code=exc.code) from exc
-        # An SSH login that failed in a way of its own, as deploy reports it.
-        if exc.code in (ErrorCode.DEVICE_IDENTITY_MISMATCH, ErrorCode.LOCAL_NETWORK_FILTERED, ErrorCode.SSH_CLIENT_FAILED,
-                        ErrorCode.ACPD_QUIT, ErrorCode.SSH_TRANSPORT_FAILED, ErrorCode.DEVICE_PROBE_FAILED,
-                        ErrorCode.SSH_PASSWORD_NOT_APPLIED):
-            raise AppOperationError(str(exc), code=exc.code) from exc
-        if exc.code == ErrorCode.UNSUPPORTED_DEVICE:
-            raise AppOperationError(str(exc), code=ErrorCode.UNSUPPORTED_DEVICE) from exc
-        raise AppOperationError(str(exc), code=ErrorCode.REMOTE_ERROR) from exc
+        # Every other cause has guidance of its own, which a generic
+        # remote_error would hide; ssh_unreachable names none.
+        code = ErrorCode.REMOTE_ERROR if exc.code in (None, ErrorCode.SSH_UNREACHABLE) else exc.code
+        raise AppOperationError(str(exc), code=code) from exc
     except ValueError as exc:
         raise AppOperationError(str(exc), code=ErrorCode.VALIDATION_FAILED) from exc
-    except ACPDeviceOffNetworkError as exc:
-        raise AppOperationError(str(exc), code=exc.code) from exc
     except ACPConnectionError as exc:
-        if context.current_stage == "acp_port_probe":
+        # A network change at confirmation is diagnosed without another ACP attempt.
+        acp = exc.found.evidence.acp if isinstance(exc, ACPUnreachableError) else None
+        this_mac = exc.code in (ErrorCode.DEVICE_OFF_NETWORK, ErrorCode.CLIENT_OFFLINE)
+        if this_mac or (isinstance(exc, ACPUnreachableError) and acp is None):
+            raise AppOperationError(str(exc), code=enable_failure_code(exc, None)) from exc
+        acp_opened = acp.opened if acp is not None else exc.code == ErrorCode.ACP_STOPPED_ANSWERING
+        if context.current_stage == "acp_port_probe" and not acp_opened:
             # The telemetry dashboard groups these failures by this prefix.
             raise AppOperationError(
                 f"No AirPort ACP service responded at this address: {exc}",
                 code=exc.code or ErrorCode.REMOTE_ERROR,
             ) from exc
-        raise AppOperationError(f"Failed to enable SSH via ACP: {exc}", code=ErrorCode.REMOTE_ERROR) from exc
+        raise AppOperationError(f"Failed to enable SSH via ACP: {exc}", code=enable_failure_code(exc, None)) from exc
     except ACPError as exc:
         raise AppOperationError(f"Failed to enable SSH via ACP: {exc}", code=ErrorCode.REMOTE_ERROR) from exc
 

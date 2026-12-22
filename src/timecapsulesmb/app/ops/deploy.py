@@ -74,11 +74,15 @@ def device_operation_error(
     context.set_error(diagnostic_message)
     cause = exception_cause_detail(exc)
     code = _device_error_code(exc)
-    return AppOperationError(
+    error = AppOperationError(
         message,
         code=code,
         debug={"cause": cause} if cause else None,
     )
+    # Set here, for callers with no exception to raise it from: what the
+    # error says of itself is read from its causes (error_codes.unplug_may_help).
+    error.__cause__ = exc
+    return error
 
 
 def confirmation_presentation_for_startup_mode(

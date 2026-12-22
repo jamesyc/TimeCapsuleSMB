@@ -5,12 +5,15 @@ import unittest
 from itertools import chain, repeat
 from unittest import mock
 
+from timecapsulesmb.core.install import this_computer
 from timecapsulesmb.core.keep_awake import keep_system_awake
 from timecapsulesmb.device import acpd, dhcp6_release
 from timecapsulesmb.device.dhcp6_release import ReleaseLook
 from timecapsulesmb.device.processes import Process
 from timecapsulesmb.integrations.acp import ACPAuthError, ACPConnectionError
+from timecapsulesmb.services.home_wait import AWAY_LIMIT_SECONDS
 from timecapsulesmb.services import reboot as reboot_service
+from timecapsulesmb.services.deploy import UPDATE_STARTS_NOTE
 from timecapsulesmb.services.reboot import (
     RESTART_STUCK_HINT,
     RebootFlowError,
@@ -25,6 +28,9 @@ from tests.reboot_support import NETWORK_CONTEXT, FakeAcpDevice, RecordingCallba
 
 UP_LIMIT = reboot_service.REBOOT_UP_TIMEOUT_SECONDS
 SSH_LIMIT = reboot_service.REBOOT_SSH_TIMEOUT_SECONDS
+# transport.local.connect_error_text of a connect this Mac refused itself.
+TURNED_DOWN = "[Errno 65] No route to host, without looking for the device"
+COMPUTER = this_computer().removeprefix("this ")
 
 
 def run(device: FakeAcpDevice, **kwargs):
@@ -129,14 +135,14 @@ class RebootDeviceTests(unittest.TestCase):
     def test_brief_acp_failure_without_a_reboot_is_not_a_reboot(self) -> None:
         # The old SSH down/up wait took exactly this for a finished reboot.
         device = FakeAcpDevice(reboots=False)
-        device.flaky_reads_at = ((device.now + 5, device.now + 20),)
+        device.flaky_acp_at = ((device.now + 5, device.now + 20),)
         error, _recorder = run(device)
 
         self.assertEqual(error.code, "reboot_not_started")
 
     def test_device_alternating_between_answering_and_not_ends_as_not_started(self) -> None:
         device = FakeAcpDevice(reboots=False)
-        device.flaky_reads_at = tuple((device.now + start, device.now + start + 6) for start in range(5, 200, 12))
+        device.flaky_acp_at = tuple((device.now + start, device.now + start + 6) for start in range(5, 200, 12))
         error, recorder = run(device)
 
         self.assertEqual(error.code, "reboot_not_started")
@@ -147,7 +153,7 @@ class RebootDeviceTests(unittest.TestCase):
         # down at 60 s and its new boot answers ACP inside the up limit of
         # that, but after the limit counted from the blip.
         device = FakeAcpDevice(shutdown_after=60.0, kernel_after=UP_LIMIT + 10)
-        device.flaky_reads_at = ((device.now + 5, device.now + 12),)
+        device.flaky_acp_at = ((device.now + 5, device.now + 12),)
         error, recorder = run(device)
 
         self.assertIsNone(error)
@@ -219,32 +225,60 @@ class RebootDeviceTests(unittest.TestCase):
         error, recorder = run(device, expect_ssh=False)
 
         self.assertIsNone(error)
-        # Two checks a poll apart, the first once sshd would have started.
-        self.assertEqual(device.calls.count("tcp 22"), 2)
-        self.assertGreaterEqual(device.device_uptime(), 65)
-        self.assertLess(device.device_uptime(), 66)
+        # One refusal, once sshd would have started.
+        self.assertEqual(device.calls.count("tcp 22"), 1)
+        self.assertGreaterEqual(device.device_uptime(), 60)
+        self.assertLess(device.device_uptime(), 61)
         self.assertFalse(recorder.measurement("reboot_cycle")["expect_ssh"])
         # Disabling never waits for SSH, so it has no SSH limit.
         self.assertNotIn("ssh_timeout_sec", recorder.measurement("reboot_cycle"))
 
     def test_one_missed_check_does_not_hide_ssh_that_stayed_open(self) -> None:
-        # A lost connection attempt reads as a closed port; the second check
-        # must still find SSH open.
+        # A lost connection attempt says nothing: the next check finds SSH open.
         device = FakeAcpDevice(ssh_up_after_boot=10.0)
-        real_tcp_open = device.tcp_open
+        real_connect = device.tcp_connect_error
         checks: list[bool] = []
 
         def first_attempt_lost(host, port, timeout=2.0):
-            is_open = real_tcp_open(host, port, timeout)
-            checks.append(is_open)
-            return is_open and len(checks) > 1
+            error = real_connect(host, port, timeout)
+            checks.append(error is None)
+            return error if len(checks) > 1 else "timed out"
 
-        device.tcp_open = first_attempt_lost
+        device.tcp_connect_error = first_attempt_lost
         error, recorder = run(device, expect_ssh=False)
 
         self.assertEqual(checks, [True, True])
         self.assertEqual(error.code, "ssh_still_enabled")
         self.assertEqual(recorder.measurement("reboot_cycle")["result"], "ssh_still_open")
+
+    def test_a_mac_off_the_network_cannot_say_that_ssh_is_off(self) -> None:
+        # The device answered ACP, then this Mac lost its network, and SSH is
+        # running. Back in time, the check finds it; otherwise nobody knows.
+        for back_after, code, result in (((70.0,), "ssh_still_enabled", "ssh_still_open"),
+                                         ((), "restart_not_checked", "ssh_not_checked")):
+            with self.subTest(back_after=back_after):
+                device = FakeAcpDevice(ssh_up_after_boot=10.0, mac_network_changes=(
+                    (55.0, ()), *((at + 60.0, ("10.0.0.0/24",)) for at in back_after)))
+                error, recorder = run(device, expect_ssh=False)
+
+                self.assertEqual((error.code, error.result), (code, result))
+                self.assertEqual(recorder.measurement("reboot_cycle")["result"], result)
+        self.assertIn("whether its SSH is on could not be checked", error.message)
+        self.assertIn("has no network connection", error.message)
+        # Time away does not count toward the minute, up to a limit.
+        waited = 60 + reboot_service.SSH_CLOSED_CHECK_TIMEOUT_SECONDS + AWAY_LIMIT_SECONDS
+        self.assertLessEqual(abs(device.device_uptime() - waited), 20)
+
+    def test_a_program_whose_port_22_is_blocked_asks_ssh_whether_it_stayed_off(self) -> None:
+        from timecapsulesmb.checks.connection import SshAnswer
+
+        for answer, code in ((SshAnswer.REFUSED, None), (SshAnswer.REACHED, "ssh_still_enabled"), (SshAnswer.NONE, "ssh_not_answering")):
+            device = FakeAcpDevice(ssh_up_after_boot=None)
+            device.tcp_connect_error = lambda *_args: "timed out"
+            with self.subTest(answer=answer), \
+                    mock.patch("timecapsulesmb.checks.connection.ask_ssh", return_value=(answer, "")):
+                error, _recorder = run(device, expect_ssh=False)
+                self.assertEqual(None if error is None else error.code, code)
 
     def test_ssh_that_opens_after_disabling_it_fails(self) -> None:
         device = FakeAcpDevice(ssh_up_after_boot=10.0)
@@ -299,6 +333,79 @@ class RebootDeviceTests(unittest.TestCase):
         self.assertEqual(device.calls, ["request"])
         self.assertEqual(recorder.stages, ["reboot"])
         self.assertEqual([kind for kind, _ in recorder.measurements], ["reboot_request"])
+
+    # This Mac's own errors, one nothing explains, and silence: each with what
+    # the error must say of it.
+    NO_CONNECTION = (
+        (TURNED_DOWN, "dropped the connection before it reached the device"),
+        ("[Errno 1] Operation not permitted", "dropped the connection before it reached the device"),
+        ("[Errno 65] No route to host, for an unknown reason", "reaches SSH on the device, but not AirPort ACP."),
+        ("timed out", "its AirPort service does not"),
+    )
+
+    def test_a_request_that_could_not_connect_is_not_waited_for(self) -> None:
+        # Nothing was sent, so no restart can follow, and the error must not
+        # say that one was asked for.
+        for port_error, cause in self.NO_CONNECTION:
+            for wait in (True, False):
+                device = FakeAcpDevice(down_read_error=port_error)
+                # The uptime was read moments before.
+                device.flaky_acp_at = ((device.now + (0.5 if wait else 0), float("inf")),)
+                start = device.now
+                with self.subTest(port_error=port_error, wait=wait):
+                    error, recorder = run(device, wait=wait, ssh=self.SSH_CONNECTION, work_note=UPDATE_STARTS_NOTE)
+                    self.assertEqual(error.code, "reboot_not_requested")
+                    self.assertTrue(error.message.startswith("AirPort ACP could not be reached for the restart, so the restart was not requested."))
+                    self.assertIn(cause, error.message)
+                    self.assertTrue(error.message.endswith(UPDATE_STARTS_NOTE))
+                    self.assertNotIn("request", device.calls)
+                    self.assertLess(device.now - start, 10)
+                    self.assertFalse([entry for entry in recorder.measurements if entry[0] == "reboot_cycle"])
+                    self.assertFalse([line for line in recorder.messages if "restarting anyway" in line])
+
+    def test_a_request_that_connects_a_moment_later_is_sent_once(self) -> None:
+        for wait in (True, False):
+            device = FakeAcpDevice()
+            device.flaky_acp_at = ((device.now + (0.5 if wait else 0), device.now + 2),)
+            with self.subTest(wait=wait):
+                error, _recorder = run(device, wait=wait)
+                self.assertIsNone(error)
+                self.assertEqual([call for call in device.calls if "request" in call], ["unsent request", "request"])
+
+    def test_a_request_is_tried_no_more_than_twice(self) -> None:
+        from timecapsulesmb.checks.connection import Diagnosis, Evidence, Verdict
+
+        device = FakeAcpDevice()
+        # The diagnostic read works, but neither request connects.
+        def fail_request(*args, **kwargs):
+            device.calls.append("unsent request")
+            raise reboot_service.acp.ACPConnectError("connection failed", error="timed out")
+
+        device.reboot = fail_request
+        device.diagnose = lambda host, _home, **_kwargs: Diagnosis(host, Verdict.WORKS_NOW, Evidence())
+        error, _recorder = run(device)
+        self.assertEqual(error.code, "reboot_not_requested")
+        self.assertEqual(device.calls.count("unsent request"), 2)
+        self.assertNotIn("answers now", error.message)
+
+    def test_an_uptime_that_could_not_be_asked_for_names_the_cause(self) -> None:
+        for port_error, cause in self.NO_CONNECTION:
+            device = FakeAcpDevice(down_read_error=port_error)
+            device.flaky_acp_at = ((device.now, float("inf")),)
+            with self.subTest(port_error=port_error):
+                error, _recorder = run(device, work_note=UPDATE_STARTS_NOTE)
+                self.assertEqual(error.code, "reboot_not_requested")
+                self.assertIn(cause, error.message)
+                self.assertTrue(error.message.endswith(UPDATE_STARTS_NOTE))
+                self.assertFalse([call for call in device.calls if "request" in call])
+
+    def test_an_uptime_that_can_be_read_by_the_time_it_is_diagnosed_goes_on(self) -> None:
+        device = FakeAcpDevice()
+        # Both reads miss, 5 s apart; the diagnosis looks again 3 s later.
+        device.flaky_acp_at = ((device.now, device.now + 7),)
+        error, _recorder = run(device)
+        self.assertIsNone(error)
+        self.assertEqual(device.calls.count("request"), 1)
 
     def test_no_wait_raises_request_errors(self) -> None:
         for error_value, code in (
@@ -379,10 +486,13 @@ class RebootDeviceTests(unittest.TestCase):
 
     def test_an_app_that_went_away_does_not_stop_the_wait_at_the_restart(self) -> None:
         # File sharing is off by then: only the restart brings it back.
-        gone = mock.Mock(side_effect=AssertionError("the wait was given up"))
+        def disconnected(_callbacks):
+            if device_under_test.requested_at is None:
+                raise AssertionError("the wait was given up")
         for wait in (True, False):
-            with self.subTest(wait=wait), \
-                    mock.patch("timecapsulesmb.services.callbacks.OperationCallbacks.stop_if_disconnected", gone):
+            device_under_test = FakeAcpDevice()
+            with self.subTest(wait=wait), mock.patch(__name__ + ".FakeAcpDevice", return_value=device_under_test), \
+                    mock.patch("timecapsulesmb.services.callbacks.OperationCallbacks.stop_if_disconnected", disconnected):
                 error, _recorder, device = self.run_held(age=10, wait=wait)
                 self.assertIsNone(error)
                 self.assertIn("request", device.calls)
@@ -444,22 +554,119 @@ class RebootDeviceTests(unittest.TestCase):
 
         self.assertIsNone(error)
 
-    def test_host_sleep_through_the_reboot_never_reports_a_false_success(self) -> None:
-        # The Mac's clock stops while the device reboots and runs for ten more
-        # minutes. With a large u0 the reboot is still seen; with a small one
-        # the result can only be a not-started failure, never a success claim.
-        for uptime, expected in ((7200, None), (30, "reboot_not_started")):
-            with self.subTest(uptime=uptime):
-                device = FakeAcpDevice(uptime=uptime)
-                original_reboot = device.reboot
+    def sleep_after_the_request(self, device: FakeAcpDevice, seconds: float):
+        """The Mac sleeps right after asking: time.monotonic() stands still
+        while the device runs on."""
+        original_reboot = device.reboot
 
-                def reboot_then_sleep(host, password, *, timeout=25.0, **kwargs):
-                    original_reboot(host, password, timeout=timeout)
-                    device.pause_host_clock(600)
+        def reboot_then_sleep(host, password, *, timeout=25.0, **kwargs):
+            original_reboot(host, password, timeout=timeout)
+            device.pause_host_clock(seconds)
 
-                device.reboot = reboot_then_sleep
+        device.reboot = reboot_then_sleep
+        error, _recorder = run(device)
+        return None if error is None else error.code
+
+    def test_a_restart_the_mac_slept_through_is_seen(self) -> None:
+        for uptime, slept in ((7200, 600), (30, 600), (600, 3600)):
+            with self.subTest(uptime=uptime, slept=slept):
+                self.assertIsNone(self.sleep_after_the_request(FakeAcpDevice(uptime=uptime), slept))
+
+    def test_a_device_that_ran_on_while_the_mac_slept_did_not_restart(self) -> None:
+        self.assertEqual(self.sleep_after_the_request(FakeAcpDevice(uptime=30, reboots=False), 3600), "reboot_not_started")
+
+    def test_ssh_that_only_this_programs_connects_miss_counts_as_open(self) -> None:
+        from timecapsulesmb.checks.connection import SshAnswer
+
+        for answer, code in ((SshAnswer.REACHED, None), (SshAnswer.NONE, "reboot_not_finished"),
+                             (SshAnswer.REFUSED, "reboot_not_finished"), (SshAnswer.FILTERED, "local_network_filtered")):
+            device = FakeAcpDevice(ssh_up_after_boot=None)
+            device.tcp_connect_error = lambda *_args: "timed out"
+            with self.subTest(answer=answer), \
+                    mock.patch("timecapsulesmb.checks.connection.ask_ssh", return_value=(answer, "")) as ask:
+                error, recorder = run(device, work_note=UPDATE_STARTS_NOTE)
+                self.assertEqual(None if error is None else error.code, code)
+                ask.assert_called_once()
+                if answer is SshAnswer.FILTERED:
+                    self.assertEqual(recorder.measurement("reboot_cycle")["result"], "ssh_not_checked")
+                    self.assertTrue(error.message.endswith(UPDATE_STARTS_NOTE))
+
+    def blocked_device(self, port_error: str, **device) -> FakeAcpDevice:
+        """A device whose port 22 this program alone cannot connect to: ssh
+        gets what the device gives."""
+        blocked = FakeAcpDevice(**device)
+        self.ssh_gets, blocked.tcp_connect_error = blocked.tcp_connect_error, lambda *_args: port_error
+        return blocked
+
+    def ask_the_device(self, host: str, _seconds: int):
+        from timecapsulesmb.checks.connection import SshAnswer
+
+        return (SshAnswer.REACHED if self.ssh_gets(host, 22) is None else SshAnswer.REFUSED), ""
+
+    def test_a_port_this_mac_blocks_does_not_make_the_wait_run_out(self) -> None:
+        # Waiting does not open it, but ssh gets through: about as fast as on
+        # a Mac that blocks nothing. sshd starts after ACPd, so ssh is refused
+        # first, which must not end the wait for it.
+        for port_error in (TURNED_DOWN, "[Errno 1] Operation not permitted"):
+            free, blocked = FakeAcpDevice(ssh_up_after_boot=40.0), self.blocked_device(port_error, ssh_up_after_boot=40.0)
+            with self.subTest(port_error=port_error), \
+                    mock.patch("timecapsulesmb.checks.connection.ask_ssh", side_effect=self.ask_the_device):
+                self.assertIsNone(run(free)[0])
+                error, recorder = run(blocked)
+                self.assertIsNone(error)
+                self.assertEqual(recorder.measurement("reboot_cycle")["result"], "success")
+                self.assertGreaterEqual(blocked.device_uptime(), 40)
+                self.assertLessEqual(blocked.now - free.now, reboot_service.REBOOT_POLL_SECONDS)
+
+    def test_ssh_turned_off_behind_a_port_this_mac_blocks_is_seen_at_once(self) -> None:
+        for ssh_up, code in ((None, None), (10.0, "ssh_still_enabled")):
+            free, blocked = (FakeAcpDevice(ssh_up_after_boot=ssh_up), self.blocked_device(TURNED_DOWN, ssh_up_after_boot=ssh_up))
+            with self.subTest(ssh_up=ssh_up), \
+                    mock.patch("timecapsulesmb.checks.connection.ask_ssh", side_effect=self.ask_the_device):
+                run(free, expect_ssh=False)
+                error, _recorder = run(blocked, expect_ssh=False)
+                self.assertEqual(None if error is None else error.code, code)
+                self.assertLessEqual(blocked.now - free.now, reboot_service.REBOOT_POLL_SECONDS)
+
+    def test_an_error_nothing_explains_leaves_the_unplug_out_of_an_unfinished_restart(self) -> None:
+        for port_error, unplug in (("timed out", True), ("[Errno 65] No route to host, for an unknown reason", False)):
+            device = FakeAcpDevice(ssh_up_after_boot=None)
+            device.tcp_connect_error = lambda *_args, error=port_error: error
+            with self.subTest(port_error=port_error):
                 error, _recorder = run(device)
-                self.assertEqual(None if error is None else error.code, expected)
+                self.assertEqual((error.code, error.result), ("reboot_not_finished", "ssh_not_open"))
+                self.assertIs(error.unplug_may_help, unplug)
+
+    def test_only_a_refusal_says_that_ssh_stayed_off_after_turning_it_on(self) -> None:
+        unclear = "[Errno 65] No route to host, for an unknown reason"
+        for port_error, code, result, unplug in (
+            (None, "ssh_closed_after_restart", "ssh_not_open", True),
+            ("timed out", "ssh_not_answering", "ssh_not_checked", True),
+            (unclear, "ssh_not_answering", "ssh_not_checked", False),
+        ):
+            device = FakeAcpDevice(ssh_open=False, ssh_up_after_boot=None)
+            if port_error is not None:
+                device.tcp_connect_error = lambda *_args, error=port_error: error
+            with self.subTest(port_error=port_error), device.patched(), self.assertRaises(RebootFlowError) as raised:
+                reboot_service.reboot_to_enable_ssh("10.0.0.2", "pw", wait=True)
+            self.assertEqual((raised.exception.code, raised.exception.result), (code, result))
+            self.assertIs(raised.exception.unplug_may_help, unplug)
+
+    def test_ssh_the_device_refuses_after_the_restart_is_off_without_asking(self) -> None:
+        with mock.patch("timecapsulesmb.checks.connection.ask_ssh", side_effect=AssertionError("asked")):
+            error, recorder = run(FakeAcpDevice(ssh_up_after_boot=None))
+        self.assertEqual(error.code, "reboot_not_finished")
+        self.assertEqual(recorder.measurement("reboot_cycle")["result"], "ssh_not_open")
+
+    def test_a_mac_that_lost_its_network_does_not_say_ssh_stayed_off(self) -> None:
+        # ACP answered on the new boot, then this Mac went off the network, and
+        # SSH opened out of its sight.
+        device = FakeAcpDevice(ssh_open=False, ssh_up_after_boot=60.0, mac_network_changes=((50.0, ()),))
+        with device.patched(), self.assertRaises(RebootFlowError) as raised:
+            reboot_service.reboot_to_enable_ssh("10.0.0.2", "pw", wait=True)
+        # Not client_left_network, whose card says nobody saw the restart.
+        self.assertEqual((raised.exception.code, raised.exception.result), ("restart_not_checked", "ssh_not_checked"))
+        self.assertIn("has no network connection", raised.exception.message)
 
 
 class RebootFlowErrorTests(unittest.TestCase):
@@ -494,7 +701,7 @@ class RandomTimelineTests(unittest.TestCase):
                 device_rate=rng.uniform(0.995, 1.005),
             )
             start = device.now
-            device.flaky_reads_at = tuple(
+            device.flaky_acp_at = tuple(
                 (start + at, start + at + rng.uniform(1, 15)) for at in sorted(rng.uniform(0, 300) for _ in range(rng.randint(0, 3)))
             )
             expect_ssh = rng.random() < 0.8
@@ -522,7 +729,7 @@ class RandomTimelineTests(unittest.TestCase):
 def unanswered_baseline_device() -> FakeAcpDevice:
     """A device up all along whose ACP reads go unanswered for the first minute."""
     device = FakeAcpDevice()
-    device.flaky_reads_at = ((device.now, device.now + 60),)
+    device.flaky_acp_at = ((device.now, device.now + 60),)
     return device
 
 
@@ -853,9 +1060,11 @@ class AcpdHangTests(unittest.TestCase):
 
     def test_the_caller_names_what_the_unplug_finishes(self) -> None:
         device = FakeAcpDevice(acpd_hangs=True)
-        error, _recorder = run(device, ssh=self.SSH, stopped_message="unplug to finish the update")
+        error, _recorder = run(device, ssh=self.SSH, work_note="The update starts with it.")
 
-        self.assertEqual((error.code, str(error)), ("acpd_broken", "unplug to finish the update"))
+        self.assertEqual(
+            (error.code, str(error)), ("acpd_broken", f"{reboot_service.ACPD_STOPPED_MESSAGE} The update starts with it."),
+        )
 
     def test_a_marker_that_could_not_be_written_leaves_the_usual_limit(self) -> None:
         for case, device in (
@@ -1264,7 +1473,7 @@ class ClientLeftNetworkTests(unittest.TestCase):
         import ipaddress
 
         device = FakeAcpDevice()
-        with mock.patch.object(reboot_service, "host_networks", return_value=[ipaddress.ip_network("10.0.0.2/32")]) as resolve:
+        with mock.patch("timecapsulesmb.checks.home.host_networks", return_value=[ipaddress.ip_network("10.0.0.2/32")]) as resolve:
             error, recorder, _start = self.wait(device, target="root@office.local")
 
         self.assertIsNone(error)
@@ -1280,7 +1489,9 @@ class ClientLeftNetworkTests(unittest.TestCase):
 
         self.assertIsNone(error)
         cycle = recorder.measurement("reboot_cycle")
-        self.assertGreaterEqual(cycle["restart_looks"], 2)
+        # A look over SSH on the wrong network could reach another router.
+        self.assertGreaterEqual(cycle["client_leaves"], 1)
+        self.assertNotIn("restart_looks", cycle)
         self.assertNotIn("acpd_hang_seen_after_sec", cycle)
         self.assertFalse(any(fields.get("acpd_hung") for _at, _stage, fields in recorder.progress))
 
@@ -1308,8 +1519,10 @@ class ClientLeftNetworkTests(unittest.TestCase):
                 with device.patched():
                     reboot_device("root@10.0.0.2", "pw", wait=True, callbacks=recorder.callbacks())
 
-                # One read before the request; the device was back before any other.
-                self.assertEqual(device.router_reads, [])
+                # Read before the request, and around the last look at port 22,
+                # whose answer counts only on the device's network.
+                self.assertTrue(all(at >= device.kernel_after for at in device.router_reads), device.router_reads)
+                self.assertLessEqual(len(device.router_reads), 6)
                 self.assertEqual(recorder.measurement("reboot_cycle").get("device_is_gateway"), expected)
 
     def test_without_a_wifi_name_the_hint_names_the_devices_network(self) -> None:
@@ -1483,35 +1696,39 @@ class RestartStuckTests(unittest.TestCase):
         self.assertNotIn(reboot_service.UNPLUG_MESSAGE, recorder.messages)
 
     def test_an_inferred_hang_keeps_what_the_caller_adds(self) -> None:
-        # Deploy's message adds what the hang means for the install; the
-        # inferred hang swaps only the opening sentence.
-        from timecapsulesmb.services.deploy import DEPLOY_ACPD_STOPPED_MESSAGE
-
+        # Deploy says what the hang means for the install.
         device = stuck_device(down_read_error="Connection refused")
-        error, _recorder, _start = self.wait(device, stopped_message=DEPLOY_ACPD_STOPPED_MESSAGE)
+        error, _recorder, _start = self.wait(device, work_note=UPDATE_STARTS_NOTE)
 
-        self.assertEqual(error.code, "acpd_broken")
-        self.assertEqual(
-            error.message,
-            DEPLOY_ACPD_STOPPED_MESSAGE.replace(reboot_service.ACPD_STOPPED_MESSAGE, reboot_service.ACPD_REFUSED_MESSAGE),
-        )
-        self.assertTrue(error.message.startswith(reboot_service.ACPD_REFUSED_MESSAGE))
-        self.assertIn("The update is installed", error.message)
+        self.assertEqual((error.code, error.message),
+                         ("acpd_broken", f"{reboot_service.ACPD_REFUSED_MESSAGE} {UPDATE_STARTS_NOTE}"))
 
-    def test_in_the_app_no_route_reads_are_not_a_stuck_device(self) -> None:
-        # macOS refusing the app's connections (Local Network access) fails
-        # every read at once with no route, while the device is up: no unplug,
-        # not even a conditional one.
-        device = stuck_device(down_read_error="[Errno 65] No route to host",
-                              ssh_port_error="[Errno 65] No route to host")
-        with mock.patch.object(reboot_service, "macos_may_hold_this_process", return_value=True):
-            error, recorder, _start = self.wait(device, up_timeout_message="Timed out waiting for SSH after reboot.")
+    def test_reads_this_mac_turned_down_are_not_a_stuck_device(self) -> None:
+        # Local Network access, or a security app, fails every read at once
+        # while the device is up: no unplug, not even a conditional one. The
+        # user must still learn that the update is installed.
+        for connection in (SshConnection("root@10.0.0.2", "pw", ""), None):
+            device = stuck_device(down_read_error=TURNED_DOWN, ssh_port_error=TURNED_DOWN)
+            with self.subTest(ssh=connection is not None):
+                error, recorder, _start = self.wait(device, ssh=connection, work_note=UPDATE_STARTS_NOTE)
 
-        self.assertEqual(error.code, "reboot_not_finished")
-        self.assertEqual(error.message, "Timed out waiting for SSH after reboot.")
-        self.assertEqual(self.hints(recorder), [])
+                self.assertEqual((error.code, error.result), ("acp_no_route", "local_network_blocked"))
+                self.assertEqual(error.message, f"This {COMPUTER} did not let tcapsule connect to 10.0.0.2. {UPDATE_STARTS_NOTE}")
+                self.assertIn("without looking for the device", error.detail)
+                self.assertEqual(self.hints(recorder), [])
+                self.assertFalse([line for line in [*recorder.messages, str(error)] if "nplug" in line])
 
-    def test_in_the_app_a_stray_unclear_read_keeps_the_unplug_request(self) -> None:
+    def test_no_route_after_looking_for_the_device_is_a_silent_device(self) -> None:
+        # A Mac that looked for the device and got no reply reports no route
+        # too, as Linux does for a host gone from its link.
+        for no_route in ("[Errno 65] No route to host", "[Errno 113] No route to host"):
+            with self.subTest(no_route=no_route):
+                error, recorder, _start = self.wait(stuck_device(down_read_error=no_route, ssh_port_error=no_route))
+
+                self.assertEqual(error.code, "restart_stuck")
+                self.assertEqual(self.hints(recorder)[0], hint_state(restart_stuck=True))
+
+    def test_a_stray_unclear_read_keeps_the_unplug_request(self) -> None:
         # A device that stopped partway (9b5781b4) gives host down with now
         # and then one no route; a firewall can refuse one read. Neither is an
         # answer: the request stays up, even for a stray read just before the
@@ -1523,8 +1740,7 @@ class RestartStuckTests(unittest.TestCase):
             (236.0, no_route), (241.0, down), (541.0, no_route), (546.0, down),
             (limit - 15.0, refused_here), (limit - 10.0, down),
         ))
-        with mock.patch.object(reboot_service, "macos_may_hold_this_process", return_value=True):
-            error, recorder, _start = self.wait(device)
+        error, recorder, _start = self.wait(device)
 
         cycle = recorder.measurement("reboot_cycle")
         # One read in each window, so the case exercises what it names.
@@ -1544,8 +1760,7 @@ class RestartStuckTests(unittest.TestCase):
         device = stuck_device(down_read_error=down, ssh_port_error=down, down_read_error_changes=(
             (STUCK_AFTER + 30.0, "[Errno 1] Operation not permitted"), (STUCK_AFTER + 45.0, down),
         ))
-        with mock.patch.object(reboot_service, "macos_may_hold_this_process", return_value=True):
-            error, recorder, _start = self.wait(device)
+        error, recorder, _start = self.wait(device)
 
         cycle = recorder.measurement("reboot_cycle")
         self.assertEqual(cycle["read_errors"]["not_permitted"]["count"], reboot_service.STUCK_QUIET_READS)
@@ -1554,48 +1769,6 @@ class RestartStuckTests(unittest.TestCase):
         )
         self.assertIn(reboot_service.RESTART_STUCK_WITHDRAWN_MESSAGE, recorder.messages)
         self.assertEqual(error.code, "restart_stuck")
-
-    def test_in_the_app_a_wait_ending_in_no_route_with_ssh_through_is_a_local_network_block(self) -> None:
-        # Apple's ssh is not held by Local Network access: it reaching the
-        # device proves macOS refused the app's reads, which an unplug does
-        # not fix.
-        from timecapsulesmb.device.probe import SshCommandProbeResult
-
-        device = stuck_device(down_read_error="[Errno 65] No route to host")
-        reached = SshCommandProbeResult(ok=True, detail="ok")
-        connection = SshConnection("root@10.0.0.2", "pw", "")
-        with mock.patch.object(reboot_service, "macos_may_hold_this_process", return_value=True), \
-                mock.patch.object(reboot_service, "probe_ssh_command_conn", return_value=reached) as proof, \
-                mock.patch("timecapsulesmb.checks.network.running_in_app", return_value=True), \
-                mock.patch("timecapsulesmb.checks.network.local_lan_networks", side_effect=device.local_lan_networks), \
-                mock.patch("timecapsulesmb.checks.network.tcp_connect_error",
-                           return_value="[Errno 65] No route to host"):
-            error, recorder, _start = self.wait(device, ssh=connection)
-
-        proof.assert_called_once()
-        self.assertEqual((error.code, error.result), ("acp_no_route", "local_network_blocked"))
-        self.assertEqual(recorder.measurement("reboot_cycle")["local_network_block_proof"], "ssh")
-
-    def test_in_the_app_without_ssh_to_prove_it_a_no_route_ending_gives_no_unplug(self) -> None:
-        # Add Device's restart has no SSH yet: nothing proves the block, and
-        # nothing shows the device is off either.
-        device = stuck_device(down_read_error="[Errno 65] No route to host")
-        with mock.patch.object(reboot_service, "macos_may_hold_this_process", return_value=True):
-            error, _recorder, _start = self.wait(device, up_timeout_message="Timed out waiting for SSH after reboot.")
-
-        self.assertEqual((error.code, error.message), ("reboot_not_finished", "Timed out waiting for SSH after reboot."))
-
-    def test_where_nothing_holds_this_process_no_route_reads_are_a_silent_device(self) -> None:
-        # Linux reports a host gone from its link as no route and has no Local
-        # Network access, as Terminal and an SSH session on a Mac have none:
-        # there no route is silence.
-        device = stuck_device(down_read_error="[Errno 113] No route to host",
-                              ssh_port_error="[Errno 113] No route to host")
-        with mock.patch.object(reboot_service, "macos_may_hold_this_process", return_value=False):
-            error, recorder, _start = self.wait(device)
-
-        self.assertEqual(error.code, "restart_stuck")
-        self.assertEqual(self.hints(recorder)[0], hint_state(restart_stuck=True))
 
     def test_an_answering_ssh_port_is_not_a_stuck_device(self) -> None:
         # A new boot whose ACPd quit at once, or an old kernel whose sshd still
@@ -1651,9 +1824,8 @@ class RestartStuckTests(unittest.TestCase):
         cycle = recorder.measurement("reboot_cycle")
         stuck = cycle["stuck_hint_after_sec"]
         # The readings while the device is down, before the hint and the
-        # ending's own. The fake times them from the request, which comes a
-        # second after the wait's start.
-        periodic = [at + 1.0 for at in device.router_reads if at + 1.0 < stuck]
+        # ending's own. Both clocks start at request dispatch.
+        periodic = [at for at in device.router_reads if at < stuck]
         self.assertTrue(periodic)
         self.assertGreaterEqual(periodic[0], cycle["down_seen_after_sec"] + reboot_service.CLIENT_AWAY_HINT_AFTER_DOWN_SECONDS)
         gaps = [later - earlier for earlier, later in zip(periodic, periodic[1:])]
@@ -1807,6 +1979,23 @@ class RestartStuckTests(unittest.TestCase):
             [restart_stuck_offline_hint("Home"), RESTART_STUCK_HINT],
         )
 
+    def test_a_mac_that_lost_the_device_s_network_is_not_said_to_have_stayed(self) -> None:
+        # It keeps a network it already had, so it joined none. The device is
+        # healthy, back while this Mac cannot see it.
+        both, other = ("10.0.0.0/24", "192.168.5.0/24"), ("192.168.5.0/24",)
+        for lost, back in ((STUCK_AFTER + 30.0, None), (STUCK_AFTER + 30.0, STUCK_AFTER + 90.0)):
+            changes = ((lost, other),) if back is None else ((lost, other), (back, both))
+            device = FakeAcpDevice(
+                kernel_after=STUCK_AFTER + 45.0, mac_router=ROUTER, mac_networks_before=both, mac_network_changes=changes,
+            )
+            with self.subTest(back=back):
+                error, recorder, _start = self.wait(device, up_timeout_message="timed out")
+                self.assertIn(RESTART_STUCK_HINT, recorder.messages)
+                if back is not None:
+                    self.assertIsNone(error)
+                    continue
+                self.assertEqual((error.code, error.message), ("reboot_not_finished", f"timed out {unplug_if_on_network_note(None)}"))
+
     def test_the_away_hint_clears_when_this_mac_is_back_behind_its_router(self) -> None:
         device = stuck_device(mac_router_changes=((20.0, OTHER_ROUTER), (300.0, ROUTER)))
         error, recorder, _start = self.wait(device)
@@ -1920,7 +2109,7 @@ class AcpRefusedHangTests(unittest.TestCase):
         self.assertEqual(cycle["acpd_hang_evidence"], "acp_refused")
         # Withdrawn once STUCK_QUIET_READS reads in a row went unanswered.
         self.assertGreaterEqual(
-            cycle["acpd_hang_cleared_after_sec"] - (silent_at + 1.0),
+            cycle["acpd_hang_cleared_after_sec"] - silent_at,
             (reboot_service.STUCK_QUIET_READS - 1) * reboot_service.REBOOT_POLL_SECONDS,
         )
         self.assertLess(cycle["acpd_hang_cleared_after_sec"], cycle["stuck_hint_after_sec"] + 0.001)
@@ -1985,100 +2174,79 @@ class AcpRefusedHangTests(unittest.TestCase):
 
 class DeviceSilenceTests(unittest.TestCase):
     """The restart wait's record of whether nothing answers at the device's
-    address lately: answering, quiet, or (for a process macOS may hold, such
-    as the app) maybe blocked."""
+    address lately: answering, quiet, or unknown because this Mac turned the
+    reads down."""
 
-    def feed(self, held: bool, events) -> reboot_service.DeviceSilence:
-        silence = reboot_service.DeviceSilence(held=held)
+    def feed(self, events) -> reboot_service.DeviceSilence:
+        silence = reboot_service.DeviceSilence()
         for event in events:
             if event[0] == "ssh":
                 silence.observe_ssh_port(event[1])
             else:
-                silence.observe_read(event[0], f"error {event[0]}")
+                silence.observe_read(event[0])
         return silence
 
     def test_each_read_kind_and_ssh_port_moves_the_record(self) -> None:
         three = lambda kind: [(kind,)] * 3  # noqa: E731
         cases = (
-            # (name, held, events, quiet, maybe_blocked)
-            ("timeouts", True, three("timeout"), True, False),
-            ("host down", True, three("host_down"), True, False),
-            ("a name that no longer resolves", True, three("name_lookup_failed"), True, False),
-            ("this computer's network is down", True, three("network_unreachable"), True, False),
-            ("each address silent its own way", True, three("timeout+host_down"), True, False),
+            # (name, events, quiet, refused_here)
+            ("timeouts", three("timeout"), True, False),
+            ("host down", three("host_down"), True, False),
+            ("a name that no longer resolves", three("name_lookup_failed"), True, False),
+            ("this computer's network is down", three("network_unreachable"), True, False),
+            ("each address silent its own way", three("timeout+host_down"), True, False),
             # Failures that say nothing about the device are unclear: neither
             # silence nor an answer. One leaves the count as it was; a run of
             # them ends the silence.
-            ("an address this computer cannot use", True, three("address_unavailable"), False, False),
-            ("a firewall on this computer", True, three("not_permitted"), False, False),
-            ("an unknown failure", True, three("other"), False, False),
-            ("an unknown failure where nothing holds it", False, three("other"), False, False),
+            ("an address this computer cannot use", three("address_unavailable"), False, False),
+            ("a firewall on this computer", three("not_permitted"), False, False),
+            ("an unknown failure", three("other"), False, False),
             # Silence takes STUCK_QUIET_READS unanswered reads in a row: an
             # unknown failure before then starts the count again.
-            ("one unknown failure starts the count again", True,
-             [("timeout",), ("timeout",), ("other",), ("timeout",)], False, False),
-            ("then an unbroken run", True, [("timeout",), ("timeout",), ("other",), *three("timeout")], True, False),
-            ("one unknown failure after silence", True, [*three("timeout"), ("other",)], True, False),
-            ("two after silence", True, [*three("timeout"), ("other",), ("other",)], True, False),
-            ("unknown failures in a row end the silence", True, [*three("timeout"), *three("other")], False, False),
+            ("one unknown failure starts the count again", [("timeout",), ("timeout",), ("other",), ("timeout",)], False, False),
+            ("then an unbroken run", [("timeout",), ("timeout",), ("other",), *three("timeout")], True, False),
+            ("one unknown failure after silence", [*three("timeout"), ("other",)], True, False),
+            ("two after silence", [*three("timeout"), ("other",), ("other",)], True, False),
+            ("unknown failures in a row end the silence", [*three("timeout"), *three("other")], False, False),
             # A run of unknown failures ended the silence, so one unanswered
             # read after it is not silence again: it takes a new run.
-            ("one unanswered read after a run of unknown failures", True,
-             [*three("timeout"), *three("other"), ("timeout",)], False, False),
-            ("a long run of unknown failures, then one unanswered read", True,
-             [*three("timeout"), *[("other",)] * 20, ("timeout",)], False, False),
-            ("a new run after the unknown failures", True,
-             [*three("timeout"), *three("other"), *three("timeout")], True, False),
-            ("a held no route run, then one unanswered read", True,
-             [*three("timeout"), *[("no_route",)] * 10, ("timeout",)], False, False),
-            ("a held no route run, then a new run", True,
-             [*three("timeout"), *[("no_route",)] * 10, *three("timeout")], True, False),
-            ("a stray held no route inside the first run", True,
-             [("timeout",), ("no_route",), ("timeout",), ("timeout",)], False, False),
-            ("unclear reads that alternate with unanswered ones never make silence", True,
-             [("timeout",), ("other",)] * 10, False, False),
-            ("nor end a silence already seen", True, [*three("timeout"), *[("other",), ("timeout",)] * 10], True, False),
-            ("silence after an unknown failure", True, [("other",), *three("timeout")], True, False),
-            ("one address silent, one unknown", True, three("timeout+other"), False, False),
-            ("one address refused", True, three("timeout+refused"), False, False),
-            ("unknown after no route ends the maybe-block", True, [*three("no_route"), ("other",)], False, False),
-            ("two reads are not enough", True, [("timeout",)] * 2, False, False),
-            ("a refusal starts over", True, [("timeout",), ("timeout",), ("refused",), ("timeout",)], False, False),
-            ("a rejected password starts over", True, [*three("timeout"), ("auth",)], False, False),
-            ("a reset connection starts over", True, [*three("timeout"), ("reset",)], False, False),
-            ("another AirPort at the address", True, [*three("timeout"), ("other_device",)], False, False),
-            ("no route where macOS may hold this process", True, three("no_route"), False, True),
-            ("no route where nothing holds it", False, three("no_route"), True, False),
-            ("no route then a timeout", True, [*three("no_route"), ("timeout",)], False, False),
-            # The stray no route a down device gives now and then (9b5781b4).
-            ("one no route where macOS may hold this process", True, [*three("timeout"), ("no_route",)], True, False),
-            ("no route in a row after silence", True, [*three("timeout"), *three("no_route")], False, True),
-            ("no route not in a row", True, [("no_route",), ("no_route",), ("other",), ("no_route",)], False, False),
-            ("an open SSH port", True, [*three("timeout"), ("ssh", None)], False, False),
-            ("a refused SSH port", True, [*three("timeout"), ("ssh", "Connection refused")], False, False),
+            ("one unanswered read after a run of unknown failures", [*three("timeout"), *three("other"), ("timeout",)], False, False),
+            ("a long run of unknown failures, then one unanswered read", [*three("timeout"), *[("other",)] * 20, ("timeout",)], False, False),
+            ("a new run after the unknown failures", [*three("timeout"), *three("other"), *three("timeout")], True, False),
+            ("a run turned down here, then one unanswered read", [*three("timeout"), *[("turned_down",)] * 10, ("timeout",)], False, False),
+            ("a run turned down here, then a new run", [*three("timeout"), *[("turned_down",)] * 10, *three("timeout")], True, False),
+            ("one turned down inside the first run", [("timeout",), ("turned_down",), ("timeout",), ("timeout",)], False, False),
+            ("unclear reads that alternate with unanswered ones never make silence", [("timeout",), ("other",)] * 10, False, False),
+            ("nor end a silence already seen", [*three("timeout"), *[("other",), ("timeout",)] * 10], True, False),
+            ("silence after an unknown failure", [("other",), *three("timeout")], True, False),
+            ("one address silent, one unknown", three("timeout+other"), False, False),
+            ("one address refused", three("timeout+refused"), False, False),
+            ("unknown after turned down", [*three("turned_down"), ("other",)], False, False),
+            ("two reads are not enough", [("timeout",)] * 2, False, False),
+            ("a refusal starts over", [("timeout",), ("timeout",), ("refused",), ("timeout",)], False, False),
+            ("a rejected password starts over", [*three("timeout"), ("auth",)], False, False),
+            ("a reset connection starts over", [*three("timeout"), ("reset",)], False, False),
+            ("another AirPort at the address", [*three("timeout"), ("other_device",)], False, False),
+            ("turned down by this Mac", three("turned_down"), False, True),
+            ("no route, after looking for the device", three("no_route"), True, False),
+            ("turned down over IPv4, no telling over IPv6", three("turned_down+no_route_unclear"), False, True),
+            ("looked for at one of its addresses", three("turned_down+no_route"), False, False),
+            ("turned down, then a timeout", [*three("turned_down"), ("timeout",)], False, False),
+            ("one turned down after silence", [*three("timeout"), ("turned_down",)], True, False),
+            ("turned down in a row after silence", [*three("timeout"), *three("turned_down")], False, True),
+            ("turned down, not in a row", [("turned_down",), ("turned_down",), ("other",), ("turned_down",)], False, False),
+            ("an open SSH port", [*three("timeout"), ("ssh", None)], False, False),
+            ("a refused SSH port", [*three("timeout"), ("ssh", "Connection refused")], False, False),
             # An answer at an earlier look does not outlast later silence.
-            ("SSH answered, then silent again", True,
-             [*three("timeout"), ("ssh", None), *three("timeout")], True, False),
-            ("SSH silent at its next look", True,
-             [*three("timeout"), ("ssh", None), *three("timeout"), ("ssh", "timed out")], True, False),
-            ("one SSH no route where macOS may hold this process", True,
-             [*three("timeout"), ("ssh", "No route to host")], True, False),
-            ("SSH no route where nothing holds it", False, [*three("timeout"), ("ssh", "No route to host")], True, False),
+            ("SSH answered, then silent again", [*three("timeout"), ("ssh", None), *three("timeout")], True, False),
+            ("SSH silent at its next look", [*three("timeout"), ("ssh", None), *three("timeout"), ("ssh", "timed out")], True, False),
+            ("SSH no route", [*three("timeout"), ("ssh", "No route to host")], True, False),
+            ("one SSH connect turned down", [*three("timeout"), ("ssh", TURNED_DOWN)], True, False),
         )
-        for name, held, events, quiet, blocked in cases:
+        for name, events, quiet, refused_here in cases:
             with self.subTest(name):
-                silence = self.feed(held, events)
-                self.assertEqual((silence.quiet, silence.maybe_blocked), (quiet, blocked))
-
-
-    def test_a_long_block_keeps_only_the_last_no_route_errors(self) -> None:
-        # A blocked app gets no route for the whole wait: the block check
-        # needs only the latest errors, not one per poll.
-        silence = reboot_service.DeviceSilence(held=True)
-        for index in range(200):
-            silence.observe_read("no_route", f"no route {index}")
-        self.assertTrue(silence.maybe_blocked)
-        self.assertEqual(silence.no_route_errors, ["no route 197", "no route 198", "no route 199"])
+                silence = self.feed(events)
+                self.assertEqual((silence.quiet, silence.refused_here), (quiet, refused_here))
 
 
 class FakeAcpSocket:
@@ -2136,10 +2304,10 @@ class ReadErrorKindTests(unittest.TestCase):
             with self.subTest(name):
                 kind = self.read_kind(connect)
                 self.assertIn(kind, reboot_service._ANSWER_KINDS)
-                silence = reboot_service.DeviceSilence(held=False)
+                silence = reboot_service.DeviceSilence()
                 for _ in range(reboot_service.STUCK_QUIET_READS):
-                    silence.observe_read("timeout", "timed out")
-                silence.observe_read(kind, "")
+                    silence.observe_read("timeout")
+                silence.observe_read(kind)
                 self.assertFalse(silence.quiet)
 
     def test_a_connection_made_that_gets_no_reply_is_not_silence(self) -> None:
@@ -2157,9 +2325,9 @@ class ReadErrorKindTests(unittest.TestCase):
                 self.assertEqual(kind, "no_reply")
                 self.assertNotIn(kind, reboot_service._ANSWER_KINDS)
                 self.assertNotIn(kind, reboot_service._SILENT_KINDS)
-                silence = reboot_service.DeviceSilence(held=False)
+                silence = reboot_service.DeviceSilence()
                 for _ in range(reboot_service.STUCK_QUIET_READS):
-                    silence.observe_read(kind, "")
+                    silence.observe_read(kind)
                 self.assertFalse(silence.quiet)
 
     def test_a_connect_that_fails_is_judged_by_how(self) -> None:
@@ -2217,12 +2385,12 @@ class RestartWaitTranscriptTests(unittest.TestCase):
     showed (seconds after the wait began, and which hints) and line it
     printed, on the simulated clock."""
 
-    def transcript(self, device: FakeAcpDevice, *, held: bool = False, **kwargs):
+    def transcript(self, device: FakeAcpDevice, **kwargs):
         recorder = RecordingCallbacks()
         recorder.clock = device.monotonic
         start = device.now
         moved = end = None
-        with device.patched(), mock.patch.object(reboot_service, "macos_may_hold_this_process", return_value=held):
+        with device.patched():
             try:
                 moved = reboot_device("root@10.0.0.2", "pw", wait=True, callbacks=recorder.callbacks(),
                                       up_timeout_message=TIMEOUT_MESSAGE, **kwargs)
@@ -2243,26 +2411,25 @@ class RestartWaitTranscriptTests(unittest.TestCase):
 
     STUCK_END = ("restart_stuck", "restart_stuck", restart_stuck_message())
 
-    def test_held_no_route_bursts_withdraw_the_stuck_hint_each_time(self) -> None:
-        # The app on a device that stopped partway: host down, with bursts of
-        # no route that say nothing either way.
-        down, no_route = "[Errno 64] Host is down", "[Errno 65] No route to host"
+    def test_bursts_of_reads_this_mac_turned_down_withdraw_the_stuck_hint_each_time(self) -> None:
+        # They say nothing about the device either way.
+        down = "[Errno 64] Host is down"
         device = stuck_device(down_read_error=down, ssh_port_error=down, down_read_error_changes=(
-            (STUCK_AFTER + 40, no_route), (STUCK_AFTER + 60, down), (STUCK_AFTER + 200, no_route), (STUCK_AFTER + 215, down),
+            (STUCK_AFTER + 40, TURNED_DOWN), (STUCK_AFTER + 60, down), (STUCK_AFTER + 200, TURNED_DOWN), (STUCK_AFTER + 215, down),
         ))
         self.assertTranscript(
-            self.transcript(device, held=True), end=self.STUCK_END, took=971,
+            self.transcript(device), end=self.STUCK_END, took=971,
             hints=[(371, ("restart_stuck",)), (411, ()), (431, ("restart_stuck",)), (571, ()), (596, ("restart_stuck",))],
             lines=[STUCK_LINE, WITHDRAWN_LINE, STUCK_LINE, WITHDRAWN_LINE, FLAPPING_LINE],
         )
 
-    def test_held_no_route_to_the_end_without_ssh_ends_with_no_unplug(self) -> None:
+    def test_reads_this_mac_turned_down_to_the_end_say_so_with_no_unplug(self) -> None:
         down = "[Errno 64] Host is down"
         device = stuck_device(down_read_error=down, ssh_port_error=down, down_read_error_changes=(
-            (STUCK_AFTER + UP_LIMIT - 30, "[Errno 65] No route to host"),
+            (STUCK_AFTER + UP_LIMIT - 30, TURNED_DOWN),
         ))
         self.assertTranscript(
-            self.transcript(device, held=True), end=("reboot_not_finished", "did_not_come_back_up", TIMEOUT_MESSAGE),
+            self.transcript(device), end=("acp_no_route", "local_network_blocked", f"This {COMPUTER} did not let tcapsule connect to 10.0.0.2."),
             took=971, hints=[(371, ("restart_stuck",)), (941, ())], lines=[STUCK_LINE, WITHDRAWN_LINE],
         )
 
@@ -2446,7 +2613,7 @@ class RestartWaitMachineTests(unittest.TestCase):
     def state(self, **changes) -> reboot_service.WaitState:
         from dataclasses import replace
 
-        start = reboot_service.WaitState(started=self.T0, silence=reboot_service.DeviceSilence(held=False))
+        start = reboot_service.WaitState(started=self.T0, silence=reboot_service.DeviceSilence())
         return replace(start, **changes)
 
     @staticmethod
@@ -2463,8 +2630,7 @@ class RestartWaitMachineTests(unittest.TestCase):
     def terms(self, **changes):
         values = dict(
             start_timeout_seconds=90, up_timeout_seconds=UP_LIMIT, no_down_message="no down",
-            up_timeout_message="timed out", stopped_message=reboot_service.ACPD_STOPPED_MESSAGE,
-            stuck_message="stuck", wifi_name=None,
+            up_timeout_message="timed out", wifi_name=None, host="10.0.0.2",
         )
         values.update(changes)
         return reboot_service.WaitTerms(**values)
@@ -2472,10 +2638,10 @@ class RestartWaitMachineTests(unittest.TestCase):
     def test_going_down_and_answering_again(self) -> None:
         t = self.T0
         Read, Answered = reboot_service.Read, reboot_service.Answered
-        state = self.feed(self.state(), [(t + 10, Read("timeout", "timed out")), (t + 15, Read("timeout", "timed out"))])
+        state = self.feed(self.state(), [(t + 10, Read("timeout")), (t + 15, Read("timeout"))])
         self.assertEqual((state.phase, state.down_since, state.went_down), (reboot_service.Phase.DOWN, t + 10, True))
         # The old boot answers: the up limit will count from the next unanswered read.
-        state = self.feed(state, [(t + 20, Answered()), (t + 25, Read("timeout", "timed out"))])
+        state = self.feed(state, [(t + 20, Answered()), (t + 25, Read("timeout"))])
         self.assertEqual((state.phase, state.down_since, state.went_down), (reboot_service.Phase.DOWN, t + 25, True))
         # The start limit applies only while the old boot answers.
         answered = reboot_service.step(state, Answered(), t + 95)
@@ -2486,7 +2652,7 @@ class RestartWaitMachineTests(unittest.TestCase):
     def test_step_leaves_the_state_it_was_given_alone(self) -> None:
         state = self.state(phase=reboot_service.Phase.DOWN, down_since=self.T0)
         for _ in range(reboot_service.STUCK_QUIET_READS):
-            after = reboot_service.step(state, reboot_service.Read("timeout", "timed out"), self.T0 + 5)
+            after = reboot_service.step(state, reboot_service.Read("timeout"), self.T0 + 5)
             self.assertIsNot(after.silence, state.silence)
             state = after
         self.assertTrue(state.silence.quiet)
@@ -2513,13 +2679,13 @@ class RestartWaitMachineTests(unittest.TestCase):
 
     def test_a_look_that_freed_acpd_counts_the_start_again_from_then(self) -> None:
         Look, freed_at = reboot_service.Look, self.T0 + 63
-        down = reboot_service.step(self.state(), reboot_service.Read("timeout", "timed out"), self.T0 + 5)
+        down = reboot_service.step(self.state(), reboot_service.Read("timeout"), self.T0 + 5)
         self.assertFalse(down.request_freed)
         freed = reboot_service.step(down, Look("freed"), freed_at)
         self.assertEqual((freed.started, freed.request_freed, freed.phase), (freed_at, True, down.phase))
         # So do the up limit and the unplug hint: the device goes down now.
         self.assertEqual(freed.limit_from, freed_at)
-        silent = self.feed(freed, [(freed_at + 5 * n, reboot_service.Read("timeout", "timed out")) for n in range(1, 4)])
+        silent = self.feed(freed, [(freed_at + 5 * n, reboot_service.Read("timeout")) for n in range(1, 4)])
         place = self.place("same")
         self.assertFalse(silent.stuck_candidate(place, freed_at + STUCK_AFTER - 1))
         self.assertTrue(silent.stuck_candidate(place, freed_at + STUCK_AFTER))
@@ -2560,7 +2726,7 @@ class RestartWaitMachineTests(unittest.TestCase):
         self.assertEqual((state.hang, state.limit_from), (Hang.REFUSED, hang_at))
         # Silence clears it, and a later hang does not move the limit.
         for index in range(reboot_service.STUCK_QUIET_READS):
-            state = reboot_service.step(state, reboot_service.Read("timeout", "timed out"), hang_at + 5 * index)
+            state = reboot_service.step(state, reboot_service.Read("timeout"), hang_at + 5 * index)
         state = reboot_service.step(state, reboot_service.Surroundings(None, None), hang_at + 15)
         self.assertIs(state.hang, Hang.NONE)
         state = self.feed(state, [(hang_at + 85, reboot_service.Look("hung")), (hang_at + 100, reboot_service.Look("hung"))])
@@ -2568,20 +2734,22 @@ class RestartWaitMachineTests(unittest.TestCase):
         self.assertIsNone(reboot_service.verdict(state, hang_at + UP_LIMIT - 1, self.terms()))
         self.assertEqual(reboot_service.verdict(state, hang_at + UP_LIMIT, self.terms()).code, "acpd_broken")
 
-    def test_verdict_order_at_the_limit(self) -> None:
-        from types import SimpleNamespace
+    def test_one_address_that_refuses_counts_beside_one_that_is_silent(self) -> None:
+        # A name's addresses give one kind each.
+        Hang = reboot_service.Hang
+        for kind, hang in (("refused", Hang.REFUSED), ("refused+timeout", Hang.REFUSED), ("timeout+refused", Hang.REFUSED),
+                           ("timeout", Hang.NONE), ("no_route+timeout", Hang.NONE), (None, Hang.NONE)):
+            with self.subTest(kind=kind):
+                state = self.state(phase=reboot_service.Phase.DOWN, down_since=self.T0, read_kind=kind)
+                state = self.feed(state, [(at, reboot_service.Surroundings(None, None)) for at in (self.T0, self.T0 + STUCK_AFTER)])
+                self.assertIs(state.hang, hang)
 
+    def test_verdict_order_at_the_limit(self) -> None:
         Hang, Stuck, Client = reboot_service.Hang, reboot_service.Stuck, reboot_service.Client
-        quiet = reboot_service.DeviceSilence(held=True, quiet=True)
-        blocked = reboot_service.DeviceSilence(held=True, no_route_errors=["a", "b", "c"])
+        quiet = reboot_service.DeviceSilence(quiet=True)
+        blocked = reboot_service.DeviceSilence(turned_down_reads=reboot_service.STUCK_QUIET_READS)
         down = dict(phase=reboot_service.Phase.DOWN, down_since=self.T0)
         at = self.T0 + UP_LIMIT
-        asked: list[list[str]] = []
-
-        def block(errors):
-            asked.append(errors)
-            return SimpleNamespace(code="acp_no_route", message="blocked", proof="ssh")
-
         for name, state, result in (
             ("away beats a hang", self.state(**down, client=Client.AWAY, away_polls=2, hang=Hang.MARKER),
              "client_left_network"),
@@ -2592,34 +2760,32 @@ class RestartWaitMachineTests(unittest.TestCase):
              "did_not_come_back_up"),
             ("a hang beats the stuck hint", self.state(**down, hang=Hang.REFUSED, stuck=Stuck.SHOWN, stuck_at=self.T0,
                                                          silence=quiet), "acpd_stopped_without_reboot"),
-            ("stuck when still silent", self.state(**down, stuck=Stuck.SHOWN, stuck_at=self.T0, silence=quiet), "restart_stuck"),
+            ("stuck when still silent", self.state(**down, stuck=Stuck.SHOWN, stuck_at=self.T0, silence=quiet,
+                                                   same_place_reads=2), "restart_stuck"),
             ("not stuck when no longer silent", self.state(**down, stuck=Stuck.WITHDRAWN, stuck_at=self.T0),
              "did_not_come_back_up"),
-            ("a proven block", self.state(**down, silence=blocked), "local_network_blocked"),
+            ("reads this Mac turned down", self.state(**down, silence=blocked), "local_network_blocked"),
         ):
             with self.subTest(name):
-                asked.clear()
-                ending = reboot_service.verdict(state, at, self.terms(), block)
-                self.assertEqual(ending.result, result)
-                self.assertEqual(bool(asked), result == "local_network_blocked")
+                self.assertEqual(reboot_service.verdict(state, at, self.terms()).result, result)
         refused = reboot_service.verdict(self.state(**down, hang=Hang.REFUSED), at, self.terms())
         self.assertEqual(refused.message, reboot_service.ACPD_REFUSED_MESSAGE)
-        self.assertEqual(dict(reboot_service.verdict(self.state(**down, silence=blocked), at, self.terms(), block).fields),
-                         {"local_network_block_proof": "ssh"})
 
     def test_the_stuck_ending_needs_the_hint_standing_this_mac_home_and_silence(self) -> None:
         # Each part as it is at the limit decides; hints shown earlier do not.
         Stuck, Client = reboot_service.Stuck, reboot_service.Client
-        quiet = reboot_service.DeviceSilence(held=False, quiet=True)
-        down = dict(phase=reboot_service.Phase.DOWN, down_since=self.T0, stuck_at=self.T0)
+        quiet = reboot_service.DeviceSilence(quiet=True)
+        down = dict(phase=reboot_service.Phase.DOWN, down_since=self.T0, stuck_at=self.T0, same_place_reads=2)
         at = self.T0 + STUCK_AFTER + UP_LIMIT
         conditional = f"timed out {unplug_if_on_network_note(None)}"
         for name, changes, ending in (
-            ("shown, home and silent", dict(stuck=Stuck.SHOWN, silence=quiet), ("restart_stuck", "stuck")),
+            ("shown, home and silent", dict(stuck=Stuck.SHOWN, silence=quiet), ("restart_stuck", restart_stuck_message())),
             ("shown but this Mac started leaving", dict(stuck=Stuck.SHOWN, silence=quiet, client=Client.LEAVING,
                                                          away_polls=1), ("did_not_come_back_up", conditional)),
             ("shown but no longer silent", dict(stuck=Stuck.SHOWN), ("did_not_come_back_up", "timed out")),
-            ("shown offline", dict(stuck=Stuck.SHOWN, stuck_offline=True, silence=quiet),
+            ("shown offline", dict(stuck=Stuck.SHOWN, stuck_offline=True, silence=quiet, same_place_reads=0),
+             ("did_not_come_back_up", conditional)),
+            ("shown but this Mac only just came back", dict(stuck=Stuck.SHOWN, silence=quiet, same_place_reads=1),
              ("did_not_come_back_up", conditional)),
             ("withdrawn, silent again", dict(stuck=Stuck.WITHDRAWN, silence=quiet), ("did_not_come_back_up", conditional)),
             ("never shown", dict(stuck=Stuck.NONE, stuck_at=None, silence=quiet), ("did_not_come_back_up", conditional)),
@@ -2628,6 +2794,15 @@ class RestartWaitMachineTests(unittest.TestCase):
                 got = reboot_service.verdict(self.state(**{**down, **changes}), at, self.terms())
                 self.assertEqual((got.result, got.message), ending)
 
+    def test_only_readings_in_a_row_put_this_mac_on_the_device_s_network(self) -> None:
+        Surroundings = reboot_service.Surroundings
+        state, counts = self.state(phase=reboot_service.Phase.DOWN, down_since=self.T0), []
+        # A poll that did not read the place says nothing.
+        for n, seen in enumerate(("same", None, "same", "unknown", "same", "offline", "same", "moved", "same", "same")):
+            state = reboot_service.step(state, Surroundings(self.place(seen) if seen else None, None), self.T0 + 5 * n)
+            counts.append(state.same_place_reads)
+        self.assertEqual(counts, [1, 1, 2, 0, 1, 0, 1, 0, 1, 2])
+
     def test_withdrawing_the_stuck_hint_drops_its_offline_wording(self) -> None:
         Stuck = reboot_service.Stuck
         state = self.state(phase=reboot_service.Phase.DOWN, down_since=self.T0, stuck=Stuck.SHOWN, stuck_at=self.T0,
@@ -2635,7 +2810,7 @@ class RestartWaitMachineTests(unittest.TestCase):
         state = reboot_service.step(state, reboot_service.StuckCheck(None), self.T0 + 400)
         self.assertEqual((state.stuck, state.stuck_offline), (Stuck.WITHDRAWN, False))
         # Shown again, it takes the wording of that showing.
-        quiet = reboot_service.DeviceSilence(held=False, quiet=True)
+        quiet = reboot_service.DeviceSilence(quiet=True)
         from dataclasses import replace
 
         state = replace(state, silence=quiet)

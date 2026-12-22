@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
-from timecapsulesmb.checks.network import saved_router_mac
 from timecapsulesmb.cli.context import CommandContext
 from timecapsulesmb.cli.runtime import (
     LogCallback,
@@ -392,7 +391,7 @@ def _require_acpd_ready(command_context: CommandContext, connection: SshConnecti
     """Refuse a device whose ACPd cannot take the work. Only the reboot could interrupt a disk check (`restarts`)."""
     require_acpd_ready(connection, command_context.to_operation_callbacks(),
                        reading=command_context.reading_at(connection),
-                       router_mac=saved_router_mac(command_context.config), restarts=restarts)
+                       restarts=restarts)
 
 
 def _read_flash(

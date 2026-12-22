@@ -87,7 +87,7 @@ ENV_FILE_KEYS = [
     "TC_AIRPORT_MAC",
     # This computer's router toward the device when configure reached it, so
     # a device that later answers nothing is told apart from this computer
-    # being on another network (checks.network.silent_device).
+    # being on another network (checks.connection).
     "TC_LAN_ROUTER_MAC",
 ]
 # Identity settings now come from the device. `configure` strips these

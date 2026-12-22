@@ -103,7 +103,8 @@ def _resolve_flash_target(config: AppConfig, context: AppOperationContext, *, re
     context.stage("check_compatibility")
     try:
         compatibility = require_connection_compatibility(
-            target.connection, router_mac=target.router_mac, reading=context.reading_at(target.connection),
+            target.connection, reading=context.reading_at(target.connection),
+            say=context.to_operation_callbacks().message,
         )
     except DeviceError as exc:
         # A probe that did not log in keeps its own code (SSH off, device

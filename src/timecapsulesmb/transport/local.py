@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
+from timecapsulesmb.transport import deadline
 from timecapsulesmb.core.net import ipv6_scope_index
 from timecapsulesmb.core.process import SPAWN_LOCK, run_process
 
@@ -32,8 +33,11 @@ def command_exists(name: str) -> bool:
 # macOS's and Linux's strerror() and Python's socket timeout and gaierror.
 _ERROR_KINDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("timeout", ("timed out",)),
-    ("refused", ("refused",)),
+    ("refused", ("connection refused",)),
     ("host_down", ("host is down",)),
+    # A Mac's "no route", as connect_error_text tells them apart.
+    ("turned_down", ("without looking for the device",)),
+    ("no_route_unclear", ("for an unknown reason",)),
     ("no_route", ("no route to host",)),
     ("network_unreachable", ("network is unreachable", "network is down")),
     ("address_unavailable", ("assign requested address",)),
@@ -44,6 +48,8 @@ _ERROR_KINDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "temporary failure in name resolution",
     )),
     ("not_permitted", ("operation not permitted", "permission denied")),
+    # macOS killed the socket for a content filter or a VPN (SshLocalNetworkFilteredError).
+    ("filtered", ("bad file descriptor",)),
 )
 
 
@@ -79,6 +85,67 @@ def connect_unanswered(error: str | None) -> bool:
     return "timeout" in kinds and "refused" not in kinds
 
 
+ROUTE_LOOKUP_COMMAND = ("/sbin/route", "-n", "get")
+_ROUTE_FLAGS = re.compile(r"flags: <([^>]*)>")
+
+
+def looked_for_device(address: str, *, run: Callable[..., subprocess.CompletedProcess[str]] = run_process) -> bool | None:
+    """Right after a Mac's connect to `address` got "No route to host": whether
+    the Mac looked for the device and nobody replied.
+
+    The kernel marks an IPv4 address REJECT in its routing table for about 20
+    s once its ARP requests go unanswered, and then gives that error. It
+    drops a connect that policy refuses (Local Network access, a firewall)
+    before any ARP request, so with the same error but no mark. IPv6 never
+    gets the mark: a device that is down times out there. None: nothing tells,
+    as for an address without a route or behind a router, or an IPv6
+    link-local one that names no interface."""
+    base, _, scope = address.partition("%")
+    six = ":" in base
+    if six and base.lower().startswith("fe80") and not scope:
+        return None
+    try:
+        proc = run(
+            [*ROUTE_LOOKUP_COMMAND, *(["-inet6"] if six else []), address], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=deadline.cap(ROUTE_TABLE_TIMEOUT_SECONDS), check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = _ROUTE_FLAGS.search(proc.stdout or "")
+    if match is None:
+        return None
+    flags = match.group(1).split(",")
+    if "REJECT" in flags:
+        return True
+    return None if "GATEWAY" in flags else False
+
+
+def connect_error_text(exc: OSError, address: str | None) -> str:
+    """A failed connect in words, `address` being the numeric one it went to
+    (None when only a name is known). On a Mac, "No route to host" also says
+    whether nobody replied (as it stands), this Mac turned the connect down
+    itself, or neither can be told (looked_for_device)."""
+    text = str(exc) or exc.__class__.__name__
+    if exc.errno == errno.ECONNREFUSED:
+        return f"[Errno {exc.errno}] Connection refused"
+    if exc.errno != errno.EHOSTUNREACH or sys.platform != "darwin":
+        return text
+    looked = looked_for_device(address) if address else None
+    if looked:
+        return text
+    return f"{text}, {'for an unknown reason' if looked is None else 'without looking for the device'}"
+
+
+def numeric_address(sockaddr: tuple) -> str:
+    address = str(sockaddr[0])
+    if len(sockaddr) < 4 or not sockaddr[3] or "%" in address:
+        return address
+    try:
+        return f"{address}%{socket.if_indextoname(sockaddr[3])}"
+    except OSError:
+        return f"{address}%{sockaddr[3]}"
+
+
 def _connect_error(family: int, socktype: int, proto: int, sockaddr: tuple, timeout: float) -> str | None:
     try:
         with socket.socket(family, socktype, proto) as sock:
@@ -86,32 +153,38 @@ def _connect_error(family: int, socktype: int, proto: int, sockaddr: tuple, time
             sock.connect(sockaddr)
             return None
     except OSError as exc:
-        return str(exc) or exc.__class__.__name__
+        return connect_error_text(exc, numeric_address(sockaddr))
 
 
 def tcp_connect_error(host: str, port: int, timeout: float = 2.0) -> str | None:
+    return tcp_peer(host, port, timeout)[1]
+
+
+def tcp_peer(host: str, port: int, timeout: float = 2.0) -> tuple[str | None, str | None]:
+    """Return the winning address, including its scope, or all connect errors."""
     try:
         attempts = [(family, socktype, proto, sockaddr) for family, socktype, proto, _, sockaddr in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
     except Exception as exc:
-        return str(exc) or exc.__class__.__name__
+        return None, str(exc) or exc.__class__.__name__
+    timeout = deadline.cap(timeout)
     if len(attempts) <= 1:
         errors = [_connect_error(*attempt, timeout) for attempt in attempts]
     else:
         # A name's addresses are tried at once, as smbclient does, so an AirPort
         # IPv4 address off this Mac's network does not delay its fe80 one.
         pool = ThreadPoolExecutor(max_workers=len(attempts))
-        futures = [pool.submit(_connect_error, *attempt, timeout) for attempt in attempts]
+        futures = {pool.submit(_connect_error, *attempt, timeout): attempt[3] for attempt in attempts}
         try:
             for future in as_completed(futures):
                 if future.result() is None:
-                    return None
+                    return numeric_address(futures[future]), None
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
         errors = [future.result() for future in futures]
     if None in errors:
-        return None
+        return numeric_address(attempts[0][3]), None
     messages = list(dict.fromkeys(error for error in errors if error))
-    return "; ".join(messages) if messages else "connection failed"
+    return None, "; ".join(messages) if messages else "connection failed"
 
 
 def tcp_open(host: str, port: int, timeout: float = 2.0) -> bool:
@@ -213,10 +286,6 @@ NEIGHBOR_TABLE_COMMAND = ("/usr/sbin/arp", "-an")
 ROUTE_TABLE_TIMEOUT_SECONDS = 5
 LINUX_ROUTE_TABLE = "/proc/net/route"
 LINUX_NEIGHBOR_TABLE = "/proc/net/arp"
-# The discard port: a datagram there makes the kernel resolve the router's
-# hardware address, and nothing needs to answer it.
-_NEIGHBOR_PRIME_PORT = 9
-_NEIGHBOR_PRIME_WAIT_SECONDS = 0.3
 # Linux route flags RTF_UP and RTF_GATEWAY, and ARP flag ATF_COM (resolved).
 _RTF_UP = 0x1
 _RTF_GATEWAY = 0x2
@@ -329,36 +398,25 @@ def _read_text(path: str) -> str:
         return handle.read()
 
 
-def _prime_neighbor(address: str) -> None:
-    """Send one datagram to `address`, so the kernel looks up its hardware
-    address."""
-    try:
-        with SPAWN_LOCK, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.sendto(b"", (address, _NEIGHBOR_PRIME_PORT))
-    except OSError:
-        pass
-
-
 def lan_routers(
     *,
     platform: str = sys.platform,
     run: Callable[..., subprocess.CompletedProcess[str]] = run_process,
     read_text: Callable[[str], str] = _read_text,
-    prime: Callable[[str], None] = _prime_neighbor,
-    sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[Router, ...]:
     """This computer's IPv4 default routers, one per interface that has a
-    default route, each with its hardware address. A router whose address is
-    not in the neighbour table gets one datagram and is looked up once more.
-    Empty on a system other than macOS or Linux, and when the tables cannot
-    be read; the caller treats that as unknown."""
+    default route, each with its hardware address, None for one that is not
+    in the neighbour table: nothing is sent to it, as on a campus or company
+    network it is somebody else's. Empty on a system other than macOS or
+    Linux, and when the tables cannot be read; the caller treats that as
+    unknown."""
     if platform == "darwin":
 
         def command_output(command: tuple[str, ...]) -> str | None:
             try:
                 proc = run(
                     list(command), stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                    timeout=ROUTE_TABLE_TIMEOUT_SECONDS, check=False,
+                    timeout=deadline.cap(ROUTE_TABLE_TIMEOUT_SECONDS), check=False,
                 )
             except (OSError, subprocess.SubprocessError):
                 return None
@@ -391,12 +449,6 @@ def lan_routers(
     if not routes:
         return ()
     table = neighbors()
-    missing = [router for interface, router in routes if (interface, router) not in table]
-    if missing:
-        for router in dict.fromkeys(missing):
-            prime(router)
-        sleep(_NEIGHBOR_PRIME_WAIT_SECONDS)
-        table = neighbors()
     return tuple(Router(interface, router, table.get((interface, router))) for interface, router in routes)
 
 

@@ -351,14 +351,20 @@ extension DoctorCheckPayload {
         // shows the moved-device or SSH banner beside this row.
         case "ssh_disabled":
             return L10n.string("doctor.check.ssh_disabled")
+        case "ssh_not_answering":
+            return L10n.string("doctor.check.ssh_not_answering")
         case "device_unreachable":
             return L10n.string("doctor.check.device_unreachable")
         // Nothing answers, judged by this Mac's router toward the device
-        // (checks.network.silent_device): the same network, or another one.
+        // (checks.connection): the same network, or another one.
         case "device_silent":
             return L10n.string("doctor.check.device_silent")
         case "device_off_network":
             return L10n.string("doctor.check.device_off_network")
+        // This Mac slept or changed networks meanwhile, or has no network at
+        // all: the card's own words.
+        case let code? where ["check_interrupted", "client_offline"].contains(code):
+            return L10n.sentences(["message", "action.1"].map { L10n.string("backend.recovery.\(code).\($0)") })
         // The helper's line says how long ago the restart was asked for.
         case "device_restarting":
             return L10n.string("doctor.check.device_restarting")
@@ -367,6 +373,10 @@ extension DoctorCheckPayload {
         // local_network_block mark, so the line goes by its code.
         case "acp_no_route":
             return L10n.sentences([L10n.string("doctor.check.acp_no_route")] + localNetworkFacts().localizedSteps)
+        // Only the AirPort service's port is blocked from this Mac: file
+        // sharing may work, and installs and restarts do not.
+        case "acp_unreachable":
+            return L10n.string("doctor.check.acp_unreachable")
         case "link_local_interface_gone":
             return L10n.string("doctor.check.link_local_interface_gone")
         case "mac_smb3_disabled":

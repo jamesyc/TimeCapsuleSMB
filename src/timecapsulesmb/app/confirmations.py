@@ -188,6 +188,16 @@ def require_confirmation(
     raise AppConfirmationRequired(confirmation)
 
 
+def require_ssh_confirmation(params: Mapping[str, object], confirmation: ConfirmationRequest) -> None:
+    """require_confirmation, where a yes to SSH that answers nobody covers SSH
+    that refuses by now. The other way round, or for another device, the
+    question is a new one."""
+    warned = {**confirmation.context, "ssh_silent": True}
+    if supplied_confirmation_id(params) == _confirmation_id(confirmation.operation, params, warned):
+        return
+    require_confirmation(params, confirmation)
+
+
 def require_disk_failing_confirmation(
     params: Mapping[str, object],
     confirmation: ConfirmationRequest,

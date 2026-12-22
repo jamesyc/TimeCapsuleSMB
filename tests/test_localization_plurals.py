@@ -15,7 +15,7 @@ import unittest
 
 from tests.fixtures import plural_categories
 from tests.fixtures.plural_categories import all_categories, integer_categories
-from tests.test_summaries import LANGUAGES, RESOURCES, STRING_LINE, catalog, placeholder_types
+from tests.test_summaries import LANGUAGES, RESOURCES, STRING_LINE, check_translation, catalog, placeholder_types
 
 
 # Project choices on top of CLDR. CLDR puts Portuguese 0 in "one", but
@@ -142,12 +142,12 @@ class PluralCatalogTests(unittest.TestCase):
     def test_no_translation_keeps_a_parenthesized_plural(self) -> None:
         for language in LANGUAGES:
             for key, text in catalog(language).items():
-                with self.subTest(language=language, key=key):
+                with check_translation(self, language=language, key=key):
                     self.assertIsNone(PARENTHESIZED_PLURAL.search(text), text)
             for key, entry in stringsdict(language).items():
                 for forms in variables(entry).values():
                     for text in forms.values():
-                        with self.subTest(language=language, key=key):
+                        with check_translation(self, language=language, key=key):
                             self.assertIsNone(PARENTHESIZED_PLURAL.search(text), text)
 
 

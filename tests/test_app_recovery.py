@@ -254,6 +254,31 @@ class AppRecoveryTests(unittest.TestCase):
         self.assertIn("another network with the same addresses", moved["message"])
         self.assertFalse(any("nplug" in step for step in [moved["message"], *moved["actions"]]))
 
+    def test_a_failure_that_may_be_this_mac_s_own_gets_the_card_without_the_unplug(self) -> None:
+        card, without = recovery_for("deploy", "device_unreachable"), recovery_for("deploy", "device_unreachable", no_unplug=True)
+        self.assertEqual(without["localization_key"], "device_unreachable.no_unplug")
+        self.assertEqual(without["actions"], [step for step in card["actions"] if "nplug" not in step])
+        self.assertEqual(len(without["actions"]), len(card["actions"]) - 1)
+        self.assertFalse(any("nplug" in step for step in cli_steps("deploy", ErrorCode.DEVICE_UNREACHABLE, no_unplug=True)))
+        # SSH that did not answer keeps its restart, without the unplug beside it.
+        self.assertEqual(recovery_for("deploy", "ssh_not_answering", no_unplug=True)["actions"],
+                         ["Wait 2 minutes, then try again.", "Try restarting the device in AirPort Utility."])
+        # So does a restart that did not finish, after the install as well.
+        for operation, key in (("fsck", "reboot_not_finished"), ("deploy", "deploy.reboot_not_finished")):
+            card = recovery_for(operation, "reboot_not_finished")
+            without = recovery_for(operation, "reboot_not_finished", no_unplug=True)
+            self.assertEqual((card["localization_key"], without["localization_key"]), (key, f"{key}.no_unplug"))
+            self.assertEqual(without["actions"], [step for step in card["actions"] if "nplug" not in step])
+            self.assertEqual(len(without["actions"]), len(card["actions"]) - 1)
+        # What was seen twice keeps its unplug.
+        self.assertEqual(recovery_for("deploy", "device_silent", no_unplug=True), recovery_for("deploy", "device_silent"))
+
+    def test_ssh_that_answers_nobody_is_not_told_to_be_turned_on(self) -> None:
+        for operation in ("deploy", "set-ssh"):
+            steps = cli_steps(operation, ErrorCode.SSH_NOT_ANSWERING)
+            self.assertEqual(steps[0], "Wait 2 minutes, then try again.")
+            self.assertFalse(any("--enable" in step for step in steps))
+
     def test_ssh_that_stayed_closed_after_a_finished_restart_says_to_try_again_first(self) -> None:
         # The device came back on a new boot and is on the network, so the
         # first step enables SSH again; unplugging comes only after that.
@@ -284,6 +309,35 @@ class AppRecoveryTests(unittest.TestCase):
                 self.assertNotIn("minutes", message)
                 self.assertIn("before the wait ended", message)
         self.assertNotIn("minutes", SSH_ENABLE_NO_RETURN_MESSAGE)
+
+    def test_no_way_that_adding_a_device_fails_suggests_a_checkup(self) -> None:
+        # Nothing is saved until configure succeeds, so there is no device to
+        # run one on. The other codes end only operations on a saved device,
+        # and reboot_to_enable_ssh turns reboot_not_finished into its own. The
+        # Add Device screen has no Checkup button to show.
+        for code in (
+            ErrorCode.REMOTE_ERROR, ErrorCode.OPERATION_FAILED, ErrorCode.CLIENT_OFFLINE, ErrorCode.DEVICE_OFF_NETWORK,
+            ErrorCode.DEVICE_UNREACHABLE, ErrorCode.DEVICE_SILENT, ErrorCode.CHECK_INTERRUPTED, ErrorCode.ACP_NO_ROUTE,
+            ErrorCode.LOCAL_NETWORK_FILTERED, ErrorCode.LINK_LOCAL_INTERFACE_GONE, ErrorCode.ACP_UNREACHABLE,
+            ErrorCode.ACP_STOPPED_ANSWERING, ErrorCode.SSH_NOT_ANSWERING, ErrorCode.SSH_DISABLED,
+            ErrorCode.REBOOT_NOT_REQUESTED, ErrorCode.REBOOT_NOT_STARTED, ErrorCode.RESTART_STUCK,
+            ErrorCode.CLIENT_LEFT_NETWORK, ErrorCode.RESTART_NOT_CHECKED, ErrorCode.SSH_ENABLE_TIMEOUT,
+            ErrorCode.SSH_CLOSED_AFTER_RESTART, ErrorCode.SSH_ENABLED_NOT_CHECKED, ErrorCode.ACPD_BROKEN,
+        ):
+            for no_unplug in (False, True):
+                with self.subTest(code=code, no_unplug=no_unplug):
+                    card = recovery_for("configure", code, no_unplug=no_unplug)
+                    self.assertFalse([step for step in (card["message"], *card["actions"]) if "Checkup" in step])
+                    self.assertFalse([step for step in cli_steps("configure", code, no_unplug=no_unplug) if "doctor" in step])
+
+    def test_a_mac_that_could_not_ask_for_the_restart_that_turns_ssh_on_is_not_told_to_unplug(self) -> None:
+        here, away = (recovery_for("configure", ErrorCode.REBOOT_NOT_REQUESTED, no_unplug=no_unplug) for no_unplug in (False, True))
+        self.assertIn("unplug it for 10 seconds", here["actions"][0])
+        self.assertEqual(away["localization_key"], "configure.reboot_not_requested.no_unplug")
+        self.assertFalse([step for step in away["actions"] if "unplug" in step])
+        for card in (here, away):
+            self.assertTrue(card["message"].endswith("SSH turns on when the device next restarts."))
+            self.assertEqual(card["suggested_operation"], "configure")
 
     def test_add_device_on_a_silent_address_gets_steps_without_a_checkup(self) -> None:
         # Add Device: nothing answers at the address while this Mac is on the
@@ -457,8 +511,9 @@ class AppRecoveryTests(unittest.TestCase):
         for code, info in entries:
             with self.subTest(key=info.localization_key):
                 payload = info.to_jsonable()
-                if code == ErrorCode.LOCAL_NETWORK_PERMISSION_DENIED:
-                    # A block's card: what the app sees about itself goes first.
+                if code in (ErrorCode.LOCAL_NETWORK_PERMISSION_DENIED, ErrorCode.ACP_NO_ROUTE):
+                    # A block's card, or the one it is the likeliest cause of:
+                    # what the app sees about itself goes first.
                     self.assertEqual(payload.get("local_network_block"), "proven")
                 elif recovery._BLOCKED_IF_AIRPORT_UTILITY_SEES_IT in info.actions:
                     # A block nothing proved: the app's steps only as a possibility.
@@ -468,7 +523,6 @@ class AppRecoveryTests(unittest.TestCase):
                     self.assertEqual(payload["actions"][-1], recovery._BLOCKED_IF_AIRPORT_UTILITY_SEES_IT)
                 else:
                     self.assertNotIn("local_network_block", payload)
-        # A proven block on any operation reads the block's card.
         self.assertEqual(recovery_for("deploy", ErrorCode.ACP_NO_ROUTE)["local_network_block"], "proven")
         self.assertEqual(recovery_for("discover", ErrorCode.LOCAL_NETWORK_PERMISSION_DENIED)["local_network_block"], "proven")
         self.assertEqual(recovery_for("set-ssh", ErrorCode.DEVICE_UNREACHABLE)["local_network_block"], "possible")
@@ -476,6 +530,35 @@ class AppRecoveryTests(unittest.TestCase):
             recovery_for("configure", ErrorCode.REMOTE_ERROR, stage="acp_port_probe")["local_network_block"], "possible",
         )
         self.assertNotIn("local_network_block", recovery_for("deploy", ErrorCode.LOCAL_NETWORK_FILTERED))
+
+    def test_a_connection_this_mac_refused_names_no_single_cause(self) -> None:
+        # Local Network access, a VPN, a firewall and a security app all give
+        # the same error: the setting's steps first, then the rest.
+        for operation in ("deploy", "set-ssh", "configure"):
+            card = recovery_for(operation, ErrorCode.ACP_NO_ROUTE)
+            self.assertEqual(card["title"], "This Mac refused the connection")
+            self.assertIn("may be blocking TimeCapsuleSMB from your local network, or a VPN, firewall or security app", card["message"])
+            block = recovery_for(operation, ErrorCode.LOCAL_NETWORK_PERMISSION_DENIED)
+            self.assertEqual(card["actions"][:-1], block["actions"])
+            self.assertIn("VPN or firewall", card["actions"][-1])
+
+    def test_a_restart_that_was_seen_is_never_said_to_be_unseen(self) -> None:
+        # The Mac left the network after the device had come back.
+        for operation, step in (("set-ssh", "Then run “Checkup”."), ("deploy", "Activate"), ("configure", "try again")):
+            with self.subTest(operation=operation):
+                card = recovery_for(operation, ErrorCode.RESTART_NOT_CHECKED)
+                self.assertIn("the device restarted", card["message"].replace("The", "the"))
+                self.assertIn("could check the result", card["message"])
+                self.assertIn("Connect this Mac to the device's network again", card["actions"][0])
+                self.assertIn(step, card["actions"][-1])
+                self.assertFalse([text for text in card["actions"] if "nplug" in text])
+
+    def test_what_went_wrong_while_turning_ssh_on_has_steps_that_fit(self) -> None:
+        stopped = recovery_for("set-ssh", ErrorCode.ACP_STOPPED_ANSWERING)
+        self.assertEqual(stopped["actions"][0], "Wait 2 minutes, then try again.")
+        self.assertIn("unplug", stopped["actions"][1])
+        # Nothing was sent and the port works again.
+        self.assertEqual(recovery_for("set-ssh", ErrorCode.ACP_CONNECTION_LOST)["actions"], ["Try again."])
 
     def test_a_mac_that_left_the_devices_network_gets_a_checkup_not_an_unplug(self) -> None:
         # The device may well be back: reconnect, then a Checkup says, without
@@ -616,8 +699,8 @@ class CliStepsTests(unittest.TestCase):
 
     def entries(self) -> list[tuple[str, ErrorCode, str | None, recovery.RecoveryInfo]]:
         """Every entry the CLI can print. The Local Network cards are not
-        among them: only the app raises their codes
-        (network.local_network_block_possible)."""
+        among them: a command lists its own causes for acp_no_route
+        (cli.context.error_with_next_steps)."""
         entries = (
             # doctor has no entries of its own, so each code reads its default.
             [("doctor", code, None, info) for code, info in recovery._DEFAULTS.items()]
@@ -741,7 +824,7 @@ class CliStepsTests(unittest.TestCase):
                 "If AirPort Utility can see the device but this command cannot, and it runs in a terminal app other than "
                 "Terminal, such as iTerm2 or Visual Studio Code, macOS is blocking that app: turn it on in System "
                 "Settings > Privacy & Security > Local Network.",
-                "Run `tcapsule doctor` to see which AirPorts answer on this network.",
+                "Run `tcapsule discover` to see which AirPorts answer on this network.",
             ),
         )
         # The CLI also runs on Linux, where a step about macOS has no use.
@@ -782,10 +865,24 @@ class FieldSituationCardTests(unittest.TestCase):
          'device_off_network', [], True),
         ('nothing answers and nothing says where this Mac is', 'deploy', 'device_unreachable', None,
          'device_unreachable', [], True),
+        ('this Mac slept or changed networks during the checks', 'deploy', 'check_interrupted', None,
+         'check_interrupted', [], True),
+        ("ACP's port answers and SSH's answers nobody", 'deploy', 'ssh_not_answering', None,
+         'ssh_not_answering', ['run_checkup'], True),
         ('a saved link-local address on an interface this Mac no longer has', 'deploy', 'link_local_interface_gone', None,
          'link_local_interface_gone', [], True),
-        ("macOS refuses this app's connections while SSH reaches the device", 'deploy', 'acp_no_route', None,
-         'local_network_permission_denied', ['open_system_settings', 'retry'], True),
+        ("this Mac refuses this app's connections while SSH reaches the device", 'deploy', 'acp_no_route', None,
+         'acp_no_route', ['open_system_settings', 'retry'], True),
+        ("ACPd went silent on the request that turns SSH on", 'set-ssh', 'acp_stopped_answering', None,
+         'acp_stopped_answering', [], True),
+        ('the connection failed for a moment before that request', 'configure', 'acp_connection_lost', None,
+         'acp_connection_lost', [], True),
+        ('the device restarted and then this Mac left its network', 'set-ssh', 'restart_not_checked', None,
+         'restart_not_checked', ['run_checkup'], True),
+        ('the same after an install', 'deploy', 'restart_not_checked', None,
+         'deploy.restart_not_checked', ['run_checkup'], True),
+        ('the same while adding the device', 'configure', 'restart_not_checked', None,
+         'configure.restart_not_checked', [], True),
         ('macOS blocks discovery', 'discover', 'local_network_permission_denied', None,
          'discover.local_network_permission_denied', ['open_system_settings', 'retry'], True),
         ("ACP blocked from this computer while the device's own ACP works", 'deploy', 'acp_unreachable', None,
@@ -836,6 +933,16 @@ class FieldSituationCardTests(unittest.TestCase):
          'acpd_broken', ['run_checkup'], True),
         ('the device did not answer just before the restart', 'deploy', 'reboot_not_requested', None,
          'deploy.reboot_not_requested', ['run_checkup'], True),
+        ('the same while adding the device, which is not saved yet', 'configure', 'reboot_not_requested', None,
+         'configure.reboot_not_requested', [], True),
+        ('SSH is on, and no check of the device got through', 'configure', 'ssh_enabled_not_checked', None,
+         'ssh_enabled_not_checked', [], True),
+        ('the device did not confirm that SSH stays off', 'set-ssh', 'ssh_disable_unconfirmed', None,
+         'ssh_disable_unconfirmed', ['open_ssh_access'], True),
+        ('this Mac has no network', 'deploy', 'client_offline', None,
+         'client_offline', [], True),
+        ('the device reported an error while it was added', 'configure', 'remote_error', None,
+         'configure.remote_error', [], True),
         ('the device did not restart when asked', 'configure', 'reboot_not_started', None,
          'reboot_not_started', [], True),
         ('no new start within the wait for SSH', 'configure', 'ssh_enable_timeout', None,

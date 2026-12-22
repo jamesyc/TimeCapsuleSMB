@@ -38,6 +38,8 @@ final class OperationCompletionTests: XCTestCase {
                 debug: .object(["current_host": .string("root@10.0.0.9")])
             ), true),
             ("unrelated failure", failure("deploy"), false),
+            // Discovery would see only this Mac's networks, and it has none.
+            ("this Mac is offline", BackendEvent(type: "error", operation: "deploy", code: "client_offline", message: "No network."), false),
             ("plain success", BackendEvent(type: "result", operation: "deploy", ok: true, payload: testDeployResultPayload()), false),
         ]
         for (name, outcome, looksAgain) in cases {

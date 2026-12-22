@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import sys
 import unittest
@@ -9,18 +10,24 @@ from types import SimpleNamespace
 from pathlib import Path
 from unittest import mock
 
+from tests.reboot_support import ssh_off_connect
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from timecapsulesmb.checks.home import HomeNetwork
+from timecapsulesmb.checks.network import LocalInterfaceNetwork, NetworkPlace
 from timecapsulesmb.cli.context import CommandContext
 from timecapsulesmb.cli.runtime import confirm, print_json
 from timecapsulesmb.core.config import ConfigError
 from timecapsulesmb.device.compat import DeviceCompatibility
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.device.probe import ProbedDeviceState, ProbeResult, SshAccessStatus
+from timecapsulesmb.transport.errors import SshError
+from timecapsulesmb.transport.local import Router
 from timecapsulesmb.transport.ssh import SshConnection
 
 
@@ -150,8 +157,8 @@ class CommandContextHelperTests(unittest.TestCase):
         from timecapsulesmb.services.runtime import DeviceAccessError
 
         cases = {
-            ("device_unreachable", ""): ("Run `tcapsule doctor`", "has no AirPort MAC"),
-            ("device_unreachable", "02:00:00:00:00:0a"): ("Run `tcapsule doctor`", None),
+            ("device_unreachable", ""): ("Run `tcapsule discover`", "has no AirPort MAC"),
+            ("device_unreachable", "02:00:00:00:00:0a"): ("Run `tcapsule discover`", None),
             # Silent with this computer on the same network may be a device
             # DHCP moved: without a MAC, commands cannot follow it.
             ("device_silent", ""): ("Unplug the device", "has no AirPort MAC"),
@@ -194,6 +201,63 @@ class CommandContextHelperTests(unittest.TestCase):
             text,
             "SSH is turned off on 10.0.0.2.\n\nNext steps:\n  1. Run `tcapsule set-ssh --enable`, then try again.",
         )
+
+    def test_a_mac_refusing_the_command_gets_the_causes_instead_of_the_app_s_steps(self) -> None:
+        from timecapsulesmb.checks.connection import CLI_NO_ROUTE_CHECKS
+        from timecapsulesmb.services.runtime import DeviceAccessError
+
+        for command in ("deploy", "fsck"):
+            with self.subTest(command=command):
+                text = self.exit_text(DeviceAccessError("Refused.", code="acp_no_route"), command=command)
+                self.assertEqual(text, f"Refused.\n\n{CLI_NO_ROUTE_CHECKS}")
+
+    def test_a_diagnosis_s_connect_errors_reach_telemetry_and_not_the_terminal(self) -> None:
+        # The words leave the errno out; telemetry finds these cases by it.
+        from timecapsulesmb.checks.connection import Attempt, Diagnosis, Evidence, Verdict
+        from timecapsulesmb.services.runtime import connection_error
+
+        refused = Attempt("[Errno 65] No route to host, without looking for the device")
+        found = Diagnosis("10.0.0.2", Verdict.REFUSED_HERE, Evidence(ssh=refused, acp=refused, seen=(refused, refused)))
+        context = CommandContext(mock.Mock(), "deploy", "deploy_started", "deploy_finished")
+        with self.assertRaises(SystemExit) as raised:
+            with context:
+                raise connection_error(found)
+        self.assertNotIn("Errno", str(raised.exception.code))
+        self.assertIn(
+            "Caused by: refused_here, turned_down/turned_down ([Errno 65] No route to host, without looking for the device)",
+            context.telemetry.emit.call_args.kwargs["error"],
+        )
+
+    def test_a_command_suggests_an_unplug_only_for_what_the_device_did(self) -> None:
+        from timecapsulesmb.checks.connection import Attempt, Diagnosis, Evidence, Verdict
+        from timecapsulesmb.services.acp_ssh import ACPUnreachableError
+        from timecapsulesmb.services.runtime import connection_error
+
+        for error, unplug in (("timed out", True), ("[Errno 65] No route to host, for an unknown reason", False)):
+            seen = Attempt(error)
+            found = Diagnosis("10.0.0.2", Verdict.UNKNOWN, Evidence(ssh=seen, acp=seen, seen=(seen, seen)))
+            # set-ssh and configure word an ACP failure themselves.
+            context = CommandContext(mock.Mock(), "set-ssh", "set_ssh_started", "set_ssh_finished")
+            for name, text in (
+                ("deploy", self.exit_text(connection_error(found))),
+                ("set-ssh", context.with_next_steps("x", ACPUnreachableError(found), code=found.code)),
+            ):
+                with self.subTest(error=error, command=name):
+                    self.assertIn("Next steps:", text)
+                    self.assertIs("unplug the device" in text, unplug)
+
+    def test_a_command_records_which_app_started_it_on_a_mac_only(self) -> None:
+        environment = {"__CFBundleIdentifier": "com.googlecode.iterm2", "SSH_CONNECTION": "10.0.0.9 5 10.0.0.2 22"}
+        # That it ran over SSH, never the addresses.
+        recorded = {"terminal_over_ssh": True, "terminal_bundle_id": "com.googlecode.iterm2"}
+        for platform, expected in (("darwin", recorded), ("linux", {})):
+            with self.subTest(platform=platform), mock.patch.dict("os.environ", environment), \
+                    mock.patch("timecapsulesmb.telemetry.operation.sys.platform", platform):
+                context = CommandContext(mock.Mock(), "deploy", "deploy_started", "deploy_finished")
+                with context:
+                    context.succeed()
+                sent = context.telemetry.emit.call_args.kwargs
+                self.assertEqual({key: value for key, value in sent.items() if key.startswith("terminal_")}, expected)
 
     def test_an_error_a_command_turned_into_its_exit_still_gets_its_steps(self) -> None:
         from timecapsulesmb.services.runtime import DeviceAccessError
@@ -260,6 +324,31 @@ class CommandContextHelperTests(unittest.TestCase):
                 self.assertTrue(error.startswith(slow))
                 self.assertIn("The disks could not be read.", error)
                 self.assertIn(f"Caused by: {self.TIMEOUT_TEXT}", error)
+
+    def test_a_mac_that_left_is_said_before_the_error_that_came_of_it(self) -> None:
+        lan = (LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)
+        for router, came_back, lead in (
+            ("bb:00:00:00:00:09", None, "is on a different network than when it last reached the device"),
+            ("bb:00:00:00:00:09", True, "The device restarted, but its result could not be checked."),
+            ("aa:00:00:00:00:01", True, None),
+        ):
+            context = CommandContext(mock.Mock(), "deploy", "deploy_started", "deploy_finished")
+            context.connection = SshConnection("root@10.0.0.2", "pw", "", home=HomeNetwork("aa:00:00:00:00:01"))
+            context.update_fields(device_came_back_after_reboot=came_back)
+            with self.subTest(router=router, came_back=came_back), \
+                    mock.patch("timecapsulesmb.checks.home.read_network_place",
+                               return_value=NetworkPlace(lan, (Router("en0", "10.0.0.1", router),))), \
+                    self.assertRaises(SystemExit) as raised:
+                with context:
+                    raise SshError("Connecting to the device failed, SSH error: Connection reset by peer")
+            text = str(raised.exception.code)
+            self.assertIn("Connection reset by peer", text)
+            if lead is None:
+                self.assertNotIn("could not be checked", text)
+                continue
+            self.assertLess(text.index(lead), text.index("Connection reset by peer"))
+            self.assertIn("onnect this computer to the device's network", text)
+            self.assertNotIn("nplug", text)
 
     def test_a_raw_timeout_keeps_its_text_once_in_telemetry(self) -> None:
         from timecapsulesmb.transport.errors import SshCommandTimeout, ssh_timeout_slow_device_message
@@ -370,11 +459,12 @@ class CommandContextHelperTests(unittest.TestCase):
         context = self.make_context()
         context.connection = self.make_connection()
         context.probe_state = ProbedDeviceState(
-            probe_result=ProbeResult(SshAccessStatus.CLOSED, "SSH is not reachable yet.", "", "", "", "unknown"),
+            probe_result=ProbeResult(SshAccessStatus.CLOSED, "SSH is not reachable yet.", "", "", "", "unknown",
+                                     ssh_port_error="[Errno 61] Connection refused"),
             compatibility=None,
         )
 
-        with mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=None):
+        with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect):
             with self.assertRaises(DeviceError) as raised:
                 context.require_compatibility()
 

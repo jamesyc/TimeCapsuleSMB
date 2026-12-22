@@ -514,7 +514,7 @@ class CliMainTests(CliTestCase):
 class SilentDeviceCommandTests(CliTestCase):
     """Every command that talks to the device, against one that answers
     nothing at its saved address: each ends with where this computer is
-    against the router configure saved (checks.network.silent_device), never
+    against the router configure saved (checks.connection), never
     a generic or raw SSH failure. The app operations have the same table
     (tests/test_app_api.py)."""
 
@@ -523,7 +523,9 @@ class SilentDeviceCommandTests(CliTestCase):
         ["flash", "--read-only"], ["set-ssh"], ["activate", "--yes"],
     )
 
-    def run_against_silent_device(self, argv: list[str], router_now: str, silence: str, *, held: bool = False) -> str:
+    def run_against_silent_device(self, argv: list[str], router_now: str, silence: str, *, mac: bool = False) -> str:
+        """`silence`: what every connect to the device gets. ssh gets no
+        answer either (tests/conftest.py)."""
         import ipaddress
 
         from timecapsulesmb.checks.network import LocalInterfaceNetwork, NetworkPlace
@@ -534,30 +536,28 @@ class SilentDeviceCommandTests(CliTestCase):
 
         networks = (LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)
         place = NetworkPlace(networks, (Router("en0", "10.0.0.1", router_now),))
-        timed_out = SshNetworkError(f"ssh: connect to host 10.0.0.2 port 22: {silence}")
+        ssh_error = SshNetworkError("ssh: connect to host 10.0.0.2 port 22: Operation timed out")
+        ssh = SshCommandProbeResult(ok=False, detail=str(ssh_error), error=ssh_error)
         output = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / ".env"
             config.write_text("TC_HOST=root@10.0.0.2\nTC_PASSWORD=pw\nTC_LAN_ROUTER_MAC=aa:00:00:00:00:01\n")
             with mock.patch("timecapsulesmb.services.runtime.probe_managed_connection_state",
                             return_value=failed_probe_state(SshAccessStatus.CLOSED, "SSH is not reachable yet.")), \
-                    mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=silence), \
-                    mock.patch("timecapsulesmb.checks.network.probe_ssh_command_conn",
-                               return_value=SshCommandProbeResult(ok=False, detail=str(timed_out), error=timed_out)), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=silence), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=silence), \
+                    mock.patch("timecapsulesmb.checks.connection.probe_ssh_command_conn", return_value=ssh), \
                     mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=networks), \
+                    mock.patch("timecapsulesmb.checks.network.local_lan_networks", return_value=networks), \
                     mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value=silence), \
                     mock.patch("timecapsulesmb.services.set_ssh.tcp_connect_error", return_value=silence), \
-                    mock.patch("timecapsulesmb.cli.set_ssh.tcp_open", return_value=False), \
                     mock.patch("timecapsulesmb.device.probe.read_airport_acp",
                                return_value=AirportAcpReading(password_matches=None, error=f"ACP receive failed: {silence}")), \
-                    mock.patch("timecapsulesmb.checks.network.read_network_place", return_value=place), \
-                    mock.patch("timecapsulesmb.checks.network.macos_may_hold_this_process", return_value=held), \
+                    mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=place), \
+                    mock.patch("timecapsulesmb.checks.connection.on_a_mac", return_value=mac), \
                     mock.patch("timecapsulesmb.discovery.bonjour.BonjourQuery.browse", return_value=(
                         BonjourDiscoverySnapshot([], []), BonjourQueryDiagnostics("zeroconf", [], 0, 0, 0, 0),
                     )), \
-                    mock.patch("sys.platform", "darwin" if held else sys.platform), \
+                    mock.patch("sys.platform", "darwin" if mac else sys.platform), \
                     redirect_stdout(output), redirect_stderr(output):
                 try:
                     rc = main([*argv, "--config", str(config)])
@@ -569,23 +569,49 @@ class SilentDeviceCommandTests(CliTestCase):
 
     def test_every_command_judges_a_silent_device_by_the_saved_router(self) -> None:
         # Silence is a timeout, the "Host is down" macOS gives for a device on
-        # its network that is off, or no route, which Linux gives for one gone
-        # from its link and nothing holds a process there.
+        # its network that is off, or no route after looking for the device.
         for silence in ("timed out", "[Errno 64] Host is down", "[Errno 113] No route to host"):
             for argv in self.COMMANDS:
                 self.assert_judged(argv, silence)
 
-    def test_a_terminal_app_macos_may_hold_is_not_told_the_device_is_silent(self) -> None:
-        # iTerm2 or Visual Studio Code without Local Network access: every
-        # connect gets no route and a .local name does not resolve, while the
-        # device is up, and Bonjour sees nothing. No unplug as the verdict: the
-        # generic card, or Checkup's Bonjour line, names the terminal app.
-        for silence in ("[Errno 65] No route to host", "[Errno 8] nodename nor servname provided, or not known"):
+    def test_a_failure_that_may_be_this_mac_s_own_gives_no_silence_verdict(self) -> None:
+        # No route that cannot be explained (an IPv6 address), or a name that
+        # does not resolve, while the device may be up. No unplug as the
+        # verdict: the card, or Checkup's Bonjour line, names the terminal app.
+        for silence in ("[Errno 65] No route to host, for an unknown reason",
+                        "[Errno 8] nodename nor servname provided, or not known"):
             for argv in self.COMMANDS:
                 with self.subTest(command=argv[0], silence=silence):
-                    text = self.run_against_silent_device(argv, "aa:00:00:00:00:01", silence, held=True)
+                    text = self.run_against_silent_device(argv, "aa:00:00:00:00:01", silence, mac=True)
                     self.assertNotIn("same network as when it last reached the device", text)
                     self.assertIn("terminal app other than Terminal", text)
+
+    def test_every_command_this_mac_refuses_says_so_with_what_to_check(self) -> None:
+        from timecapsulesmb.checks.connection import CLI_NO_ROUTE_CHECKS
+        from timecapsulesmb.checks.models import CheckResult
+
+        turned_down = "[Errno 65] No route to host, without looking for the device"
+        for argv in (["deploy", "--dry-run"], *self.COMMANDS):
+            with self.subTest(command=argv):
+                with mock.patch("timecapsulesmb.checks.doctor_steps.check_smb_port",
+                                return_value=CheckResult("FAIL", "no", {"error": turned_down})):
+                    text = self.run_against_silent_device(argv, "aa:00:00:00:00:01", turned_down, mac=True)
+                self.assertIn("This Mac did not let tcapsule connect to 10.0.0.2.", text)
+                self.assertIn('It got "No route to host" without looking for the device on the network.', text)
+                self.assertEqual(text.count(CLI_NO_ROUTE_CHECKS), 1)
+                self.assertNotIn("not answering", text)
+                self.assertNotIn("nplug", text)
+
+    def test_on_linux_no_command_blames_this_computer_or_asks_ssh_for_an_answer(self) -> None:
+        # Linux gives no route for a device gone from its link and refuses no
+        # program this way, so an ssh that would answer is never asked.
+        for argv in self.COMMANDS:
+            with self.subTest(command=argv[0]), mock.patch("sys.platform", "linux"), \
+                    mock.patch("timecapsulesmb.checks.connection.ask_ssh", side_effect=AssertionError("ssh was asked")):
+                text = self.run_against_silent_device(argv, "aa:00:00:00:00:01", "[Errno 113] No route to host")
+                self.assertNotIn("Things to check", text)
+                self.assertNotIn("did not let", text)
+                self.assertIn("is on the same network as when it last reached the device", text)
 
     def assert_judged(self, argv: list[str], silence: str) -> None:
         with self.subTest(command=argv[0], silence=silence, router="same"):

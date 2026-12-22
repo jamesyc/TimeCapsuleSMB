@@ -599,8 +599,9 @@ final class DeviceDashboardSession: ObservableObject, Identifiable {
     /// its saved link-local address is on an interface this Mac no longer has.
     /// A device that stayed silent while this Mac stayed on its network
     /// (device_silent, restart_stuck) may come back at another address once it
-    /// is unplugged. One this Mac is not on the network of (device_off_network)
-    /// is not looked for: discovery sees only this Mac's networks.
+    /// is unplugged. One this Mac is not on the network of (device_off_network,
+    /// client_offline) is not looked for: discovery sees only this Mac's
+    /// networks.
     static let addressOutcomeCodes: Set<String> = [
         "device_unreachable", "device_identity_mismatch", "reboot_not_finished", "link_local_interface_gone",
         "device_silent", "restart_stuck",

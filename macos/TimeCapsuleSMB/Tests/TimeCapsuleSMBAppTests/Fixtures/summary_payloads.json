@@ -558,7 +558,7 @@
         "host": "10.0.0.2",
         "schema_version": 1,
         "ssh_disabled_likely": true,
-        "ssh_port_error": null,
+        "ssh_port_error": "Connection refused",
         "ssh_port_reachable": false,
         "summary": "AirPort ACP is reachable, but SSH is closed.",
         "summary_args": [],
@@ -569,6 +569,28 @@
       "type": "result"
     },
     "name": "ssh_status_acp_only"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "set-ssh",
+      "payload": {
+        "acp_port_error": null,
+        "acp_port_reachable": true,
+        "host": "10.0.0.2",
+        "schema_version": 1,
+        "ssh_disabled_likely": false,
+        "ssh_port_error": "timed out",
+        "ssh_port_reachable": false,
+        "summary": "AirPort ACP is reachable, but SSH did not answer.",
+        "summary_args": [],
+        "summary_key": "ssh.acp_reachable_ssh_unanswered"
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "ssh_status_unanswered"
   },
   {
     "event": {
@@ -5807,7 +5829,7 @@
         "host": "10.0.0.2",
         "reboot_requested": true,
         "schema_version": 1,
-        "ssh_disabled_likely": true,
+        "ssh_disabled_likely": false,
         "ssh_final_reachable": false,
         "ssh_initially_reachable": false,
         "ssh_port_error": null,

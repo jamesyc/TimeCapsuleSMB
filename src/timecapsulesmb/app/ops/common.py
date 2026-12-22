@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from timecapsulesmb.checks.network import saved_router_mac
 from timecapsulesmb.app.context import AppOperationContext
 from timecapsulesmb.core.config import ATA_IDLE_MAX_SECONDS, DEFAULTS, AppConfig, effective_smb_security, parse_bool, vfs_aio_fork_enabled_in
 from timecapsulesmb.core.error_codes import ErrorCode
@@ -187,6 +186,7 @@ def resolve_request_target(
         command_name=context.operation,
         profile=profile,
         include_probe=include_probe,
+        say=context.to_operation_callbacks().message,
     )
     context.apply_managed_target(target)
     return target
@@ -199,7 +199,6 @@ def require_request_acpd_ready(
     try:
         require_acpd_ready(
             connection, context.to_operation_callbacks(), reading=context.reading_at(connection), restarts=restarts,
-            router_mac=saved_router_mac(context.config),
         )
     except DeviceAccessError as exc:
         raise AppOperationError(str(exc), code=exc.code) from exc
@@ -212,7 +211,7 @@ def require_request_ready_without_restart(
     restart, raising its code as an AppOperationError."""
     try:
         require_ready_without_restart(
-            connection, context.to_operation_callbacks(), router_mac=saved_router_mac(context.config),
+            connection, context.to_operation_callbacks(),
             disk_check=disk_check,
         )
     except DeviceAccessError as exc:

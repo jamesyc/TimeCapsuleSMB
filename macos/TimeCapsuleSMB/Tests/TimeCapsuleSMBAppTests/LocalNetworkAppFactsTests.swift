@@ -225,12 +225,12 @@ final class LocalNetworkAppFactsTests: XCTestCase {
 
     private func localNetworkError(
         code: String = "acp_no_route",
-        key: String = "local_network_permission_denied",
+        key: String = "acp_no_route",
         block: String? = "proven"
     ) throws -> BackendErrorViewModel {
         let recovery = try recoveryValue(
-            title: "Local Network access blocked",
-            actions: ["One.", "Two.", "Three.", "Four."],
+            title: "This Mac refused the connection",
+            actions: ["One.", "Two.", "Three.", "Four.", "Five."],
             suggestedOperation: "deploy",
             localizationKey: key,
             localNetworkBlock: block
@@ -247,7 +247,7 @@ final class LocalNetworkAppFactsTests: XCTestCase {
             diskImageCopies: ["/Volumes/TimeCapsuleSMB/TimeCapsuleSMB.app"],
             justUpdated: true
         )
-        for key in ["local_network_permission_denied", "discover.local_network_permission_denied"] {
+        for key in ["acp_no_route", "local_network_permission_denied"] {
             let card = RecoveryGuidancePresentation(error: try localNetworkError(key: key), localNetworkFacts: facts)
             let plain = RecoveryGuidancePresentation(error: try localNetworkError(key: key), localNetworkFacts: .empty)
             // The copies alone: one copy after another starting looks like
@@ -257,7 +257,26 @@ final class LocalNetworkAppFactsTests: XCTestCase {
                 "TimeCapsuleSMB is also on a mounted disk image (/Volumes/TimeCapsuleSMB/TimeCapsuleSMB.app). Eject it in Finder, then restart the Mac.",
             ], key)
             XCTAssertEqual(Array(card.steps.dropFirst(2)), plain.steps, key)
-            XCTAssertEqual(plain.steps.count, 4, key)
+            XCTAssertEqual(plain.steps.count, 5, key)
+        }
+    }
+
+    func testTheRefusalCardNamesEveryCauseInEveryLanguage() throws {
+        // macOS's setting, a VPN and a firewall refuse a connection alike: the
+        // setting's steps first, as on its own card, then the rest.
+        let originalLanguage = L10n.currentLanguage
+        defer { L10n.apply(language: originalLanguage) }
+        for language in AppLanguage.allCases where language != .system {
+            L10n.apply(language: language)
+            let card = RecoveryGuidancePresentation(error: try localNetworkError(), localNetworkFacts: .empty)
+            let block = RecoveryGuidancePresentation(
+                error: try localNetworkError(key: "local_network_permission_denied"), localNetworkFacts: .empty
+            )
+            XCTAssertEqual(Array(card.steps.prefix(4)), Array(block.steps.prefix(4)), "\(language)")
+            XCTAssertTrue(card.steps[4].contains("VPN"), "\(language): \(card.steps[4])")
+            XCTAssertNotEqual(card.title, block.title, "\(language)")
+            let line = L10n.string("doctor.check.acp_no_route")
+            XCTAssertTrue(line.contains("VPN") && line.contains("TimeCapsuleSMB"), "\(language): \(line)")
         }
     }
 
@@ -268,7 +287,7 @@ final class LocalNetworkAppFactsTests: XCTestCase {
         let facts = LocalNetworkAppFacts(otherCopies: [], diskImageCopies: [], justUpdated: true)
         let card = RecoveryGuidancePresentation(error: try localNetworkError(), localNetworkFacts: facts)
         XCTAssertEqual(card.steps.first, "TimeCapsuleSMB was updated a few minutes ago, and macOS can block a new version for a few minutes. Wait 2 minutes, then try again.")
-        XCTAssertEqual(card.steps.count, 5)
+        XCTAssertEqual(card.steps.count, 6)
         XCTAssertEqual(LocalNetworkAppFacts(otherCopies: [], diskImageCopies: [], justUpdated: false).localizedSteps, [])
     }
 
@@ -309,17 +328,17 @@ final class LocalNetworkAppFactsTests: XCTestCase {
                 error: try localNetworkError(code: "auth_failed", key: key, block: nil),
                 localNetworkFacts: { XCTFail("only a marked card asks"); return .empty }()
             )
-            XCTAssertEqual(card.steps.count, 4, key)
+            XCTAssertEqual(card.steps.count, 5, key)
         }
         // A kind a later helper may add is ignored, and the card still decodes.
         let error = try localNetworkError(block: "elsewhere")
         XCTAssertNil(error.recovery?.localNetworkBlock)
-        XCTAssertEqual(error.recovery?.localizationKey, "local_network_permission_denied")
+        XCTAssertEqual(error.recovery?.localizationKey, "acp_no_route")
         let card = RecoveryGuidancePresentation(
             error: error,
             localNetworkFacts: LocalNetworkAppFacts(otherCopies: ["/a.app"], diskImageCopies: [], justUpdated: false)
         )
-        XCTAssertEqual(card.steps.count, 4)
+        XCTAssertEqual(card.steps.count, 5)
     }
 
     func testASavedCardKeepsTheMark() throws {
@@ -366,6 +385,8 @@ final class LocalNetworkAppFactsTests: XCTestCase {
         let summary = DoctorSummary(payload: try testDoctorPayload(checks: [
             testDoctorCheck(status: "FAIL", message: "the helper's English line", domain: "computer", code: "device_silent"),
             testDoctorCheck(status: "FAIL", message: "the helper's English line", domain: "computer", code: "device_off_network"),
+            testDoctorCheck(status: "FAIL", message: "the helper's English line", domain: "computer", code: "check_interrupted"),
+            testDoctorCheck(status: "FAIL", message: "the helper's English line", domain: "computer", code: "client_offline"),
         ]).decode(DoctorPayload.self))
 
         XCTAssertEqual(summary.checks[0].localizedMessage(localNetworkFacts: .empty), L10n.string("doctor.check.device_silent"))
@@ -373,6 +394,17 @@ final class LocalNetworkAppFactsTests: XCTestCase {
                        L10n.string("doctor.check.device_off_network"))
         XCTAssertNotEqual(L10n.string("doctor.check.device_silent"), "doctor.check.device_silent")
         XCTAssertTrue(L10n.string("doctor.check.device_off_network").contains("Überprüfung"))
+        // This Mac slept or moved meanwhile, which says nothing of the device.
+        XCTAssertEqual(
+            summary.checks[2].localizedMessage(localNetworkFacts: .empty),
+            "Dieser Mac war im Ruhezustand oder hat das Netzwerk gewechselt, während das Gerät geprüft wurde. Versuchen Sie es erneut."
+        )
+        // This Mac has no network, which says nothing of the device either.
+        XCTAssertEqual(
+            summary.checks[3].localizedMessage(localNetworkFacts: .empty),
+            "TimeCapsuleSMB kann das Gerät nicht erreichen, solange dieser Mac offline ist. Verbinden Sie diesen Mac per Wi-Fi "
+                + "oder über einen LAN-Anschluss des Geräts mit dessen Netzwerk und versuchen Sie es erneut."
+        )
     }
 
     func testTheCheckupTabLooksUpWhatTheAppSeesOnlyForTheBlockLine() throws {

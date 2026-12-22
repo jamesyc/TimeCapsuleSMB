@@ -39,6 +39,7 @@ SUMMARY_KEYS: dict[str, tuple[str, ...]] = {
     "reachability.no_candidates": (),
     "ssh.reachable": (),
     "ssh.acp_reachable_ssh_closed": (),
+    "ssh.acp_reachable_ssh_unanswered": (),
     "ssh.unreachable": (),
     "ssh.already_enabled": (),
     "ssh.enable_requested": (),

@@ -15,9 +15,11 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from timecapsulesmb.transport import local
 from timecapsulesmb.transport.local import (
     command_exists,
     connect_answered,
+    connect_error_kind,
     connect_unanswered,
     FREE_PORT_ATTEMPTS,
     find_free_local_port,
@@ -28,6 +30,79 @@ from timecapsulesmb.transport.local import (
     scoped_tcp_connect_errors,
     tcp_connect_error,
 )
+
+
+class LookedForDeviceTests(unittest.TestCase):
+    """A Mac's "No route to host": nobody replied, or this Mac turned the
+    connect down before it looked for the device."""
+
+    # tests/conftest.py stubs the module's name; this is the function itself.
+    looked = staticmethod(local.looked_for_device)
+
+    @staticmethod
+    def table(flags: str | None, *, returncode: int = 0) -> mock.Mock:
+        text = "route: writing to routing socket: not in table\n" if flags is None else (
+            f"   route to: 10.0.0.2\ndestination: 10.0.0.2\n  interface: en0\n      flags: <{flags}>\n")
+        return mock.Mock(return_value=subprocess.CompletedProcess([], returncode, stdout=text, stderr=""))
+
+    def test_the_routing_table_tells_the_two_apart(self) -> None:
+        for name, address, flags, looked in (
+            ("nobody replied", "10.0.0.2", "UP,HOST,REJECT,DONE,LLINFO,WASCLONED,IFSCOPE,IFREF", True),
+            ("a known device, turned down", "10.0.0.2", "UP,HOST,DONE,LLINFO,WASCLONED,IFSCOPE,IFREF", False),
+            ("a device never looked for, turned down", "10.0.0.2", "UP,DONE,CLONING,STATIC", False),
+            ("behind a router", "192.0.2.1", "UP,GATEWAY,HOST,DONE,WASCLONED,IFSCOPE,IFREF,GLOBAL", None),
+            ("no route at all", "fe80::1234%bridge0", None, None),
+            ("IPv6 on its interface", "fe80::1234%en0", "UP,HOST,DONE,LLINFO,WASCLONED,IFSCOPE,IFREF", False),
+        ):
+            with self.subTest(name):
+                self.assertIs(self.looked(address, run=self.table(flags)), looked)
+
+    def test_an_ipv6_address_without_its_interface_is_not_looked_up(self) -> None:
+        run = self.table("UP,HOST,DONE")
+        self.assertIsNone(self.looked("fe80::1234", run=run))
+        run.assert_not_called()
+
+    def test_a_mac_whose_route_command_fails_cannot_tell(self) -> None:
+        for error in (FileNotFoundError("/sbin/route"), subprocess.TimeoutExpired("route", 5)):
+            with self.subTest(error=error):
+                self.assertIsNone(self.looked("10.0.0.2", run=mock.Mock(side_effect=error)))
+
+    def test_ipv6_is_asked_as_ipv6(self) -> None:
+        run = self.table("UP,HOST,DONE")
+        self.looked("fe80::1%en0", run=run)
+        self.assertEqual(run.call_args.args[0], ["/sbin/route", "-n", "get", "-inet6", "fe80::1%en0"])
+
+    def text(self, exc: OSError, address: str | None, *, looked: bool | None, platform: str = "darwin") -> tuple[str, str | None]:
+        with mock.patch.object(local.sys, "platform", platform), mock.patch.object(local, "looked_for_device", return_value=looked):
+            text = local.connect_error_text(exc, address)
+        return text, connect_error_kind(text)
+
+    def test_the_words_carry_the_difference(self) -> None:
+        no_route = OSError(errno.EHOSTUNREACH, "No route to host")
+        plain = f"[Errno {errno.EHOSTUNREACH}] No route to host"
+        self.assertEqual(self.text(no_route, "10.0.0.2", looked=True), (plain, "no_route"))
+        self.assertEqual(self.text(no_route, "10.0.0.2", looked=False), (f"{plain}, without looking for the device", "turned_down"))
+        self.assertEqual(self.text(no_route, "10.0.0.2", looked=None), (f"{plain}, for an unknown reason", "no_route_unclear"))
+        self.assertEqual(self.text(no_route, None, looked=False)[1], "no_route_unclear")
+        # Linux gives it for a device that is off, and refuses no program this way.
+        self.assertEqual(self.text(no_route, "10.0.0.2", looked=False, platform="linux"), (plain, "no_route"))
+        self.assertEqual(self.text(OSError(errno.ECONNREFUSED, "Connection refused"), "10.0.0.2", looked=False)[1], "refused")
+
+    def test_each_address_of_a_name_is_judged_by_itself(self) -> None:
+        # A .local name brings the device's LAN, 169.254 and fe80 addresses;
+        # the last needs its interface to be looked up.
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.2", 22)),
+                     (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::2", 22, 0, 17))]
+        sock = mock.MagicMock()
+        sock.__enter__.return_value.connect.side_effect = OSError(errno.EHOSTUNREACH, "No route to host")
+        with mock.patch.object(local.sys, "platform", "darwin"), \
+                mock.patch.object(local.socket, "getaddrinfo", return_value=addresses), \
+                mock.patch.object(local.socket, "socket", return_value=sock), \
+                mock.patch.object(local.socket, "if_indextoname", return_value="en0"), \
+                mock.patch.object(local, "looked_for_device", side_effect=lambda address: address == "10.0.0.2") as looked:
+            error = tcp_connect_error("tc.local", 22)
+        self.assertEqual({call.args[0] for call in looked.call_args_list}, {"10.0.0.2", "fe80::2%en0"})
+        self.assertEqual(connect_error_kind(error), "no_route+turned_down")
 
 
 class FakeLoopback:
@@ -451,9 +526,7 @@ class LanRoutersTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr="")
 
         runner = mock.Mock(side_effect=run)
-        primed: list[str] = []
-        routers = lan_routers(platform="darwin", run=runner, prime=primed.append, sleep=lambda _s: None, **kwargs)
-        return routers, runner, primed
+        return lan_routers(platform="darwin", run=runner, **kwargs), runner
 
     def test_an_older_netstat_layout_finds_the_interface_by_its_header(self) -> None:
         # macOS before 10.13 printed Refs and Use before Netif: the fourth
@@ -464,41 +537,25 @@ class LanRoutersTests(unittest.TestCase):
             "default            192.168.1.1        UGSc           12        0     en0\n"
             "127                127.0.0.1          UCS             0        0     lo0\n"
         )
-        routers, _runner, _primed = self.darwin({"/usr/sbin/netstat": old_layout, "/usr/sbin/arp": ARP_OUTPUT})
+        routers, _runner = self.darwin({"/usr/sbin/netstat": old_layout, "/usr/sbin/arp": ARP_OUTPUT})
 
         self.assertEqual(routers, (Router("en0", "192.168.1.1", "84:78:48:9e:04:51"),))
 
     def test_reads_every_default_router_and_its_hardware_address(self) -> None:
-        routers, runner, primed = self.darwin({"/usr/sbin/netstat": NETSTAT_OUTPUT, "/usr/sbin/arp": ARP_OUTPUT})
+        routers, runner = self.darwin({"/usr/sbin/netstat": NETSTAT_OUTPUT, "/usr/sbin/arp": ARP_OUTPUT})
 
         self.assertEqual(routers, (
             Router("en0", "192.168.1.1", "84:78:48:9e:04:51"),
             Router("en7", "192.168.1.1", "84:78:48:9e:04:51"),
-            # Not in the table, even after one datagram asked for it.
+            # Not in the table: nothing is sent to it to find out.
             Router("en1", "10.0.0.1", None),
         ))
-        self.assertEqual(primed, ["10.0.0.1"])
         commands = [call.args[0] for call in runner.call_args_list]
         self.assertEqual(commands, [
-            ["/usr/sbin/netstat", "-rn", "-f", "inet"], ["/usr/sbin/arp", "-an"], ["/usr/sbin/arp", "-an"],
+            ["/usr/sbin/netstat", "-rn", "-f", "inet"], ["/usr/sbin/arp", "-an"],
         ])
         self.assertTrue(all(call.kwargs["stdin"] is subprocess.DEVNULL for call in runner.call_args_list))
         self.assertTrue(all(call.kwargs["timeout"] == 5 for call in runner.call_args_list))
-
-    def test_a_router_resolved_after_the_datagram_is_read_again(self) -> None:
-        tables = iter(("", "? (10.0.0.1) at a:b:c:d:e:f on en1 ifscope [ethernet]\n"))
-        routes = "default            10.0.0.1           UGScg                 en1\n"
-        routers, _runner, primed = self.darwin({"/usr/sbin/netstat": routes, "/usr/sbin/arp": lambda: next(tables)})
-
-        self.assertEqual(routers, (Router("en1", "10.0.0.1", "0a:0b:0c:0d:0e:0f"),))
-        self.assertEqual(primed, ["10.0.0.1"])
-
-    def test_resolved_routers_are_not_sent_anything(self) -> None:
-        routes = "default            192.168.1.1        UGScg                 en0\n"
-        _routers, runner, primed = self.darwin({"/usr/sbin/netstat": routes, "/usr/sbin/arp": ARP_OUTPUT})
-
-        self.assertEqual(primed, [])
-        self.assertEqual(runner.call_count, 2)
 
     def test_no_route_or_a_failed_command_is_none(self) -> None:
         cases = (
@@ -513,7 +570,7 @@ class LanRoutersTests(unittest.TestCase):
 
     def test_an_unreadable_neighbour_table_leaves_the_hardware_addresses_unknown(self) -> None:
         routes = "default            192.168.1.1        UGScg                 en0\n"
-        routers, _runner, _primed = self.darwin(
+        routers, _runner = self.darwin(
             {"/usr/sbin/netstat": routes, "/usr/sbin/arp": subprocess.TimeoutExpired(["arp"], 5)},
         )
 
@@ -521,25 +578,21 @@ class LanRoutersTests(unittest.TestCase):
 
     def test_linux_reads_proc(self) -> None:
         files = {"/proc/net/route": LINUX_ROUTE, "/proc/net/arp": LINUX_ARP}
-        primed: list[str] = []
         runner = mock.Mock()
-        routers = lan_routers(
-            platform="linux", run=runner, read_text=files.__getitem__, prime=primed.append, sleep=lambda _s: None,
-        )
+        routers = lan_routers(platform="linux", run=runner, read_text=files.__getitem__)
 
         self.assertEqual(routers, (
             Router("wlan0", "192.168.1.1", "84:78:48:9e:04:51"),
             # An incomplete entry (flags 0x0, all-zero address) is no address.
             Router("eth0", "10.0.0.1", None),
         ))
-        self.assertEqual(primed, ["10.0.0.1"])
         runner.assert_not_called()
 
     def test_linux_without_proc_is_none(self) -> None:
         def missing(path: str) -> str:
             raise FileNotFoundError(2, "No such file", path)
 
-        self.assertEqual(lan_routers(platform="linux", read_text=missing, prime=lambda _a: None), ())
+        self.assertEqual(lan_routers(platform="linux", read_text=missing), ())
 
     def test_other_systems_read_nothing(self) -> None:
         runner = mock.Mock()

@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Mapping
 
+from timecapsulesmb.checks.home import HomeNetwork, home_of
 from timecapsulesmb.checks.network import router_mac_toward
 from timecapsulesmb.configure_defaults import existing_config_value_or_default, validated_value_or_empty
 from timecapsulesmb.core.config import (
@@ -42,6 +43,8 @@ from timecapsulesmb.device.probe import (
 from timecapsulesmb.discovery.bonjour import BonjourResolvedService
 from timecapsulesmb.integrations.acp import ACPAuthError, ACPError
 from timecapsulesmb.services.acp_ssh import AirportIdentityMismatchError, enable_ssh_with_port_preflight
+from timecapsulesmb.services.home_wait import HomeWait
+from timecapsulesmb.transport import deadline
 from timecapsulesmb.services.reboot import SSH_ENABLE_FAILURE_CODES, RebootFlowError, followed, reboot_to_enable_ssh
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.runtime import (
@@ -50,13 +53,16 @@ from timecapsulesmb.services.runtime import (
     SSH_PASSWORD_REJECTED_MESSAGE,
     DeviceAccessError,
     confirm_device_address,
+    left_network_error,
     ssh_password_error,
     ssh_user_not_root_error,
 )
-from timecapsulesmb.transport.local import connect_error_kind, connect_unanswered, normalize_hardware_address, tcp_connect_error
-from timecapsulesmb.transport.ssh import SshConnection
+from timecapsulesmb.transport.local import connect_unanswered, normalize_hardware_address
+from timecapsulesmb.transport.errors import SshNetworkError
+from timecapsulesmb.transport.ssh import SSH_LOGIN_SECONDS, SshConnection, close_ssh_masters
 
 # SSH's port did not answer, where a device with SSH off refuses it at once.
+SSH_PROBE_AFTER_RESTART_SECONDS = 60
 SSH_UNANSWERED_MESSAGE = "SSH did not answer. It may be turned off, or the device or the connection may be slow."
 
 
@@ -151,8 +157,8 @@ class ConfigureFlowRequest:
 class ConfigureFlowHooks:
     after_probe: Callable[[SshConnection, ProbedDeviceState], None] | None = None
     # Runs before configure checks AirPort ACP to turn SSH on, to refuse
-    # enabling SSH at all.
-    before_enable_ssh: Callable[[SshConnection, ProbedDeviceState], None] | None = None
+    # enabling SSH at all. Returns a new probe when SSH turned out to be on.
+    before_enable_ssh: Callable[[SshConnection, ProbedDeviceState], ProbedDeviceState | None] | None = None
     # Gets the address that answered AirPort ACP, just before SSH is turned on
     # there: the place to ask before a device reboots. The flag says SSH's
     # port only did not answer, so SSH may be on already.
@@ -192,26 +198,36 @@ def configure_ssh_target(
     return target
 
 
+def _saved_router_mac(request: ConfigureFlowRequest, host: str) -> str | None:
+    """The router toward the device that an earlier configure saved, when this
+    run is for the same device: at the saved address, or by its AirPort MAC.
+    It says nothing about a new device."""
+    record = request.selected_record
+    named = {request.expected_airport_mac, record.airport_mac if record is not None else None} - {None}
+    same_device = endpoint_host(request.existing.get("TC_HOST", "")) == endpoint_host(host)
+    if not same_device and request.existing.get("TC_AIRPORT_MAC") not in named:
+        return None
+    return normalize_hardware_address(request.existing.get("TC_LAN_ROUTER_MAC", ""))
+
+
 def enable_ssh_and_reprobe(
     connection: SshConnection,
     *,
     callbacks: OperationCallbacks | None = None,
     probe: Callable[[SshConnection], ProbedDeviceState] | None = None,
     record: BonjourResolvedService | None = None,
-    before_enable: Callable[[str], None] | None = None,
-    unanswered: bool = False,
-    router_mac: str | None = None,
-) -> tuple[SshConnection, ProbedDeviceState]:
-    """Turn SSH on through ACP, reboot, and probe again. `unanswered`: SSH's
-    port did not answer rather than refuse, so SSH may be on already.
-    `router_mac`: the router toward the device an earlier configure saved,
-    which judges an address where nothing answers (acp_ssh.ACPSilentError).
+    before_enable: Callable[[str, bool], None] | None = None,
+    ssh_error: str | None = None,
+) -> tuple[SshConnection, ProbedDeviceState, bool]:
+    """Turn SSH on through ACP, reboot, and probe again.
+    `ssh_error`: port 22's failed connect, which may only not have answered.
+    SSH that turns out to be on is probed as it is, and nothing is restarted.
 
     Returns the connection to the address SSH was turned on at, which moves
-    when the device is found at a new address by its AirPort MAC, and the new
-    probe. SSH that did not open in time raises ConfigureFlowError with
-    reboot.reboot_to_enable_ssh's code: whether the device came back at all
-    decides what the user does next.
+    when the device is found at a new address by its AirPort MAC, the new
+    probe, and whether the device was restarted. SSH that did not open in time
+    raises ConfigureFlowError with reboot.reboot_to_enable_ssh's code: whether
+    the device came back at all decides what the user does next.
     """
     callbacks = callbacks or OperationCallbacks()
     if probe is None:
@@ -220,18 +236,19 @@ def enable_ssh_and_reprobe(
         configure_acp_enable_attempted=True,
         ssh_initially_reachable=False,
     )
-    if unanswered:
+    if connect_unanswered(ssh_error):
         callbacks.message(f"\n{SSH_UNANSWERED_MESSAGE} Checking AirPort ACP so SSH can be turned on...")
     else:
         callbacks.message("\nSSH is not reachable. Checking AirPort ACP so SSH can be turned on...")
     try:
-        host = enable_ssh_with_port_preflight(
+        turned_on = enable_ssh_with_port_preflight(
             endpoint_host(connection.host),
             connection.password,
             callbacks=callbacks,
             record=record,
             before_enable=before_enable,
-            router_mac=router_mac,
+            home=home_of(connection),
+            ssh_error=ssh_error,
         )
     except ACPAuthError:
         callbacks.debug(
@@ -243,9 +260,15 @@ def enable_ssh_and_reprobe(
         callbacks.debug(configure_acp_enable_succeeded=False)
         raise
 
-    callbacks.debug(configure_acp_enable_succeeded=True)
+    host = turned_on.host
     if host != endpoint_host(connection.host):
         connection = replace(connection, host=canonical_ssh_target(host))
+    if turned_on.already_on:
+        callbacks.debug(configure_ssh_already_on=True)
+        callbacks.message("SSH is on after all, so nothing is restarted.")
+        callbacks.stage("ssh_probe_after_acp")
+        return connection, probe_connection_state(connection, ssh_works=True), False
+    callbacks.debug(configure_acp_enable_succeeded=True)
     try:
         connection = followed(
             connection,
@@ -253,6 +276,7 @@ def enable_ssh_and_reprobe(
                 host, connection.password, wait=True, callbacks=callbacks,
                 # The device's Wi-Fi name, for the hint if this Mac leaves it.
                 wifi_name=record.properties.get("raNm") if record is not None else None,
+                home=home_of(connection),
             ),
         )
     except RebootFlowError as exc:
@@ -263,7 +287,52 @@ def enable_ssh_and_reprobe(
 
     callbacks.update(ssh_final_reachable=True)
     callbacks.stage("ssh_probe_after_acp")
-    return connection, probe(connection)
+    return connection, _probe_after_restart(connection, probe, callbacks), True
+
+
+def _probe_after_restart(
+    connection: SshConnection, probe: Callable[[SshConnection], ProbedDeviceState], callbacks: OperationCallbacks,
+) -> ProbedDeviceState:
+    """The probe of a device whose SSH was just seen open. One whose connection
+    is lost is made again, as the runtime's checks are after a deploy
+    (services.home_wait). Raises ConfigureFlowError when none got through:
+    SSH is on by then, so trying again does not restart the device."""
+    wait = HomeWait(endpoint_host(connection.host), home_of(connection), SSH_PROBE_AFTER_RESTART_SECONDS,
+                    callbacks, "ssh_probe_after_acp", password=connection.password, extra=SSH_LOGIN_SECONDS)
+    interrupted = "This computer's network changed, or it slept, during the check."
+    why = interrupted
+    try:
+        while wait.remaining() > 0:
+            if wait.away() and not wait.until_home():
+                break
+            start = wait.begin()
+            try:
+                with deadline.limit(wait.limit):
+                    deadline.cap(None)
+                    state = probe(connection)
+                    if not state.probe_result.ssh_port_reachable:
+                        deadline.cap(None)
+                        state = probe_connection_state(connection, ssh_works=True)
+                why = state.probe_result.error or state.probe_result.ssh_port_error or "No answer."
+            except deadline.Expired:
+                state, why = None, "Timed out."
+            if wait.interrupted(start):
+                state, why = None, interrupted
+            if state and state.probe_result.ssh_status not in (SshAccessStatus.CLOSED, SshAccessStatus.TRANSPORT_FAILED):
+                return state
+            close_ssh_masters(endpoint_host(connection.host))
+            if not wait.until_home():
+                break
+        callbacks.debug(configure_failure_reason="ssh_not_checked_after_restart", configure_probe_error=why)
+        left = left_network_error(SshNetworkError(why), connection, came_back=True)
+        if left is not None:
+            raise ConfigureFlowError(left.message, code=left.code, detail=left.detail)
+        raise ConfigureFlowError(
+            "SSH is on and the device restarted, but it did not answer in time to be checked.",
+            code=ErrorCode.SSH_ENABLED_NOT_CHECKED, detail=why,
+        )
+    finally:
+        wait.clear()
 
 
 def observed_device_identity(
@@ -349,51 +418,34 @@ def run_configure_flow(
         if reading.password_matches and reading.airport_mac in request.saved_airport_macs:
             raise AirportAlreadySavedError(reading.airport_mac)
         confirmed = (host, reading)
-    connection = SshConnection(host, request.password, request.ssh_opts)
+    connection = SshConnection(
+        host, request.password, request.ssh_opts, home=HomeNetwork(
+            _saved_router_mac(request, host),
+            airport_mac=request.expected_airport_mac or (confirmed[1].airport_mac if confirmed else None),
+        ))
     probe_connection = request.probe or probe_connection_state
     probed_state = probe_connection(connection)
     if hooks.after_probe is not None:
         hooks.after_probe(connection, probed_state)
     probe = probed_state.probe_result
 
-    # A device with SSH off refuses port 22 at once. A connect that only did
-    # not answer may be a slow device or link: one more connect decides, and a
-    # port that answers it gets probed again.
-    ssh_port_unanswered = False
     # Set once this flow restarted the device to turn SSH on (below).
     restarted_for_ssh = False
-    if not probe.ssh_port_reachable and connect_unanswered(probe.ssh_port_error):
-        port_error = tcp_connect_error(endpoint_host(host), 22)
-        if port_error is None:
-            probed_state = probe_connection(connection)
-            if hooks.after_probe is not None:
-                hooks.after_probe(connection, probed_state)
-            probe = probed_state.probe_result
-        # The new probe's own connect can time out again after the port
-        # answered: still unanswered, not refused.
-        ssh_port_unanswered = connect_unanswered(port_error) or (
-            not probe.ssh_port_reachable and connect_unanswered(probe.ssh_port_error)
-        )
-        callbacks.update(ssh_port_second_look=connect_error_kind(port_error) or "open")
-
     if not probe.ssh_port_reachable:
         if not request.enable_ssh:
             raise ConfigureFlowError("SSH is not reachable and enable_ssh is false.", code=ErrorCode.SSH_UNREACHABLE)
-        if hooks.before_enable_ssh is not None:
-            hooks.before_enable_ssh(connection, probed_state)
+        works = hooks.before_enable_ssh(connection, probed_state) if hooks.before_enable_ssh is not None else None
+        if works is not None:
+            probed_state, probe = works, works.probe_result
+    if not probe.ssh_port_reachable:
         try:
-            connection, probed_state = enable_ssh_and_reprobe(
+            connection, probed_state, restarted_for_ssh = enable_ssh_and_reprobe(
                 connection,
                 callbacks=callbacks,
                 probe=probe_connection,
                 record=request.selected_record,
-                unanswered=ssh_port_unanswered,
-                # Configure run again on a device it set up before.
-                router_mac=normalize_hardware_address(request.existing.get("TC_LAN_ROUTER_MAC", "")),
-                before_enable=(
-                    (lambda acp_host: hooks.confirm_enable_ssh(acp_host, ssh_port_unanswered))
-                    if hooks.confirm_enable_ssh is not None else None
-                ),
+                ssh_error=probe.ssh_port_error,
+                before_enable=hooks.confirm_enable_ssh,
             )
         except ACPAuthError as exc:
             raise ConfigureFlowError(
@@ -405,7 +457,6 @@ def run_configure_flow(
             raise ConfigureFlowError(str(exc), code=ErrorCode.DEVICE_IDENTITY_MISMATCH) from exc
         except RebootFlowError as exc:
             raise ConfigureFlowError(str(exc), code=exc.code) from exc
-        restarted_for_ssh = True
         # The device answered at a new address: that is the one to save.
         values["TC_HOST"] = connection.host
         if hooks.after_probe is not None:
@@ -528,7 +579,7 @@ def run_configure_flow(
     values["TC_AIRPORT_MAC"] = airport_mac or ""
     # The router toward the device now, so a device that later answers
     # nothing is told apart from this computer being on another network
-    # (checks.network.silent_device). None through a router or a VPN.
+    # (checks.connection). None through a router or a VPN.
     values["TC_LAN_ROUTER_MAC"] = router_mac_toward(endpoint_host(values.get("TC_HOST") or connection.host)) or ""
 
     for removed_key, removed_reason in REMOVED_ENV_FILE_KEYS.items():

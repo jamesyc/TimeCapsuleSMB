@@ -1,21 +1,30 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
+from timecapsulesmb.checks.connection import Attempt, Verdict, away_from_home, diagnose, interrupted
+from timecapsulesmb.checks.home import HomeNetwork, home_of
 from timecapsulesmb.checks.network import SSH_PORT
 from timecapsulesmb.core.error_codes import ErrorCode
-from timecapsulesmb.core.net import endpoint_host
+from timecapsulesmb.core.net import canonical_ssh_target, endpoint_host, ipv4_literal, ipv6_literal
 from timecapsulesmb.core.summaries import Summary
-from timecapsulesmb.device.probe import AirportAcpReading
+from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.integrations.acp import ACP_PORT, DEVICE_ACP_PATH, ACPConnectionError
 from timecapsulesmb.services import storage as storage_service
-from timecapsulesmb.services.acp_ssh import enable_ssh_with_port_preflight
+from timecapsulesmb.services.acp_ssh import ACPUnreachableError, enable_ssh_with_port_preflight
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.reboot import reboot_device, reboot_to_enable_ssh
-from timecapsulesmb.transport.local import tcp_connect_error
-from timecapsulesmb.transport.errors import SshAuthenticationError
+from timecapsulesmb.services.runtime import connection_error
+from timecapsulesmb.transport.local import connect_answered, tcp_connect_error, tcp_peer
+from timecapsulesmb.transport.errors import (
+    SshAuthenticationError,
+    SshClientStoppedError,
+    SshConnectTimeout,
+    TransportError,
+    ssh_connection_failed,
+)
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh
 
 
@@ -26,10 +35,12 @@ class SetSshStatusResult:
     ssh_port_reachable: bool
     acp_port_error: str | None = None
     ssh_port_error: str | None = None
+    ssh_peer: str | None = None
 
     @property
     def ssh_disabled_likely(self) -> bool:
-        return self.acp_port_reachable and not self.ssh_port_reachable
+        """Only a refusal says so: SSH that did not answer may be on."""
+        return self.acp_port_reachable and Attempt(self.ssh_port_error).refused
 
     @property
     def summary(self) -> Summary:
@@ -37,6 +48,8 @@ class SetSshStatusResult:
             return Summary("ssh.reachable", "SSH is reachable.")
         if self.ssh_disabled_likely:
             return Summary("ssh.acp_reachable_ssh_closed", "AirPort ACP is reachable, but SSH is closed.")
+        if self.acp_port_reachable:
+            return Summary("ssh.acp_reachable_ssh_unanswered", "AirPort ACP is reachable, but SSH did not answer.")
         return Summary("ssh.unreachable", "AirPort ACP and SSH are not reachable.")
 
 
@@ -61,6 +74,14 @@ class SetSshAction(Enum):
     DISABLE = "disable_ssh"
     DISABLE_NOOP = "disable_noop"
     PROMPT_DISABLE = "prompt_disable_ssh"
+
+
+def ssh_unanswered_question(device: str) -> str:
+    """What to ask before turning SSH on where it answers nobody."""
+    return (
+        f"SSH on {device} did not answer. It may be turned off, or the device or the connection may be slow. "
+        "Enable SSH using AirPort ACP and reboot this AirPort device? If SSH was already on, the restart changes nothing."
+    )
 
 
 def select_set_ssh_action(*, explicit_enable: bool, explicit_disable: bool, ssh_open: bool) -> SetSshAction:
@@ -88,13 +109,21 @@ def probe_set_ssh_status(
         )
     tcp_probe = tcp_connect_error_func or tcp_connect_error
     acp_error = tcp_probe(target_host, ACP_PORT, timeout)
-    ssh_error = tcp_probe(target_host, SSH_PORT, timeout)
+    # A name without an address has none for the other port either.
+    ssh_peer = None
+    if Attempt(acp_error).unresolved:
+        ssh_error = acp_error
+    elif tcp_connect_error_func is None and not (ipv4_literal(target_host) or ipv6_literal(target_host)):
+        ssh_peer, ssh_error = tcp_peer(target_host, SSH_PORT, timeout)
+    else:
+        ssh_error = tcp_probe(target_host, SSH_PORT, timeout)
     return SetSshStatusResult(
         host=target_host,
         acp_port_reachable=acp_error is None,
         ssh_port_reachable=ssh_error is None,
         acp_port_error=acp_error,
         ssh_port_error=ssh_error,
+        ssh_peer=ssh_peer,
     )
 
 
@@ -103,10 +132,46 @@ def enable_failure_code(exc: ACPConnectionError, stage: str | None) -> ErrorCode
     port probe's own cause (services.acp_ssh, where this computer is included),
     else device_unreachable when neither SSH nor ACP answered at the saved
     address (the probe's stage, after which the app looks for the device
-    elsewhere), else remote_error."""
+    elsewhere, or a later step's connection could not be made and nothing
+    names a cause), else remote_error."""
     if exc.code is not None:
         return exc.code
-    return ErrorCode.DEVICE_UNREACHABLE if stage == "acp_port_probe" else ErrorCode.REMOTE_ERROR
+    unreachable = stage == "acp_port_probe" or isinstance(exc, ACPUnreachableError)
+    return ErrorCode.DEVICE_UNREACHABLE if unreachable else ErrorCode.REMOTE_ERROR
+
+
+def status_at_home(status: SetSshStatusResult, home: HomeNetwork) -> SetSshStatusResult:
+    """`status` for a look that must not take longer, as the app's background
+    check: SSH that answered on another network with the same addresses is
+    another host's, so nothing is known of the device's."""
+    if status.acp_port_reachable or not connect_answered(status.ssh_port_error):
+        return status
+    away = away_from_home(status.host, home, answered=True)
+    if away is None:
+        return status
+    return replace(status, ssh_port_reachable=False, ssh_port_error=away.message, acp_port_error=away.message)
+
+
+def settled_ssh_status(
+    status: SetSshStatusResult, home: HomeNetwork, *, say: Callable[[str], None] | None = None,
+) -> SetSshStatusResult:
+    """`status`, once it says for certain whether SSH is on: for work that goes
+    by that answer. An open port says so, and so does a refusal beside ACP that
+    opens: a refusal alone may be another host's. Both only on the device's
+    network. Otherwise the connection is diagnosed (checks.connection), and
+    what keeps the answer from being known is raised."""
+    answered = status.ssh_port_reachable or (status.acp_port_reachable and Attempt(status.ssh_port_error).refused)
+    if answered and away_from_home(status.host, home) is None:
+        return status
+    found = diagnose(
+        status.host, home, ssh=Attempt(status.ssh_port_error), acp=Attempt(status.acp_port_error), say=say)
+    if found.verdict is Verdict.WORKS_NOW:
+        return replace(status, ssh_port_reachable=True, ssh_port_error=None)
+    # With only ACP stuck, or blocked from here, the refusal is the device's.
+    refused = found.evidence.ssh is not None and found.evidence.ssh.refused
+    if found.verdict is Verdict.SSH_OFF or (refused and found.verdict in (Verdict.ACP_STUCK, Verdict.FILTERED)):
+        return replace(status, ssh_port_reachable=False, ssh_port_error=found.evidence.ssh.error)
+    raise connection_error(found)
 
 
 def enable_set_ssh(
@@ -116,16 +181,12 @@ def enable_set_ssh(
     callbacks: OperationCallbacks | None = None,
     initial: SetSshStatusResult | None = None,
     probe: Callable[[str], SetSshStatusResult] | None = None,
-    before_enable: Callable[[str], None] | None = None,
-    reading: AirportAcpReading | None = None,
-    router_mac: str | None = None,
+    before_enable: Callable[[str, bool], None] | None = None,
 ) -> SetSshResult:
     """Turn SSH on through ACP and reboot, unless it is already open.
     `before_enable` gets the address once its ACP answers, before anything
-    changes. `reading` is this command's earlier network read of the device
-    at this address (confirm_device_address): a failed one whose lookup
-    found the device still listed there shows a Local Network block
-    (enable_ssh_with_port_preflight)."""
+    changes, and whether SSH there answers nobody, so that it may be on
+    already (acp_ssh.enable_ssh_with_port_preflight)."""
     callbacks = callbacks or OperationCallbacks()
     target_host = endpoint_host(connection.host)
     initial_status = initial or (probe or probe_set_ssh_status)(connection.host)
@@ -134,9 +195,10 @@ def enable_set_ssh(
         acp_initially_reachable=initial_status.acp_port_reachable,
         acp_host=target_host,
     )
-    if initial_status.ssh_port_reachable:
+
+    def already_on(host: str) -> SetSshResult:
         return SetSshResult(
-            host=target_host,
+            host=host,
             action=SetSshAction.ENABLE_NOOP.value,
             ssh_initially_reachable=True,
             ssh_final_reachable=True,
@@ -148,11 +210,19 @@ def enable_set_ssh(
             summary=Summary("ssh.already_enabled", "SSH is already enabled."),
         )
 
-    target_host = enable_ssh_with_port_preflight(
+    if initial_status.ssh_port_reachable:
+        initial_status = settled_ssh_status(initial_status, home_of(connection), say=callbacks.message)
+    if initial_status.ssh_port_reachable:
+        return already_on(target_host)
+    turned_on = enable_ssh_with_port_preflight(
         target_host, connection.password, callbacks=callbacks, before_enable=before_enable,
-        listed_by_bonjour=reading is not None and reading.listed_by_bonjour, router_mac=router_mac,
+        ssh_error=initial_status.ssh_port_error, home=home_of(connection),
     )
-    moved = reboot_to_enable_ssh(target_host, connection.password, wait=not no_wait, callbacks=callbacks)
+    target_host = turned_on.host
+    if turned_on.already_on:
+        return already_on(target_host)
+    moved = reboot_to_enable_ssh(
+        target_host, connection.password, wait=not no_wait, callbacks=callbacks, home=home_of(connection))
     target_host = endpoint_host(moved or target_host)
     if no_wait:
         return SetSshResult(
@@ -214,10 +284,39 @@ def disable_set_ssh(
 
     # The restart that keeps SSH closed would take a volume that exists only
     # until then.
+    home = home_of(connection)
+    # Keep the logical target for ACP, persistence and reporting. OpenSSH
+    # uses the peer that actually answered on port 22 for this change.
+    ssh = (replace(connection, host=canonical_ssh_target(initial_status.ssh_peer))
+           if initial_status.ssh_peer else connection)
+    before = home.observe()
+    callbacks.work.setting = "unsent"
     callbacks.stage("check_in_memory_volumes")
-    storage_service.require_no_in_memory_volumes(connection, callbacks)
+    storage_service.require_no_in_memory_volumes(ssh, callbacks)
     callbacks.stage("disable_ssh")
-    disable_ssh_over_ssh(connection, log=callbacks.log)
+    if (between := away_from_home(target_host, home) or interrupted(target_host, home, before)) is not None:
+        raise connection_error(between)
+    callbacks.stop_if_disconnected()
+    callbacks.work.setting = "uncertain"
+    try:
+        disable_ssh_over_ssh(ssh, log=callbacks.log)
+        callbacks.work.setting = "accepted"
+    except SettingRejected:
+        callbacks.work.setting = "rejected"
+        raise
+    except TransportError as exc:
+        cut_short = ssh_connection_failed(exc) or isinstance(exc, SshClientStoppedError)
+        if isinstance(exc, SshConnectTimeout) or not cut_short:
+            # The command never started.
+            callbacks.work.setting = "unsent"
+            raise
+        away = away_from_home(target_host, home)
+        raise DeviceError(
+            f"The device did not confirm that SSH stays off after its next restart. {away.message if away else exc}",
+            code=ErrorCode.SSH_DISABLE_UNCONFIRMED,
+        ) from exc
+    finally:
+        callbacks.debug(setting_delivery=callbacks.work.setting)
     # SSH must stay closed on the new boot: the uptime proves the reboot,
     # which a closed port alone cannot.
     target_host = endpoint_host(reboot_device(
@@ -227,7 +326,7 @@ def disable_set_ssh(
         callbacks=callbacks,
         expect_ssh=False,
         up_timeout_message="Device went down after disable request but did not come back within timeout.",
-        ssh=connection,
+        ssh=ssh,
     ) or target_host)
     if no_wait:
         return SetSshResult(
@@ -260,19 +359,23 @@ def disable_set_ssh(
     )
 
 
+class SettingRejected(RuntimeError):
+    """The SSH session or the remote acp command explicitly refused the change."""
+
+
 def disable_ssh_over_ssh(connection: SshConnection, *, log: Callable[[str], None] | None = None) -> None:
     command = f"{DEVICE_ACP_PATH} remove dbug"
     try:
         proc = run_ssh(connection, command, check=False, timeout=30)
     except SshAuthenticationError as exc:
-        raise RuntimeError("SSH authentication failed while trying to disable SSH over SSH.") from exc
+        raise SettingRejected("SSH authentication failed while trying to disable SSH over SSH.") from exc
     out = proc.stdout or ""
     if proc.returncode == 0:
         _emit(log, f"Removed 'dbug' via: {command}")
     elif _dbug_property_already_absent(out):
         _emit(log, f"SSH debug flag 'dbug' already absent via: {command}")
     else:
-        raise RuntimeError(f"Failed to remove 'dbug' via on-device acp (rc={proc.returncode}). Output: {out}")
+        raise SettingRejected(f"Failed to remove 'dbug' via on-device acp (rc={proc.returncode}). Output: {out}")
 
 
 def _dbug_property_already_absent(output: str) -> bool:

@@ -71,6 +71,7 @@ from timecapsulesmb.checks.doctor_steps import (
     NATIVE_NBNS_READY,
     NATIVE_NBNS_STILL_STARTING,
 )
+from timecapsulesmb.checks.home import HomeNetwork
 from timecapsulesmb.checks.local_tools import check_required_local_tools
 from timecapsulesmb.install_validation import validate_ssh_askpass
 from timecapsulesmb.checks.doctor_steps import BONJOUR_OFF_LINK_CODE, DOCTOR_CODE_CLIENT_ON_UNSHARED_NETWORK
@@ -78,7 +79,8 @@ from tests.test_client_network import router_plan
 from tests.reboot_support import acp_password_answer, acp_reading
 from timecapsulesmb.checks.models import CheckResult
 from timecapsulesmb.services.doctor import doctor_finished_fields, doctor_report
-from timecapsulesmb.checks.network import LocalInterfaceNetwork, check_smb_port, check_ssh_login, closed_ssh_port_error
+from timecapsulesmb.checks.connection import CLI_NO_ROUTE_CHECKS, check_ssh_login
+from timecapsulesmb.checks.network import LocalInterfaceNetwork, check_smb_port
 from timecapsulesmb.core.net import RouteSelection
 from timecapsulesmb.checks.nbns import (
     NBNS_NEGATIVE_RESPONSE_CODE,
@@ -184,6 +186,8 @@ SAME_SUBNET_DEVICE_PROBE = DeviceIpv4SubnetsProbeResult(
     (DeviceIpv4Entry("bridge0", "10.0.0.2", "255.255.255.0", "10.0.0.255"),)
 )
 # This computer in the Doctor harness: on the device's network.
+# transport.local.connect_error_text of a connect this Mac refused itself.
+TURNED_DOWN = "[Errno 65] No route to host, without looking for the device"
 SAME_NETWORK_LOCAL_NETWORKS = (LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)
 
 
@@ -2287,10 +2291,10 @@ class CheckTests(unittest.TestCase):
         )
 
     def test_every_verdict_on_a_silent_device_skips_the_network_checks_of_its_address(self) -> None:
-        # Same network, another network or unknown: nothing answers at the
+        # Same network, another network, none or unknown: nothing answers at the
         # saved address, so Bonjour, SMB and NBNS checks of it would only fail
         # again, and the AirPorts this computer sees are listed instead.
-        for code in ("device_silent", "device_off_network", "device_unreachable"):
+        for code in ("device_silent", "device_off_network", "client_offline", "device_unreachable"):
             with self.subTest(code=code):
                 query = mock.Mock()
                 query.return_value.browse.return_value = (BonjourDiscoverySnapshot([], []), None)
@@ -2368,8 +2372,7 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(debug_fields["acpd_problems"], ["acp_port_unanswered"])
 
     def test_doctor_at_a_dead_address_says_when_no_airport_answers_or_bonjour_is_skipped(self) -> None:
-        # A terminal app macOS blocks gets neither ssh nor Bonjour through:
-        # both Bonjour lines end with the step that names its setting.
+        # macOS may be blocking the terminal app: both Bonjour lines end with the step that names its setting.
         with mock.patch("timecapsulesmb.checks.doctor_steps._terminal_app_hint", return_value=" <step>"):
             run, _query, _smb = self.run_doctor_against_a_dead_address([])
             self.assertIn("no AirPort answers Bonjour on this computer's networks <step>", [r.message for r in run.results])
@@ -3089,63 +3092,118 @@ class CheckTests(unittest.TestCase):
         run.compare = compare
         return run, lines, debug_fields
 
-    def run_doctor_with_a_no_route_read(self, client: dict[str, str], smb_port: mock.Mock):
-        """SSH works, and the ACP read and port 22 get Errno 65 from this
+    def run_doctor_with_a_no_route_read(
+        self, client: dict[str, str], smb_port: mock.Mock, extra_patches: dict[str, object] | None = None,
+        *, no_route: str = TURNED_DOWN,
+    ):
+        """SSH works, and the ACP read and port 22 get `no_route` from this
         program. ACPd's own listener answers through SSH: the path from this
         Mac is what fails."""
-        no_route = "Could not connect to ACP on 10.0.0.2:5009: [Errno 65] No route to host"
         with mock.patch.dict("os.environ", client), \
-                mock.patch("timecapsulesmb.checks.network.local_lan_networks", return_value=SAME_NETWORK_LOCAL_NETWORKS), \
-                mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value="[Errno 65] No route to host"), \
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=no_route), \
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers_network", return_value=True):
             return self.run_doctor_with_mocks(
-                device_reading=AirportAcpReading(password_matches=None, error=no_route),
+                device_reading=AirportAcpReading(
+                    password_matches=None, error=f"Could not connect to ACP on 10.0.0.2:5009: {no_route}"),
                 ssh_login=mock.Mock(status="PASS", message="ssh ok", details={}),
                 mdns_probe=mock.Mock(ready=True, detail="ok"),
                 read_active_smb_conf="",
                 xattr_result=mock.Mock(status="WARN", message="xattr skipped"),
-                extra_patches={"timecapsulesmb.checks.doctor_steps.check_smb_port": smb_port},
+                extra_patches={"timecapsulesmb.checks.doctor_steps.check_smb_port": smb_port, **(extra_patches or {})},
             )
 
-    def test_doctor_reports_a_local_network_block_when_ssh_works_but_this_programs_reads_get_no_route(self) -> None:
-        # 2d4ec41c and d372271d: SSH worked, the ACP read and the SMB port got
-        # Errno 65, and Checkup never said why.
+    def test_doctor_in_an_app_macos_refuses_says_so_once(self) -> None:
+        # SSH works, the ACP read and the SMB port do not: Checkup says why.
         smb_port = mock.Mock(side_effect=AssertionError("the SMB port is not checked from a blocked Mac"))
         run = self.run_doctor_with_a_no_route_read({"TCAPSULE_CLIENT": APP_CLIENT}, smb_port)
         block = [result for result in run.results if result.details.get("code") == "acp_no_route"]
         self.assertEqual(len(block), 1)
         self.assertEqual(block[0].status, "FAIL")
-        self.assertTrue(block[0].message.startswith("macOS refuses this Mac's connections to 10.0.0.2"))
-        self.assertEqual(block[0].details["local_network_block_proof"], "ssh")
+        self.assertIn("did not let TimeCapsuleSMB connect to 10.0.0.2", block[0].message)
+        self.assertIn("turn off any VPN or firewall", block[0].message)
         # It replaces "could not compare the saved password".
         self.assertFalse(any("could not compare" in result.message for result in run.results))
         skipped = next(result for result in run.results if result.details.get("code") == "network_not_checked")
         self.assertEqual(
             (skipped.status, skipped.message),
-            ("SKIP", "Bonjour, SMB and NBNS checks skipped: macOS refuses this Mac's connections to 10.0.0.2"),
+            ("SKIP", "Bonjour, SMB and NBNS checks skipped: this Mac refuses TimeCapsuleSMB's connections to 10.0.0.2"),
         )
 
-    def test_doctor_outside_the_app_checks_the_network_after_a_no_route_read(self) -> None:
-        # Outside the app nothing could prove a block (a terminal app macOS
-        # blocks refuses ssh too), so the network checks run and show the
-        # real cause.
+    def run_blocked_doctor_from_the_command_line(self, client: dict[str, str], **patches: mock.Mock):
+        smb_port = mock.Mock(return_value=CheckResult("WARN", "SMB not reachable", {"error": TURNED_DOWN}))
+        return self.run_doctor_with_a_no_route_read(client, smb_port, {
+            f"timecapsulesmb.checks.{name}": patch for name, patch in patches.items()
+        }), smb_port
+
+    def test_doctor_outside_the_app_says_this_mac_refuses_tcapsule(self) -> None:
+        # The read that cannot compare the saved password is where doctor
+        # meets the refusal: SSH itself passed.
+        for client in ({}, {"TCAPSULE_CLIENT": "homebrew"}):
+            with self.subTest(client=client):
+                run, _smb_port = self.run_blocked_doctor_from_the_command_line(client)
+                block = [result for result in run.results if result.details.get("code") == "acp_no_route"]
+                self.assertEqual([result.status for result in block], ["FAIL"])
+                self.assertIn("did not let tcapsule connect to 10.0.0.2.\n", block[0].message)
+                self.assertTrue(block[0].message.endswith(CLI_NO_ROUTE_CHECKS))
+                self.assertFalse(any("could not compare" in result.message for result in run.results))
+
+    def test_a_blocked_command_line_doctor_still_checks_the_network(self) -> None:
+        # Apple's own programs, such as dns-sd, get through. Only this
+        # program's connects to port 445 are left out, as the refusal they
+        # repeat.
+        bonjour = mock.Mock(wraps=_add_bonjour_results)
+        run, smb_port = self.run_blocked_doctor_from_the_command_line({}, **{"doctor._add_bonjour_results": bonjour})
+        bonjour.assert_called_once()
+        smb_port.assert_called()
+        messages = [f"{result.status} {result.message}" for result in run.results]
+        self.assertFalse([line for line in messages if "Bonjour, SMB and NBNS checks skipped" in line])
+        self.assertTrue([line for line in messages if line.startswith("SKIP SMB port 445 could not be checked at ")], messages)
+        self.assertFalse([line for line in messages if line.startswith("FAIL SMB")], messages)
+
+    def test_doctor_that_logged_in_never_says_ssh_is_not_reachable(self) -> None:
+        # The compatibility probe's own look at port 22 may be refused here,
+        # which would contradict the login that has just passed.
+        from timecapsulesmb.device.probe import probe_connection_state
+
+        connection = SshConnection("root@10.0.0.2", "pw", "")
+        with mock.patch("timecapsulesmb.device.probe.tcp_connect_error", return_value="[Errno 65] No route to host") as look, \
+                mock.patch("timecapsulesmb.device.probe._probe_remote_os_info_conn",
+                           return_value=("NetBSD", "6.0", "evbarm", False)), \
+                mock.patch("timecapsulesmb.device.probe._probe_remote_elf_endianness_result_conn",
+                           return_value=mock.Mock(endianness="little", detail=None)), \
+                mock.patch("timecapsulesmb.device.probe.probe_remote_airport_identity_conn",
+                           return_value=mock.Mock(model="TimeCapsule8,119", syap="119", airport_mac=None)):
+            self.assertEqual(probe_connection_state(connection).probe_result.error, "SSH is not reachable yet.")
+            look.reset_mock()
+            state = probe_connection_state(connection, ssh_works=True)
+        look.assert_not_called()
+        self.assertTrue(state.probe_result.ssh_authenticated)
+        # Doctor asks for the second form.
+        probe = mock.Mock(return_value=state)
+        self.run_blocked_doctor_from_the_command_line({}, **{"doctor_steps.probe_connection_state": probe})
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.kwargs, {"ssh_works": True})
+
+    def test_doctor_checks_the_network_after_a_no_route_read_that_looked_for_the_device(self) -> None:
+        # As on Linux, which refuses no program this way: the network checks
+        # run and show the real cause.
         for client in ({}, {"TCAPSULE_CLIENT": "homebrew"}):
             with self.subTest(client=client):
                 smb_port = mock.Mock(return_value=CheckResult("WARN", "SMB not reachable at 10.0.0.2:445"))
-                run = self.run_doctor_with_a_no_route_read(client, smb_port)
+                run = self.run_doctor_with_a_no_route_read(client, smb_port, no_route="[Errno 113] No route to host")
                 self.assertFalse(any(result.details.get("code") == "acp_no_route" for result in run.results))
                 self.assertFalse(any(result.details.get("code") == "network_not_checked" for result in run.results))
                 self.assertTrue(any("could not compare" in result.message for result in run.results))
                 smb_port.assert_called()
 
     def test_doctor_keeps_a_read_that_merely_failed_as_unknown(self) -> None:
-        # A timeout, or no route that port 22 gets past, is not a block.
-        for error, retry in (("ACP receive failed: timed out", "[Errno 65] No route to host"),
-                             ("Could not connect to ACP on 10.0.0.2:5009: [Errno 65] No route to host", None)):
+        # A timeout says nothing of this Mac, and a refusal that a connect
+        # gets past by now is over.
+        for error, retry in (("ACP receive failed: timed out", TURNED_DOWN),
+                             (f"Could not connect to ACP on 10.0.0.2:5009: {TURNED_DOWN}", None)):
             with self.subTest(error=error, retry=retry), \
-                    mock.patch("timecapsulesmb.checks.network.local_lan_networks", return_value=SAME_NETWORK_LOCAL_NETWORKS), \
                     mock.patch.dict("os.environ", {"TCAPSULE_CLIENT": APP_CLIENT}), \
-                    mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=retry), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=retry), \
                     mock.patch("timecapsulesmb.device.acpd.acpd_answers_network", return_value=True):
                 _run, lines, _debug = self.run_doctor_with_password_answer(
                     None, device_reading=AirportAcpReading(password_matches=None, error=error),
@@ -3153,10 +3211,11 @@ class CheckTests(unittest.TestCase):
                 self.assertEqual([line.status for line in lines], ["INFO"])
 
     def test_doctor_skips_the_network_checks_after_an_ssh_line_that_found_a_block(self) -> None:
-        block = CheckResult("FAIL", "macOS refuses this Mac's connections to 10.0.0.2", {"code": "acp_no_route"})
-        run = self.run_doctor_with_mocks(ssh_login=block)
+        block = CheckResult("FAIL", "This Mac did not let TimeCapsuleSMB connect to 10.0.0.2", {"code": "acp_no_route"})
+        with mock.patch.dict("os.environ", {"TCAPSULE_CLIENT": APP_CLIENT}):
+            run = self.run_doctor_with_mocks(ssh_login=block)
         skipped = next(result for result in run.results if result.details.get("code") == "network_not_checked")
-        self.assertEqual(skipped.message, "Bonjour, SMB and NBNS checks skipped: macOS refuses this Mac's connections to 10.0.0.2")
+        self.assertEqual(skipped.message, "Bonjour, SMB and NBNS checks skipped: this Mac refuses TimeCapsuleSMB's connections to 10.0.0.2")
         run.mocks.check_smb_port.assert_not_called()
 
     def test_doctor_lists_the_airports_after_a_link_local_address_on_a_missing_interface(self) -> None:
@@ -3307,7 +3366,7 @@ class CheckTests(unittest.TestCase):
         )
         self.assertFalse(run.fatal)
         self.assertTrue(any(result.status == "PASS" and result.message == "ssh ok" for result in run.results))
-        run.mocks.check_ssh_login.assert_called_once_with(connection, router_mac=None)
+        run.mocks.check_ssh_login.assert_called_once_with(connection)
 
     def test_run_doctor_checks_reports_managed_mdns_takeover_state(self) -> None:
         debug_fields: dict[str, object] = {}
@@ -4677,14 +4736,51 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(run.debug_fields["remote_kernel_table_full"], [])
         self.assertTrue(run.fatal)
 
-    def test_run_doctor_checks_passes_an_apple_acpd_that_answers_the_network_through_ssh(self) -> None:
-        # Only the path from this computer is blocked: not ACPd's problem.
-        with mock.patch("timecapsulesmb.device.acpd.acpd_answers_network", return_value=True) as network:
-            run = self.run_doctor_with_process_snapshot(self.HEALTHY_SMBD_ROW, device_reading=self.UNANSWERED_ACP_READ)
+    def run_doctor_with_acp_unanswered_here(self, acp_error: str | None, *, client: dict[str, str] | None = None, ssh_port: str | None = None):
+        """ACPd answers the network through SSH, and not this program: its
+        connects to ACP's port get `acp_error`, to port 22 `ssh_port`."""
+        reading = AirportAcpReading(password_matches=None, error=f"Could not connect to ACP on 10.0.0.2:5009: {acp_error or 'timed out'}")
+        with mock.patch("timecapsulesmb.device.acpd.acpd_answers_network", return_value=True) as self.network, \
+                mock.patch.dict("os.environ", client or {}), \
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error",
+                           side_effect=lambda _host, port, _timeout: acp_error if port == 5009 else ssh_port):
+            return self.run_doctor_with_process_snapshot(self.HEALTHY_SMBD_ROW, device_reading=reading)
 
-        network.assert_called_once()
-        self.assertEqual(self.apple_acpd_failures(run), [])
-        self.assertEqual(run.debug_fields["acpd_problems"], [])
+    def test_run_doctor_checks_warns_when_only_acp_is_blocked_from_this_computer(self) -> None:
+        # Not ACPd's problem, and file sharing may work: a warning, about this
+        # computer. Without it nothing here says why deploy will refuse.
+        for acp_error in (TURNED_DOWN, "[Errno 1] Operation not permitted", "timed out"):
+            for client in ({}, {"TCAPSULE_CLIENT": APP_CLIENT}):
+                with self.subTest(acp_error=acp_error, client=client):
+                    run = self.run_doctor_with_acp_unanswered_here(acp_error, client=client)
+                    self.network.assert_called_once()
+                    self.assertEqual(self.apple_acpd_failures(run), [])
+                    self.assertEqual(run.debug_fields["acpd_problems"], [])
+                    blocked = [result for result in run.results if result.details.get("code") == "acp_unreachable"]
+                    self.assertEqual([(result.status, result.domain) for result in blocked], [("WARN", "computer")])
+                    self.assertIn(f"cannot reach AirPort ACP at 10.0.0.2 on port 5009 ({acp_error})", blocked[0].message)
+                    self.assertIn("deploy and other commands that restart the device refuse to run", blocked[0].message)
+                    # SMB and Bonjour may work, so they are checked.
+                    self.assertFalse([result for result in run.results if result.details.get("code") == "network_not_checked"])
+
+    def test_run_doctor_checks_says_nothing_of_one_missed_acp_read(self) -> None:
+        with mock.patch("timecapsulesmb.checks.doctor_steps.read_admin_password", return_value=acp_reading(True)) as retry:
+            run = self.run_doctor_with_acp_unanswered_here(None)
+        self.network.assert_called_once()
+        retry.assert_called_once()
+        self.assertFalse([result for result in run.results if result.details.get("code") == "acp_unreachable"])
+
+    def test_tcp_reopens_but_the_authenticated_acp_retry_still_times_out(self) -> None:
+        run = self.run_doctor_with_acp_unanswered_here(None)
+        warnings = [r for r in run.results if r.details.get("code") == "acp_unreachable"]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0].status, "WARN")
+        self.assertIn("timed out", warnings[0].message)
+
+    def test_run_doctor_checks_reports_a_mac_that_refuses_every_port_once(self) -> None:
+        run = self.run_doctor_with_acp_unanswered_here(TURNED_DOWN, client={"TCAPSULE_CLIENT": APP_CLIENT}, ssh_port=TURNED_DOWN)
+        codes = [result.details.get("code") for result in run.results]
+        self.assertEqual((codes.count("acp_no_route"), codes.count("acp_unreachable")), (1, 0))
 
     def test_run_doctor_checks_reads_apple_acpd_through_ssh_only_after_an_unanswered_read(self) -> None:
         for reading in (None, AirportAcpReading(password_matches=True)):
@@ -7432,7 +7528,7 @@ class CheckTests(unittest.TestCase):
             with self.subTest(code=code, error=type(error).__name__):
                 # Port 22 answers: the failure is the SSH session's.
                 with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=error), \
-                        mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=None):
+                        mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=None):
                     result = check_ssh_login(connection)
                 self.assertEqual((result.status, result.details["code"]), ("FAIL", code))
         # ssh ran, and the command itself failed on the device.
@@ -7525,7 +7621,7 @@ class CheckTests(unittest.TestCase):
     def test_check_ssh_login_uses_configured_ssh_transport(self) -> None:
         connection = SshConnection("root@192.168.1.118", "pw", "-o ProxyCommand=jump")
         with mock.patch(
-            "timecapsulesmb.checks.network.probe_ssh_command_conn",
+            "timecapsulesmb.checks.connection.probe_ssh_command_conn",
             return_value=mock.Mock(ok=True, detail="ok"),
         ) as probe_mock:
             result = check_ssh_login(connection)
@@ -7540,9 +7636,9 @@ class CheckTests(unittest.TestCase):
     def test_check_ssh_login_reports_friendlier_ssh_transport_error(self) -> None:
         connection = SshConnection("root@192.168.1.118", "pw", "-o LocalForward=127.0.0.1:108:127.0.0.1:108")
         with mock.patch(
-            "timecapsulesmb.checks.network.probe_ssh_command_conn",
+            "timecapsulesmb.checks.connection.probe_ssh_command_conn",
             return_value=mock.Mock(ok=False, detail="Connecting to the device failed, SSH error: bind [127.0.0.1]:108: Permission denied"),
-        ), mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=None):
+        ), mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=None):
             result = check_ssh_login(connection)
         self.assertEqual(result.status, "FAIL")
         self.assertEqual(
@@ -7555,7 +7651,7 @@ class CheckTests(unittest.TestCase):
         connect = mock.Mock(side_effect=lambda _host, port, _timeout: ports[port])
         timed_out = SshCommandTimeout("Timed out waiting for ssh command to finish: /bin/echo ok")
         with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=timed_out), \
-                mock.patch("timecapsulesmb.checks.network.tcp_connect_error", connect):
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", connect):
             return check_ssh_login(connection), connect
 
     def test_an_address_nothing_answers_at_is_unreachable_not_a_slow_command(self) -> None:
@@ -7588,24 +7684,21 @@ class CheckTests(unittest.TestCase):
                 timed_out = SshCommandTimeout("Timed out waiting for ssh command to finish: /bin/echo ok")
                 place = NetworkPlace(networks, (Router("en0", "10.0.0.1", now),))
                 with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=timed_out), \
-                        mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value="timed out"), \
-                        mock.patch("timecapsulesmb.checks.network.read_network_place", return_value=place):
-                    result = check_ssh_login(connection, router_mac="aa:00:00:00:00:01")
+                        mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="timed out"), \
+                        mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=place):
+                    result = check_ssh_login(replace(connection, home=HomeNetwork("aa:00:00:00:00:01")))
                 self.assertEqual(result.status, "FAIL")
                 self.assertEqual(result.details["code"], code)
-                self.assertIn("neither SSH port 22 nor AirPort ACP port 5009 is reachable", result.message)
+                self.assertIn("either SSH port 22 nor AirPort ACP port 5009 is reachable", result.message)
                 self.assertIn(words, result.message)
                 self.assertEqual(result.details["router_mac_now"], now)
 
-    def test_a_refused_acp_port_keeps_the_plain_line(self) -> None:
-        # A refusal is a host that answered: Checkup says what it saw, without
-        # a verdict on where this computer is.
-        with mock.patch("timecapsulesmb.checks.network.read_network_place") as read:
-            result, _connect = self.check_unanswered_ssh({22: "timed out", 5009: "Connection refused"})
+    def test_a_refused_acp_port_is_a_host_that_answers(self) -> None:
+        # The device without its services, or another host: not silent.
+        result, _connect = self.check_unanswered_ssh({22: "timed out", 5009: "Connection refused"})
 
         self.assertEqual(result.details["code"], "device_unreachable")
-        self.assertNotIn("client_place", result.details)
-        read.assert_not_called()
+        self.assertIn("Something answers at the device's address", result.message)
 
     def test_ssh_off_with_acp_answering_says_so(self) -> None:
         result, _connect = self.check_unanswered_ssh({22: "Connection refused", 5009: None})
@@ -7647,60 +7740,17 @@ class CheckTests(unittest.TestCase):
                     "connection. Unplug the device, wait 10 seconds, plug it back in and wait 2 minutes, then check again",
                 )
                 self.assertEqual((result.details["ssh_port_error"], result.details["acp_port_error"]), (ports[22], acp_error))
-                # Port 22's own answer is reused, not asked again.
-                self.assertEqual([call.args[:2] for call in connect.call_args_list], [("10.0.0.5", 22), ("10.0.0.5", 5009)])
-
-    def closed_port(self, ports: dict[int, str | None], **kwargs):
-        connect = mock.Mock(side_effect=lambda _host, port, _timeout: ports[port])
-        with mock.patch("timecapsulesmb.checks.network.tcp_connect_error", connect):
-            closed = closed_ssh_port_error("10.0.0.5", **kwargs)
-        return closed, [call.args[1] for call in connect.call_args_list]
-
-    def test_a_closed_ssh_port_asks_port_22_only_when_acp_goes_unanswered(self) -> None:
-        # Commands that failed their SSH probe have no port 22 error to give.
-        cases = {
-            "ACP answers": ({5009: None, 22: "Connection refused"}, "ssh_disabled", [5009]),
-            "ACP refused": ({5009: "Connection refused", 22: "Connection refused"}, "device_unreachable", [5009]),
-            "ACP host down": ({5009: "[Errno 64] Host is down", 22: "Connection refused"}, "device_unreachable", [5009]),
-            "ACP silent, SSH refuses": ({5009: "timed out", 22: "Connection refused"}, "acpd_broken", [5009, 22]),
-            "ACP silent, SSH just opened": ({5009: "timed out", 22: None}, "acpd_broken", [5009, 22]),
-            "nothing answers": ({5009: "timed out", 22: "timed out"}, "device_unreachable", [5009, 22]),
-        }
-        for case, (ports, code, asked) in cases.items():
-            with self.subTest(case=case):
-                closed, ports_asked = self.closed_port(ports)
-
-                self.assertEqual(closed.code, code)
-                self.assertEqual(ports_asked, asked)
-
-    def test_a_stuck_acpd_reads_as_the_device_answering_without_acp(self) -> None:
-        closed, _asked = self.closed_port({5009: "timed out", 22: "Connection refused"})
-
-        self.assertEqual(
-            closed.message, "The device answers on the network, but its AirPort service does not.",
-        )
-        self.assertEqual(
-            closed.detail, "AirPort ACP port 5009 does not answer at 10.0.0.5 (timed out), while SSH port 22 refused a connection.",
-        )
-        self.assertEqual(closed.details, {"acp_port_error": "timed out", "acpd_problem": "acp_port_unanswered"})
-        self.assertEqual(closed.code, "acpd_broken")
-
-    def test_a_stuck_acpd_error_says_how_port_22_answered(self) -> None:
-        # Commands' errors carry only this text, so it keeps the evidence: a
-        # refusal (SSH off) or a connect (SSH opened since the probe).
-        for ssh_error, verb in (("Connection refused", "refused"), (None, "accepted")):
-            with self.subTest(verb=verb):
-                closed, _asked = self.closed_port({5009: "timed out", 22: ssh_error})
-
-                self.assertTrue(closed.acp_stuck)
-                self.assertTrue(closed.detail.endswith(f"while SSH port 22 {verb} a connection."), closed.detail)
+                # An unplug needs it seen twice, on both ports.
+                # The login's own look comes first, and its refusal is asked for again.
+                self.assertEqual([call.args[1] for call in connect.call_args_list[:3]], [22, 22, 5009])
+                self.assertEqual(sorted(call.args[1] for call in connect.call_args_list[3:]), [22, 5009])
 
     def test_a_password_or_filter_failure_does_not_probe_the_ports(self) -> None:
         connection = SshConnection("root@10.0.0.5", "pw", "")
         for error in (SshAuthenticationError("denied"), SshLocalNetworkFilteredError("filtered")):
             with self.subTest(error=type(error).__name__):
                 with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=error), \
-                        mock.patch("timecapsulesmb.checks.network.tcp_connect_error") as connect:
+                        mock.patch("timecapsulesmb.checks.connection.tcp_connect_error") as connect:
                     check_ssh_login(connection)
                 connect.assert_not_called()
 
@@ -10977,7 +11027,7 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
     def test_disk_health_skips_only_an_acpd_that_cannot_answer_acp(self) -> None:
         # Each problem as _doctor_check_apple_acpd records it, ahead of this step.
         self.give_mast(test_storage_runtime.netbsd6_internal_and_usb_xml())
-        target = SimpleNamespace(router_mac=None, connection=SshConnection("root@10.0.0.2", "pw", ""))
+        target = SimpleNamespace(connection=SshConnection("root@10.0.0.2", "pw", ""))
         remote = SimpleNamespace(remote_checks_enabled=True)
         for problem, gone, asked in (("quit", True, False), ("restart_never_happened", True, False),
                                      ("syut_silent", False, False), ("stuck_child", False, True),
@@ -11003,14 +11053,14 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
 
     def test_disk_health_reads_nothing_without_remote_checks(self) -> None:
         sink = DoctorSink(on_result=None, debug_fields={})
-        _doctor_check_disk_health(SimpleNamespace(router_mac=None, connection=None), SimpleNamespace(remote_checks_enabled=False), sink)
+        _doctor_check_disk_health(SimpleNamespace(connection=None), SimpleNamespace(remote_checks_enabled=False), sink)
         self._mast_read.assert_not_called()
         self.assertEqual((sink.results, sink.debug_fields), ([], {}))
 
     def test_disk_health_keeps_no_telemetry_without_debug_fields(self) -> None:
         self.give_mast(test_storage_runtime.netbsd6_internal_and_usb_xml())
         sink = DoctorSink(on_result=None, debug_fields=None)
-        _doctor_check_disk_health(SimpleNamespace(router_mac=None, connection=None), SimpleNamespace(remote_checks_enabled=True), sink)
+        _doctor_check_disk_health(SimpleNamespace(connection=None), SimpleNamespace(remote_checks_enabled=True), sink)
         self.assertEqual(len(sink.results), 2)
 
 if __name__ == "__main__":

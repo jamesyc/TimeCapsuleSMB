@@ -311,7 +311,7 @@ class SettledReadingTests(unittest.TestCase):
     """The one read again that commands and Checkup share."""
 
     UNANSWERED = AirportAcpReading(password_matches=None, error="ACP receive failed: timed out",
-                                   listed_by_bonjour=True, saved_mac="02:00:00:00:00:01")
+                                   saved_mac="02:00:00:00:00:01")
 
     def settled(self, world: ReleaseWorld, answer: AirportAcpReading | None = None, **wait: object) -> AirportAcpReading:
         """The reading a caller goes on with. The device answers `answer`."""

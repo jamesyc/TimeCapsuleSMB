@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 from typing import Optional
 
-from timecapsulesmb.checks.network import saved_router_mac
 from timecapsulesmb.cli.context import CommandContext
 from timecapsulesmb.cli.runtime import (
     add_config_argument,
@@ -72,13 +71,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not args.no_reboot and not args.dry_run:
             # The reboot goes through ACP: check ACPd and the password before anything is removed.
             require_acpd_ready(connection, command_context.to_operation_callbacks(),
-                               reading=command_context.reading_at(connection),
-                               router_mac=saved_router_mac(command_context.config))
+                               reading=command_context.reading_at(connection))
         elif not args.dry_run:
             # No ACP step looks at port 22 first; then a repair's volume is
             # unmounted: the uninstall would report success with its files still there.
-            require_ready_without_restart(connection, command_context.to_operation_callbacks(),
-                                          router_mac=saved_router_mac(command_context.config))
+            require_ready_without_restart(connection, command_context.to_operation_callbacks())
 
         if not args.dry_run:
             proceed = confirm_despite_failing_disk(

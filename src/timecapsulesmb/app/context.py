@@ -119,6 +119,7 @@ class AppOperationContext:
 
     def to_operation_callbacks(self) -> OperationCallbacks:
         return OperationCallbacks(
+            work=self.diagnostics.work,
             set_stage=self.stage,
             log=self.log,
             log_summary=self.log_summary,

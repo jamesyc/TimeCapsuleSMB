@@ -1,25 +1,24 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 import time
 
-from timecapsulesmb.checks.network import (
-    SSH_PORT,
-    SSH_PROOF_TIMEOUT_SECONDS,
-    LinkLocalInterfaceGone,
-    closed_ssh_port_error,
-    link_local_interface_gone,
-    local_network_block,
-    local_network_block_possible,
-    router_mac_toward,
-    saved_router_mac,
-    silent_device,
-    ssh_reached_device,
+from timecapsulesmb.checks.connection import (
+    ACP_UNREACHABLE_MESSAGE,
+    Attempt,
+    Diagnosis,
+    Verdict,
+    away_from_home,
+    diagnose,
+    interrupted,
 )
+from timecapsulesmb.services.credentials import saved_airport_mac
+from timecapsulesmb.checks.home import HomeNetwork, home_of
+from timecapsulesmb.checks.network import SSH_PORT, router_mac_toward, saved_router_mac
 from timecapsulesmb.core.config import DEFAULTS, AppConfig, ConfigError, load_app_config, require_valid_app_config
-from timecapsulesmb.core.error_codes import ErrorCode, coded_error_in
+from timecapsulesmb.core.error_codes import ErrorCode, coded_error_in, exception_chain, unplug_may_help
 from timecapsulesmb.core.install import running_in_app
 from timecapsulesmb.core.net import canonical_ssh_target, endpoint_host, parse_endpoint
 from timecapsulesmb.core.paths import AppPaths, resolve_app_paths
@@ -33,7 +32,6 @@ from timecapsulesmb.device.probe import (
     password_check_fields,
     read_admin_password,
     probe_connection_state,
-    probe_ssh_command_conn,
 )
 from timecapsulesmb.device import probe as device_probe
 from timecapsulesmb.device import acpd
@@ -49,12 +47,12 @@ from timecapsulesmb.device.processes import (
     Process, StuckProcess, disk_io_stalls, disk_jobs_running, is_disk_check, listing_complete, preflight_stalls,
     wifi_client,
 )
-from timecapsulesmb.services.acp_ssh import client_networks_if_off_network, device_off_network
+from timecapsulesmb.integrations.acp import ACP_PORT
 from timecapsulesmb.services.acpd_release import settled_reading
-from timecapsulesmb.services.callbacks import OperationCallbacks
+from timecapsulesmb.services.callbacks import OperationCallbacks, OperationProgress
 from timecapsulesmb.services.locate import locate_airport
-from timecapsulesmb.transport.local import connect_answered, connect_unanswered, tcp_connect_error, tcp_open
-from timecapsulesmb.transport.errors import SshAuthenticationError, bare_timeout
+from timecapsulesmb.transport.local import connect_answered, connect_unanswered, tcp_connect_error
+from timecapsulesmb.transport.errors import SshAuthenticationError, TransportError, bare_timeout, ssh_connection_failed
 from timecapsulesmb.transport.ssh import SshConnection
 
 PasswordProvider = Callable[[str], str]
@@ -85,6 +83,15 @@ class DeviceAccessError(DeviceError):
     code: ErrorCode
 
 
+def connection_error(found: Diagnosis) -> DeviceAccessError:
+    """The error for a diagnosis, with what its words leave out as the cause,
+    for telemetry."""
+    error = DeviceAccessError(found.message, code=found.code, detail=found.detail)
+    error.unplug_may_help = found.unplug_may_help
+    error.__cause__ = OSError(found.telemetry)
+    return error
+
+
 AIRPORT_ADMIN_PASSWORD_REJECTED_MESSAGE = "The AirPort admin password did not work."
 SSH_PASSWORD_NOT_APPLIED_MESSAGE = (
     "SSH on the device rejects the AirPort admin password that the device's AirPort service accepts: the device "
@@ -98,12 +105,6 @@ SSH_LOGIN_REJECTED_MESSAGE = "SSH on the device rejected this computer's login."
 SSH_USER_NOT_ROOT_MESSAGE = (
     "SSH rejected the saved password for user {user}. TimeCapsuleSMB logs in to the device as root: "
     "change the address to root@{host}."
-)
-
-
-ACP_UNREACHABLE_MESSAGE = (
-    "This computer cannot reach AirPort ACP (port 5009) on the device, although the device's own ACP works. "
-    "This command needs ACP from this computer, so nothing was changed."
 )
 
 
@@ -142,7 +143,7 @@ def report_airport_identity(
     and, in the macOS app, this computer's router toward it there
     (lan_router_mac): the app saves it, so a device that later answers
     nothing is told apart from this computer being on another network
-    (checks.network.silent_device). The CLI saves its router only in
+    (checks.connection). The CLI saves its router only in
     configure, so it does not read one here. A device reached through a
     router, not on one of this computer's networks, has none."""
     if not reading.password_matches:
@@ -352,6 +353,62 @@ def _slow_link_symptom(exc: BaseException) -> bool:
     return bare_timeout(exc)
 
 
+def left_network_error(
+    exc: BaseException, connection: SshConnection | None, *, came_back: object = None,
+) -> DeviceAccessError | None:
+    """The error for work that ended because SSH failed, when this computer is
+    not on the device's network by then: whatever the work was, that is why.
+    None for an error that names another cause, and for a computer that is
+    still there or is back. `came_back` is the operation's
+    device_came_back_after_reboot field: what is left to say then is that the
+    restart's result is not known, as the work before it is done."""
+    if connection is None:
+        return None
+    coded = coded_error_in(exc)
+    if coded is not None and coded.code not in {ErrorCode.REMOTE_ERROR, *_SLOW_LINK_CODES}:
+        return None
+    if not any(isinstance(error, TransportError) and ssh_connection_failed(error) for error in exception_chain(exc)) and not _slow_link_symptom(exc):
+        return None
+    away = away_from_home(connection.host, home_of(connection))
+    if away is None:
+        return None
+    if came_back is not True:
+        return connection_error(away)
+    return DeviceAccessError(
+        f"The device restarted, but its result could not be checked. {away.message}",
+        code=ErrorCode.RESTART_NOT_CHECKED, detail=away.detail,
+    )
+
+
+@dataclass(frozen=True)
+class Recovery:
+    """The same cause and recovery decision for helper cards and CLI steps."""
+    cause: BaseException
+    code: ErrorCode | None = None
+    message: str | None = None
+    slow_timeout: bool = False
+    unplug: bool = False
+
+
+def recovery_decision(
+    exc: BaseException, connection: SshConnection | None, work: OperationProgress, fields: Mapping[str, object],
+) -> Recovery:
+    left = left_network_error(exc, connection, came_back=work.boot_observed or fields.get("device_came_back_after_reboot"))
+    if left is not None:
+        return Recovery(exc, left.code, left.message)
+    if wifi_link_error(exc, known=fields.get("wifi_client")):
+        return Recovery(exc, ErrorCode.WIFI_LINK_SLOW, WIFI_LINK_SLOW_MESSAGE)
+    if bare_timeout(exc):
+        return Recovery(exc, slow_timeout=True)
+    unplug = unplug_may_help(exc)
+    coded = coded_error_in(exc)
+    if unplug and connection is not None and coded and coded.code in (
+        ErrorCode.DEVICE_UNREACHABLE, ErrorCode.SSH_NOT_ANSWERING, ErrorCode.REBOOT_NOT_FINISHED,
+    ):
+        unplug = away_from_home(connection.host, home_of(connection)) is None
+    return Recovery(exc, unplug=unplug)
+
+
 def wifi_link_error(exc: BaseException, *, known: object) -> bool:
     """Whether the error an operation ends with is the device's Wi-Fi link
     (code wifi_link_slow): an SSH or upload timeout on a device that reaches
@@ -376,21 +433,22 @@ def ssh_port_error(host: str) -> str | None:
     return tcp_connect_error(host, SSH_PORT, SSH_PORT_LOOK_TIMEOUT_SECONDS)
 
 
-def require_ssh_port(connection: SshConnection, *, router_mac: str | None = None) -> None:
+def require_ssh_port(
+    connection: SshConnection, *, say: Callable[[str], None] | None = None,
+) -> None:
     """Refuse, before anything changes, a device whose port 22 does not let
     this computer in, for work with no ACP step whose preflight would look
-    (require_acpd_ready): the same verdicts, a link-local interface gone, SSH
-    off, or a silent device judged by where this computer is. A port that only
-    timed out while ACP's answers is let through, as require_acpd_ready lets
-    it: it may be a slow link or a full sshd queue, not SSH turned off, and
-    the work's own SSH waits it out."""
+    (require_acpd_ready): the same verdicts (checks.connection). A port that
+    only timed out while ACP's answers is let through, as require_acpd_ready
+    lets it: it may be a slow link or a full sshd queue, not SSH turned off,
+    and the work's own SSH waits it out."""
     ssh_error = ssh_port_error(endpoint_host(connection.host))
     if ssh_error is None:
         return
-    error = closed_port_error(connection, router_mac=router_mac, ssh_error=ssh_error)
-    if connect_unanswered(ssh_error) and error.code == ErrorCode.SSH_DISABLED:
+    found = diagnose(connection.host, home_of(connection), ssh=Attempt(ssh_error), say=say)
+    if found.verdict is Verdict.WORKS_NOW or found.verdict is Verdict.SSH_SILENT and connect_unanswered(ssh_error):
         return
-    raise error
+    raise connection_error(found)
 
 
 def disk_stall_error(stalls: Iterable[StuckProcess]) -> DeviceAccessError:
@@ -420,7 +478,6 @@ def require_ready_without_restart(
     connection: SshConnection,
     callbacks: OperationCallbacks,
     *,
-    router_mac: str | None = None,
     disk_check: bool = True,
 ) -> None:
     """The preflight of work that does not restart the device, so has no ACP
@@ -443,8 +500,9 @@ def require_ready_without_restart(
 
     require_acpd_ready covers the same three (and ACPd): a command added
     without a restart takes this one."""
-    require_ssh_port(connection, router_mac=router_mac)
+    require_ssh_port(connection, say=callbacks.message)
     listing = require_no_disk_check(connection, callbacks) if disk_check else acpd.read_processes(connection)
+    home_of(connection).confirm(connection.host)
     require_no_disk_stall(listing, callbacks)
 
 
@@ -454,7 +512,6 @@ def require_acpd_ready(
     *,
     reading: device_probe.AirportAcpReading | None = None,
     restarts: bool = True,
-    router_mac: str | None = None,
 ) -> None:
     """Refuse, before anything changes, a device whose ACPd cannot take the work.
 
@@ -484,12 +541,16 @@ def require_acpd_ready(
     that program's (acpd_release_held), or ACPd's or this computer's path's,
     which its listener read through SSH tells apart (acpd.acpd_problems).
     """
+    home = home_of(connection)
+    started = home.observe()
     read_here = reading is None
     if reading is None:
         reading = read_admin_password(connection)
     callbacks.debug(**password_check_fields(reading))
     if reading.password_matches is False:
         raise DeviceAccessError(AIRPORT_ADMIN_PASSWORD_REJECTED_MESSAGE, code=ErrorCode.AUTH_FAILED)
+    if reading.password_matches and not home.accepts(reading.airport_mac):
+        raise _another_airport(connection.host)
     # Reported before the port look: a device reset to factory settings with
     # SSH off still tells the app which device answered. The router toward it
     # only for a read taken here: confirm_device_address already reported it
@@ -503,7 +564,9 @@ def require_acpd_ready(
         # password), acpd_broken when it does not. A port that does not answer
         # counts only beside an ACP read that did not either: alone it may be a
         # slow link, which the SSH checks below wait out.
-        raise closed_port_error(connection, router_mac=router_mac, ssh_error=ssh_error)
+        found = diagnose(connection.host, home_of(connection), ssh=Attempt(ssh_error), say=callbacks.message)
+        if found.verdict is not Verdict.WORKS_NOW:
+            raise connection_error(found)
     if reading.unanswered:
         reading = _settled_reading(connection, callbacks, reading)
     try:
@@ -524,19 +587,33 @@ def require_acpd_ready(
         )
     if reading.unanswered:
         # ACPd answered its own acp and, through SSH, the network: the path
-        # from here is what is blocked.
-        host = endpoint_host(connection.host)
-        client_networks = client_networks_if_off_network(host)
-        if client_networks is not None:
-            message, facts = device_off_network(host, client_networks)
-            raise DeviceAccessError(message, code=ErrorCode.DEVICE_OFF_NETWORK, detail=facts)
-        # SSH reached the device for the checks above: a read refused with no
-        # route is macOS refusing this program's connections, when a connect
-        # to port 22 gets no route too.
-        block = local_network_block(host, (reading.error,), proof="ssh")
-        if block is not None:
-            raise DeviceAccessError(block.message, code=block.code, detail=block.detail)
-        raise DeviceAccessError(ACP_UNREACHABLE_MESSAGE, code=ErrorCode.ACP_UNREACHABLE, detail=f"Device address {host}.")
+        # from here is what is blocked, unless it works by now.
+        found = diagnose(
+            connection.host, home_of(connection), ssh=Attempt(ssh_error), needs=ACP_PORT, acpd_healthy=True,
+            say=callbacks.message,
+        )
+        if found.verdict is not Verdict.WORKS_NOW:
+            raise connection_error(found)
+        reading = _checked_reading(connection, callbacks, read_admin_password(connection), reading)
+        if reading.unanswered:
+            raise DeviceAccessError(
+                ACP_UNREACHABLE_MESSAGE, code=ErrorCode.ACP_UNREACHABLE,
+                detail=f"Device address {endpoint_host(connection.host)}.",
+            )
+    if not reading.password_matches or home.accept_read(connection.host, reading.airport_mac, started, peer=reading.peer):
+        return
+    found = interrupted(connection.host, home, started, refused=True)
+    if found.verdict is Verdict.SLEPT:
+        # The reads were from before the sleep, and nothing says that the
+        # device is not here: it is asked again.
+        started = home.observe()
+        reading = read_admin_password(connection)
+        if reading.password_matches and home.accept_read(connection.host, reading.airport_mac, started, peer=reading.peer):
+            return
+        found = interrupted(connection.host, home, started, refused=True)
+    if found.verdict not in (Verdict.OFFLINE, Verdict.OTHER_NETWORK) and not home.accepts(reading.airport_mac):
+        raise _another_airport(connection.host)
+    raise connection_error(found)
 
 
 def _settled_reading(
@@ -545,7 +622,15 @@ def _settled_reading(
     """The device read again once no DHCPv6 release holds ACPd's listener
     (acpd_release.settled_reading), an answer checked as the first read's is.
     Raises TransportError."""
-    latest = settled_reading(connection, unanswered, callbacks)
+    return _checked_reading(connection, callbacks, settled_reading(connection, unanswered, callbacks), unanswered)
+
+
+def _checked_reading(
+    connection: SshConnection, callbacks: OperationCallbacks, latest: device_probe.AirportAcpReading,
+    unanswered: device_probe.AirportAcpReading,
+) -> device_probe.AirportAcpReading:
+    """`latest`, a read of the device after the `unanswered` one, refused for
+    a rejected password or another AirPort's answer."""
     if latest.unanswered:
         return latest
     callbacks.debug(**password_check_fields(latest))
@@ -603,7 +688,15 @@ def confirm_device_address(
         callbacks.message(located.rejected_note)
     if trigger == "identity_mismatch":
         raise _another_airport(host)
-    return host, replace(reading, listed_by_bonjour=located.listed, saved_mac=airport_mac)
+    return host, replace(reading, saved_mac=airport_mac)
+
+
+def _confirmed(connection: SshConnection, state: ProbedDeviceState) -> ProbedDeviceState:
+    """`state`, and the network this computer is on noted as the device's when
+    SSH logged in."""
+    if state.probe_result.ssh_authenticated:
+        home_of(connection).confirm(connection.host)
+    return state
 
 
 def _another_airport(host: str) -> DeviceAccessError:
@@ -621,9 +714,11 @@ def follow_saved_device(
 ) -> tuple[AppConfig, tuple[str, device_probe.AirportAcpReading] | None]:
     """The config with TC_HOST where the saved device answers now, and that read.
 
-    Only this command's copy changes: the app saves a new address after the
-    user confirms it, the CLI with `tcapsule configure`. Without a saved MAC
-    or a password nothing is read, and the read is None.
+    A device that answered as itself also says which router leads to it, which
+    may have been replaced since one was saved (checks.home). Only this
+    command's copy changes: the app saves a new address after the user
+    confirms it, the CLI with `tcapsule configure`. Without a saved MAC or a
+    password nothing is read, and the read is None.
     """
     host = config.get("TC_HOST")
     password = config.get("TC_PASSWORD")
@@ -631,49 +726,17 @@ def follow_saved_device(
         return config, None
     current, reading = confirm_device_address(host, password, airport_mac, callbacks)
     device_reading = (current, reading)
-    if current == host:
+    router_mac = router_mac_toward(endpoint_host(current)) if reading.password_matches else None
+    found = {"TC_HOST": current, **({"TC_LAN_ROUTER_MAC": router_mac} if router_mac is not None else {})}
+    if all(config.get(key) == value for key, value in found.items()):
         return config, device_reading
     moved = AppConfig.from_values(
-        {**config.values, "TC_HOST": current},
+        {**config.values, **found},
         path=config.path,
         exists=config.exists,
         file_values=config.file_values,
     )
     return moved, device_reading
-
-
-
-
-def closed_port_error(
-    connection: SshConnection, *, router_mac: str | None = None, ssh_error: str | None = None,
-) -> DeviceAccessError:
-    """The error for a device whose SSH port does not let this computer in:
-    see probe_failure_error. `router_mac` is saved_router_mac's; `ssh_error`
-    is port 22's failed connect when the caller has one
-    (checks.network.closed_ssh_port_error)."""
-    host = endpoint_host(connection.host)
-    if (interface := link_local_interface_gone(host)) is not None:
-        gone = LinkLocalInterfaceGone(host, interface)
-        return DeviceAccessError(gone.message, code=gone.code, detail=gone.detail)
-    closed = closed_ssh_port_error(host, ssh_error=ssh_error)
-    detail = closed.detail
-    reached = False
-    if closed.code == ErrorCode.DEVICE_UNREACHABLE and local_network_block_possible(host, (closed.acp_error,)):
-        ssh = probe_ssh_command_conn(connection, "/bin/echo ok", timeout=SSH_PROOF_TIMEOUT_SECONDS)
-        reached = ssh_reached_device(ssh)
-        block = local_network_block(host, (closed.acp_error,), proof="ssh" if reached else None)
-        if block is not None:
-            return DeviceAccessError(block.message, code=block.code, detail=block.detail)
-        if not reached:
-            # Telemetry then says whether /usr/bin/ssh is held by the same
-            # block (no route) or the device is gone (a timeout).
-            detail = f"{detail} SSH from this computer did not reach it either ({ssh.detail})."
-    if closed.silent and not reached:
-        # Nothing answers: where this computer is says whether the device
-        # is off or stuck, or this computer is on another network.
-        silent = silent_device(closed, router_mac)
-        return DeviceAccessError(silent.message, code=silent.code, detail=f"{detail} {silent.place_sentence}".rstrip())
-    return DeviceAccessError(closed.message, code=closed.code, detail=detail)
 
 
 def ssh_user_not_root_error(connection: SshConnection, ssh_error: str | None) -> DeviceAccessError | None:
@@ -708,6 +771,11 @@ def ssh_password_error(
         return not_root
     if reading is None:
         reading = read_admin_password(connection)
+    if reading.password_matches is None:
+        away = away_from_home(connection.host, home_of(connection), answered=True)
+        if away is not None:
+            # Another host rejected it: this computer is not on the device's network.
+            return connection_error(away)
     if reading.password_matches is True:
         return DeviceAccessError(SSH_PASSWORD_NOT_APPLIED_MESSAGE, code=ErrorCode.SSH_PASSWORD_NOT_APPLIED, detail=ssh_error)
     message = AIRPORT_ADMIN_PASSWORD_REJECTED_MESSAGE if reading.password_matches is False else SSH_PASSWORD_REJECTED_MESSAGE
@@ -728,20 +796,17 @@ def ssh_login_rejection(
 
 
 def probe_failure_error(
-    probe_result: ProbeResult, connection: SshConnection, *, router_mac: str | None = None,
+    probe_result: ProbeResult, connection: SshConnection, *,
     reading: device_probe.AirportAcpReading | None = None,
 ) -> DeviceAccessError:
-    """The error for a probe that did not log in. A closed SSH port says why
-    (checks.network.closed_ssh_port_error), after two causes that look the
-    same from here: a saved link-local address on an interface this computer
-    no longer has (checks.network.link_local_interface_gone), and macOS
-    refusing this program's connections to a device that ssh reaches
-    (checks.network.local_network_block). ssh is asked only when that block
-    is possible (checks.network.local_network_block_possible: the macOS app,
-    an ACP connect with no route, an address not on another network), so
-    other failures cost nothing more."""
+    """The error for a probe that did not log in. A closed SSH port says why:
+    probe_managed_connection_state found out, or it is diagnosed here
+    (checks.connection)."""
     if probe_result.ssh_status == SshAccessStatus.CLOSED:
-        return closed_port_error(connection, router_mac=router_mac)
+        if isinstance(probe_result.closed_port_error, DeviceAccessError):
+            return probe_result.closed_port_error
+        ssh = Attempt(probe_result.ssh_port_error) if probe_result.ssh_port_error else None
+        return connection_error(diagnose(connection.host, home_of(connection), ssh=ssh))
     if probe_result.ssh_status == SshAccessStatus.AUTH_REJECTED:
         return ssh_password_error(connection, probe_result.error, reading=reading)
     if probe_result.timeout is not None:
@@ -759,39 +824,53 @@ def probe_failure_error(
 def probe_managed_connection_state(
     connection: SshConnection,
     *,
+    say: Callable[[str], None] | None = None,
     probe: Callable[[SshConnection], ProbedDeviceState] | None = None,
-    tcp_open_func: Callable[[str, int], bool] | None = None,
+    tcp_connect_error_func: Callable[[str, int], str | None] | None = None,
     sleep_func: Callable[[float], None] = time.sleep,
     monotonic_func: Callable[[], float] = time.monotonic,
 ) -> ProbedDeviceState:
     """Probe a device that should already have SSH on.
 
     A closed port gets a few more seconds before the probe's answer stands,
-    and the device is probed again as soon as port 22 opens. Configure does not
-    use this: there SSH is usually off and ACP turns it on.
+    and the device is probed again as soon as port 22 opens. A port still
+    closed then is diagnosed (checks.connection, `say` as there), and a
+    device whose SSH works after all is probed by ssh alone: this program's
+    own connects may be refused where ssh's are not. Configure does not use
+    this: there SSH is usually off and ACP turns it on.
     """
     probe = probe or probe_connection_state
-    tcp_open_func = tcp_open_func or tcp_open
+    recheck = tcp_connect_error_func or tcp_connect_error
     state = probe(connection)
     if state.probe_result.ssh_status != SshAccessStatus.CLOSED:
-        return state
+        return _confirmed(connection, state)
     host = endpoint_host(connection.host)
+    closed = Attempt(state.probe_result.ssh_port_error or "connection failed")
     deadline = monotonic_func() + CLOSED_SSH_RECHECK_WINDOW_SECONDS
-    while True:
-        remaining = deadline - monotonic_func()
-        if remaining <= 0:
-            return state
+    # Trying again opens neither a port this computer refuses to connect to
+    # nor a name without an address.
+    while not (closed.turned_down or closed.filtered or closed.unresolved) and (remaining := deadline - monotonic_func()) > 0:
         sleep_func(min(CLOSED_SSH_RECHECK_INTERVAL_SECONDS, remaining))
-        if tcp_open_func(host, 22):
-            return probe(connection)
+        # A later failure can change the diagnosis even if the port never opens.
+        closed = Attempt(recheck(host, SSH_PORT))
+        if closed.opened:
+            state = probe(connection)
+            if state.probe_result.ssh_status != SshAccessStatus.CLOSED:
+                return _confirmed(connection, state)
+            # On a link that loses packets the probe's own connect may fail again.
+            closed = Attempt(state.probe_result.ssh_port_error or "connection failed")
+            break
+    found = diagnose(connection.host, home_of(connection), ssh=closed, say=say)
+    if found.verdict is Verdict.WORKS_NOW:
+        return _confirmed(connection, probe_connection_state(connection, ssh_works=True))
+    result = replace(state.probe_result, ssh_port_error=closed.error, closed_port_error=connection_error(found))
+    return replace(state, probe_result=result)
 
 
 @dataclass(frozen=True)
 class ManagedTargetState:
     connection: SshConnection
     probe_state: ProbedDeviceState | None
-    # saved_router_mac of the config the target came from.
-    router_mac: str | None = None
 
 
 def load_env_config(
@@ -859,7 +938,10 @@ def resolve_env_connection(
         allow_empty_password=allow_empty_password,
         password_provider=password_provider,
     )
-    return SshConnection(host=host, password=password, ssh_opts=config.get("TC_SSH_OPTS", DEFAULTS["TC_SSH_OPTS"]))
+    return SshConnection(
+        host=host, password=password, ssh_opts=config.get("TC_SSH_OPTS", DEFAULTS["TC_SSH_OPTS"]),
+        home=HomeNetwork(saved_router_mac(config), airport_mac=saved_airport_mac(config)),
+    )
 
 
 def resolve_validated_managed_target(
@@ -869,6 +951,7 @@ def resolve_validated_managed_target(
     profile: str,
     include_probe: bool = False,
     password_provider: PasswordProvider | None = None,
+    say: Callable[[str], None] | None = None,
 ) -> ManagedTargetState:
     require_valid_app_config(config, profile=profile, command_name=command_name)
     connection = resolve_env_connection(
@@ -876,16 +959,16 @@ def resolve_validated_managed_target(
         password_provider=password_provider,
     )
     if profile == "flash":
-        return ManagedTargetState(connection=connection, probe_state=None, router_mac=saved_router_mac(config))
-    probe_state = probe_managed_connection_state(connection) if include_probe else None
-    return ManagedTargetState(connection=connection, probe_state=probe_state, router_mac=saved_router_mac(config))
+        return ManagedTargetState(connection=connection, probe_state=None)
+    probe_state = probe_managed_connection_state(connection, say=say) if include_probe else None
+    return ManagedTargetState(connection=connection, probe_state=probe_state)
 
 
 def require_connection_compatibility(
-    connection: SshConnection, *, router_mac: str | None = None,
-    reading: device_probe.AirportAcpReading | None = None,
+    connection: SshConnection, *,
+    reading: device_probe.AirportAcpReading | None = None, say: Callable[[str], None] | None = None,
 ) -> DeviceCompatibility:
-    state = probe_managed_connection_state(connection)
+    state = probe_managed_connection_state(connection, say=say)
     if state.compatibility is None:
-        raise probe_failure_error(state.probe_result, connection, router_mac=router_mac, reading=reading)
+        raise probe_failure_error(state.probe_result, connection, reading=reading)
     return state.compatibility

@@ -130,6 +130,15 @@ final class BackendSummaryContractTests: XCTestCase {
         return try JSONDecoder().decode([Row].self, from: Data(contentsOf: url))
     }
 
+    func testOnlyConfirmedSSHDisableResultsOfferToEnableSSH() throws {
+        let results = try rows()
+        for name in ["ssh_enable_requested", "ssh_disable_requested", "ssh_configured", "ssh_disabled", "ssh_already_disabled"] {
+            let event = try XCTUnwrap(results.first { $0.name == name }?.event)
+            let payload = try event.decodePayload(SSHAccessPayload.self)
+            XCTAssertEqual(payload.isSSHDisabledLikely, name == "ssh_disabled" || name == "ssh_already_disabled", name)
+        }
+    }
+
     private func summary(of event: BackendEvent) -> BackendSummary? {
         if event.type == "log", let message = event.message {
             return .backend(key: event.messageKey, arguments: event.messageArgs, text: message)

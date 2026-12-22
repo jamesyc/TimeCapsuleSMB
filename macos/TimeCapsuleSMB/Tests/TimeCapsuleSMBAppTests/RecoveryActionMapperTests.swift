@@ -90,6 +90,17 @@ final class RecoveryActionMapperTests: XCTestCase {
         XCTAssertEqual(setSSHError.message, configureError.message)
     }
 
+    func testSSHAndNetworkOutcomesHaveTheirOwnLines() throws {
+        L10n.apply(language: .german)
+        for (operation, code, title) in [
+            ("deploy", "client_offline", "Dieser Mac hat keine Netzwerkverbindung"),
+            ("configure", "ssh_enabled_not_checked", "SSH ist aktiviert, aber das Gerät wurde nicht geprüft"),
+            ("set-ssh", "ssh_disable_unconfirmed", "Das Deaktivieren von SSH wurde nicht bestätigt"),
+        ] {
+            XCTAssertEqual(try helperError(operation: operation, code: code, message: "the helper's English line").message, title, code)
+        }
+    }
+
     func testSSHClosedAfterRestartLineIsItsOwnGuidanceTitle() throws {
         // The device came back and only SSH stayed off: not the "has not come
         // back" line of a restart that never finished.
@@ -271,38 +282,39 @@ final class RecoveryActionMapperTests: XCTestCase {
         XCTAssertTrue(actions.contains(RecoveryAction(title: "Retry", kind: .retry)))
     }
 
-    func testNoRouteOnEveryAcpAttemptShowsTheLocalNetworkCard() throws {
-        // As the helper sends it to Add Device and to SSH Access: the generic
-        // English message and the Local Network card, with no suggested operation.
+    func testAConnectionThisMacRefusedShowsItsOwnCard() throws {
+        // As the helper sends it to Add Device and to SSH Access, with no
+        // suggested operation.
         let recovery = try JSONValue.object([
-            "title": .string("Local Network access blocked"),
-            "message": .string("macOS is blocking TimeCapsuleSMB from accessing devices on your local network."),
+            "title": .string("This Mac refused the connection"),
+            "message": .string("This Mac did not let TimeCapsuleSMB connect to the device."),
             "actions": .array([
                 .string("Open “System Settings” > “Privacy & Security” > “Local Network”."),
                 .string("Enable TimeCapsuleSMB in “Local Network”."),
                 .string("Quit and reopen TimeCapsuleSMB, then try again."),
-                .string("If TimeCapsuleSMB is already on, turn it off and on again. If that doesn't help, delete other copies of TimeCapsuleSMB and restart the Mac.")
+                .string("If TimeCapsuleSMB is already on, turn it off and on again. If that doesn't help, delete other copies of TimeCapsuleSMB and restart the Mac."),
+                .string("Turn off any VPN or firewall that filters local network traffic, then try again.")
             ]),
             "action_ids": .array([.string("open_system_settings"), .string("retry")]),
             "retryable": .bool(true),
             "suggested_operation": .null,
-            "localization_key": .string("local_network_permission_denied")
+            "localization_key": .string("acp_no_route")
         ]).decode(BackendRecoveryPayload.self)
 
         for operation in ["configure", "set-ssh"] {
             let error = BackendErrorViewModel(
                 operation: operation,
                 code: "acp_no_route",
-                message: "Could not connect to ACP on 192.168.0.251:5009. Check the device IP address or hostname, and turn off any VPN or firewall that filters local network traffic.",
+                message: "This Mac did not let TimeCapsuleSMB connect to 192.168.0.251.",
                 recovery: recovery
             )
 
             L10n.apply(language: .english)
             let english = RecoveryGuidancePresentation(error: error)
-            XCTAssertEqual(english.title, "Local Network access blocked", operation)
+            XCTAssertEqual(english.title, "This Mac refused the connection", operation)
             // The line is the card's title, as for every error.
             XCTAssertEqual(error.message, english.title, operation)
-            XCTAssertEqual(english.steps.count, 4, operation)
+            XCTAssertEqual(english.steps.count, 5, operation)
             // Every button works on both screens: none names another operation.
             XCTAssertEqual(
                 RecoveryActionMapper.actions(for: error).map(\.kind),
@@ -312,7 +324,7 @@ final class RecoveryActionMapperTests: XCTestCase {
 
             L10n.apply(language: .simplifiedChinese)
             let chinese = RecoveryGuidancePresentation(error: error)
-            XCTAssertEqual(chinese.title, "本地网络访问被阻止", operation)
+            XCTAssertEqual(chinese.title, "此 Mac 拒绝了连接", operation)
             XCTAssertEqual(error.message, chinese.title, operation)
             XCTAssertEqual(chinese.details, error.diagnosticMessage, operation)
         }

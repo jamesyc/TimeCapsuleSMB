@@ -185,31 +185,65 @@ def device_password_matches(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture(autouse=True)
 def no_real_router_reads(monkeypatch: pytest.MonkeyPatch):
-    # Reading this computer's routers runs netstat and arp, or reads /proc,
-    # and sends a datagram to a router missing from the neighbour table. Tests
-    # see no routers, which their callers treat as unknown; a test that needs
-    # some fakes them (tests/reboot_support.py), and tests of the reader call
-    # transport.local.lan_routers itself.
-    from timecapsulesmb.checks import network
-    from timecapsulesmb.services import reboot
+    # Reading this computer's routers runs netstat and arp, or reads /proc.
+    # Tests see no routers, which their callers treat as unknown; a test that
+    # needs some fakes them (tests/reboot_support.py), and tests of the reader
+    # call transport.local.lan_routers itself.
+    from timecapsulesmb.checks import connection, home, network
+    from timecapsulesmb.core.net import RouteSelection, ipv4_literal, ipv6_literal
 
     monkeypatch.setattr(network, "lan_routers", lambda *_args, **_kwargs: ())
-    monkeypatch.setattr(reboot, "lan_routers", lambda *_args, **_kwargs: ())
-    # A device that answers nothing is judged against this computer's place
-    # (checks.network.silent_device): tests get none, which is "unknown",
-    # unless they pass or patch one, so the host's own networks never decide.
-    monkeypatch.setattr(network, "read_network_place", lambda *_args, **_kwargs: None)
+    # A device is judged against this computer's place (checks.home): tests
+    # get none, which is "unknown", unless they patch one, so the host's own
+    # networks never decide.
+    for module in (network, home):
+        monkeypatch.setattr(module, "read_network_place", lambda *_args, **_kwargs: None)
+    # Keep the VPN check off the host too. Even with empty interfaces, a
+    # real route lookup would open a UDP socket for every simulated poll.
+    route = RouteSelection("unknown")
+    monkeypatch.setattr(connection, "select_route_to_address", lambda _host: route)
+    monkeypatch.setattr(home, "select_route_to_address", lambda _host: route)
+    monkeypatch.setattr(connection, "local_interface_networks", lambda *_args, **_kwargs: ())
+    # Nor are names looked up to find which network a device is on.
+    look_up = home.host_networks
+    monkeypatch.setattr(home, "host_networks", lambda host: look_up(host) if ipv4_literal(host) or ipv6_literal(host) else [])
     yield
 
 
 @pytest.fixture(autouse=True)
-def terminal_not_held(monkeypatch: pytest.MonkeyPatch):
-    # On a Mac, a command in a terminal app other than Terminal may be held by
-    # Local Network access, which changes how no route and unresolved names
-    # read (checks.network.macos_may_hold_this_process). Tests run as if from
-    # Terminal, whatever runs them (an IDE, a CI runner with no terminal);
-    # a test of a held terminal patches it.
-    monkeypatch.setenv("TERM_PROGRAM", "Apple_Terminal")
+def waits_after_a_restart_take_no_time(monkeypatch: pytest.MonkeyPatch):
+    # services.home_wait sleeps for minutes on a device that stays lost. Its
+    # clock runs by its own sleeps here; a simulated device brings another.
+    from types import SimpleNamespace
+
+    from timecapsulesmb.services import home_wait
+
+    now = [1000.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(home_wait, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def a_connection_is_judged_as_on_linux(monkeypatch: pytest.MonkeyPatch):
+    # checks.connection asks a Mac's ssh and routing table about the device.
+    # Tests run as on Linux on every host, with an ssh that gets no answer and
+    # no wait before a second look; a test of a Mac patches these. A connect
+    # this Mac turned down is one on macOS 15 or later.
+    from timecapsulesmb.checks import connection
+    from timecapsulesmb.transport import local
+
+    def ask_ssh(host: str, connect_seconds: int):
+        return connection.SshAnswer.NONE, f"ssh: connect to host {host} port 22: Operation timed out"
+
+    monkeypatch.setattr(connection, "on_a_mac", lambda: False)
+    monkeypatch.setattr(connection, "has_local_network_setting", lambda: True)
+    monkeypatch.setattr(connection, "ask_ssh", ask_ssh)
+    monkeypatch.setattr(connection, "_pause", lambda seconds: None)
+    monkeypatch.setattr(local, "looked_for_device", lambda address: True)
     yield
 
 

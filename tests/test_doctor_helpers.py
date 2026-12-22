@@ -256,6 +256,29 @@ class DoctorHelperTests(unittest.TestCase):
                     groups = doctor_steps._authenticated_smb_target_groups(targets, state.reachable_addresses)
                     self.assertEqual([target.ip_address for _family, group in groups for target in group], ["fe80::40%18"])
 
+    def test_port_445_beside_a_block_is_a_finding_only_when_an_address_answered(self):
+        # The block already says why this program's connects fail, a second
+        # address that timed out included; a refused port is the device's.
+        no_route = "[Errno 65] No route to host"
+        for blocked, second, status in (
+            (True, no_route, "SKIP"), (True, "timed out", "SKIP"), (True, "[Errno 61] Connection refused", "FAIL"),
+            (True, None, "PASS"), (False, "timed out", "FAIL"),
+        ):
+            with self.subTest(blocked=blocked, second=second):
+                sink = DoctorSink(None, {})
+                sink.local_network_blocked = blocked
+                errors = {"10.0.1.1": no_route, "169.254.3.4": second}
+                with (
+                    mock.patch.object(doctor_steps, "select_route_to_address", return_value=RouteSelection("available")),
+                    mock.patch.object(doctor_steps, "check_smb_port", side_effect=lambda address: CheckResult(
+                        "WARN" if errors[address] else "PASS", "port 445", {"error": errors[address]})),
+                    mock.patch.object(doctor_steps, "_add_remote_service_socket_debug"),
+                ):
+                    doctor_steps._doctor_check_direct_smb_port(
+                        SimpleNamespace(host="10.0.1.1"), mock.Mock(), tuple(errors), sink,
+                    )
+                self.assertEqual([result.status for result in sink.results], [status])
+
     def test_unscoped_link_local_is_bounded_across_client_interfaces(self):
         sink = DoctorSink(None, {})
         errors = {"fe80::40%en0": "timeout", "fe80::40%en1": None}

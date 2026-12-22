@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import struct
 import subprocess
 import sys
@@ -153,6 +154,21 @@ class ACPTests(unittest.TestCase):
                 acp.flash_firmware_bank("10.0.0.2", "pw", b"raw-bank", on_sending=lambda: called.append(True))
         self.assertEqual(called, [])
         self.assertIn("Could not connect to ACP on 10.0.0.2", str(raised.exception))
+
+    def test_a_connection_that_could_not_be_made_is_told_from_one_that_got_no_answer(self) -> None:
+        # Turning SSH on tries again, or blames this Mac, only when nothing was sent.
+        connect = "timecapsulesmb.integrations.acp.socket.create_connection"
+        no_route = OSError(errno.EHOSTUNREACH, "No route to host")
+        with mock.patch(connect, side_effect=no_route), \
+                mock.patch("timecapsulesmb.transport.local.sys.platform", "darwin"), \
+                mock.patch("timecapsulesmb.transport.local.looked_for_device", return_value=False), \
+                self.assertRaises(acp.ACPConnectError) as raised:
+            acp.set_dbug("10.0.0.2", "pw", acp.DBUG_SSH_VALUE)
+        self.assertEqual(raised.exception.error, f"[Errno {errno.EHOSTUNREACH}] No route to host, without looking for the device")
+        self.assertIn(raised.exception.error, str(raised.exception))
+        with mock.patch(connect, return_value=FakeSocket(b"")), self.assertRaises(acp.ACPConnectionError) as raised:
+            acp.set_dbug("10.0.0.2", "pw", acp.DBUG_SSH_VALUE)
+        self.assertNotIsInstance(raised.exception, acp.ACPConnectError)
 
     def test_flash_firmware_bank_closes_the_socket_when_the_send_fails(self) -> None:
         fake_socket = FakeSocket(b"")

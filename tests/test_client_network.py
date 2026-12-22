@@ -18,7 +18,7 @@ from timecapsulesmb.checks.doctor_steps import (
     _doctor_check_unshared_network,
     client_on_unshared_network_message,
 )
-from timecapsulesmb.checks.network import LocalInterfaceNetwork, host_networks, interface_kind, local_lan_networks
+from timecapsulesmb.checks.network import LocalInterfaceNetwork, host_networks, interface_kind, local_lan_networks, NetworkPlace
 from timecapsulesmb.device.probe import (
     ReadinessProbeResult,
     _parse_link_plan,
@@ -27,8 +27,8 @@ from timecapsulesmb.device.probe import (
 )
 from timecapsulesmb.integrations.acp import ACPConnectionError
 from timecapsulesmb.services.acp_ssh import (
-    ACPDeviceOffNetworkError,
     ACP_PORT,
+    ACPUnreachableError,
     enable_ssh_with_port_preflight,
 )
 
@@ -514,14 +514,16 @@ class AcpPortPreflightTests(unittest.TestCase):
     def preflight(self, host: str, local: tuple[LocalInterfaceNetwork, ...], *, error: str | None = "timed out", platform: str = "darwin"):
         # This Mac still has en0 with a link-local address, whatever the
         # computer running the tests has (a Linux runner has no en0).
-        with mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=local), \
+        with mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=NetworkPlace(local, ())), \
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error",
+                           side_effect=lambda _host, port, _timeout: "Connection refused" if port == 22 and error is None else error), \
                 mock.patch("timecapsulesmb.checks.network.ipv6_scope_index", return_value=4), \
                 mock.patch("timecapsulesmb.checks.network.local_interface_addresses", return_value=("fe80::2%en0",)), \
                 mock.patch("timecapsulesmb.core.install.sys.platform", platform), \
                 mock.patch("timecapsulesmb.services.acp_ssh._record_port_probe_context"), \
                 mock.patch("timecapsulesmb.services.acp_ssh._run_enable_ssh") as enable:
             enable_ssh_with_port_preflight(
-                host, "pw", tcp_connect_error_func=lambda _host, _port: error, sleep_func=lambda _seconds: None,
+                host, "pw", sleep_func=lambda _seconds: None,
             )
         return enable
 
@@ -533,7 +535,8 @@ class AcpPortPreflightTests(unittest.TestCase):
     def test_an_address_off_this_macs_network_says_so(self) -> None:
         # A saved address after the Mac moved networks, or a router-mode device seen from its WAN side.
         error = self.failure("10.0.1.1", (lan("en0", "192.168.1.170", "192.168.1.0/24"),))
-        self.assertIsInstance(error, ACPDeviceOffNetworkError)
+        self.assertIsInstance(error, ACPUnreachableError)
+        self.assertEqual(error.code, "device_off_network")
         self.assertEqual(
             str(error),
             "Could not connect to ACP. The device's address is not on this Mac's network.\n"
@@ -552,29 +555,34 @@ class AcpPortPreflightTests(unittest.TestCase):
         self.assertNotIn("Mac", str(error))
 
     def test_a_hostname_resolving_off_this_macs_network_says_so(self) -> None:
-        with mock.patch("timecapsulesmb.checks.network.resolve_host_ips", return_value=("10.0.1.1",)):
+        with mock.patch("timecapsulesmb.checks.home.host_networks", return_value=[ipaddress.ip_network("10.0.1.1/32")]):
             error = self.failure("Time-Capsule.local", (lan("en0", "192.168.1.170", "192.168.1.0/24"),))
-        self.assertIsInstance(error, ACPDeviceOffNetworkError)
+        self.assertIsInstance(error, ACPUnreachableError)
+        self.assertEqual(error.code, "device_off_network")
         self.assertIn("Time-Capsule.local is not on this Mac's network", str(error))
 
     def test_other_failures_say_only_that_acp_did_not_answer(self) -> None:
         # The stage's next steps (app.recovery) give the general advice.
         cases = {
             "address on this Mac's network": ("192.168.1.218", (lan("en0", "192.168.1.170", "192.168.1.0/24"),)),
-            "only a VPN to compare with": ("10.0.1.1", ()),
             "link-local address": ("fe80::1%en0", (lan("en0", "192.168.1.170", "192.168.1.0/24"),)),
         }
         for name, (host, local) in cases.items():
             with self.subTest(case=name):
                 error = self.failure(host, local)
-                self.assertNotIsInstance(error, ACPDeviceOffNetworkError)
+                self.assertIsNone(error.code)
                 self.assertEqual(error.message, "Could not connect to ACP.")
                 self.assertRegex(error.detail, r"^No answer from .+:5009\.$")
 
+    def test_no_network_at_all_says_so(self) -> None:
+        error = self.failure("10.0.1.1", ())
+        self.assertEqual(error.code, "client_offline")
+        self.assertIn("This Mac has no network connection.", error.message)
+
     def test_a_failing_network_check_does_not_claim_the_device_is_off_network(self) -> None:
-        with mock.patch("timecapsulesmb.services.acp_ssh.host_networks", side_effect=OSError("boom")):
+        with mock.patch("timecapsulesmb.checks.home.host_networks", side_effect=OSError("boom")):
             error = self.failure("10.0.1.1", (lan("en0", "192.168.1.170", "192.168.1.0/24"),))
-        self.assertNotIsInstance(error, ACPDeviceOffNetworkError)
+        self.assertIsNone(error.code)
 
     def test_an_answering_address_off_this_macs_network_is_still_used(self) -> None:
         # A device on another subnet reached through a router.

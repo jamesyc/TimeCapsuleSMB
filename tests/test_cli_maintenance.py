@@ -32,7 +32,7 @@ from timecapsulesmb.deploy.verify import VerificationResult
 
 from tests.cli_support import AUTH_FAILED_CLI_STEPS, CliTestCase, FakeCommandContext
 from tests.device_ps import stuck_stop_output
-from tests.reboot_support import FakeInstalledRuntime, acp_password_answer
+from tests.reboot_support import FakeInstalledRuntime, acp_password_answer, ssh_off_connect
 
 
 
@@ -465,7 +465,7 @@ class CliMaintenanceTests(CliTestCase):
             flow = self._patch_mast_volume_flow(stack, "uninstall")
             remove = stack.enter_context(mock.patch("timecapsulesmb.cli.uninstall.remote_uninstall_payload"))
             stack.enter_context(mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value="Connection refused"))
-            stack.enter_context(mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=None))
+            stack.enter_context(mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect))
             with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as raised:
                 uninstall.main(["--yes"])
 
@@ -560,7 +560,7 @@ class CliMaintenanceTests(CliTestCase):
             remove = stack.enter_context(mock.patch("timecapsulesmb.cli.uninstall.remote_uninstall_payload"))
             stack.enter_context(mock.patch("timecapsulesmb.services.runtime.ssh_port_error",
                                            return_value="[Errno 65] No route to host"))
-            stack.enter_context(mock.patch("timecapsulesmb.services.runtime.link_local_interface_gone", return_value="en7"))
+            stack.enter_context(mock.patch("timecapsulesmb.checks.connection.link_local_interface_gone", return_value="en7"))
             # Run as on a Mac, whose messages name "this Mac".
             stack.enter_context(mock.patch("timecapsulesmb.core.install.sys.platform", "darwin"))
             with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as raised:
@@ -704,7 +704,7 @@ class CliMaintenanceTests(CliTestCase):
                 rc = uninstall.main(["--yes", "--no-wait"])
 
         self.assertEqual(rc, 1)
-        self.assertIn("ACP reboot request failed: Could not connect to ACP on 10.0.0.2:5009: refused", output.getvalue())
+        self.assertIn("ACP reboot request could not be confirmed: Could not connect to ACP on 10.0.0.2:5009: refused", output.getvalue())
         self.assertEqual(self.device.calls, ["request"])
         verify_mock.assert_not_called()
         finished = self.telemetry_payload("uninstall_finished")
@@ -1622,11 +1622,11 @@ class CliMaintenanceTests(CliTestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(device.calls, ["request"])
         # Both the reboot failure and the repair failure reach the user.
-        self.assertIn("ACP reboot request failed: refused", text)
+        self.assertIn("ACP reboot request could not be confirmed: refused", text)
         self.assertIn("fsck_hfs exited with status 8; the disk may still need repair.", text)
         finished = self.telemetry_payload("fsck_finished")
         self.assertEqual(finished["result"], "failure")
-        self.assertIn("ACP reboot request failed", finished["error"])
+        self.assertIn("ACP reboot request could not be confirmed", finished["error"])
         self.assertIn("fsck_hfs exited with status 8", finished["error"])
 
     def test_fsck_without_status_line_fails_and_skips_reboot(self) -> None:

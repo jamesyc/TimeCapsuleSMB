@@ -112,8 +112,15 @@ final class DashboardPresentationTests: XCTestCase {
         let originalLanguage = L10n.currentLanguage
         defer { L10n.apply(language: originalLanguage) }
         for (code, english, german) in [
-            ("acp_no_route", "macOS is refusing this Mac's connections to the device, although SSH reaches it.",
-             "macOS verweigert die Verbindungen dieses Mac zum Gerät"),
+            // Nothing here can tell macOS's own block from a firewall's, so the
+            // line names neither as the cause.
+            ("acp_no_route", "This Mac did not let TimeCapsuleSMB connect to the device.",
+             "Dieser Mac hat TimeCapsuleSMB keine Verbindung zum Gerät aufbauen lassen."),
+            // File sharing may work: the line says what does not.
+            ("acp_unreachable", "This Mac cannot reach AirPort ACP (port 5009) on the device, although the device's own ACP works. Until it can, updates",
+             "Dieser Mac kann AirPort ACP (Port 5009) auf dem Gerät nicht erreichen, obwohl ACP auf dem Gerät selbst funktioniert. Bis dahin sind Updates"),
+            ("ssh_not_answering", "The device answers AirPort ACP, but SSH did not answer.",
+             "Das Gerät antwortet über AirPort ACP, aber SSH hat nicht geantwortet."),
             ("link_local_interface_gone", "The device's saved address is a link-local address",
              "Die gespeicherte Adresse des Geräts ist eine link-lokale Adresse"),
         ] {

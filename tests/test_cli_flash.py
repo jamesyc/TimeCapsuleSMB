@@ -1379,7 +1379,7 @@ class CliFlashTests(CliTestCase):
         debug_fields: dict[str, object] = {}
         command_context.add_debug_fields = debug_fields.update  # type: ignore[method-assign]
         command_context.debug_fields = debug_fields  # type: ignore[attr-defined]
-        target = SimpleNamespace(router_mac=None, connection=SshConnection("root@10.0.0.2", "pw", "-o foo"))
+        target = SimpleNamespace(connection=SshConnection("root@10.0.0.2", "pw", "-o foo"))
         args = argparse.Namespace(reboot=reboot, no_wait=no_wait)
         with tempfile.TemporaryDirectory() as tmp:
             backup_dir = Path(tmp)
@@ -1711,7 +1711,7 @@ class CliFlashTests(CliTestCase):
         self.assertEqual(device.calls, ["request"])
         self.assertTrue(outcome["reboot_requested"])
         self.assertFalse(outcome["rebooted"])
-        self.assertIn("ACP reboot request failed: Could not connect to ACP on 10.0.0.2:5009: refused", text)
+        self.assertIn("ACP reboot request could not be confirmed: Could not connect to ACP on 10.0.0.2:5009: refused", text)
         self.assertNotIn("not waiting for the device", text)
         self.assertNotIn("POWER-CYCLE REQUIRED", text)
         self.assertEqual(command_context.result, "failure")

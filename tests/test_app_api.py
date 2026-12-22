@@ -27,6 +27,8 @@ if str(SRC_ROOT) not in sys.path:
 
 from timecapsulesmb.device.migration_jobs import MigrationActivity
 from timecapsulesmb.device.wipe import GptVerdict
+from timecapsulesmb.checks.connection import SshAnswer
+from timecapsulesmb.checks.home import HomeNetwork
 from timecapsulesmb.checks.network import LocalInterfaceNetwork, NetworkPlace
 from timecapsulesmb.transport.local import Router
 from timecapsulesmb.core.net import RouteSelection
@@ -50,8 +52,9 @@ from timecapsulesmb.flash_boot import BootState, FollowUp
 from timecapsulesmb.flash_record import WriteRecord
 from tests.flash_fixtures import inspect_banks, make_inspection, make_payload, plan_full_restore
 from tests.device_ps import stuck_stop_output
-from tests.reboot_support import DEVICE_AIRPORT_MAC
+from tests.reboot_support import DEVICE_AIRPORT_MAC, acp_reading, ssh_off_connect
 from tests.release_world import Release, ReleaseWorld
+from timecapsulesmb.services.acp_ssh import SshTurnedOn
 from timecapsulesmb.services.configure import ConfigureFlowError
 from timecapsulesmb.services.version_check import VersionCheckResult
 from timecapsulesmb.cli import main as cli_main
@@ -100,7 +103,7 @@ from timecapsulesmb.discovery.bonjour import (
     BonjourServiceInstance,
 )
 from timecapsulesmb.discovery.models import BonjourFamilyDiscoveryAttempt
-from timecapsulesmb.integrations.acp import DBUG_SSH_VALUE, ACPAuthError, ACPConnectionError, ACPError
+from timecapsulesmb.integrations.acp import DBUG_SSH_VALUE, ACPAuthError, ACPConnectError, ACPConnectionError, ACPError
 from timecapsulesmb.services.reboot import SSH_ENABLE_NO_RETURN_MESSAGE, SSH_ENABLE_TIMEOUT_MESSAGE
 from timecapsulesmb.services.activation import OLDEST_ACTIVATABLE_RELEASE_TAG
 from timecapsulesmb.core.error_codes import ErrorCode
@@ -117,6 +120,7 @@ from timecapsulesmb.services.locate import LocateResult
 from tests.reboot_support import FakeAcpDevice, FakeInstalledRuntime, acp_password_answer, acp_reading
 from timecapsulesmb.services.set_ssh import SetSshResult, SetSshStatusResult
 from timecapsulesmb.transport.errors import (
+    local_network_filtered_message,
     LOCAL_NETWORK_FILTERED_MESSAGE,
     SshClientConfigError,
     SshClientStoppedError,
@@ -129,7 +133,11 @@ from timecapsulesmb.transport.errors import (
     TransportError,
     ssh_timeout_slow_device_message,
 )
-from timecapsulesmb.services.runtime import AIRPORT_ADMIN_PASSWORD_REJECTED_MESSAGE, SSH_PASSWORD_NOT_APPLIED_MESSAGE
+from timecapsulesmb.services.runtime import (
+    AIRPORT_ADMIN_PASSWORD_REJECTED_MESSAGE,
+    SSH_PASSWORD_NOT_APPLIED_MESSAGE,
+    DeviceAccessError,
+)
 from timecapsulesmb.services.acpd_release import settled_read
 from timecapsulesmb.transport.ssh import SshConnection
 from timecapsulesmb.device.acpd import RestartVerdict
@@ -233,6 +241,10 @@ def airport_express_probed_state() -> ProbedDeviceState:
     )
 
 
+# transport.local.connect_error_text of a connect this Mac refused itself.
+TURNED_DOWN = "[Errno 65] No route to host, without looking for the device"
+
+
 def unreachable_probed_state() -> ProbedDeviceState:
     return ProbedDeviceState(
         probe_result=ProbeResult(
@@ -242,12 +254,13 @@ def unreachable_probed_state() -> ProbedDeviceState:
             os_release="",
             arch="",
             elf_endianness="",
+            ssh_port_error="[Errno 61] Connection refused",
         ),
         compatibility=None,
     )
 
 
-def failed_probe_state(status: SshAccessStatus, error: str) -> ProbedDeviceState:
+def failed_probe_state(status: SshAccessStatus, error: str, *, port_error: str | None = None) -> ProbedDeviceState:
     return ProbedDeviceState(
         probe_result=ProbeResult(
             ssh_status=status,
@@ -256,6 +269,7 @@ def failed_probe_state(status: SshAccessStatus, error: str) -> ProbedDeviceState
             os_release="",
             arch="",
             elf_endianness="unknown",
+            ssh_port_error=port_error,
         ),
         compatibility=None,
     )
@@ -2009,6 +2023,21 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(finished["error_code"], "wifi_link_slow")
         self.assertIs(finished["wifi_client"], True)
 
+    def test_dispatcher_says_that_the_mac_left_before_it_blames_the_wifi(self) -> None:
+        # A lost connection, on a device on Wi-Fi: once this Mac is elsewhere,
+        # that is why, whatever the work was.
+        lan = (LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)
+        connection = SshConnection("root@10.0.0.2", "pw", "", home=HomeNetwork("aa:00:00:00:00:01"))
+        for router, code in (("bb:00:00:00:00:09", "device_off_network"), ("aa:00:00:00:00:01", "wifi_link_slow")):
+            with self.subTest(router=router), \
+                    mock.patch("timecapsulesmb.checks.home.read_network_place",
+                               return_value=NetworkPlace(lan, (Router("en0", "10.0.0.1", router),))):
+                error, finished = self.run_failing(
+                    lambda: SshCommandTimeout("Timed out waiting for ssh command to finish: ps"), wifi_client=True, connection=connection)
+                self.assertEqual((error["code"], error["recovery"]["localization_key"], finished["error_code"]), (code, code, code))
+                if code == "device_off_network":
+                    self.assertFalse([step for step in error["recovery"]["actions"] if "nplug" in step or "eboot" in step])
+
     def test_dispatcher_keeps_the_slow_device_advice_for_a_cabled_device(self) -> None:
         error, finished = self.run_failing(lambda: SshCommandTimeout("Timed out waiting for ssh command to finish: ps"),
                                            wifi_client=False)
@@ -3389,7 +3418,7 @@ class AppApiTests(unittest.TestCase):
             params = {"config": str(config_path), "host": name, "password": "secret"}
             first = CollectingSink()
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect), \
                     self.browsing(self.named_airport(name)):
                 service.run_api_request({"operation": "configure", "params": params}, first.sink)
             details = self.assert_confirmation(
@@ -3400,7 +3429,7 @@ class AppApiTests(unittest.TestCase):
             confirmed = CollectingSink()
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state",
                             side_effect=[unreachable_probed_state(), probed_state()]), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect), \
                     mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable_ssh, \
                     mock.patch("timecapsulesmb.services.reboot.reboot_device", return_value=None), \
                     self.browsing(self.named_airport(name)):
@@ -3641,15 +3670,16 @@ class AppApiTests(unittest.TestCase):
             params["confirmation_id"] = self.confirmation_id_for(
                 "configure",
                 params,
-                {"host": "root@192.168.31.81", "device_name": "Office Capsule", "requires_reboot": True},
+                {"host": "root@192.168.31.81", "device_name": "Office Capsule", "requires_reboot": True,
+                 "ssh_action": "enable", "ssh_silent": False, "airport_mac": DEVICE_AIRPORT_MAC},
             )
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", side_effect=capture_probe), \
                     mock.patch(
-                        "timecapsulesmb.services.acp_ssh.tcp_connect_error",
-                        side_effect=lambda address, _port: "timed out" if address == "192.168.31.80" else None,
+                        "timecapsulesmb.checks.connection.tcp_connect_error",
+                        side_effect=lambda address, port, _timeout: (
+                            "timed out" if address == "192.168.31.80" else "Connection refused" if port == 22 else None),
                     ), \
                     mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=()), \
                     mock.patch("timecapsulesmb.services.acp_diagnostics.local_interface_networks", return_value=()), \
                     mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as set_dbug, \
                     mock.patch(
@@ -4227,7 +4257,7 @@ class AppApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / ".env"
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()):
-                with mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None) as tcp_connect_error:
+                with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect) as tcp_connect_error:
                     with mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable_ssh:
                         rc = service.run_api_request(
                             {
@@ -4243,7 +4273,7 @@ class AppApiTests(unittest.TestCase):
 
         self.assertEqual(rc, 1)
         # ACP answered before the reboot was offered; nothing was changed.
-        tcp_connect_error.assert_called_once_with("10.0.0.2", 5009)
+        self.assertEqual([call.args[1] for call in tcp_connect_error.call_args_list], [5009, 22, 5009])
         enable_ssh.assert_not_called()
         self.assertFalse(config_path.exists())
         details = self.assert_confirmation(
@@ -4256,13 +4286,166 @@ class AppApiTests(unittest.TestCase):
         self.assertLess(stages.index("acp_port_probe"), stages.index("confirm_enable_ssh"))
         self.assertNotIn("secret", json.dumps(collector.events))
 
+    def configure_twice(self, first: str, then: str, *, matches: bool | None = True):
+        """configure, then the answer to its question. Port 22 gives `first`,
+        and `then` once the question was asked; the AirPort service opens and
+        answers whether the password `matches`, or nothing."""
+        port_22, events = [first], []
+
+        def probed(*_args, **_kwargs) -> ProbedDeviceState:
+            state = unreachable_probed_state()
+            return replace(state, probe_result=replace(state.probe_result, ssh_port_error=port_22[0]))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", side_effect=probed), \
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error",
+                           side_effect=lambda _host, port, _timeout: port_22[0] if port == 22 else None), \
+                mock.patch("timecapsulesmb.checks.connection.ask_ssh", return_value=(SshAnswer.NONE, "")), \
+                mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=acp_reading(matches)), \
+                mock.patch("timecapsulesmb.services.acp_ssh.locate_airport", return_value=LocateResult("not_found")), \
+                mock.patch("timecapsulesmb.services.acp_ssh.set_dbug", side_effect=ACPConnectionError("ACP receive failed: timed out")) as write:
+            params = {"config": str(Path(tmp) / ".env"), "host": "root@10.0.0.2", "password": "pw", "airport_mac": DEVICE_AIRPORT_MAC}
+            for _ in range(2):
+                sink = CollectingSink()
+                service.run_api_request({"operation": "configure", "params": params}, sink.sink)
+                events.append(self.assert_single_terminal_event(sink, "error"))
+                port_22[0] = then
+                if events[-1]["code"] != "confirmation_required":
+                    break
+                params["confirmation_id"] = events[-1]["details"]["confirmation_id"]
+        return events, write
+
+    def test_configure_asks_again_when_ssh_went_silent_during_its_question(self) -> None:
+        refused = "[Errno 61] Connection refused"
+        (first, second), write = self.configure_twice(refused, "timed out")
+        write.assert_not_called()
+        # Not "Review the highlighted fields": there are none.
+        self.assertEqual(second["code"], "confirmation_required")
+        self.assertNotEqual(first["details"]["confirmation_id"], second["details"]["confirmation_id"])
+        self.assertIn("did not answer", second["details"]["message"])
+        # The other way round, the yes was to more than is needed by now.
+        (_first, second), write = self.configure_twice("timed out", refused)
+        write.assert_called_once()
+        self.assertEqual(second["code"], "acp_stopped_answering")
+
+    def test_configure_names_an_airport_service_that_takes_connections_and_never_replies(self) -> None:
+        (error,), write = self.configure_twice("[Errno 61] Connection refused", "", matches=None)
+        write.assert_not_called()
+        self.assertEqual((error["code"], error["recovery"]["localization_key"]), ("acp_stopped_answering", "acp_stopped_answering"))
+        self.assertTrue(error["message"].startswith("Failed to enable SSH via ACP: The device's AirPort service stopped answering"))
+
+    def test_configure_loses_the_network_after_the_reboot_confirmation(self) -> None:
+        from timecapsulesmb.app.ops import configure
+
+        confirm = configure.require_enable_ssh_confirmation
+        network = mock.Mock(return_value=None)
+
+        def confirm_then_disconnect(*args, **kwargs):
+            confirm(*args, **kwargs)
+            network.return_value = NetworkPlace((), ())
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(configure, "probe_connection_state", return_value=unreachable_probed_state()), \
+                mock.patch.object(configure, "require_enable_ssh_confirmation", side_effect=confirm_then_disconnect), \
+                mock.patch("timecapsulesmb.checks.home.read_network_place", network), \
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect), \
+                mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable:
+            params = {"config": str(Path(tmp) / ".env"), "host": "root@10.0.0.2", "password": "secret"}
+            first, second = CollectingSink(), CollectingSink()
+            service.run_api_request({"operation": "configure", "params": params}, first.sink)
+            params["confirmation_id"] = self.assert_confirmation(first, "configure.enable_ssh_reboot")["confirmation_id"]
+            rc = service.run_api_request({"operation": "configure", "params": params}, second.sink)
+
+        self.assertEqual(rc, 1)
+        enable.assert_not_called()
+        error = self.assert_single_terminal_event(second, "error")
+        self.assertEqual(error["code"], "client_offline")
+        self.assertIn("has no network connection", error["message"])
+        # Neither ACP nor turning SSH on is what failed.
+        self.assertNotIn("ACP", error["message"].splitlines()[0])
+        # The card says the same, and nothing about the device.
+        self.assertEqual(error["recovery"]["localization_key"], "client_offline")
+        self.assertEqual(error["recovery"]["title"], "This Mac has no network connection")
+        self.assertEqual(len(error["recovery"]["actions"]), 1)
+
+    def test_configure_on_a_mac_that_is_offline_from_the_start_does_not_blame_the_device(self) -> None:
+        collector = CollectingSink()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
+                mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=NetworkPlace((), ())), \
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="[Errno 51] Network is unreachable"), \
+                mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
+                mock.patch("timecapsulesmb.services.acp_ssh.locate_airport", return_value=LocateResult("not_found")), \
+                mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable:
+            service.run_api_request({"operation": "configure", "params": {
+                "config": str(Path(tmp) / ".env"), "host": "root@10.0.0.2", "password": "pw"}}, collector.sink)
+
+        enable.assert_not_called()
+        error = self.assert_single_terminal_event(collector, "error")
+        self.assertEqual(error["code"], "client_offline")
+        self.assertIn("has no network connection.", error["message"])
+        self.assertNotIn("No AirPort ACP service responded", error["message"])
+        self.assertEqual(error["recovery"]["localization_key"], "client_offline")
+
+    def test_configure_that_could_not_check_the_device_says_ssh_is_on(self) -> None:
+        # Nothing is saved yet: no Checkup, and no other restart.
+        collector = CollectingSink()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
+                mock.patch("timecapsulesmb.services.configure.probe_connection_state", return_value=unreachable_probed_state()), \
+                mock.patch("timecapsulesmb.app.ops.configure.require_enable_ssh_confirmation"), \
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect), \
+                mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=acp_reading(True)), \
+                mock.patch("timecapsulesmb.services.reboot.reboot_device", return_value=None), \
+                mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable:
+            config_path = Path(tmp) / ".env"
+            rc = service.run_api_request({"operation": "configure", "params": {
+                "config": str(config_path), "host": "root@10.0.0.2", "password": "pw",
+                "airport_mac": DEVICE_AIRPORT_MAC}}, collector.sink)
+            self.assertFalse(config_path.exists())
+
+        self.assertEqual(rc, 1)
+        enable.assert_called_once()
+        error = self.assert_single_terminal_event(collector, "error")
+        self.assertEqual(error["code"], "ssh_enabled_not_checked")
+        self.assertIn("SSH is on and the device restarted", error["message"])
+        self.assertEqual(error["recovery"]["localization_key"], "ssh_enabled_not_checked")
+        self.assertEqual((error["recovery"]["action_ids"], error["recovery"]["suggested_operation"]), ([], "configure"))
+
+    def test_configure_does_not_say_a_device_is_silent_because_the_mac_slept(self) -> None:
+        # It answered each time; this Mac slept through every read.
+        slept = [0.0]
+
+        def read(*_args, **_kwargs):
+            slept[0] += 600
+            return acp_reading(True)
+
+        collector = CollectingSink()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
+                mock.patch("timecapsulesmb.app.ops.configure.require_enable_ssh_confirmation"), \
+                mock.patch("timecapsulesmb.checks.home.sleep_offset", side_effect=lambda: slept[0]), \
+                mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect), \
+                mock.patch("timecapsulesmb.device.probe.read_airport_acp", side_effect=read), \
+                mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable:
+            service.run_api_request({"operation": "configure", "params": {
+                "config": str(Path(tmp) / ".env"), "host": "root@10.0.0.2", "password": "pw",
+                "airport_mac": DEVICE_AIRPORT_MAC}}, collector.sink)
+
+        enable.assert_not_called()
+        error = self.assert_single_terminal_event(collector, "error")
+        self.assertEqual(error["code"], "check_interrupted")
+        self.assertIn("was asleep while the device was being checked", error["message"])
+        self.assertNotIn("No AirPort ACP service responded", error["message"])
+        self.assertEqual(error["recovery"]["localization_key"], "check_interrupted")
+        self.assertTrue(error["recovery"]["retryable"])
+
     def test_configure_never_offers_a_reboot_to_a_device_whose_acp_does_not_answer(self) -> None:
         collector = CollectingSink()
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / ".env"
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=(LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value="timed out"), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="timed out"), \
                     mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
                     mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable_ssh:
                 rc = service.run_api_request(
@@ -4290,10 +4473,9 @@ class AppApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / ".env"
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=(LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)), \
                     mock.patch(
-                        "timecapsulesmb.services.acp_ssh.tcp_connect_error",
-                        side_effect=lambda _host, port: "Connection refused" if port == 22 else "timed out",
+                        "timecapsulesmb.checks.connection.tcp_connect_error",
+                        side_effect=lambda _host, port, _timeout: "Connection refused" if port == 22 else "timed out",
                     ), \
                     mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
                     mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable_ssh:
@@ -4330,7 +4512,7 @@ class AppApiTests(unittest.TestCase):
             config_path = Path(tmp) / ".env"
             first_collector = CollectingSink()
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None):
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect):
                 service.run_api_request(
                     {
                         "operation": "configure",
@@ -4349,7 +4531,7 @@ class AppApiTests(unittest.TestCase):
                 "timecapsulesmb.app.ops.configure.probe_connection_state",
                 side_effect=[unreachable_probed_state(), probed_state()],
             ) as probe:
-                with mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None) as tcp_connect_error:
+                with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect) as tcp_connect_error:
                     with mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable_ssh:
                         with mock.patch("timecapsulesmb.services.reboot.reboot_device", return_value=None) as wait_for_ssh:
                             rc = service.run_api_request(
@@ -4369,7 +4551,8 @@ class AppApiTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertEqual(probe.call_count, 2)
-        tcp_connect_error.assert_called_once_with("10.0.0.2", 5009)
+        # The last pair revalidates at the write boundary.
+        self.assertEqual([call.args[1] for call in tcp_connect_error.call_args_list], [5009, 22, 5009, 22, 5009])
         enable_ssh.assert_called_once()
         wait_for_ssh.assert_called_once_with(
             "10.0.0.2",
@@ -4379,6 +4562,7 @@ class AppApiTests(unittest.TestCase):
             up_timeout_message=SSH_ENABLE_NO_RETURN_MESSAGE,
             ssh_closed_message=SSH_ENABLE_TIMEOUT_MESSAGE,
             wifi_name=None,
+            home=mock.ANY,
         )
         self.assertEqual(values["TC_HOST"], "root@10.0.0.2")
         stages = [event["stage"] for event in confirmed_collector.events_of_type("stage")]
@@ -4390,13 +4574,14 @@ class AppApiTests(unittest.TestCase):
         # own; a generic remote_error would show none of it (Add Device's
         # card for a Mac that left the network, the unplug for a stuck one).
         codes = ("restart_stuck", "client_left_network", "reboot_not_started", "reboot_not_requested", "acpd_broken",
-                 "ssh_enable_timeout")
+                 "ssh_enable_timeout", "acp_no_route", "local_network_filtered", "device_silent", "restart_not_checked", "ssh_enabled_not_checked", "client_offline",
+                 "ssh_closed_after_restart")
         for code in codes:
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
                 config_path = Path(tmp) / ".env"
                 first_collector = CollectingSink()
                 with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
-                        mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None):
+                        mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect):
                     service.run_api_request(
                         {"operation": "configure",
                          "params": {"config": str(config_path), "host": "root@10.0.0.2", "password": "secret"}},
@@ -4406,7 +4591,7 @@ class AppApiTests(unittest.TestCase):
                 collector = CollectingSink()
                 with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state",
                                 return_value=unreachable_probed_state()), \
-                        mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None), \
+                        mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect), \
                         mock.patch("timecapsulesmb.services.acp_ssh.set_dbug"), \
                         mock.patch("timecapsulesmb.services.reboot.reboot_device",
                                    side_effect=RebootFlowError("restart ended", code=code)):
@@ -4456,6 +4641,23 @@ class AppApiTests(unittest.TestCase):
         self._telemetry_factory.assert_not_called()
         self._telemetry_client.emit.assert_not_called()
 
+    def test_set_ssh_status_does_not_report_another_host_s_ssh(self) -> None:
+        # The dashboard's background check, on a network with the same addresses.
+        lan = (LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)
+        for router, reachable in (("aa:00:00:00:00:01", True), ("bb:00:00:00:00:09", False)):
+            collector = CollectingSink()
+            with self.subTest(router=router), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch("timecapsulesmb.checks.home.read_network_place",
+                               return_value=NetworkPlace(lan, (Router("en0", "10.0.0.1", router),))), \
+                    mock.patch("timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status", return_value=SetSshStatusResult(
+                        host="10.0.0.2", acp_port_reachable=False, ssh_port_reachable=True, acp_port_error="timed out")):
+                config_path = Path(tmp) / ".env"
+                config_path.write_text("TC_HOST=root@10.0.0.2\nTC_LAN_ROUTER_MAC=aa:00:00:00:00:01\n")
+                service.run_api_request({"operation": "set-ssh", "params": {"config": str(config_path), "action": "status"}}, collector.sink)
+                payload = self.assert_single_terminal_event(collector, "result")["payload"]
+                self.assertEqual(payload["ssh_port_reachable"], reachable)
+                self.assertFalse(payload["ssh_disabled_likely"])
+
     def run_set_ssh_disable_with_password_answer(
         self, matches: bool | None, *, ssh_open: bool, extra_params: dict[str, object] | None = None,
     ) -> tuple[CollectingSink, int, mock.Mock, mock.Mock]:
@@ -4466,7 +4668,9 @@ class AppApiTests(unittest.TestCase):
             config_path.write_text("TC_HOST=root@10.0.0.2\n")
             with mock.patch(
                 "timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status",
-                return_value=SetSshStatusResult(host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=ssh_open),
+                return_value=SetSshStatusResult(
+                    host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=ssh_open,
+                    ssh_port_error=None if ssh_open else "[Errno 61] Connection refused"),
             ):
                 with mock.patch("timecapsulesmb.app.ops.set_ssh.disable_set_ssh") as disable_ssh:
                     with mock.patch("timecapsulesmb.device.probe.read_airport_acp", compare):
@@ -4529,6 +4733,39 @@ class AppApiTests(unittest.TestCase):
 
         self.assertEqual(rc, 0, collector.events)
         disable_ssh.assert_called_once()
+
+    def test_set_ssh_keeps_the_cause_of_a_failure(self) -> None:
+        # Each cause has steps of its own; remote_error's say that the device
+        # reported an error and may be off.
+        failures = (
+            (DeviceAccessError("This Mac was asleep.", code="check_interrupted"), "check_interrupted"),
+            (DeviceAccessError("Not on this Mac's network.", code="device_off_network"), "device_off_network"),
+            (DeviceError("A volume is in memory.", code="disk_volumes_in_memory"), "disk_volumes_in_memory"),
+            (RebootFlowError("It did not come back.", code="reboot_not_finished"), "reboot_not_finished"),
+            (DeviceError("Not confirmed.", code="ssh_disable_unconfirmed"), "ssh_disable_unconfirmed"),
+            (DeviceError("No cause named."), "remote_error"),
+            (ValueError("broken"), "remote_error"),
+        )
+        for action, prefix in (("disable", "Failed to disable SSH: "), ("enable", "Failed to enable SSH via ACP: ")):
+            for failure, code in failures:
+                with self.subTest(action=action, code=code, failure=type(failure).__name__), tempfile.TemporaryDirectory() as tmp:
+                    config_path = Path(tmp) / ".env"
+                    config_path.write_text("TC_HOST=root@10.0.0.2\n")
+                    collector = CollectingSink()
+                    with mock.patch(
+                        "timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status",
+                        return_value=SetSshStatusResult(host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=action == "disable"),
+                    ), mock.patch("timecapsulesmb.app.ops.set_ssh.require_request_acpd_ready"), \
+                            mock.patch("timecapsulesmb.app.ops.set_ssh._require_disable_confirmation"), \
+                            mock.patch(f"timecapsulesmb.app.ops.set_ssh.{action}_set_ssh", side_effect=failure):
+                        rc = service.run_api_request({"operation": "set-ssh", "params": {
+                            "config": str(config_path), "action": action, "password": "secret"}}, collector.sink)
+                    self.assertEqual(rc, 1)
+                    error = self.assert_single_terminal_event(collector, "error")
+                    self.assertEqual(error["code"], code)
+                    # Refused before anything was tried: that says it itself.
+                    said = isinstance(failure, DeviceAccessError) and action == "enable"
+                    self.assertEqual(error["message"], f"{'' if said else prefix}{failure}")
 
     def test_a_confirmation_holds_when_what_the_app_sees_about_itself_changes(self) -> None:
         # The app works its facts out again for the confirmed request: the user
@@ -4714,10 +4951,10 @@ class AppApiTests(unittest.TestCase):
                 return_value=SetSshStatusResult(
                     host="10.0.0.2",
                     acp_port_reachable=True,
-                    ssh_port_reachable=False,
+                    ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused",
                 ),
             ):
-                with mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None) as tcp_connect_error, \
+                with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect) as tcp_connect_error, \
                         mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable_ssh:
                     rc = service.run_api_request(
                         {
@@ -4733,7 +4970,7 @@ class AppApiTests(unittest.TestCase):
 
         self.assertEqual(rc, 1)
         # ACP answered before the reboot was offered; nothing was changed.
-        tcp_connect_error.assert_called_once_with("10.0.0.2", 5009)
+        self.assertEqual([call.args[1] for call in tcp_connect_error.call_args_list], [5009, 22, 5009])
         enable_ssh.assert_not_called()
         details = self.assert_confirmation(
             collector,
@@ -4798,7 +5035,8 @@ class AppApiTests(unittest.TestCase):
             config_path.write_text("TC_HOST=root@10.0.0.2\n")
             with mock.patch(
                 "timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status",
-                return_value=SetSshStatusResult(host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False),
+                return_value=SetSshStatusResult(
+                    host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused"),
             ):
                 rc = service.run_api_request(
                     {
@@ -4830,7 +5068,8 @@ class AppApiTests(unittest.TestCase):
                     config_path.write_text("TC_HOST=root@10.0.0.2\n")
                     with mock.patch(
                         "timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status",
-                        return_value=SetSshStatusResult(host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False),
+                        return_value=SetSshStatusResult(
+                    host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused"),
                     ) as probe:
                         rc = service.run_api_request(
                             {
@@ -4858,8 +5097,9 @@ class AppApiTests(unittest.TestCase):
                     config_path.write_text("TC_HOST=root@10.0.0.2\n")
                     with mock.patch(
                         "timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status",
-                        return_value=SetSshStatusResult(host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False),
-                    ), mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None), \
+                        return_value=SetSshStatusResult(
+                    host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused"),
+                    ), mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect), \
                             mock.patch("timecapsulesmb.services.acp_ssh.set_dbug"):
                         service.run_api_request(
                             {
@@ -4885,10 +5125,9 @@ class AppApiTests(unittest.TestCase):
             config_path.write_text("TC_HOST=root@10.0.0.2\n")
             with mock.patch(
                 "timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status",
-                return_value=SetSshStatusResult(host="10.0.0.2", acp_port_reachable=False, ssh_port_reachable=False),
+                return_value=SetSshStatusResult(host="10.0.0.2", acp_port_reachable=False, ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused"),
             ), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=(LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value="timed out"), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="timed out"), \
                     mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
                     mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable_ssh:
                 rc = service.run_api_request(
@@ -4914,12 +5153,11 @@ class AppApiTests(unittest.TestCase):
             config_path.write_text("TC_HOST=root@10.0.0.2\n")
             with mock.patch(
                 "timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status",
-                return_value=SetSshStatusResult(host="10.0.0.2", acp_port_reachable=False, ssh_port_reachable=False),
+                return_value=SetSshStatusResult(host="10.0.0.2", acp_port_reachable=False, ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused"),
             ), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=(LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)), \
                     mock.patch(
-                        "timecapsulesmb.services.acp_ssh.tcp_connect_error",
-                        side_effect=lambda _host, port: "Connection refused" if port == 22 else "timed out",
+                        "timecapsulesmb.checks.connection.tcp_connect_error",
+                        side_effect=lambda _host, port, _timeout: "Connection refused" if port == 22 else "timed out",
                     ), \
                     mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
                     mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable_ssh:
@@ -4936,7 +5174,7 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(error["recovery"]["localization_key"], "acpd_broken")
         self.assertEqual(error["recovery"]["actions"][0], "Unplug the device, wait 10 seconds and plug it back in.")
         # The dashboard offers Checkup, whose SSH check gives the same verdict
-        # (checks.network.closed_ssh_port_error), not "not answering".
+        # (checks.connection), not "not answering".
         self.assertEqual(error["recovery"]["action_ids"], ["run_checkup"])
         self.assertEqual(error["recovery"]["suggested_operation"], "doctor")
 
@@ -4946,25 +5184,25 @@ class AppApiTests(unittest.TestCase):
         collector = CollectingSink()
         acp_connects: list[str] = []
 
-        def connect(host: str, port: int) -> str | None:
+        def connect(host: str, port: int, _timeout: float) -> str | None:
             acp_connects.append(host)
-            if host == "10.0.0.9":
-                return None
-            return "[Errno 61] Connection refused" if port == 22 else "timed out"
+            if port == 22:
+                return "[Errno 61] Connection refused"
+            return None if host == "10.0.0.9" else "timed out"
 
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / ".env"
             config_path.write_text("TC_HOST=root@10.0.0.2\n")
-            with mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=acp_reading(None)), \
+            with mock.patch("timecapsulesmb.device.probe.read_airport_acp",
+                            side_effect=lambda host, *_a, **_k: acp_reading(True if host.endswith(".9") else None)), \
                     mock.patch("timecapsulesmb.services.runtime.locate_airport", return_value=located) as locate, \
                     mock.patch(
                         "timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status",
                         side_effect=lambda host: SetSshStatusResult(
-                            host=host.removeprefix("root@"), acp_port_reachable=False, ssh_port_reachable=False,
+                            host=host.removeprefix("root@"), acp_port_reachable=False, ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused",
                         ),
                     ), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=(LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", side_effect=connect), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=connect), \
                     mock.patch("timecapsulesmb.services.acp_ssh._record_port_probe_context"), \
                     mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
                     mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable_ssh:
@@ -4987,7 +5225,7 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(locate.call_args.args[0], DEVICE_AIRPORT_MAC)
         self.assertEqual(locate.call_args.kwargs["trigger"], "unreachable")
         # The reboot is offered at the address the device answers at now.
-        self.assertEqual(acp_connects, ["10.0.0.9"])
+        self.assertEqual(set(acp_connects), {"10.0.0.9"})
         self.assert_confirmation(collector, "ssh_access.enable_reboot", {"host": "10.0.0.9"})
 
     def test_set_ssh_enable_reports_a_stuck_acpd_where_the_saved_device_was_not_found_elsewhere(self) -> None:
@@ -4995,26 +5233,27 @@ class AppApiTests(unittest.TestCase):
 
         self.assertEqual(rc, 1)
         locate.assert_called_once()
-        self.assertEqual(acp_connects, ["10.0.0.2"] * 4)
+        # ACP three times, port 22, then both once more before saying unplug.
+        self.assertEqual(acp_connects, ["10.0.0.2"] * 6)
         self.assertEqual(self.assert_single_terminal_event(collector, "error")["code"], "acpd_broken")
 
-    def test_set_ssh_enable_that_loses_acp_while_writing_stays_a_remote_error(self) -> None:
+    def test_set_ssh_enable_that_loses_acp_while_writing_says_what_stopped(self) -> None:
         # ACP answered and the reboot was confirmed: the device is there, so
         # this is not an address problem.
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / ".env"
             config_path.write_text("TC_HOST=root@10.0.0.2\n")
-            initial_status = SetSshStatusResult(host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False)
+            initial_status = SetSshStatusResult(host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused")
             params = {"config": str(config_path), "action": "enable", "password": "secret"}
             first_collector = CollectingSink()
             with mock.patch("timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status", return_value=initial_status), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None):
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect):
                 service.run_api_request({"operation": "set-ssh", "params": params}, first_collector.sink)
             params["confirmation_id"] = self.assert_confirmation(first_collector, "ssh_access.enable_reboot")["confirmation_id"]
 
             collector = CollectingSink()
             with mock.patch("timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status", return_value=initial_status), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect), \
                     mock.patch("timecapsulesmb.services.acp_ssh.set_dbug", side_effect=ACPConnectionError("ACP connection closed")), \
                     mock.patch("timecapsulesmb.services.reboot.reboot_device") as reboot:
                 rc = service.run_api_request({"operation": "set-ssh", "params": params}, collector.sink)
@@ -5022,8 +5261,69 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         reboot.assert_not_called()
         error = self.assert_single_terminal_event(collector, "error")
-        self.assertEqual(error["code"], "remote_error")
-        self.assertEqual(error["message"], "Failed to enable SSH via ACP: ACP connection closed")
+        self.assertEqual(error["code"], "acp_stopped_answering")
+        self.assertEqual(
+            error["message"],
+            "The device's AirPort service stopped answering while SSH was being turned on.\nACP connection closed",
+        )
+        # The password was accepted by then: its card is not this one's.
+        self.assertEqual(error["recovery"]["localization_key"], "acp_stopped_answering")
+
+    def test_set_ssh_enable_asks_the_other_question_where_ssh_answers_nobody(self) -> None:
+        for port_error, presentation in (("timed out", "configure.enable_ssh_reboot_unanswered"),
+                                         ("[Errno 61] Connection refused", "ssh_access.enable_reboot")):
+            status = SetSshStatusResult(host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False, ssh_port_error=port_error)
+            collector = CollectingSink()
+            with self.subTest(port_error=port_error), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch("timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status", return_value=status), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error",
+                               side_effect=lambda _host, port, _timeout, port_error=port_error: port_error if port == 22 else None), \
+                    mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as set_dbug:
+                config_path = Path(tmp) / ".env"
+                config_path.write_text("TC_HOST=root@10.0.0.2\n")
+                service.run_api_request({"operation": "set-ssh", "params": {
+                    "config": str(config_path), "action": "enable", "password": "secret"}}, collector.sink)
+                error = self.assert_single_terminal_event(collector, "error")
+                self.assertEqual((error["code"], error["details"]["presentation_id"]), ("confirmation_required", presentation))
+                self.assertEqual("SSH on 10.0.0.2 did not answer." in error["details"]["message"], port_error == "timed out")
+                set_dbug.assert_not_called()
+
+    def test_configure_names_what_failed_when_acp_is_not_what_did(self) -> None:
+        # Each failed step has its own code and card; "No AirPort ACP service
+        # responded" and "Verify the admin password" are for their own causes.
+        # Nobody answers after the port opened: nothing names a cause.
+        turned_down = "[Errno 1] Operation not permitted"
+        lost = ACPConnectError("Could not connect to ACP on 10.0.0.2:5009: timed out", error="timed out")
+        for name, ssh, later, write, code, prefix, card in (
+            ("this Mac blocks port 22 alone", turned_down, None, None, "local_network_filtered",
+             f"Failed to enable SSH via ACP: {local_network_filtered_message()}", "local_network_filtered"),
+            ("the device went silent before the write", "timed out", "timed out", lost, "device_unreachable",
+             "Failed to enable SSH via ACP: Could not connect to ACP.", "device_unreachable"),
+            ("the connection was lost for a moment", "[Errno 61] Connection refused", None, lost, "acp_connection_lost",
+             "Failed to enable SSH via ACP: The connection to the device's AirPort service failed", "acp_connection_lost"),
+            ("ACPd took the request and went silent", "[Errno 61] Connection refused", None, ACPConnectionError("ACP receive failed"),
+             "acp_stopped_answering", "Failed to enable SSH via ACP: The device's AirPort service stopped answering", "acp_stopped_answering"),
+        ):
+            probed = unreachable_probed_state()
+            probed = replace(probed, probe_result=replace(probed.probe_result, ssh_port_error=ssh))
+            # ACP's own look and the diagnosis' find it open.
+            acp_looks, collector = iter([None, None]), CollectingSink()
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=probed), \
+                    mock.patch("timecapsulesmb.app.ops.configure.require_enable_ssh_confirmation"), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error",
+                               side_effect=lambda _host, port, _timeout, ssh=ssh, later=later, looks=acp_looks: (
+                                   ssh if port == 22 else next(looks, later))), \
+                    mock.patch("timecapsulesmb.services.acp_ssh.set_dbug", side_effect=write), \
+                    mock.patch("timecapsulesmb.core.install.sys.platform", "darwin"), \
+                    mock.patch("timecapsulesmb.transport.errors.sys.platform", "darwin"):
+                service.run_api_request({"operation": "configure", "params": {
+                    "config": str(Path(tmp) / ".env"), "host": "root@10.0.0.2", "password": "pw"}}, collector.sink)
+                error = self.assert_single_terminal_event(collector, "error")
+                self.assertEqual(error["code"], code, error["message"])
+                self.assertTrue(error["message"].startswith(prefix), error["message"])
+                self.assertEqual(error["recovery"]["localization_key"], card)
+                self.assertFalse(any("password" in step for step in error["recovery"]["actions"]))
 
     def test_set_ssh_confirmed_enable_returns_normalized_payload(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5032,10 +5332,10 @@ class AppApiTests(unittest.TestCase):
             initial_status = SetSshStatusResult(
                 host="10.0.0.2",
                 acp_port_reachable=True,
-                ssh_port_reachable=False,
+                ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused",
             )
             with mock.patch("timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status", return_value=initial_status), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None):
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect):
                 first_collector = CollectingSink()
                 rc = service.run_api_request(
                     {
@@ -5055,7 +5355,7 @@ class AppApiTests(unittest.TestCase):
             # confirmation is checked once ACP answers: it must be accepted.
             confirmed_collector = CollectingSink()
             with mock.patch("timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status", return_value=initial_status), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect), \
                     mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as set_dbug, \
                     mock.patch("timecapsulesmb.services.reboot.reboot_device", return_value=None) as reboot:
                 rc = service.run_api_request(
@@ -5072,7 +5372,7 @@ class AppApiTests(unittest.TestCase):
                 )
 
         self.assertEqual(rc, 0)
-        set_dbug.assert_called_once_with("10.0.0.2", "secret", DBUG_SSH_VALUE, log=mock.ANY, timeout=25.0)
+        set_dbug.assert_called_once_with("10.0.0.2", "secret", DBUG_SSH_VALUE, log=mock.ANY, timeout=25.0, on_sending=mock.ANY)
         self.assertEqual(reboot.call_args.args, ("10.0.0.2", "secret"))
         self.assertTrue(reboot.call_args.kwargs["wait"])
         payload = self.assert_single_terminal_event(confirmed_collector, "result")["payload"]
@@ -5092,11 +5392,11 @@ class AppApiTests(unittest.TestCase):
             initial_status = SetSshStatusResult(
                 host="10.0.0.2",
                 acp_port_reachable=True,
-                ssh_port_reachable=False,
+                ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused",
             )
             first_collector = CollectingSink()
             with mock.patch("timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status", return_value=initial_status), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None):
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect):
                 rc = service.run_api_request(
                     {
                         "operation": "set-ssh",
@@ -5145,15 +5445,15 @@ class AppApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / ".env"
             config_path.write_text("TC_HOST=root@10.0.0.2\n")
-            initial_status = SetSshStatusResult(host="10.0.0.2", acp_port_reachable=False, ssh_port_reachable=False)
+            initial_status = SetSshStatusResult(host="10.0.0.2", acp_port_reachable=False, ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused")
             params = {"config": str(config_path), "action": "enable", "password": "secret"}
             collector = CollectingSink()
             elsewhere = (LocalInterfaceNetwork("en0", "192.168.20.5", ipaddress.ip_network("192.168.20.0/24")),)
             with mock.patch("timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status", return_value=initial_status), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value="timed out"), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="timed out"), \
                     mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
                     mock.patch("timecapsulesmb.services.acp_ssh._record_port_probe_context"), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=elsewhere), \
+                    mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=NetworkPlace(elsewhere, ())), \
                     mock.patch("timecapsulesmb.core.install.sys.platform", "darwin"), \
                     mock.patch("timecapsulesmb.services.reboot.reboot_device", return_value=None) as reboot:
                 rc = service.run_api_request({"operation": "set-ssh", "params": params}, collector.sink)
@@ -5166,32 +5466,27 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(error["recovery"]["localization_key"], "device_off_network")
         self.assertEqual(error["recovery"]["title"], "Device not on this Mac's network")
 
-    def run_set_ssh_enable_with_no_route(self, *, saved_mac: str | None, located=None):
-        """SSH Access enabling SSH where every ACP connect gets no route; the
-        app sends the profile's `saved_mac`, and the request's lookup by it
-        (follow_saved_device) returns `located`. Returns the error and that lookup."""
+    def run_set_ssh_with_no_route(self, no_route: str, action: str):
+        """SSH Access where every connect to the device gets `no_route`, with
+        the profile's MAC; the device is found nowhere else. Returns the error
+        and that lookup."""
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / ".env"
             config_path.write_text("TC_HOST=root@10.0.0.2\n")
-            initial_status = SetSshStatusResult(host="10.0.0.2", acp_port_reachable=False, ssh_port_reachable=False)
-            params = {"config": str(config_path), "action": "enable", "password": "secret"}
-            if saved_mac:
-                params["airport_mac"] = saved_mac
+            params = {"config": str(config_path), "action": action, "password": "secret", "airport_mac": "24:a0:74:74:79:08"}
             collector = CollectingSink()
-            here = (LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)
-            locate = mock.Mock(return_value=located or LocateResult("not_found"))
             # The port probe never looks again: the request's lookup ran seconds before.
             preflight_locate = mock.Mock(side_effect=AssertionError("looked up twice"))
-            with mock.patch("timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status", return_value=initial_status), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value="[Errno 65] No route to host"), \
+            with mock.patch("timecapsulesmb.services.set_ssh.tcp_connect_error", return_value=no_route), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=no_route), \
+                    mock.patch("timecapsulesmb.checks.connection.on_a_mac", return_value=True), \
                     mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
                     mock.patch("timecapsulesmb.services.acp_ssh._record_port_probe_context"), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=here), \
                     mock.patch("timecapsulesmb.services.acp_ssh.locate_airport", preflight_locate), \
                     mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=AirportAcpReading(
-                        password_matches=None, error="Could not connect to ACP on 10.0.0.2:5009: [Errno 65] No route to host",
+                        password_matches=None, error=f"Could not connect to ACP on 10.0.0.2:5009: {no_route}",
                     )), \
-                    mock.patch("timecapsulesmb.services.runtime.locate_airport", locate), \
+                    mock.patch("timecapsulesmb.services.runtime.locate_airport", return_value=LocateResult("not_moved")) as locate, \
                     mock.patch("timecapsulesmb.core.install.sys.platform", "darwin"), \
                     mock.patch("timecapsulesmb.services.reboot.reboot_device", return_value=None) as reboot, \
                     mock.patch.dict(os.environ, {"TCAPSULE_CLIENT": "macos_gui"}):
@@ -5200,35 +5495,30 @@ class AppApiTests(unittest.TestCase):
         reboot.assert_not_called()
         return self.assert_single_terminal_event(collector, "error"), locate
 
-    def test_set_ssh_enable_with_no_route_to_a_device_bonjour_shows_here_shows_the_local_network_card(self) -> None:
-        # 4c5c2a9b: the saved device still advertises this address.
-        error, locate = self.run_set_ssh_enable_with_no_route(
-            saved_mac="24:a0:74:74:79:08", located=LocateResult("not_moved", listed=True),
-        )
-        locate.assert_called_once()
-        self.assertEqual(locate.call_args.args[0], "24:a0:74:74:79:08")
-        self.assertEqual(error["code"], "acp_no_route")
-        # The app's helper names the app, not a terminal.
-        self.assertIn("macOS refuses TimeCapsuleSMB's connections to the device", error["message"])
-        self.assertNotIn("Terminal", error["message"])
-        self.assertIn("Bonjour finds it", error["message"])
-        self.assertEqual(error["recovery"]["localization_key"], "local_network_permission_denied")
-        self.assertEqual(error["recovery"]["action_ids"], ["open_system_settings", "retry"])
-        # SSH Access retries its own operation; the card names no other one.
-        self.assertIsNone(error["recovery"]["suggested_operation"])
+    def test_ssh_access_from_an_app_this_mac_refuses_shows_that_card(self) -> None:
+        # The look at port 22 failed on this Mac: SSH may well be on, so
+        # turning it off must not say that it is off already.
+        for action in ("enable", "disable"):
+            with self.subTest(action=action):
+                error, locate = self.run_set_ssh_with_no_route(TURNED_DOWN, action)
+                if action == "enable":
+                    locate.assert_called_once()
+                self.assertEqual(error["code"], "acp_no_route")
+                # The app's helper names the app, not a terminal.
+                self.assertIn("This Mac did not let TimeCapsuleSMB connect to 10.0.0.2.", error["message"])
+                self.assertNotIn("Terminal", error["message"])
+                self.assertEqual(error["recovery"]["localization_key"], "acp_no_route")
+                self.assertEqual(error["recovery"]["action_ids"], ["open_system_settings", "retry"])
+                # SSH Access retries its own operation; the card names no other one.
+                self.assertIsNone(error["recovery"]["suggested_operation"])
 
-    def test_set_ssh_enable_with_no_route_and_nothing_showing_the_device_is_up_is_not_answering(self) -> None:
-        # A device that is off or gone gets no route too. A lookup that saw no
-        # record listing the address, as for a saved hostname, proves nothing.
-        for saved_mac, located in (
-            (None, None),
-            ("24:a0:74:74:79:08", LocateResult("not_found")),
-            ("24:a0:74:74:79:08", LocateResult("not_moved", listed=False)),
-        ):
-            with self.subTest(saved_mac=saved_mac, located=located):
-                error, locate = self.run_set_ssh_enable_with_no_route(saved_mac=saved_mac, located=located)
+    def test_ssh_access_to_a_device_nobody_answered_for_is_not_answering(self) -> None:
+        # A device that is off or gone gets no route too, once this Mac has
+        # looked for it.
+        for action in ("enable", "disable"):
+            with self.subTest(action=action):
+                error, _locate = self.run_set_ssh_with_no_route("[Errno 65] No route to host", action)
                 self.assertEqual(error["code"], "device_unreachable")
-                self.assertEqual(locate.called, saved_mac is not None)
 
     def test_set_ssh_rejected_admin_password_uses_auth_failed_code(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5237,11 +5527,11 @@ class AppApiTests(unittest.TestCase):
             initial_status = SetSshStatusResult(
                 host="10.0.0.2",
                 acp_port_reachable=True,
-                ssh_port_reachable=False,
+                ssh_port_reachable=False, ssh_port_error="[Errno 61] Connection refused",
             )
             first_collector = CollectingSink()
             with mock.patch("timecapsulesmb.app.ops.set_ssh.probe_set_ssh_status", return_value=initial_status), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None):
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect):
                 rc = service.run_api_request(
                     {
                         "operation": "set-ssh",
@@ -5341,10 +5631,11 @@ class AppApiTests(unittest.TestCase):
                     "host": "root@10.0.0.2",
                     "device_name": "10.0.0.2",
                     "requires_reboot": True,
+                    "ssh_action": "enable", "ssh_silent": False, "airport_mac": None,
                 },
             )
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()):
-                with mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=None):
+                with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", side_effect=ssh_off_connect):
                     with mock.patch("timecapsulesmb.services.acp_ssh.set_dbug", side_effect=ACPAuthError("bad password")):
                         rc = service.run_api_request(
                             {
@@ -5603,8 +5894,8 @@ class AppApiTests(unittest.TestCase):
             )
             # This Mac is on the address's network, so the failure is not explained by where it is.
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=(LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)):
-                with mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value="Connection refused"):
+                    mock.patch("timecapsulesmb.checks.network.local_lan_networks", return_value=(LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)):
+                with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="Connection refused"):
                     with mock.patch("timecapsulesmb.services.acp_ssh.time.sleep") as sleep:
                         with mock.patch("timecapsulesmb.services.acp_ssh.set_dbug") as enable_ssh:
                             rc = service.run_api_request(
@@ -5661,10 +5952,10 @@ class AppApiTests(unittest.TestCase):
                 {"host": "root@10.0.1.1", "device_name": "Time Capsule b67fdb", "requires_reboot": True},
             )
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value="timed out"), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="timed out"), \
                     mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
                     mock.patch("timecapsulesmb.services.acp_diagnostics.local_interface_networks", return_value=mac_lan), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=mac_lan), \
+                    mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=NetworkPlace(mac_lan, ())), \
                     mock.patch("timecapsulesmb.core.install.sys.platform", "darwin"), \
                     mock.patch(
                         "timecapsulesmb.services.acp_diagnostics.select_route_to_address",
@@ -5763,8 +6054,8 @@ class AppApiTests(unittest.TestCase):
                 },
             )
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()), \
-                    mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=(LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)):
-                with mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value="[Errno 65] No route to host"):
+                    mock.patch("timecapsulesmb.checks.network.local_lan_networks", return_value=(LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)):
+                with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="[Errno 65] No route to host"):
                     with mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"):
                         rc = service.run_api_request(
                             {
@@ -5932,7 +6223,7 @@ class AppApiTests(unittest.TestCase):
                 {"host": "root@10.0.0.2", "device_name": "10.0.0.2", "requires_reboot": True},
             )
             with mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=unreachable_probed_state()):
-                with mock.patch("timecapsulesmb.services.configure.enable_ssh_with_port_preflight", side_effect=lambda host, *_args, **_kwargs: host):
+                with mock.patch("timecapsulesmb.services.configure.enable_ssh_with_port_preflight", side_effect=lambda host, *_args, **_kwargs: SshTurnedOn(host)):
                     with device.patched():
                         rc = service.run_api_request({"operation": "configure", "params": params}, collector.sink)
 
@@ -6356,7 +6647,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_dry_run_returns_structured_plan_without_remote_actions(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -6447,7 +6738,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_dry_run_no_wait_returns_request_only_plan(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -6476,7 +6767,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_netbsd4_dry_run_no_wait_does_not_plan_activation(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=netbsd4_probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=netbsd4_probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4-netbsd4be/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -6504,7 +6795,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_requires_reboot_confirmation_before_remote_actions(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -6541,7 +6832,7 @@ class AppApiTests(unittest.TestCase):
     ) -> tuple[CollectingSink, int, mock.Mock, mock.Mock]:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probe_state or probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probe_state or probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -6602,7 +6893,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_requires_netbsd4_activation_confirmation_before_remote_actions(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=netbsd4_probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=netbsd4_probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4-netbsd4be/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -6639,7 +6930,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_no_wait_confirmation_uses_reboot_request_copy(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -6676,7 +6967,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_netbsd4_no_wait_confirmation_does_not_promise_activation(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=netbsd4_probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=netbsd4_probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4-netbsd4be/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -6734,7 +7025,7 @@ class AppApiTests(unittest.TestCase):
         first = CollectingSink()
         second = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -6844,7 +7135,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_uploads_and_reboots_with_runtime_settings(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -6945,7 +7236,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_emits_grouped_upload_stages_before_each_upload_group(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -7034,7 +7325,7 @@ class AppApiTests(unittest.TestCase):
                 self._telemetry_client.emit.reset_mock()
                 collector = CollectingSink()
                 connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-                target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+                target = SimpleNamespace(connection=connection, probe_state=probed_state())
                 artifacts = {
                     "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
                     "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -7096,7 +7387,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_no_wait_requests_reboot_without_wait_or_runtime_verify(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -7154,7 +7445,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_netbsd4_no_wait_requests_reboot_without_activation(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=netbsd4_probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=netbsd4_probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4-netbsd4be/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -7198,7 +7489,7 @@ class AppApiTests(unittest.TestCase):
                                                             )
 
         self.assertEqual(rc, 0)
-        self.assertEqual(set(vars(connection)), {"host", "password", "ssh_opts"})
+        self.assertEqual(set(vars(connection)), {"host", "password", "ssh_opts", "home"})
         reboot.assert_called_once()
         start_runtime.assert_not_called()
         payload = collector.events_of_type("result")[0]["payload"]
@@ -7209,7 +7500,7 @@ class AppApiTests(unittest.TestCase):
     def test_deploy_no_wait_reports_reboot_request_failure(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -7266,7 +7557,7 @@ class AppApiTests(unittest.TestCase):
         once the device went down."""
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -7330,9 +7621,11 @@ class AppApiTests(unittest.TestCase):
         self.assertFalse(any("Discover" in action for action in errors[0]["recovery"]["actions"]))
 
     def test_deploy_whose_acpd_stopped_says_the_update_is_installed(self) -> None:
-        from timecapsulesmb.services.deploy import DEPLOY_ACPD_STOPPED_MESSAGE
+        from timecapsulesmb.services.deploy import UPDATE_STARTS_NOTE
+        from timecapsulesmb.services.reboot import ACPD_STOPPED_MESSAGE
 
-        errors = self.run_deploy_with_reboot_failure(RebootFlowError(DEPLOY_ACPD_STOPPED_MESSAGE, code="acpd_broken"))
+        errors = self.run_deploy_with_reboot_failure(
+            RebootFlowError(f"{ACPD_STOPPED_MESSAGE} {UPDATE_STARTS_NOTE}", code="acpd_broken"))
 
         self.assertEqual(errors[0]["code"], "acpd_broken")
         recovery = errors[0]["recovery"]
@@ -7394,7 +7687,7 @@ class AppApiTests(unittest.TestCase):
     ) -> tuple[int, CollectingSink]:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probe_state or probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probe_state or probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -7872,7 +8165,7 @@ MaSt = (
     def test_activate_accepts_confirmation_id(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=netbsd4_probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=netbsd4_probed_state())
         params = {}
         params["confirmation_id"] = self.confirmation_id_for(
             "activate",
@@ -7902,7 +8195,7 @@ MaSt = (
     def test_activate_that_runs_actions_reports_the_netbsd4_followup(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=netbsd4_probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=netbsd4_probed_state())
         params = {}
         params["confirmation_id"] = self.confirmation_id_for(
             "activate", params, {"host": "root@10.0.0.2", "netbsd4": True})
@@ -7926,7 +8219,7 @@ MaSt = (
     def test_activate_rejects_saved_airport_express_before_touching_runtime(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.40", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=airport_express_probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=airport_express_probed_state())
         params = {}
         params["confirmation_id"] = self.confirmation_id_for(
             "activate", params, {"host": "root@10.0.0.40", "netbsd4": True})
@@ -7948,7 +8241,7 @@ MaSt = (
     def test_activate_on_netbsd6_reports_unsupported_operation_without_forget_advice(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         params = {}
         params["confirmation_id"] = self.confirmation_id_for(
             "activate", params, {"host": "root@10.0.0.2", "netbsd4": True})
@@ -7972,19 +8265,19 @@ MaSt = (
         acp_error: str | None = None,
         ports: dict[int, str | None] | None = None,
     ):
-        """A dry-run deploy whose port checks all get `acp_error`, or each
-        port's error from `ports`."""
+        """A dry-run deploy whose port checks all get `acp_error`, port 22's the
+        probe's own error where it has one, or each port's from `ports`."""
         collector = CollectingSink()
-        target = SimpleNamespace(router_mac=None, connection=SshConnection("root@10.0.0.2", "pw", "-o foo"), probe_state=probe_state)
+        given = ports or {22: probe_state.probe_result.ssh_port_error or acp_error, 5009: acp_error}
+        target = SimpleNamespace(connection=SshConnection("root@10.0.0.2", "pw", "-o foo"), probe_state=probe_state)
         config = AppConfig.from_values({"TC_HOST": "root@10.0.0.2", "TC_PASSWORD": "pw"})
         with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config):
             with mock.patch("timecapsulesmb.app.ops.common.resolve_validated_managed_target", return_value=target):
                 with mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths", return_value=SimpleNamespace(distribution_root=REPO_ROOT)):
                     with mock.patch("timecapsulesmb.services.deploy.validate_artifacts", return_value=[("smbd", True, "ok")]):
                         with mock.patch(
-                            "timecapsulesmb.checks.network.tcp_connect_error",
-                            return_value=acp_error,
-                            side_effect=(lambda _host, port, _timeout: ports[port]) if ports else None,
+                            "timecapsulesmb.checks.connection.tcp_connect_error",
+                            side_effect=lambda _host, port, _timeout: given[port],
                         ) as acp_probe:
                             with mock.patch("timecapsulesmb.services.deploy.run_remote_actions", side_effect=AssertionError("no remote actions")):
                                 rc = service.run_api_request({"operation": "deploy", "params": {"dry_run": True}}, collector.sink)
@@ -7998,11 +8291,12 @@ MaSt = (
 
     def test_deploy_reports_ssh_turned_off_when_acp_still_answers(self) -> None:
         rc, collector, acp_probe = self.run_deploy_dry_run_against(
-            failed_probe_state(SshAccessStatus.CLOSED, "SSH is not reachable yet."), acp_error=None,
+            failed_probe_state(SshAccessStatus.CLOSED, "SSH is not reachable yet.", port_error="Connection refused"), acp_error=None,
         )
 
         self.assertEqual(rc, 1)
-        acp_probe.assert_called_once_with("10.0.0.2", 5009, 2.0)
+        # The probe's refusal is asked for again, from where this Mac is now.
+        self.assertEqual([call.args[1] for call in acp_probe.call_args_list], [22, 5009])
         error = self.assert_single_terminal_event(collector, "error")
         self.assertEqual(error["code"], "ssh_disabled")
         self.assertIn("SSH is turned off on the device.\nAirPort ACP answers at 10.0.0.2", error["message"])
@@ -8047,8 +8341,8 @@ MaSt = (
                 collector = CollectingSink()
                 with mock.patch("timecapsulesmb.services.runtime.probe_managed_connection_state",
                                 return_value=failed_probe_state(SshAccessStatus.CLOSED, "SSH is not reachable yet.")), \
-                        mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value="timed out"), \
-                        mock.patch("timecapsulesmb.checks.network.read_network_place", return_value=place), \
+                        mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value="timed out"), \
+                        mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=place), \
                         mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths",
                                    return_value=SimpleNamespace(distribution_root=REPO_ROOT)), \
                         mock.patch("timecapsulesmb.services.deploy.validate_artifacts", return_value=[("smbd", True, "ok")]):
@@ -8065,7 +8359,7 @@ MaSt = (
         # never remote_error or a raw SSH failure: the probe failure (deploy,
         # activate, flash), the ACPd preflight (uninstall, Disk Repair, Wipe),
         # the ACP port probe (SSH Access, Add Device run again) and Checkup's
-        # SSH check all reach checks.network.silent_device. Silence is a
+        # SSH check all reach checks.connection. Silence is a
         # timeout, or the "Host is down" macOS gives for a device on its network
         # that is off; in the app, no route may be macOS's Local Network block.
         home, other = "aa:00:00:00:00:01", "aa:00:00:00:00:02"
@@ -8103,18 +8397,17 @@ MaSt = (
                         )
                     collector = CollectingSink()
                     with mock.patch("timecapsulesmb.services.runtime.probe_managed_connection_state", return_value=closed), \
-                            mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=silence), \
-                            mock.patch("timecapsulesmb.services.acp_ssh.tcp_connect_error", return_value=silence), \
+                            mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=silence), \
+                            mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=silence), \
                             mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
-                            mock.patch("timecapsulesmb.services.acp_ssh.local_lan_networks", return_value=networks), \
                             mock.patch("timecapsulesmb.services.acp_ssh.locate_airport",
                                        return_value=LocateResult("not_found")), \
                             mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value=silence), \
                             mock.patch("timecapsulesmb.services.set_ssh.tcp_connect_error", return_value=silence), \
                             mock.patch("timecapsulesmb.app.ops.configure.probe_connection_state", return_value=closed), \
-                            mock.patch("timecapsulesmb.checks.network.probe_ssh_command_conn", return_value=ssh_failed), \
+                            mock.patch("timecapsulesmb.checks.connection.probe_ssh_command_conn", return_value=ssh_failed), \
                             mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=unanswered), \
-                            mock.patch("timecapsulesmb.checks.network.read_network_place", return_value=place), \
+                            mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=place), \
                             mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths",
                                        return_value=SimpleNamespace(distribution_root=REPO_ROOT)), \
                             mock.patch("timecapsulesmb.services.deploy.validate_artifacts",
@@ -8139,34 +8432,72 @@ MaSt = (
                         elif code == "device_silent":
                             self.assertEqual(error["recovery"]["localization_key"], "device_silent")
 
-    def test_deploy_reports_a_local_network_block_with_the_local_network_card(self) -> None:
-        # 0b33f140 and 45fcd831: deploy said "not answering" while /usr/bin/ssh
-        # reached the device.
-        from timecapsulesmb.device.probe import SshCommandProbeResult
-        from timecapsulesmb.transport.errors import SshNetworkError
-
-        refused = SshNetworkError("ssh: connect to host 10.0.0.2 port 22: Connection refused")
-        here = (LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)
-        with mock.patch.dict(os.environ, {"TCAPSULE_CLIENT": "macos_gui"}), \
-                mock.patch("timecapsulesmb.checks.network.local_lan_networks", return_value=here), \
-                mock.patch("timecapsulesmb.services.runtime.probe_ssh_command_conn",
-                           return_value=SshCommandProbeResult(ok=False, detail=str(refused), error=refused)):
-            rc, collector, _acp_probe = self.run_deploy_dry_run_against(
-                failed_probe_state(SshAccessStatus.CLOSED, "SSH is not reachable yet."),
-                acp_error="[Errno 65] No route to host",
-            )
-
-        self.assertEqual(rc, 1)
-        error = self.assert_single_terminal_event(collector, "error")
-        self.assertEqual(error["code"], "acp_no_route")
-        self.assertIn("SSH reaches it", error["message"])
-        self.assertEqual(error["recovery"]["localization_key"], "local_network_permission_denied")
-        self.assertEqual(error["recovery"]["action_ids"], ["open_system_settings", "retry"])
-        self.assert_not_unsupported_model_guidance(error)
+    def test_every_operation_of_an_app_this_mac_refuses_shows_that_card(self) -> None:
+        # An app the user denied Local Network access: macOS refuses its own
+        # connects and its ssh. A connect it cannot explain is no proof, but
+        # this Mac being on the device's network does not make that a silent
+        # device, which the user would unplug.
+        home = "aa:00:00:00:00:01"
+        networks = (LocalInterfaceNetwork("en0", "10.0.0.50", ipaddress.ip_network("10.0.0.0/24")),)
+        place = NetworkPlace(networks, (Router("en0", "10.0.0.1", home),))
+        operations = {
+            "deploy": {"dry_run": True}, "activate": {}, "flash": {"action": "backup"}, "fsck": {"volume": "dk2"},
+            "uninstall": {}, "wipe-disk": {}, "set-ssh": {"action": "enable"},
+            # Work without a restart has a preflight of its own.
+            "uninstall, no reboot": {"no_reboot": True}, "fsck, no reboot": {"volume": "dk2", "no_reboot": True},
+        }
+        for no_route, code in ((TURNED_DOWN, "acp_no_route"),
+                               ("[Errno 65] No route to host, for an unknown reason", "device_unreachable")):
+            closed = replace(unreachable_probed_state().probe_result, ssh_port_error=no_route)
+            for operation, extra in operations.items():
+                with self.subTest(operation=operation, code=code), tempfile.TemporaryDirectory() as tmp:
+                    config_path = Path(tmp) / ".env"
+                    config_path.write_text("TC_HOST=root@10.0.0.2\nTC_PASSWORD=pw\n")
+                    params: dict[str, object] = {
+                        "config": str(config_path), "lan_router_mac": home, "airport_mac": "24:a0:74:74:79:08", **extra,
+                    }
+                    if operation == "activate":
+                        params["confirmation_id"] = self.confirmation_id_for(
+                            "activate", dict(params), {"host": "root@10.0.0.2", "netbsd4": True},
+                        )
+                    collector = CollectingSink()
+                    with mock.patch.dict(os.environ, {"TCAPSULE_CLIENT": "macos_gui"}), \
+                            mock.patch("timecapsulesmb.core.install.sys.platform", "darwin"), \
+                            mock.patch("timecapsulesmb.checks.connection.on_a_mac", return_value=True), \
+                            mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=no_route), \
+                            mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=place), \
+                            mock.patch("timecapsulesmb.device.probe.read_airport_acp", return_value=AirportAcpReading(
+                                password_matches=None, error=f"Could not connect to ACP on 10.0.0.2:5009: {no_route}")), \
+                            mock.patch("timecapsulesmb.services.runtime.locate_airport", return_value=LocateResult("not_moved")) as lookup, \
+                            mock.patch("timecapsulesmb.services.runtime.probe_connection_state",
+                                       return_value=ProbedDeviceState(closed, compatibility=None)), \
+                            mock.patch("timecapsulesmb.services.runtime.CLOSED_SSH_RECHECK_WINDOW_SECONDS", 0), \
+                            mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value=no_route), \
+                            mock.patch("timecapsulesmb.services.set_ssh.tcp_connect_error", return_value=no_route), \
+                            mock.patch("timecapsulesmb.services.acp_ssh.time.sleep"), \
+                            mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths",
+                                       return_value=SimpleNamespace(distribution_root=REPO_ROOT)), \
+                            mock.patch("timecapsulesmb.services.deploy.validate_artifacts",
+                                       return_value=[("smbd", True, "ok")]):
+                        rc = service.run_api_request({"operation": operation.split(",")[0], "params": params}, collector.sink)
+                    self.assertEqual(rc, 1)
+                    lookup.assert_called_once()
+                    error = self.assert_single_terminal_event(collector, "error")
+                    self.assertEqual(error["code"], code, error.get("message"))
+                    if code == "acp_no_route":
+                        self.assertIn("This Mac did not let TimeCapsuleSMB connect to 10.0.0.2.", error["message"])
+                        self.assertEqual(error["recovery"]["localization_key"], "acp_no_route")
+                        self.assertEqual(error["recovery"]["action_ids"], ["open_system_settings", "retry"])
+                        self.assert_not_unsupported_model_guidance(error)
+                    else:
+                        self.assertEqual(error["recovery"]["local_network_block"], "possible")
+                        # Nothing explains the error, so the device may be up.
+                        self.assertEqual(error["recovery"]["localization_key"], "device_unreachable.no_unplug")
+                        self.assertFalse(any("nplug" in step for step in error["recovery"]["actions"]))
 
     def test_deploy_reports_a_link_local_address_on_a_missing_interface_with_its_own_card(self) -> None:
         # 8db57d3a and 35f4dcc6: a saved fe80::...%en8 after en8 went away.
-        with mock.patch("timecapsulesmb.services.runtime.link_local_interface_gone", return_value="en8"):
+        with mock.patch("timecapsulesmb.checks.connection.link_local_interface_gone", return_value="en8"):
             rc, collector, acp_probe = self.run_deploy_dry_run_against(
                 failed_probe_state(SshAccessStatus.CLOSED, "SSH is not reachable yet."),
                 acp_error="[Errno 65] No route to host",
@@ -8206,9 +8537,10 @@ MaSt = (
                     with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config), \
                             mock.patch(resolver, return_value=connection), \
                             mock.patch("timecapsulesmb.services.runtime.ssh_port_error", return_value=port_error), \
-                            mock.patch("timecapsulesmb.services.runtime.link_local_interface_gone", return_value=interface), \
-                            mock.patch("timecapsulesmb.checks.network.tcp_connect_error",
-                                       side_effect=lambda _host, port, *_args, **_kwargs: ports.get(port, "timed out")), \
+                            mock.patch("timecapsulesmb.checks.connection.link_local_interface_gone", return_value=interface), \
+                            mock.patch("timecapsulesmb.checks.connection.tcp_connect_error",
+                                       side_effect=lambda _host, port, *_args, **_kwargs: (
+                                           port_error if port == 22 else ports.get(port, "timed out"))), \
                             mock.patch("timecapsulesmb.app.ops.maintenance.remote_uninstall_payload") as uninstall, \
                             mock.patch("timecapsulesmb.app.ops.maintenance.run_fsck") as fsck:
                         rc = service.run_api_request(
@@ -8231,7 +8563,8 @@ MaSt = (
         )
 
         self.assertEqual(rc, 1)
-        self.assertEqual([call.args[1] for call in acp_probe.call_args_list], [5009, 22])
+        # Both ports, and ACP's once more with both: an unplug needs it seen twice.
+        self.assertEqual(sorted(call.args[1] for call in acp_probe.call_args_list), [22, 22, 5009, 5009])
         error = self.assert_single_terminal_event(collector, "error")
         self.assertEqual(error["code"], "acpd_broken")
         self.assertEqual(
@@ -8298,7 +8631,7 @@ MaSt = (
 
     def test_deploy_reports_an_uncoded_device_error_as_a_retryable_remote_error(self) -> None:
         collector = CollectingSink()
-        target = SimpleNamespace(router_mac=None, connection=SshConnection("root@10.0.0.2", "pw", "-o foo"), probe_state=probed_state())
+        target = SimpleNamespace(connection=SshConnection("root@10.0.0.2", "pw", "-o foo"), probe_state=probed_state())
         config = AppConfig.from_values({"TC_HOST": "root@10.0.0.2", "TC_PASSWORD": "pw"})
         with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config):
             with mock.patch("timecapsulesmb.app.ops.common.resolve_validated_managed_target", return_value=target):
@@ -8313,12 +8646,12 @@ MaSt = (
 
     def run_activate_against_probe(self, probe_state: ProbedDeviceState, *, acp_error: str | None = None):
         collector = CollectingSink()
-        target = SimpleNamespace(router_mac=None, connection=SshConnection("root@10.0.0.40", "pw", "-o foo"), probe_state=probe_state)
+        target = SimpleNamespace(connection=SshConnection("root@10.0.0.40", "pw", "-o foo"), probe_state=probe_state)
         params = {"confirmation_id": self.confirmation_id_for("activate", {}, {"host": "root@10.0.0.40", "netbsd4": True})}
         config = AppConfig.from_values({"TC_HOST": "root@10.0.0.40", "TC_PASSWORD": "pw"})
         with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config):
             with mock.patch("timecapsulesmb.app.ops.common.resolve_validated_managed_target", return_value=target):
-                with mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=acp_error):
+                with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=acp_error):
                     with mock.patch("timecapsulesmb.services.activation.run_remote_actions") as remote_actions:
                         rc = service.run_api_request({"operation": "activate", "params": params}, collector.sink)
         remote_actions.assert_not_called()
@@ -8356,10 +8689,11 @@ MaSt = (
             params["airport_mac"] = airport_mac
         with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config):
             with mock.patch("timecapsulesmb.services.runtime.probe_connection_state", return_value=probe_state):
-                # A closed port is rechecked first; it stays closed here.
-                with mock.patch("timecapsulesmb.services.runtime.tcp_open", return_value=False), \
-                        mock.patch("timecapsulesmb.services.runtime.CLOSED_SSH_RECHECK_WINDOW_SECONDS", 0.0):
-                    with mock.patch("timecapsulesmb.checks.network.tcp_connect_error", return_value=acp_error):
+                # Diagnose the supplied port error without waiting for rechecks.
+                with mock.patch("timecapsulesmb.services.runtime.CLOSED_SSH_RECHECK_WINDOW_SECONDS", 0.0):
+                    port_error = probe_state.probe_result.ssh_port_error or acp_error
+                    with mock.patch("timecapsulesmb.checks.connection.tcp_connect_error",
+                                    side_effect=lambda _host, port, _timeout: port_error if port == 22 else acp_error):
                         with mock.patch("timecapsulesmb.app.ops.flash.backup_flash") as backup_mock:
                             rc = service.run_api_request(
                                 {"operation": "flash", "params": params},
@@ -8370,7 +8704,10 @@ MaSt = (
 
     def test_flash_reports_ssh_failures_with_their_own_codes(self) -> None:
         cases = (
-            (failed_probe_state(SshAccessStatus.CLOSED, "SSH is not reachable yet."), None, "ssh_disabled"),
+            (failed_probe_state(SshAccessStatus.CLOSED, "SSH is not reachable yet.", port_error="Connection refused"),
+             None, "ssh_disabled"),
+            (failed_probe_state(SshAccessStatus.CLOSED, "SSH is not reachable yet.", port_error="timed out"),
+             None, "ssh_not_answering"),
             (failed_probe_state(SshAccessStatus.CLOSED, "SSH is not reachable yet."), "timed out", "device_unreachable"),
             (failed_probe_state(SshAccessStatus.TRANSPORT_FAILED, KEX_CLOSED_ERROR), None, "ssh_transport_failed"),
             (failed_probe_state(SshAccessStatus.AUTH_REJECTED, AUTH_REJECTED_ERROR), None, "auth_failed"),
@@ -8411,7 +8748,7 @@ MaSt = (
     def run_activate_against_install(self, *, config_present: bool, version: DeployedVersionProbeResult):
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=netbsd4_probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=netbsd4_probed_state())
         params = {}
         params["confirmation_id"] = self.confirmation_id_for(
             "activate", params, {"host": "root@10.0.0.2", "netbsd4": True})
@@ -8466,7 +8803,7 @@ MaSt = (
     def test_activate_runtime_failure_reports_remote_error_with_runtime_logs(self) -> None:
         collector = CollectingSink()
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=netbsd4_probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=netbsd4_probed_state())
         params = {}
         params["confirmation_id"] = self.confirmation_id_for(
             "activate", params, {"host": "root@10.0.0.2", "netbsd4": True})
@@ -8496,7 +8833,8 @@ MaSt = (
 
         self.assertEqual(rc, 1)
         remote_actions.assert_called_once()
-        self.assertEqual(verify_probe.call_args.kwargs, {"timeout_seconds": 200})
+        self.assertEqual(verify_probe.call_args.kwargs["timeout_seconds"], 200)
+        self.assertEqual(verify_probe.call_args.kwargs["wait"].seconds, 200)
         error = self.assert_single_terminal_event(collector, "error")
         self.assertEqual(error["code"], "remote_error")
         self.assertTrue(error["message"].startswith("NetBSD 4 activation failed.\nruntime verification timed out after 200s"))
@@ -8830,7 +9168,7 @@ MaSt = (
 
     def test_deploy_and_disk_repair_on_a_failing_disk_ask_with_its_warning(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        target = SimpleNamespace(router_mac=None, connection=connection, probe_state=probed_state())
+        target = SimpleNamespace(connection=connection, probe_state=probed_state())
         artifacts = {
             "smbd": SimpleNamespace(absolute_path=REPO_ROOT / "bin/samba4/smbd"),
             "xattr_migrator": SimpleNamespace(absolute_path=REPO_ROOT / "bin/xattr-migrate/xattr-hfs-migrate"),
@@ -9599,6 +9937,21 @@ MaSt = (
                 self.assertEqual(error["recovery"]["localization_key"], problem.code)
                 self.assertEqual(error["recovery"]["suggested_operation"],
                                  None if problem in DISK_UNREADABLE_PROBLEMS else "deploy")
+
+    def test_fsck_whose_device_probe_meets_an_unexplained_error_suggests_no_unplug(self) -> None:
+        # The error may be this Mac's own, which the card must know although
+        # nothing was raised yet when it was wrapped.
+        for port_error, card in (("[Errno 65] No route to host, for an unknown reason", "device_unreachable.no_unplug"),
+                                 ("timed out", "device_unreachable")):
+            state = failed_probe_state(SshAccessStatus.CLOSED, "SSH is not reachable yet.")
+            state = replace(state, probe_result=replace(state.probe_result, ssh_port_error=port_error))
+            with self.subTest(port_error=port_error), \
+                    mock.patch("timecapsulesmb.checks.connection.tcp_connect_error", return_value=port_error):
+                rc, collector, _reboot = self._run_confirmed_fsck("", ssh_returncode=0, probe_state=state, fsck_runs=False)
+                self.assertEqual(rc, 1)
+                recovery = self.assert_single_terminal_event(collector, "error")["recovery"]
+                self.assertEqual(recovery["localization_key"], card)
+                self.assertEqual(any("nplug" in step for step in recovery["actions"]), card == "device_unreachable")
 
     def test_fsck_whose_device_probe_fails_stops_before_touching_the_disk(self) -> None:
         # Without the probe fsck cannot know whether file sharing must be

@@ -7,12 +7,12 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
-from timecapsulesmb.checks.network import saved_router_mac
+from timecapsulesmb.checks.connection import CLI_NO_ROUTE_CHECKS
 from timecapsulesmb.app.recovery import cli_steps
 from timecapsulesmb.cli import runtime as cli_runtime
 from timecapsulesmb.cli.util import color_red
 from timecapsulesmb.core.config import ConfigError, airport_exact_display_name_from_identity
-from timecapsulesmb.core.error_codes import ErrorCode, coded_error_in, exception_chain
+from timecapsulesmb.core.error_codes import ErrorCode, coded_error_in, exception_chain, unplug_may_help
 from timecapsulesmb.core.errors import system_exit_message
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.device.probe import probe_remote_airport_identity_conn
@@ -28,6 +28,7 @@ from timecapsulesmb.telemetry.operation import (
     client_from_environment,
     telemetry_details_from_payload,
     telemetry_options_from_args,
+    terminal_from_environment,
 )
 from timecapsulesmb.integrations.acp import ACPError
 from timecapsulesmb.transport.errors import (
@@ -77,6 +78,7 @@ def error_with_next_steps(
     config: AppConfig | None = None,
     code: ErrorCode | None = None,
     no_internal_disk: bool = False,
+    unplug: bool | None = None,
 ) -> str:
     """The message, then the next steps for the code of the error behind it
     (app.recovery.cli_steps), as the app shows them for the same failure.
@@ -87,7 +89,13 @@ def error_with_next_steps(
     code = code or (cli_error_code(exc) if exc is not None else None)
     if code is None:
         return message
-    steps = list(cli_steps(command, code, stage=stage, no_internal_disk=no_internal_disk))
+    if code == ErrorCode.ACP_NO_ROUTE:
+        # The app's steps are about its own Local Network access; which cause
+        # a command has depends on how it was started, so it lists them.
+        return f"{message}\n\n{CLI_NO_ROUTE_CHECKS}"
+    steps = list(cli_steps(
+        command, code, stage=stage, no_internal_disk=no_internal_disk, no_unplug=not (unplug_may_help(exc) if unplug is None else unplug),
+    ))
     if (
         code in (ErrorCode.DEVICE_UNREACHABLE, ErrorCode.DEVICE_SILENT)
         and config is not None and not config.get("TC_AIRPORT_MAC")
@@ -130,6 +138,7 @@ class CommandContext:
         self._last_progress_print: tuple[str, float] | None = None
         # The saved device is looked for once, before the first connection.
         self._followed = False
+        self._recovery: service_runtime.Recovery | None = None
         self.telemetry_session = OperationTelemetrySession(
             telemetry,
             command_name,
@@ -141,6 +150,7 @@ class CommandContext:
             options=telemetry_options_from_args(args),
         )
         self.telemetry_session.start(**fields)
+        self.update_fields(**terminal_from_environment())
 
     def __enter__(self) -> "CommandContext":
         # Under --json every command keeps stdout for its JSON document.
@@ -213,7 +223,7 @@ class CommandContext:
             message = str(exc)
             display_message = message
             telemetry_message = message_with_exception_cause(message, exc)
-            lead, code = self._timeout_lead(exc)
+            lead, code = self._lost_connection_lead(exc)
             if lead is not None:
                 display_message = self._with_lead(lead, message)
                 if code is None:
@@ -236,7 +246,7 @@ class CommandContext:
                 # still prints that error's next steps. A numeric exit prints
                 # nothing of its own, so it gets none.
                 exit_code = getattr(exc, "code", None)
-                lead, code = self._timeout_lead(exc) if isinstance(exit_code, str) else (None, None)
+                lead, code = self._lost_connection_lead(exc) if isinstance(exit_code, str) else (None, None)
                 shown = message if lead is None else self._with_lead(lead, message)
                 with_steps = (
                     shown if not isinstance(exit_code, str) else self.with_next_steps(shown, exc, code=code)
@@ -253,20 +263,22 @@ class CommandContext:
         self.finish(result=self.result, **self.finish_fields)
         return False
 
-    def _timeout_lead(self, exc: BaseException) -> tuple[str | None, ErrorCode | None]:
-        """For an error that is a timeout, the line shown before its own and
-        the code whose next steps follow: the Wi-Fi line and wifi_link_slow
-        for the device's Wi-Fi link (services.runtime.wifi_link_error), the
-        timeout's own advice and no code for an SSH timeout no error in its
-        chain names a cause for (transport.errors.bare_timeout: the advice
-        says what to do). (None, None) for any other error."""
-        if service_runtime.wifi_link_error(exc, known=self.finish_fields.get("wifi_client")):
-            # Telemetry keeps the error's own text; this says the Wi-Fi card was shown.
+    def _decision(self, exc: BaseException) -> service_runtime.Recovery:
+        if self._recovery is None or self._recovery.cause is not exc:
+            self._recovery = service_runtime.recovery_decision(
+                exc, self.connection, self.operation_context.work, self.finish_fields,
+            )
+        return self._recovery
+
+    def _lost_connection_lead(self, exc: BaseException) -> tuple[str | None, ErrorCode | None]:
+        decision = self._decision(exc)
+        if decision.code == ErrorCode.WIFI_LINK_SLOW:
             self.add_debug_fields(wifi_link_slow=True)
-            return service_runtime.WIFI_LINK_SLOW_MESSAGE, ErrorCode.WIFI_LINK_SLOW
-        if bare_timeout(exc):
+        elif decision.code:
+            self.add_debug_fields(left_network=str(decision.code))
+        if decision.slow_timeout:
             return ssh_timeout_slow_device_message(self.known_airport_display_name()), None
-        return None, None
+        return decision.message, decision.code
 
     @staticmethod
     def _with_lead(lead: str, message: str) -> str:
@@ -280,9 +292,13 @@ class CommandContext:
         a command that has not probed it gets the steps for a device with an
         internal disk."""
         state = self.probe_state
+        decision = self._decision(exc) if exc else None
+        if decision and decision.code:
+            code = decision.code
         return error_with_next_steps(
             message, exc, command=self.command_name, stage=self.debug_stage, config=self.config, code=code,
             no_internal_disk=state is not None and device_has_no_internal_disk(state.compatibility),
+            unplug=decision.unplug if decision else None,
         )
 
     def succeed(self) -> None:
@@ -301,6 +317,7 @@ class CommandContext:
 
     def to_operation_callbacks(self) -> OperationCallbacks:
         return OperationCallbacks(
+            work=self.operation_context.work,
             set_stage=self.set_stage,
             log=print,
             add_debug_fields=self.add_debug_fields,
@@ -467,6 +484,7 @@ class CommandContext:
             profile=profile,
             include_probe=include_probe,
             password_provider=self._password_provider(),
+            say=self.to_operation_callbacks().message,
         )
         return self._apply_managed_target_state(target)
 
@@ -474,12 +492,14 @@ class CommandContext:
         if self.connection is None:
             raise RuntimeError("CommandContext connection is not set.")
         if self.probe_state is None:
-            self.probe_state = service_runtime.probe_managed_connection_state(self.connection)
+            self.probe_state = service_runtime.probe_managed_connection_state(
+                self.connection, say=self.to_operation_callbacks().message,
+            )
         if self.probe_state.compatibility is None:
             # Say why SSH did not log in (SSH off, device unreachable, password
             # rejected) rather than leave it to look like an unsupported device.
             raise service_runtime.probe_failure_error(
-                self.probe_state.probe_result, self.connection, router_mac=saved_router_mac(self.config),
+                self.probe_state.probe_result, self.connection,
                 reading=self.reading_at(self.connection),
             )
         self.compatibility = self.probe_state.compatibility

@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 from typing import Optional
 
+from timecapsulesmb.checks.connection import Verdict, interrupted
+from timecapsulesmb.checks.home import HomeNetwork, home_of
 from timecapsulesmb.checks.network import saved_router_mac
 from timecapsulesmb.cli.context import CommandContext
 from timecapsulesmb.cli.runtime import (
@@ -19,7 +21,7 @@ from timecapsulesmb.core.net import endpoint_host
 from timecapsulesmb.identity import ensure_install_id
 from timecapsulesmb.integrations.acp import ACPConnectionError
 from timecapsulesmb.services.reboot import RebootFlowError
-from timecapsulesmb.services.runtime import load_env_config, require_acpd_ready
+from timecapsulesmb.services.runtime import connection_error, load_env_config, require_acpd_ready
 from timecapsulesmb.services.set_ssh import (
     SetSshAction,
     SetSshResult,
@@ -29,13 +31,10 @@ from timecapsulesmb.services.set_ssh import (
     enable_set_ssh,
     probe_set_ssh_status,
     select_set_ssh_action,
+    settled_ssh_status,
+    ssh_unanswered_question,
 )
 from timecapsulesmb.telemetry import TelemetryClient
-from timecapsulesmb.transport.local import tcp_open
-
-
-def _tcp_connect_error_from_tcp_open(host: str, port: int, _timeout: float) -> str | None:
-    return None if tcp_open(host, port) else "Connection refused"
 
 
 def _update_fields_from_status(command_context: CommandContext, status: SetSshStatusResult) -> None:
@@ -55,6 +54,11 @@ def _update_fields_from_result(command_context: CommandContext, result: SetSshRe
     )
 
 
+class _SshLeftAlone(Exception):
+    """SSH answers nobody, so it may be on already, and nobody agreed to a
+    restart."""
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Use the configured device target from .env to enable SSH via ACP or disable SSH over SSH.")
     add_config_argument(parser)
@@ -62,7 +66,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     mode_group.add_argument("--enable", action="store_true", help="Enable SSH via ACP if it is not already reachable")
     mode_group.add_argument("--disable", action="store_true", help="Disable SSH over SSH if it is currently reachable")
     mode_group.add_argument("--status", action="store_true", help="Report whether SSH is reachable without changing device state")
-    parser.add_argument("--yes", action="store_true", help="Skip the legacy prompt when SSH is already enabled")
+    parser.add_argument("--yes", action="store_true", help="Skip the question when SSH is already enabled or does not answer, and no mode was given")
     add_no_input_argument(parser)
     add_no_wait_argument(parser)
     args = parser.parse_args(argv)
@@ -90,10 +94,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Using configured target from {config.path}: {target_host}")
         print(f"Probing SSH on {acp_host}:22 ...")
         command_context.set_stage("probe_ssh")
-        status = probe_set_ssh_status(
-            target_host,
-            tcp_connect_error_func=_tcp_connect_error_from_tcp_open,
-        )
+        status = probe_set_ssh_status(target_host)
+        # An open port is taken at its word only where the device is; one that
+        # does not open is judged before SSH is turned on.
+        if args.status or args.disable or status.ssh_port_reachable:
+            home = HomeNetwork(saved_router_mac(config)) if connection is None else home_of(connection)
+            status = settled_ssh_status(status, home, say=print)
         ssh_open = status.ssh_port_reachable
         _update_fields_from_status(command_context, status)
 
@@ -118,16 +124,37 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         if action is SetSshAction.ENABLE:
             command_context.update_fields(set_ssh_action=action.value)
-            print("SSH not reachable. Attempting to enable via ACP...")
+            print("SSH port 22 does not open from here. Asking the AirPort service about it...")
+
+            def ask_first(host: str, unanswered: bool) -> None:
+                # With no mode given, SSH is to be turned on only when it is off.
+                if not unanswered or args.enable or args.yes:
+                    return
+                if no_input_enabled(args) or not confirm(
+                    ssh_unanswered_question(host), default=False, eof_default=False, interrupt_default=False,
+                ):
+                    raise _SshLeftAlone
+
             try:
                 result = enable_set_ssh(
                     connection,
                     no_wait=args.no_wait,
                     callbacks=command_context.to_operation_callbacks(),
                     initial=status,
-                    reading=command_context.reading_at(connection),
-                    router_mac=saved_router_mac(command_context.config),
+                    before_enable=ask_first,
                 )
+            except _SshLeftAlone:
+                command_context.update_fields(set_ssh_action="leave_unanswered")
+                message = (
+                    "SSH did not answer, so it may be on already. Nothing was changed. "
+                    "Use `--enable` to turn it on anyway, which restarts the device."
+                )
+                print(message)
+                if no_input_enabled(args):
+                    command_context.fail_with_error(message)
+                    return 1
+                command_context.succeed()
+                return 0
             except Exception as e:
                 error_text = str(e)
                 label = "Failed to enable SSH via ACP"
@@ -154,6 +181,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
 
         if action is SetSshAction.PROMPT_DISABLE:
+            prompted = home_of(connection).observe()
             command_context.set_stage("prompt_disable_ssh")
             if not args.yes and no_input_enabled(args):
                 message = (
@@ -179,13 +207,25 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return 0
             action = SetSshAction.DISABLE
             command_context.set_stage("probe_ssh")
+            if not args.yes:
+                home = home_of(connection)
+                # Everything is looked at again, so a sleep did no harm.
+                between = interrupted(target_host, home, prompted)
+                if between is not None and between.verdict is not Verdict.SLEPT:
+                    raise connection_error(between)
+                status = settled_ssh_status(probe_set_ssh_status(target_host), home, say=print)
+                if not status.ssh_port_reachable:
+                    command_context.update_fields(set_ssh_action=SetSshAction.DISABLE_NOOP.value, ssh_final_reachable=False)
+                    print("SSH already disabled.")
+                    command_context.succeed()
+                    return 0
 
         # Disabling SSH ends in an ACP reboot: check ACPd and the password
         # before SSH is turned off in the saved settings, but after the
         # prompt: the check can wait minutes for one of Apple's own programs
         # and stop it (services.acpd_release), and a "no" touches nothing.
         require_acpd_ready(connection, command_context.to_operation_callbacks(),
-                           reading=command_context.reading_at(connection), router_mac=saved_router_mac(command_context.config))
+                           reading=command_context.reading_at(connection) if args.disable or args.yes else None)
 
         command_context.update_fields(set_ssh_action=action.value)
         try:

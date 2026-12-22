@@ -354,7 +354,7 @@ class RunFsckTests(FsckHarness, unittest.TestCase):
         self.assertIsInstance(outcome, RebootFlowError)
         self.assertEqual(outcome.code, "remote_error")
         # A clean repair has nothing to add to the reboot error.
-        self.assertEqual(str(outcome), "ACP reboot request failed: refused")
+        self.assertEqual(str(outcome), "ACP reboot request could not be confirmed: refused")
         self.assertEqual(device.calls, ["run_ssh", "request"])
 
     def test_rejected_no_wait_request_keeps_the_failed_repair(self) -> None:
@@ -367,7 +367,7 @@ class RunFsckTests(FsckHarness, unittest.TestCase):
         # The reboot error comes first; the repair failure is not lost behind it.
         self.assertEqual(
             str(outcome),
-            "ACP reboot request failed: refused\n"
+            "ACP reboot request could not be confirmed: refused\n"
             "fsck_hfs exited with status 8; the disk may still need repair.",
         )
         self.assertIsInstance(outcome.__cause__, RebootFlowError)

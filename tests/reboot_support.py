@@ -11,12 +11,18 @@ import contextlib
 import ipaddress
 import struct
 from dataclasses import dataclass, field
+from functools import lru_cache
 from types import SimpleNamespace
 from unittest import mock
 
-from timecapsulesmb.integrations.acp import ACPAuthError, ACPConnectionError, ACPError
+from timecapsulesmb.integrations.acp import ACPAuthError, ACPConnectError, ACPError
 
 # The AirPort MAC (waMA) every simulated device reports over network ACP.
+def ssh_off_connect(_host: str, port: int, _timeout: float = 2.0) -> str | None:
+    """transport.local.tcp_connect_error for a device with SSH off."""
+    return "[Errno 61] Connection refused" if port == 22 else None
+
+
 DEVICE_AIRPORT_MAC = "02:00:00:00:00:01"
 # What a failed reboot wait records about this computer's networks; the real
 # fields read the host's interfaces and routes (tests/test_acp_diagnostics.py).
@@ -37,6 +43,13 @@ def acp_reading(matches: bool | None):
 def acp_password_answer(matches: bool | None) -> mock.Mock:
     """A stand-in for device.probe.read_airport_acp."""
     return mock.Mock(return_value=acp_reading(matches))
+
+
+@lru_cache(maxsize=64)
+def _networks(names: tuple[str, ...]):
+    """Parse each simulated set of subnets once. Which set is live still
+    depends on the device clock at every poll."""
+    return tuple(ipaddress.ip_network(name) for name in names)
 
 
 @dataclass
@@ -88,8 +101,9 @@ class FakeAcpDevice:
     # How a connect to port 22 fails while SSH does not answer
     # (transport.local.tcp_connect_error): unanswered, or refused, no route.
     ssh_port_error: str = "timed out"
-    # Host seconds during which ACP reads fail although the device is up.
-    flaky_reads_at: tuple[tuple[float, float], ...] = ()
+    # Host seconds during which ACP's port does not open although the device
+    # is up, for reads and the request alike.
+    flaky_acp_at: tuple[tuple[float, float], ...] = ()
     # Device clock speed relative to the host's.
     device_rate: float = 1.0
     # This Mac's own networks (checks.network.local_lan_networks) before the
@@ -111,6 +125,8 @@ class FakeAcpDevice:
     # one; the old address then answers nothing.
     new_address: str | None = None
     now: float = 1000.0
+    # Seconds this Mac has slept: only a clock that counts sleep has them.
+    slept: float = 0.0
     requested_at: float | None = None
     calls: list[str] = field(default_factory=list)
     reads: int = 0
@@ -140,6 +156,7 @@ class FakeAcpDevice:
     def pause_host_clock(self, device_seconds: float) -> None:
         """The Mac sleeps: the device runs on while time.monotonic stands still."""
         self._boot_at -= device_seconds / self.device_rate
+        self.slept += device_seconds
         if self.requested_at is not None:
             self.requested_at -= device_seconds
 
@@ -187,7 +204,7 @@ class FakeAcpDevice:
 
         if self.requested_at is not None:
             self.router_reads.append(self.now - self.requested_at)
-        networks = [ipaddress.ip_network(network) for network in self.mac_networks()]
+        networks = _networks(self.mac_networks())
         networks = [network for network in networks if network.version == 4 and not network.network_address.is_link_local]
         mac = self.current_router_mac()
         if not networks or (self.mac_gateway is None and mac is None):
@@ -197,7 +214,7 @@ class FakeAcpDevice:
 
     def local_lan_networks(self):
         # As checks.network.local_interface_networks, without link-local ones.
-        networks = (ipaddress.ip_network(network) for network in self.mac_networks())
+        networks = _networks(self.mac_networks())
         return tuple(SimpleNamespace(interface="en0", network=network)
                      for network in networks if not network.network_address.is_link_local)
 
@@ -212,9 +229,9 @@ class FakeAcpDevice:
             return True
         if address.is_link_local:
             return True
-        if not any(address in ipaddress.ip_network(network) for network in self.mac_networks_before):
+        if not any(address in network for network in _networks(self.mac_networks_before)):
             return True
-        return any(address in ipaddress.ip_network(network) for network in self.mac_networks())
+        return any(address in network for network in _networks(self.mac_networks()))
 
     def _answers_at(self, host: str) -> bool:
         if not self._mac_reaches(host):
@@ -232,13 +249,20 @@ class FakeAcpDevice:
         if self.reads == 1 and self.first_read_error is not None:
             raise self.first_read_error
         self.now += self.read_latency
-        if (not self._acp_up() or not self._answers_at(host)
-                or any(start <= self.now < end for start, end in self.flaky_reads_at)):
-            raise ACPConnectionError(f"Could not connect to ACP on {host}:5009: {self._down_read_error()}")
+        self._connect_to_acp(host)
         kernel = self._new_kernel_at()
         if kernel is not None and self.now >= kernel:
             self.served_new_boot = True
         return self.device_uptime()
+
+    def acp_connect_error(self, host: str) -> str | None:
+        if self._acp_up() and self._answers_at(host) and not any(start <= self.now < end for start, end in self.flaky_acp_at):
+            return None
+        return self._down_read_error()
+
+    def _connect_to_acp(self, host: str) -> None:
+        if (error := self.acp_connect_error(host)) is not None:
+            raise ACPConnectError(f"Could not connect to ACP on {host}:5009: {error}", error=error)
 
     def get_properties(self, host: str, password: str, names: tuple[str, ...], *, timeout: float = 25.0) -> dict[str, bytes]:
         # The reboot path reads the uptime and the AirPort MAC together.
@@ -257,7 +281,12 @@ class FakeAcpDevice:
         return LocateResult("not_found")
 
     def reboot(self, host: str, password: str, *, timeout: float = 25.0, **_kwargs: object) -> None:
-        self.calls.append("request")
+        # A connection that is not made sends nothing.
+        self.calls.append("unsent request")
+        self._connect_to_acp(host)
+        if _kwargs.get("on_sending"):
+            _kwargs["on_sending"]()
+        self.calls[-1 - self.calls[::-1].index("unsent request")] = "request"
         if isinstance(self.request_error, ACPAuthError):
             raise self.request_error
         self.requested_at = self.now
@@ -291,8 +320,32 @@ class FakeAcpDevice:
         return current
 
     def tcp_connect_error(self, host: str, port: int, timeout: float = 2.0) -> str | None:
-        """transport.local.tcp_connect_error for port 22, as tcp_open sees it."""
-        return None if self.tcp_open(host, port, timeout) else self.ssh_port_error
+        """transport.local.tcp_connect_error for port 22, as tcp_open sees it. A
+        device that is back, with nothing listening there, refuses."""
+        if self.tcp_open(host, port, timeout):
+            return None
+        kernel = self._new_kernel_at()
+        up_again = kernel is not None and self.now >= kernel and self._answers_at(host)
+        return "[Errno 61] Connection refused" if up_again else self.ssh_port_error
+
+    def diagnose(self, host: str, home, **kwargs):
+        """checks.connection.diagnose against this device and Mac."""
+        from timecapsulesmb.checks import connection
+
+        def connect(target: str, port: int, timeout: float) -> str | None:
+            if port == 22:
+                return self.tcp_connect_error(target, port, timeout)
+            return self.acp_connect_error(target)
+
+        with mock.patch.object(connection, "tcp_connect_error", connect), \
+                mock.patch.object(connection, "_pause", lambda _seconds: self.sleep(connection.LOOK_AGAIN_AFTER_SECONDS)):
+            return connection.diagnose(host, home, **kwargs)
+
+    def network_place(self):
+        """This Mac's place, as checks.network.read_network_place reads it."""
+        from timecapsulesmb.checks.network import NetworkPlace
+
+        return NetworkPlace(self.local_lan_networks(), self.lan_routers())
 
     def _old_ssh_until(self) -> float:
         if self.old_ssh_until is not None:
@@ -347,26 +400,31 @@ class FakeAcpDevice:
 
     @contextlib.contextmanager
     def patched(self):
+        # The device records its own calls. Install its methods directly so
+        # thousands of simulated polls need no second call log in Mock.
         clock = SimpleNamespace(monotonic=self.monotonic, sleep=self.sleep)
         with (
+            mock.patch("timecapsulesmb.services.reboot.clock_counting_sleep", lambda: self.now + self.slept),
             mock.patch("timecapsulesmb.services.reboot.time", clock),
-            mock.patch("timecapsulesmb.integrations.acp.get_property_int", side_effect=lambda *a, **k: self.get_property_int(*a, **k)),
-            mock.patch("timecapsulesmb.integrations.acp.get_properties", side_effect=self.get_properties),
-            mock.patch("timecapsulesmb.services.reboot.locate_airport", side_effect=self.locate_airport),
+            mock.patch("timecapsulesmb.integrations.acp.get_property_int", lambda *a, **k: self.get_property_int(*a, **k)),
+            mock.patch("timecapsulesmb.integrations.acp.get_properties", self.get_properties),
+            mock.patch("timecapsulesmb.services.reboot.locate_airport", self.locate_airport),
             mock.patch(
                 "timecapsulesmb.services.acp_diagnostics.probe_context_fields",
-                side_effect=lambda host, record: {**NETWORK_CONTEXT, "context_host": host},
+                lambda host, record: {**NETWORK_CONTEXT, "context_host": host},
             ),
-            mock.patch("timecapsulesmb.integrations.acp.reboot", side_effect=self.reboot),
-            mock.patch("timecapsulesmb.services.reboot.tcp_open", side_effect=self.tcp_open),
-            mock.patch("timecapsulesmb.services.reboot.tcp_connect_error", side_effect=self.tcp_connect_error),
-            mock.patch("timecapsulesmb.services.reboot.local_lan_networks", side_effect=self.local_lan_networks),
-            mock.patch("timecapsulesmb.services.reboot.lan_routers", side_effect=self.lan_routers),
-            mock.patch("timecapsulesmb.device.acpd.mark_restart", side_effect=self.mark_restart),
-            mock.patch("timecapsulesmb.device.acpd.restart_verdict", side_effect=self.restart_verdict),
+            mock.patch("timecapsulesmb.integrations.acp.reboot", self.reboot),
+            mock.patch("timecapsulesmb.services.reboot.tcp_open", self.tcp_open),
+            mock.patch("timecapsulesmb.services.reboot.tcp_connect_error", self.tcp_connect_error),
+            mock.patch("timecapsulesmb.services.reboot.diagnose", self.diagnose),
+            mock.patch("timecapsulesmb.services.home_wait.time", clock),
+            mock.patch("timecapsulesmb.checks.home.read_network_place", self.network_place),
+            mock.patch("timecapsulesmb.checks.home.local_lan_networks", self.local_lan_networks),
+            mock.patch("timecapsulesmb.device.acpd.mark_restart", self.mark_restart),
+            mock.patch("timecapsulesmb.device.acpd.restart_verdict", self.restart_verdict),
             mock.patch(
                 "timecapsulesmb.services.reboot.close_ssh_masters",
-                side_effect=lambda host: self.ssh_master_closes.append((host, self.requested_at is not None)),
+                lambda host: self.ssh_master_closes.append((host, self.requested_at is not None)),
             ),
         ):
             yield self

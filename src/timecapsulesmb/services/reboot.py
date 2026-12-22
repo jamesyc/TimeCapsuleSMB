@@ -2,44 +2,43 @@ from __future__ import annotations
 
 import ipaddress
 import time
-from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Union
 
+from timecapsulesmb.checks.connection import (
+    Attempt,
+    Diagnosis,
+    Evidence,
+    Verdict,
+    all_turned_down,
+    away_from_home,
+    diagnose,
+    interrupted,
+)
+from timecapsulesmb.checks.home import HomeNetwork, home_of, sleep_offset, Observation as NetworkObservation
 from timecapsulesmb.checks.network import (
     PORT_CHECK_TIMEOUT_SECONDS,
     SSH_PORT,
-    SSH_PROOF_TIMEOUT_SECONDS,
     IpNetwork,
-    LocalNetworkBlock,
-    NetworkLinkResult,
-    NetworkPlace,
     PlaceComparison,
-    classify_network_link,
-    compare_place,
-    host_networks,
-    local_lan_networks,
-    local_network_block,
-    macos_may_hold_this_process,
-    read_network_place,
     reportable_network,
-    ssh_reached_device,
 )
 from timecapsulesmb.core.error_codes import CodedError, ErrorCode
 from timecapsulesmb.core.install import this_computer
 from timecapsulesmb.core.net import endpoint_host
 from timecapsulesmb.device import acpd, dhcp6_release
-from timecapsulesmb.device.probe import probe_ssh_command_conn
 from timecapsulesmb.discovery.models import normalize_airport_mac
 from timecapsulesmb.integrations import acp
 from timecapsulesmb.services import acp_diagnostics
 from timecapsulesmb.services.acpd_release import clear_release_before_restart, settle_release_before_restart
 from timecapsulesmb.services.callbacks import OperationCallbacks
+from timecapsulesmb.services.home_wait import HomeWait, client_back_message
 from timecapsulesmb.services.locate import LocateResult, locate_airport
+from timecapsulesmb.transport import deadline
 from timecapsulesmb.transport.errors import TransportError
-from timecapsulesmb.transport.local import connect_answered, connect_error_kind, lan_routers, tcp_connect_error, tcp_open
+from timecapsulesmb.transport.local import connect_answered, connect_error_kind, tcp_connect_error, tcp_open
 from timecapsulesmb.transport.ssh import SshConnection, close_ssh_masters
 
 
@@ -62,8 +61,14 @@ REBOOT_UP_TIMEOUT_SECONDS = 600
 # request, and 17 of 57 timeouts at 180 s found SSH open when the user retried
 # 1.4-5.8 minutes later.
 REBOOT_SSH_TIMEOUT_SECONDS = 240
+# How long a restart not yet asked for is tried again, time away not counted
+# (services.home_wait), and the failure it is tried again after.
+ASK_AGAIN_SECONDS = 60
+CLIENT_AWAY = "client_away"
 REBOOT_POLL_SECONDS = 5
 ACP_REQUEST_TIMEOUT_SECONDS = 25
+# Of those, for one connection, so a second one has time left.
+ACP_CONNECT_TIMEOUT_SECONDS = 10
 UPTIME_READ_TIMEOUT_SECONDS = 5
 # syUT counts whole seconds, and the device's clock may run a little slower
 # than this host's. A new boot reads minutes below the old boot's count, so
@@ -72,6 +77,9 @@ UPTIME_SLACK_SECONDS = 2
 # sshd starts 7-10 s after the kernel on both device families, ACPd at 4-5 s.
 # A device whose SSH is still closed at this uptime kept SSH off.
 SSH_CLOSED_CHECK_UPTIME_SECONDS = 60
+# How long port 22 gets to refuse a connection then, as a Mac may lose its
+# network for a moment when the device's Wi-Fi comes back.
+SSH_CLOSED_CHECK_TIMEOUT_SECONDS = 60
 # A device that is down this long may have come back at another DHCP address
 # (51 of 259 installs whose wait timed out since v3.0 later reached it at a new
 # address), so it is looked for by its AirPort MAC from then on. The new kernel
@@ -116,13 +124,14 @@ PLACE_READ_INTERVAL_SECONDS = 15
 # AirPort holding the address.
 _ANSWER_KINDS = frozenset({"refused", "reset", "closed", "auth", "property", "protocol", "other_device"})
 # Read errors that mean nothing at the address answered: a connect that timed
-# out, a host that is down, no route, a name that no longer resolves (a saved
-# .local name while the device is off), an address this computer lost. Any
-# other failure ("operation not permitted" from a firewall such as LuLu, an
-# address this computer cannot use, a connection that was made but got no
-# reply, an error with no known text) says nothing either way, so it is
-# unclear: neither silence nor an answer. No route counts here except for a
-# process macOS may hold (DeviceSilence).
+# out, a host that is down, no route (which a Mac gives when it looked for the
+# device and nobody replied: transport.local.looked_for_device), a name that no
+# longer resolves (a saved .local name while the device is off), an address
+# this computer lost. Any other failure ("operation not permitted" from a
+# firewall such as LuLu, an address this computer cannot use, a connection that
+# was made but got no reply, an error with no known text) says nothing either
+# way, so it is unclear: neither silence nor an answer. So is a connect this
+# Mac turned down before looking for the device (DeviceSilence).
 _SILENT_KINDS = frozenset({"timeout", "host_down", "network_unreachable", "name_lookup_failed", "no_route"})
 # How many unanswered reads in a row make the device silent, and how many
 # unclear reads in a row end that.
@@ -138,7 +147,14 @@ REBOOT_UP_TIMEOUT_MESSAGE = "Timed out waiting for SSH after reboot."
 REBOOT_NOT_REQUESTED_MESSAGE = (
     "The device did not answer AirPort ACP just before the restart, so the restart was not requested."
 )
+# The same when the connection could not be made, which this computer may have
+# caused: what follows says why (checks.connection).
+REBOOT_NO_CONNECTION_MESSAGE = "AirPort ACP could not be reached for the restart, so the restart was not requested."
+# The same when this computer left the device's network, or slept: what follows
+# says which.
+REBOOT_NOT_REQUESTED_FROM_HERE_MESSAGE = "The restart was not requested."
 SSH_STILL_OPEN_MESSAGE = "SSH reopened after reboot. Disable did not persist."
+SSH_NOT_CHECKED_MESSAGE = "The device restarted, but whether its SSH is on could not be checked."
 # Silence is all the wait has seen, as for restart_stuck_message: the device
 # may have stopped partway through the restart, which an unplug ends, or be
 # back at an address only Bonjour could have shown. So the unplug is a
@@ -178,6 +194,13 @@ ACPD_REFUSED_MESSAGE = (
 ACPD_REFUSED_UNPLUG_MESSAGE = f"{ACPD_REFUSED_MESSAGE} {UNPLUG_STEPS}"
 
 
+def clock_counting_sleep() -> float:
+    """Seconds on a clock that runs on while this computer sleeps, as the
+    device's uptime does. time.monotonic() stands still then, so a restart
+    slept through would look like none."""
+    return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
 @dataclass
 class DeviceSilence:
     """Whether nothing has answered at the device's address lately, from the
@@ -191,44 +214,36 @@ class DeviceSilence:
     down, leaves a silent device silent, but delays one that is not silent
     yet; and after a run of unclear reads, silence needs a new unbroken run of
     unanswered ones. Unclear: any failure that says nothing about the
-    device, and no route for a process macOS's Local Network access holds
-    (`held`, the app or a terminal app other than Terminal:
-    checks.network.macos_may_hold_this_process), which macOS gives for such a
-    process's connections while the device is up. Maybe blocked: the last
-    STUCK_QUIET_READS reads all got that no route. Linux reports a host gone
-    from its link as no route, so there it is unanswered.
+    device, such as this Mac turning the connect down before it looked for the
+    device (Local Network access, a firewall). `refused_here`: the last
+    STUCK_QUIET_READS reads all did that.
     """
 
-    held: bool
     # Unanswered reads in a row.
     quiet_reads: int = 0
     # Unclear reads in a row.
     unclear_reads: int = 0
+    # Reads in a row this Mac turned down.
+    turned_down_reads: int = 0
     quiet: bool = False
-    no_route_errors: list[str] = field(default_factory=list)
 
-    def observe_read(self, kind: str, error: str) -> None:
+    def observe_read(self, kind: str) -> None:
         """One failed read of the uptime, by _read_error_kind (or "other_device");
         a name's addresses give one kind each, joined by "+"."""
         kinds = set(kind.split("+"))
-        held_no_route = kinds == {"no_route"} and self.held
+        self.turned_down_reads = self.turned_down_reads + 1 if all_turned_down(kinds) else 0
         if kinds & _ANSWER_KINDS:
             self.quiet = False
             self.quiet_reads = 0
             self.unclear_reads = 0
-            self.no_route_errors = []
-        elif kinds <= _SILENT_KINDS and not held_no_route:
+        elif kinds <= _SILENT_KINDS:
             self.quiet_reads += 1
             self.unclear_reads = 0
-            self.no_route_errors = []
             if self.quiet_reads >= STUCK_QUIET_READS:
                 self.quiet = True
         else:
             self.quiet_reads = 0
             self.unclear_reads += 1
-            # maybe_blocked and the block check need only the last
-            # STUCK_QUIET_READS.
-            self.no_route_errors = [*self.no_route_errors[1 - STUCK_QUIET_READS:], error] if held_no_route else []
             if self.unclear_reads >= STUCK_QUIET_READS:
                 self.quiet = False
 
@@ -237,11 +252,11 @@ class DeviceSilence:
         a new boot whose ACPd quit at once, or an old kernel whose sshd still
         takes connections, is up."""
         kind = "refused" if connect_answered(error) else connect_error_kind(error) or "other"
-        self.observe_read(kind, str(error))
+        self.observe_read(kind)
 
     @property
-    def maybe_blocked(self) -> bool:
-        return len(self.no_route_errors) >= STUCK_QUIET_READS
+    def refused_here(self) -> bool:
+        return self.turned_down_reads >= STUCK_QUIET_READS
 
 
 class RebootFlowError(CodedError):
@@ -269,25 +284,97 @@ SSH_ENABLE_FAILURE_CODES = frozenset({ErrorCode.SSH_CLOSED_AFTER_RESTART, ErrorC
 
 def reboot_to_enable_ssh(
     host: str, password: str, *, wait: bool, callbacks: OperationCallbacks | None = None,
-    wifi_name: str | None = None,
+    wifi_name: str | None = None, home: HomeNetwork | None = None,
 ) -> str | None:
     """reboot_device for the restart that turns SSH on (configure, set-ssh).
     SSH that did not open in time raises RebootFlowError with a code that
     says whether the device came back at all, which decides what the user
     does next: ssh_closed_after_restart when it came back on a new boot and
-    only SSH stayed closed for REBOOT_SSH_TIMEOUT_SECONDS, ssh_enable_timeout
+    refused SSH for REBOOT_SSH_TIMEOUT_SECONDS (SSH that did not answer has
+    the code of the diagnosis, checks.connection), ssh_enable_timeout
     when no new boot answered within the restart wait
     (REBOOT_UP_TIMEOUT_SECONDS), so nothing tried SSH yet."""
     try:
         return reboot_device(
-            host, password, wait=wait, callbacks=callbacks, wifi_name=wifi_name,
+            host, password, wait=wait, callbacks=callbacks, wifi_name=wifi_name, home=home,
             up_timeout_message=SSH_ENABLE_NO_RETURN_MESSAGE, ssh_closed_message=SSH_ENABLE_TIMEOUT_MESSAGE,
         )
     except RebootFlowError as exc:
         if exc.code != ErrorCode.REBOOT_NOT_FINISHED:
             raise
         code = ErrorCode.SSH_CLOSED_AFTER_RESTART if exc.result == "ssh_not_open" else ErrorCode.SSH_ENABLE_TIMEOUT
-        raise RebootFlowError(str(exc), code=code, result=exc.result) from exc
+        error = RebootFlowError(str(exc), code=code, result=exc.result)
+        error.unplug_may_help = exc.unplug_may_help
+        raise error from exc
+
+
+def _ask_to_restart(
+    host: str, password: str, *, read_first: bool, wait: bool, callbacks: OperationCallbacks, work_note: str,
+    ssh: SshConnection | None, home: HomeNetwork,
+) -> tuple[int | None, float, str | None, float]:
+    """Read what proves the restart later (its uptime and when, the marker),
+    then ask for it once, at the time returned last. Without `read_first`
+    nothing proves it, and the uptime is None. `wait`: the restart wait
+    follows, which finds out what became of a request without a clear answer.
+    A RebootFlowError with result CLIENT_AWAY says that this computer left, or
+    slept, before anything was sent, so all of it can be done again."""
+    # A device not reached yet on this network has no home to be away from.
+    if home.before is not None and (away := away_from_home(host, home)) is not None:
+        raise _not_requested(None, away, work_note)
+    if not read_first:
+        before = home.observe()
+        if ssh is not None:
+            # No uptime is read here that would show ACPd's listener held.
+            with suppress(TransportError):
+                clear_release_before_restart(ssh, callbacks)
+        restart_marker = _mark(ssh)
+        if restart_marker is not None:
+            callbacks.debug(restart_marker=restart_marker)
+        if ssh and endpoint_host(ssh.host) != host:
+            close_ssh_masters(ssh.host)
+        started = _request(host, password, callbacks, raise_errors=not wait, home=home, work_note=work_note, before=before)
+        return None, started, restart_marker, started
+    # Two reads, as the preflight's identity read makes: a busy ACPd or a
+    # lossy link can miss one. Nothing is requested without the uptime that
+    # proves the restart later.
+    before = home.observe()
+    u0, _, error = _read_uptime(host, password, home)
+    if u0 is None and not isinstance(error, acp.ACPAuthError):
+        time.sleep(REBOOT_POLL_SECONDS)
+        u0, _, error = _read_uptime(host, password, home)
+    if u0 is None and ssh is not None and not isinstance(error, acp.ACPAuthError):
+        # The work before this stopped the manager, which would end a DHCPv6
+        # release that holds ACPd's listener (README F25): end it from here,
+        # or the device stays up without file sharing.
+        def read_again() -> bool:
+            nonlocal u0, error
+            u0, _, error = _read_uptime(host, password, home)
+            return u0 is not None or isinstance(error, acp.ACPAuthError)
+
+        with suppress(TransportError):
+            settle_release_before_restart(ssh, read_again, callbacks)
+    found = _why_no_connection(host, home, error, callbacks)
+    if found is not None and found.verdict is Verdict.WORKS_NOW:
+        u0, _, error = _read_uptime(host, password, home)
+        found = None
+    if u0 is None:
+        if isinstance(error, acp.ACPAuthError):
+            raise RebootFlowError(
+                f"Could not read the device's uptime through AirPort ACP before rebooting: {error}",
+                code=ErrorCode.AUTH_FAILED,
+            )
+        if found is None and home.before is not None:
+            # A read this computer slept or moved through says nothing.
+            found = away_from_home(host, home) or interrupted(host, home, before)
+        raise _not_requested(error, found, work_note)
+    baseline_at = clock_counting_sleep()
+    restart_marker = _mark(ssh)
+    if ssh and endpoint_host(ssh.host) != host:
+        close_ssh_masters(ssh.host)
+    time.sleep(1)
+    started = _request(host, password, callbacks, raise_errors=not wait, home=home, work_note=work_note,
+                       before=before, baseline=(u0, baseline_at))
+    return u0, baseline_at, restart_marker, started
 
 
 def reboot_device(
@@ -302,10 +389,10 @@ def reboot_device(
     no_down_message: str = REBOOT_NO_DOWN_MESSAGE,
     up_timeout_message: str = REBOOT_UP_TIMEOUT_MESSAGE,
     ssh_closed_message: str | None = None,
-    stopped_message: str = ACPD_STOPPED_MESSAGE,
-    stuck_message: str | None = None,
+    work_note: str = "",
     ssh: SshConnection | None = None,
     wifi_name: str | None = None,
+    home: HomeNetwork | None = None,
 ) -> str | None:
     """Reboot the device through ACP and, with `wait`, prove it rebooted.
 
@@ -323,150 +410,68 @@ def reboot_device(
     closed.
     Returns the device's SSH target when the new boot came up at another
     address (see services.locate), else None. Raises RebootFlowError.
-    When this Mac shared a network with the device before the request, the
-    wait also watches for it leaving that network (_client_away, and a router
-    toward the device other than the one before: checks.network.compare_place),
-    and names `wifi_name`, the device's Wi-Fi network (its Bonjour raNm), in
+    `home` is the network the device is on, `ssh`'s by default. When this Mac
+    shared it before the request, the wait also watches for it leaving
+    (checks.home.HomeNetwork.joined, and a router toward the device other than
+    the one before), and names `wifi_name`, the device's Wi-Fi network (its Bonjour raNm), in
     the hint. A device that stays silent past RESTART_STUCK_AFTER_DOWN_SECONDS
     while this Mac stays on that network is asked to be unplugged, and the
-    wait goes on; one that never comes back ends with `stuck_message`.
+    wait goes on; one that never comes back ends as `restart_stuck`.
     """
     callbacks = callbacks or OperationCallbacks()
     host = endpoint_host(host)
+    if home is None:
+        home = home_of(ssh) if ssh is not None else HomeNetwork()
+    if callbacks.work.setting == "accepted" and not work_note:
+        work_note = "The SSH setting was changed. Complete the restart and verify SSH."
+    callbacks.work.boot_observed = False
+    callbacks.work.restart = "unsent"
+    home_wait = None
+    read_first = wait
+    while True:
+        try:
+            u0, baseline_at, restart_marker, started = _ask_to_restart(
+                host, password, read_first=read_first, wait=wait, callbacks=callbacks, work_note=work_note, ssh=ssh,
+                home=home)
+            break
+        except RebootFlowError as exc:
+            # Without a network the device answered on, nothing says when this
+            # computer is back there.
+            if exc.result != CLIENT_AWAY or home.before is None:
+                raise
+            # Nothing was sent. The work before this is done, and file sharing
+            # may be stopped until the restart: wait for this computer, and
+            # read everything again.
+            callbacks.stage("reboot")
+            home_wait = home_wait or HomeWait(host, home, ASK_AGAIN_SECONDS, callbacks, "reboot", wifi_name, password=password)
+            if not home_wait.until_home():
+                raise
+            # The device answers as itself before it is asked again, which
+            # the uptime read shows, with or without `wait`.
+            read_first = True
     if not wait:
-        if ssh is not None:
-            # No uptime is read here that would show ACPd's listener held.
-            with suppress(TransportError):
-                clear_release_before_restart(ssh, callbacks)
-        restart_marker = _mark(ssh)
-        if restart_marker is not None:
-            callbacks.debug(restart_marker=restart_marker)
-        _request(host, password, callbacks, raise_errors=True)
         return None
-    # Two reads, as the preflight's identity read makes: a busy ACPd or a
-    # lossy link can miss one. Nothing is requested without the uptime that
-    # proves the restart later.
-    u0, airport_mac, error = _read_uptime(host, password)
-    if u0 is None and not isinstance(error, acp.ACPAuthError):
-        time.sleep(REBOOT_POLL_SECONDS)
-        u0, airport_mac, error = _read_uptime(host, password)
-    if u0 is None and ssh is not None and not isinstance(error, acp.ACPAuthError):
-        # The work before this stopped the manager, which would end a DHCPv6
-        # release that holds ACPd's listener (README F25): end it from here,
-        # or the device stays up without file sharing.
-        def read_again() -> bool:
-            nonlocal u0, airport_mac, error
-            u0, airport_mac, error = _read_uptime(host, password)
-            return u0 is not None or isinstance(error, acp.ACPAuthError)
-
-        with suppress(TransportError):
-            settle_release_before_restart(ssh, read_again, callbacks)
-    if u0 is None:
-        if isinstance(error, acp.ACPAuthError):
-            raise RebootFlowError(
-                f"Could not read the device's uptime through AirPort ACP before rebooting: {error}",
-                code=ErrorCode.AUTH_FAILED,
-            )
-        raise RebootFlowError(f"{REBOOT_NOT_REQUESTED_MESSAGE} ({error})", code=ErrorCode.REBOOT_NOT_REQUESTED)
-    started = time.monotonic()
-    restart_marker = _mark(ssh)
-    # Resolved before the device goes down, when a name still resolves.
-    device_networks = _device_networks(host)
-    link = _network_link(device_networks) if device_networks is not None else None
-    # A device reached through a router, or with nothing to compare, is not
-    # watched: this Mac's own networks say nothing about reaching it.
-    watched = link if link is not None and link.verdict == "shared" else None
-    # Where this Mac is before the request: the router toward the device is
-    # what tells another network with the same addresses from this one.
-    place_before = _read_place()
-    # Before the request: a router-mode device's restart takes this route away.
-    device_is_gateway = _device_is_gateway(device_networks, place_before)
-    time.sleep(1)
-    _request(host, password, callbacks, raise_errors=False)
+    assert u0 is not None
     return _wait(
         host,
         password,
         u0,
         started,
-        airport_mac=airport_mac,
+        baseline_at=baseline_at,
+        airport_mac=home.airport_mac,
         callbacks=callbacks,
         expect_ssh=expect_ssh,
         start_timeout_seconds=start_timeout_seconds,
         up_timeout_seconds=up_timeout_seconds,
         no_down_message=no_down_message,
         up_timeout_message=up_timeout_message,
-        ssh_closed_message=ssh_closed_message or up_timeout_message,
-        stopped_message=stopped_message,
-        stuck_message=stuck_message or restart_stuck_message(),
+        ssh_closed_message=ssh_closed_message,
+        work_note=work_note,
         ssh=ssh,
         restart_marker=restart_marker,
-        watched_link=watched,
-        device_is_gateway=device_is_gateway,
+        home=home,
         wifi_name=wifi_name,
-        place_before=place_before if watched is not None else None,
     )
-
-
-def _device_networks(host: str) -> list[IpNetwork] | None:
-    try:
-        return host_networks(host) or None
-    except Exception:
-        return None
-
-
-def _network_link(device_networks: Sequence[IpNetwork]) -> NetworkLinkResult | None:
-    """Whether this Mac is on a network the device's addresses are on, read
-    from this Mac's own interfaces (no packet is sent)."""
-    try:
-        return classify_network_link(
-            device_networks, [item.network for item in local_lan_networks()], source="reboot_wait",
-        )
-    except Exception:
-        return None
-
-
-def _read_place() -> NetworkPlace | None:
-    return read_network_place(networks=local_lan_networks, routers=lan_routers)
-
-
-def _device_is_gateway(device_networks: list[IpNetwork] | None, place: NetworkPlace | None) -> bool | None:
-    """Whether the device is one of this Mac's default routers, as a Time
-    Capsule in router mode is: its restart then takes this Mac's whole
-    connection, which telemetry weighs against how often the Mac leaves.
-    None when unknown."""
-    if place is None or not place.routers or device_networks is None:
-        return None
-    return place.routes_through(device_networks)
-
-
-def _compare_now(
-    before: NetworkPlace, device_networks: Sequence[IpNetwork], *, device_is_router: bool,
-) -> PlaceComparison:
-    """compare_place for this Mac now against `before`, read just before the
-    request."""
-    router = before.router_toward(device_networks)
-    return compare_place(
-        _read_place(),
-        device_networks,
-        router_mac=router.mac if router is not None else None,
-        known_router_macs=before.router_macs,
-        known_networks=[item.network for item in before.networks],
-        device_is_router=device_is_router,
-    )
-
-
-def _client_away(before: NetworkLinkResult) -> tuple[IpNetwork, ...] | None:
-    """The networks this Mac joined since `before` (the link read before the
-    request), once it has addresses only on other networks than the device's:
-    it left. None while it shares one; when it has nothing to compare (no
-    address, or only link-local ones), which a restart's dropped link is; and
-    when it is only on networks it already had, as a Mac on the device's
-    Ethernet and on another Wi-Fi network is once the restart drops the
-    Ethernet link: it went nowhere, and the link comes back with the device."""
-    link = _network_link(before.device_networks)
-    if link is None or link.verdict != "separate":
-        return None
-    return tuple(network for network in link.compared()[0] if network not in before.local_networks) or None
 
 
 def _network_names(networks: tuple[IpNetwork, ...]) -> str:
@@ -492,10 +497,6 @@ def client_away_message(joined: tuple[IpNetwork, ...], wifi_name: str | None, *,
         f"{this_computer(platform, capitalized=True)} left the device's network and is now on "
         f"{_now_on(joined)}. Reconnect it to {where}; the device is still restarting."
     )
-
-
-def client_back_message(*, platform: str | None = None) -> str:
-    return f"{this_computer(platform, capitalized=True)} is back on the device's network."
 
 
 def client_left_message(joined: tuple[IpNetwork, ...], *, platform: str | None = None) -> str:
@@ -542,20 +543,6 @@ def unplug_if_on_network_note(wifi_name: str | None, *, platform: str | None = N
     )
 
 
-def _local_network_block(host: str, errors: Sequence[str], ssh: SshConnection | None):
-    """checks.network.local_network_block for a wait whose last reads all got
-    no route in the app: proven by Apple's ssh reaching the device, which
-    macOS does not hold. Without an SSH connection (configure, enable SSH)
-    nothing can prove it."""
-    if ssh is None:
-        return None
-    try:
-        reached = ssh_reached_device(probe_ssh_command_conn(ssh, "/bin/echo ok", timeout=SSH_PROOF_TIMEOUT_SECONDS))
-    except TransportError:
-        return None
-    return local_network_block(host, errors, proof="ssh" if reached else None)
-
-
 def _mark(ssh: SshConnection | None) -> str | None:
     """Mark the restart about to be requested: "written", or "unwritten",
     which only loses the hang check; None without SSH."""
@@ -569,25 +556,39 @@ def followed(connection: SshConnection, moved: str | None) -> SshConnection:
     return connection if moved is None else replace(connection, host=moved)
 
 
-def _read_uptime(host: str, password: str) -> tuple[int | None, str | None, acp.ACPError | None]:
+def _read_uptime(
+    host: str, password: str, home: HomeNetwork | None = None, *,
+    following: bool = False, baseline: tuple[int, float] | None = None,
+) -> tuple[int | None, str | None, acp.ACPError | None]:
     """The uptime and AirPort MAC at `host`, read in one request.
 
     The MAC is None when the device could not read waMA; the reboot is then
     proven at `host` only.
     """
+    home = home or HomeNetwork()
+    # A down device may be polled hundreds of times. While DOWN keep
+    # WaitState's router cadence and sample the network only on an answer.
+    before = NetworkObservation(None, sleep_offset()) if baseline else home.observe()
+    sampled_at = clock_counting_sleep()
     try:
-        values = acp.get_properties(host, password, ("syUT", "waMA"), timeout=UPTIME_READ_TIMEOUT_SECONDS)
+        end = time.monotonic() + UPTIME_READ_TIMEOUT_SECONDS
+        with deadline.limit(lambda: end - time.monotonic()):
+            values = acp.get_properties(host, password, ("syUT", "waMA"), timeout=UPTIME_READ_TIMEOUT_SECONDS)
         uptime = values.get("syUT")
         if isinstance(uptime, acp.ACPError):
             raise uptime
         if uptime is None:
             raise acp.ACPPropertyError("ACP property syUT was not returned")
-        mac = values.get("waMA")
-        return (
-            acp.property_uint32("syUT", uptime),
-            normalize_airport_mac(mac.hex(":")) if isinstance(mac, bytes) else None,
-            None,
-        )
+        raw = values.get("waMA")
+        mac = normalize_airport_mac(raw.hex(":")) if isinstance(raw, bytes) else None
+        seconds = acp.property_uint32("syUT", uptime)
+        if baseline and not _new_boot(seconds, sampled_at, baseline):
+            return seconds, mac, None
+        if not home.accept_read(host, mac, before, following=following, peer=getattr(values, "peer", None)):
+            return None, mac, acp.ACPProtocolError("AirPort identity or network changed during the uptime read.")
+        return seconds, mac, None
+    except deadline.Expired:
+        return None, None, acp.ACPConnectionError("ACP receive failed: timed out")
     except acp.ACPError as exc:
         return None, None, exc
 
@@ -636,40 +637,133 @@ def _network_context(host: str) -> dict[str, object]:
         return {"acp_diagnostics_error": f"{type(exc).__name__}: {exc}"[:200]}
 
 
-def _request(host: str, password: str, callbacks: OperationCallbacks, *, raise_errors: bool) -> None:
+def _why_no_connection(
+    host: str, home: HomeNetwork, error: acp.ACPError | None, callbacks: OperationCallbacks,
+) -> Diagnosis | None:
+    """Why ACP's port could not be connected to, or None when it was, or when
+    nothing failed."""
+    if not isinstance(error, acp.ACPConnectError):
+        return None
+    found = diagnose(host, home, acp=Attempt(error.error), needs=acp.ACP_PORT, say=callbacks.message)
+    callbacks.debug(reboot_connection=found.telemetry)
+    return found
+
+
+def _not_requested(error: acp.ACPError | None, found: Diagnosis | None, work_note: str) -> RebootFlowError:
+    """The device was not asked to restart, though the work before it is done."""
+    if found is None:
+        cause = f"{REBOOT_NOT_REQUESTED_MESSAGE} ({error})"
+    elif found.elsewhere:
+        cause = f"{REBOOT_NOT_REQUESTED_FROM_HERE_MESSAGE} {found.message}"
+    else:
+        cause = f"{REBOOT_NO_CONNECTION_MESSAGE} {found.message}"
+    failed = RebootFlowError(
+        f"{cause} {work_note}".rstrip(), code=ErrorCode.REBOOT_NOT_REQUESTED, detail=None if found is None else found.detail,
+        result=CLIENT_AWAY if found is not None and found.elsewhere else None,
+    )
+    failed.unplug_may_help = found is None or (found.unplug_may_help and not found.own_fault)
+    return failed
+
+
+def _new_boot(uptime: int, read_at: float, baseline: tuple[int, float]) -> bool:
+    u0, sampled_at = baseline
+    return uptime + UPTIME_SLACK_SECONDS < u0 + (read_at - sampled_at)
+
+
+def _request(
+    host: str, password: str, callbacks: OperationCallbacks, *, raise_errors: bool, home: HomeNetwork,
+    before: NetworkObservation, work_note: str = "", baseline: tuple[int, float] | None = None,
+) -> float:
+    """One marker, one request. Only a failed connect permits a reconnect."""
     callbacks.stage("reboot")
     callbacks.update(reboot_was_attempted=True)
     callbacks.debug(reboot_request_strategy=REBOOT_STRATEGY)
-    # The reboot drops the device's SSH connections. Close the shared one now
-    # so the first command after the reboot logs in afresh.
     close_ssh_masters(host)
+    peer = home.acp_peer or host
     started = time.monotonic()
-    error: acp.ACPError | None = None
-    # One request, never a second mechanism: a lost reply is only observed,
-    # because ACPd may already be saving and shutting down.
+    # For connecting, asking and the reply. Why a connect failed is found out
+    # on top of it (deadline.outside).
+    end = started + ACP_REQUEST_TIMEOUT_SECONDS
+    progress = callbacks.work
+    error = found = None
+    dispatch = started
+
+    def check_place() -> None:
+        if (between := interrupted(host, home, before)) is not None:
+            raise _not_requested(None, between, work_note)
+
+    def sending() -> None:
+        nonlocal dispatch
+        check_place()
+        deadline.cap(None)
+        dispatch = time.monotonic()
+        progress.restart = "uncertain"
+
     try:
-        acp.reboot(host, password, timeout=ACP_REQUEST_TIMEOUT_SECONDS)
-    except acp.ACPError as exc:
-        error = exc
-        callbacks.debug(acp_reboot_succeeded=False, acp_reboot_error=str(exc))
-    else:
-        callbacks.debug(acp_reboot_succeeded=True)
-    callbacks.measurement(
-        "reboot_request",
-        strategy=REBOOT_STRATEGY,
-        duration_sec=round(time.monotonic() - started, 3),
-        result="success" if error is None else "failure",
-        error_type=None if error is None else type(error).__name__,
-    )
-    if error is None:
+        with deadline.limit(lambda: end - time.monotonic()):
+            for attempt in range(2):
+                # The reboot stage is protected once earlier work is done.
+                check_place()
+                try:
+                    acp.reboot(peer, password, timeout=deadline.cap(ACP_CONNECT_TIMEOUT_SECONDS), on_sending=sending)
+                except acp.ACPConnectError as exc:
+                    progress.restart = "unsent"
+                    error = exc
+                    found = _why_no_connection(peer, home, exc, callbacks)
+                    if found is None or found.verdict is not Verdict.WORKS_NOW:
+                        break
+                    found = None
+                    if not attempt and baseline:
+                        read_at = clock_counting_sleep()
+                        uptime, _, issue = _read_uptime(peer, password, home)
+                        if issue or uptime is None:
+                            error = issue
+                            break
+                        if _new_boot(uptime, read_at, baseline):
+                            return dispatch
+                    continue
+                except acp.ACPError as exc:
+                    progress.restart = "uncertain"
+                    error = exc
+                    if isinstance(exc, (acp.ACPAuthError, acp.ACPPropertyError)):
+                        progress.restart = "rejected"
+                    break
+                progress.restart = "accepted"
+                error = None
+                break
+    except deadline.Expired:
+        error = acp.ACPConnectionError("AirPort ACP request timed out.")
+    finally:
+        callbacks.debug(acp_reboot_succeeded=progress.restart == "accepted", restart_delivery=progress.restart,
+                        acp_reboot_error=str(error) if error else None)
+        callbacks.measurement("reboot_request", strategy=REBOOT_STRATEGY,
+                              duration_sec=round(time.monotonic() - started, 3),
+                              result="success" if progress.restart == "accepted" else "failure",
+                              error_type=type(error).__name__ if error else None)
+    if progress.restart == "unsent":
+        raise _not_requested(error, found, work_note) from error
+    if progress.restart == "accepted":
         callbacks.message("ACP reboot requested.")
-    elif raise_errors:
+    elif raise_errors or progress.restart == "rejected":
         code = ErrorCode.AUTH_FAILED if isinstance(error, acp.ACPAuthError) else ErrorCode.REMOTE_ERROR
-        raise RebootFlowError(f"ACP reboot request failed: {error}", code=code) from error
+        reason = "was rejected" if progress.restart == "rejected" else "could not be confirmed"
+        raise RebootFlowError(f"ACP reboot request {reason}: {error} {work_note}".rstrip(), code=code) from error
     else:
         callbacks.message("ACP reboot request failed; checking whether the device is restarting anyway...")
+    return dispatch
 
 
+# Asking for the restart (reboot_device drives it).
+#
+#   READING  _ask_to_restart reads the uptime (without `wait`, only after
+#            AWAY) and writes the marker, then connects. This computer left or
+#            slept (CLIENT_AWAY): AWAY.
+#            Any other failure ends the restart as not requested.
+#   AWAY     HomeWait pauses until this computer is back: READING, all of it
+#            again. Its limit ends the restart as not requested.
+#   SENT     from `sending`, just before the first byte: never asked again,
+#            whatever the answer. The wait below takes over.
+#
 # The restart wait's state machine (_wait drives it).
 #
 # Every poll the wait reads the uptime and feeds step() what it saw, one
@@ -680,7 +774,7 @@ def _request(host: str, password: str, callbacks: OperationCallbacks, *, raise_e
 #   Surroundings  this Mac's place, when place_due (every
 #                 PLACE_READ_INTERVAL_SECONDS once the device has been down
 #                 CLIENT_AWAY_HINT_AFTER_DOWN_SECONDS), and the networks it
-#                 joined (_client_away) when the wait watches it; refusals
+#                 joined (HomeNetwork.joined) when the wait watches it; refusals
 #                 are judged here
 #   Look          the restart marker's look over SSH, only when look_due; one
 #                 that finds the request never started a restart also stops a
@@ -724,15 +818,18 @@ def _request(host: str, password: str, callbacks: OperationCallbacks, *, raise_e
 #           on withdrawal.
 #
 # verdict() reads the parts as they are at the limit: AWAY ends as this Mac
-# away, a hang as the hang, and the stuck ending needs the stuck hint SHOWN
-# (not offline), the device still silent and this Mac HOME.
+# away, a hang as the hang, and the stuck ending needs the stuck hint SHOWN,
+# the device still silent, and this Mac HOME with its latest place readings
+# on the device's network: HOME alone also holds for a Mac that lost that
+# network and kept another it already had.
 #
 # Beside them: whether a look freed ACPd (request_freed: it never stops a
-# second release), what the last look saw, the silence record, polls away, router readings in a row,
-# since when ACP has refused, when the first hang and the first stuck hint
-# asked for an unplug (the limit counts from those only, so a device that
-# keeps changing cannot hold the wait open), a rejected password, and the
-# look and follow timers.
+# second release), what the last look saw, the silence record, polls away,
+# router readings in a row and those that found this Mac on the device's
+# network, since when ACP has refused, when the first hang and the first
+# stuck hint asked for an unplug (the limit counts from those only, so a
+# device that keeps changing cannot hold the wait open), a rejected password,
+# and the look and follow timers.
 
 
 class Phase(Enum):
@@ -765,16 +862,15 @@ class Answered:
 
 @dataclass(frozen=True)
 class Read:
-    """The read failed: _read_error_kind's kind (or "other_device"), and the error."""
+    """The read failed, by _read_error_kind (or "other_device")."""
 
     kind: str | None
-    error: str
 
 
 @dataclass(frozen=True)
 class Surroundings:
     """This Mac's place, when it was read this poll (place_due), and the
-    networks it joined (_client_away; None while it shares one, and always
+    networks it joined (HomeNetwork.joined; None while it shares one, and always
     for a wait that does not watch it)."""
 
     place: PlaceComparison | None
@@ -831,9 +927,10 @@ class WaitState:
     away_polls: int = 0
     joined: tuple[IpNetwork, ...] = ()
     # The latest place reading, and how many in a row put this Mac behind
-    # another router toward the device.
+    # another router toward the device, or on the device's network.
     place_read_at: float | None = None
     router_moved_reads: int = 0
+    same_place_reads: int = 0
     hang: Hang = Hang.NONE
     # When the first hang asked for an unplug.
     hang_first_at: float | None = None
@@ -893,11 +990,11 @@ class WaitState:
 def step(state: WaitState, observation: Observation, now: float) -> WaitState:
     """The restart wait's state after `observation` at `now`."""
     if isinstance(observation, Answered):
-        return replace(state, phase=Phase.GOING_DOWN, down_since=None, refused_since=None)
+        return replace(state, phase=Phase.GOING_DOWN, down_since=None, refused_since=None, last_look=None)
     if isinstance(observation, Read):
         silence = replace(state.silence)
         if observation.kind is not None:
-            silence.observe_read(observation.kind, observation.error)
+            silence.observe_read(observation.kind)
         return replace(
             state,
             phase=Phase.DOWN,
@@ -933,13 +1030,20 @@ def _follow_client(
 ) -> WaitState:
     if place is not None:
         moved = place.verdict == "moved" and place.evidence == "router"
-        state = replace(state, place_read_at=now, router_moved_reads=state.router_moved_reads + 1 if moved else 0)
+        state = replace(
+            state, place_read_at=now,
+            router_moved_reads=state.router_moved_reads + 1 if moved else 0,
+            same_place_reads=state.same_place_reads + 1 if place.verdict == "same" else 0,
+        )
     if away is None and state.router_moved_reads >= CLIENT_AWAY_POLLS:
         # Another network with the same addresses: only its router tells it
         # apart, so no network is named.
         away = ()
     if away is None:
         return replace(state, client=Client.HOME, away_polls=0)
+    # A look on each side of a network interruption is not two
+    # consecutive observations of the same firmware state.
+    state = replace(state, last_look=None)
     away_polls = state.away_polls + 1
     client = state.client
     if (
@@ -959,7 +1063,7 @@ def _hang(state: WaitState, hang: Hang, now: float) -> WaitState:
 def _judge_refusals(state: WaitState, now: float) -> WaitState:
     # Refusals count only while this Mac is on the device's network: on
     # another one with the same addresses, another host refuses.
-    if state.read_kind != "refused" or state.away_polls:
+    if "refused" not in (state.read_kind or "").split("+") or state.away_polls:
         state = replace(state, refused_since=None)
     elif state.refused_since is None:
         state = replace(state, refused_since=now)
@@ -1017,12 +1121,12 @@ def _judge_stuck(state: WaitState, check: StuckCheck, now: float) -> WaitState:
 @dataclass(frozen=True)
 class WaitEnding:
     """How a restart wait that did not see the new boot ends: its
-    reboot_cycle result, error code, message and any telemetry it adds."""
+    reboot_cycle result, error code, message and facts."""
 
     result: str
     code: ErrorCode
     message: str
-    fields: tuple[tuple[str, object], ...] = ()
+    detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1033,18 +1137,18 @@ class WaitTerms:
     up_timeout_seconds: int
     no_down_message: str
     up_timeout_message: str
-    stopped_message: str
-    stuck_message: str
     wifi_name: str | None
+    # How the caller's work stands, after an ending's cause: for deploy,
+    # whether the update starts by itself.
+    work_note: str = ""
+    host: str = ""
+
+    def with_note(self, cause: str) -> str:
+        return f"{cause} {self.work_note}".rstrip()
 
 
-def verdict(
-    state: WaitState, now: float, words: WaitTerms,
-    block: Callable[[list[str]], LocalNetworkBlock | None] = lambda _errors: None,
-) -> WaitEnding | None:
-    """How the wait ends at `now`, or None while it goes on. `block` proves a
-    Local Network block from the last no route errors (_local_network_block),
-    asked only when nothing else decides first."""
+def verdict(state: WaitState, now: float, words: WaitTerms) -> WaitEnding | None:
+    """How the wait ends at `now`, or None while it goes on."""
     if state.phase is Phase.GOING_DOWN:
         if now - state.started >= words.start_timeout_seconds:
             return WaitEnding("did_not_go_down", ErrorCode.REBOOT_NOT_STARTED, words.no_down_message)
@@ -1057,29 +1161,23 @@ def verdict(
         # not on its network to see it.
         return WaitEnding("client_left_network", ErrorCode.CLIENT_LEFT_NETWORK, client_left_message(state.joined))
     if state.hang is not Hang.NONE:
-        message = words.stopped_message
-        if state.hang is Hang.REFUSED:
-            # The caller's message opens with ACPD_STOPPED_MESSAGE
-            # (deploy adds what that means for the install).
-            message = message.replace(ACPD_STOPPED_MESSAGE, ACPD_REFUSED_MESSAGE, 1)
-        return WaitEnding("acpd_stopped_without_reboot", ErrorCode.ACPD_BROKEN, message)
+        cause = ACPD_REFUSED_MESSAGE if state.hang is Hang.REFUSED else ACPD_STOPPED_MESSAGE
+        return WaitEnding("acpd_stopped_without_reboot", ErrorCode.ACPD_BROKEN, words.with_note(cause))
     silence = state.silence
     if (
-        state.stuck is Stuck.SHOWN and not state.stuck_offline and state.client is Client.HOME and silence.quiet
+        state.stuck is Stuck.SHOWN and state.client is Client.HOME and state.same_place_reads >= CLIENT_AWAY_POLLS
+        and silence.quiet
     ):
         # The hint stands, the device is still silent and this Mac is on its
-        # network, as the ending says. A Mac that has started leaving, or a
-        # hint withdrawn, gets the ending below, which does not say where
-        # this Mac stayed.
-        return WaitEnding("restart_stuck", ErrorCode.RESTART_STUCK, words.stuck_message)
-    if silence.maybe_blocked:
-        # The app's reads all got no route at the end: macOS may be
-        # refusing its connections to a device that is up.
-        found = block(silence.no_route_errors)
-        if found is not None:
-            return WaitEnding(
-                "local_network_blocked", found.code, found.message, (("local_network_block_proof", found.proof),),
-            )
+        # network, as the ending says. A Mac that has started leaving, lost
+        # that network or only just came back to it, or a hint withdrawn,
+        # gets the ending below, which does not say where this Mac stayed.
+        return WaitEnding("restart_stuck", ErrorCode.RESTART_STUCK, words.with_note(restart_stuck_message()))
+    if silence.refused_here:
+        # The last reads never left this Mac: the device may well be back.
+        refused = Attempt("No route to host, without looking for the device")
+        found = Diagnosis(words.host, Verdict.REFUSED_HERE, Evidence(ssh=refused, acp=refused))
+        return WaitEnding("local_network_blocked", found.code, words.with_note(found.message), found.detail)
     if state.rejected is not None:
         message = f"{words.up_timeout_message} {state.rejected.rejected_note}"
     elif silence.quiet:
@@ -1091,12 +1189,83 @@ def verdict(
     return WaitEnding("did_not_come_back_up", ErrorCode.REBOOT_NOT_FINISHED, message)
 
 
+def _port_22_after_restart(
+    host: str, wait: HomeWait, *, expect_ssh: bool, boot: tuple[int, float] | None = None,
+) -> tuple[bool | None, Diagnosis | None]:
+    """Whether port 22 is open on the new boot, None when that could not be
+    told, and why. A refusal verifies disable only on a sufficiently old,
+    continuous boot (`boot`, the uptime seen last and when)."""
+    found = last = None
+    unread: acp.ACPError | None = None
+
+    def stayed_off() -> bool:
+        """Whether SSH had the time to open on this boot, now that it refuses."""
+        nonlocal boot, unread
+        if boot is None:
+            return True
+        read_at = clock_counting_sleep()
+        unread = acp.ACPConnectionError("timed out")  # Unless the wait runs out first.
+        uptime, _, unread = _read_uptime(host, wait.password, wait.home)
+        if uptime is None:
+            return False
+        if _new_boot(uptime, read_at, boot):
+            boot = (uptime, clock_counting_sleep())
+            return False
+        return uptime >= SSH_CLOSED_CHECK_UPTIME_SECONDS
+
+    while wait.remaining() > 0:
+        start = wait.begin()
+        if (away := wait.away(observed=start[1])) is not None:
+            found, last = away, None
+            if not wait.pause():
+                break
+            continue
+        try:
+            with deadline.limit(wait.remaining):
+                last = Attempt(tcp_connect_error(host, SSH_PORT, deadline.cap(PORT_CHECK_TIMEOUT_SECONDS)))
+                found = None
+                opened, refused = last.opened, last.refused
+                if last.turned_down or last.filtered or (not last.answered and wait.left() <= REBOOT_POLL_SECONDS):
+                    found = diagnose(host, wait.home, ssh=last)
+                    opened = found.verdict is Verdict.WORKS_NOW
+                    refused = found.verdict is Verdict.SSH_OFF
+                refused = refused and (expect_ssh or stayed_off())
+        except deadline.Expired:
+            opened = refused = False
+        if wait.interrupted(start):
+            last, found = None, interrupted(host, wait.home, start[1])
+        else:
+            if opened:
+                return True, found
+            if refused and not expect_ssh:
+                return False, found
+        if not wait.pause():
+            break
+    if (away := wait.away()) is not None:
+        return None, away
+    if found is None or (expect_ssh and found.elsewhere):
+        # Nothing has said why yet, or this computer is back since: look.
+        found = diagnose(host, wait.home, ssh=last)
+        if found.verdict is Verdict.WORKS_NOW:
+            return True, found
+    if expect_ssh and found.evidence.ssh is not None and found.evidence.ssh.refused:
+        return False, found
+    if found.verdict is Verdict.SSH_OFF:
+        if stayed_off():
+            return False, found
+        if unread is not None:
+            # ACP's port opens, but nothing answers the read behind it.
+            found = replace(found, verdict=Verdict.ACP_STUCK, evidence=replace(found.evidence, acp=Attempt(str(unread))))
+    return None, found
+
+
 def _wait(
     host: str,
     password: str,
     u0: int,
     started: float,
     *,
+    baseline_at: float,
     airport_mac: str | None,
     callbacks: OperationCallbacks,
     expect_ssh: bool,
@@ -1104,43 +1273,41 @@ def _wait(
     up_timeout_seconds: int,
     no_down_message: str,
     up_timeout_message: str,
-    ssh_closed_message: str,
-    stopped_message: str,
-    stuck_message: str,
+    ssh_closed_message: str | None,
+    work_note: str,
     ssh: SshConnection | None,
     restart_marker: str | None,
-    watched_link: NetworkLinkResult | None = None,
-    device_is_gateway: bool | None = None,
+    home: HomeNetwork,
     wifi_name: str | None = None,
-    place_before: NetworkPlace | None = None,
 ) -> str | None:
     """Wait for the new boot: gather each poll's observations for the state
     machine (step), say what its transitions show, and end as verdict says."""
+    # A device reached through a router, or with nothing to compare, is not
+    # watched: this Mac's own networks say nothing about reaching it.
+    watched = home.shared
     fields: dict[str, object] = {
         "start_timeout_sec": start_timeout_seconds,
         "up_timeout_sec": up_timeout_seconds,
         "expect_ssh": expect_ssh,
         "u0_sec": u0,
-        "client_watched": watched_link is not None,
+        "client_watched": watched,
     }
-    if device_is_gateway is not None:
-        fields["device_is_gateway"] = device_is_gateway
+    if home.device_is_router is not None:
+        fields["device_is_gateway"] = home.device_is_router
     if restart_marker is not None:
         fields["restart_marker"] = restart_marker
-    # Only a watched device has networks to compare a place against.
-    device_networks = watched_link.device_networks if watched_link is not None else ()
-    if place_before is not None:
+    if watched:
         fields["routers_before"] = [
-            {"interface": router.interface, "ip": router.ip, "mac": router.mac} for router in place_before.routers
+            {"interface": router.interface, "ip": router.ip, "mac": router.mac} for router in home.before.routers
         ]
     terms = WaitTerms(
         start_timeout_seconds=start_timeout_seconds,
         up_timeout_seconds=up_timeout_seconds,
         no_down_message=no_down_message,
         up_timeout_message=up_timeout_message,
-        stopped_message=stopped_message,
-        stuck_message=stuck_message,
+        work_note=work_note,
         wifi_name=wifi_name,
+        host=host,
     )
     moved: str | None = None
     # Each kind of failed read, and when it was first and last seen: refused
@@ -1148,7 +1315,9 @@ def _wait(
     # route that nothing answers there at all.
     read_errors: dict[str, dict[str, object]] = {}
 
-    def finish(result: str, code: str | None = None, message: str = "") -> None:
+    def finish(
+        result: str, code: str | None = None, message: str = "", detail: str | None = None, *, unplug_may_help: bool = True,
+    ) -> None:
         fields["total_wait_duration_sec"] = round(time.monotonic() - started, 3)
         if read_errors:
             fields["read_errors"] = read_errors
@@ -1156,21 +1325,31 @@ def _wait(
             # A failure is reported at the address the wait began with: a
             # follow changes `host` only when it succeeds.
             fields.update(_network_context(host))
-            if place_before is not None:
-                fields.update(_compare_now(
-                    place_before, device_networks, device_is_router=bool(device_is_gateway),
-                ).telemetry())
+            if watched:
+                fields.update(home.now(host).telemetry())
         callbacks.measurement("reboot_cycle", result=result, **fields)
         if code is not None:
-            raise RebootFlowError(message, code=code, result=result)
+            error = RebootFlowError(message, code=code, detail=detail, result=result)
+            error.unplug_may_help = unplug_may_help
+            raise error
 
     def end(ending: WaitEnding | None) -> None:
         if ending is not None:
-            fields.update(ending.fields)
-            finish(ending.result, ending.code, ending.message)
+            finish(ending.result, ending.code, ending.message, ending.detail)
 
-    def is_new_boot(uptime: int | None, read_started: float) -> bool:
-        return uptime is not None and uptime + UPTIME_SLACK_SECONDS < u0 + (read_started - started)
+    def not_checked(found: Diagnosis) -> None:
+        """Ends a wait that saw the new boot but could not look at its SSH."""
+        code, why = ErrorCode.RESTART_NOT_CHECKED if found.elsewhere else found.code, found.message
+        if found.verdict is Verdict.SSH_OFF:
+            # SSH was to stay off, and refuses, but on a boot newer still.
+            code, why = ErrorCode.REBOOT_NOT_FINISHED, "It restarted again during the check."
+        finish(
+            "ssh_not_checked", code, terms.with_note(f"{SSH_NOT_CHECKED_MESSAGE} {why}"), found.detail,
+            unplug_may_help=found.unplug_may_help,
+        )
+
+    def is_new_boot(uptime: int | None, read_at: float) -> bool:
+        return uptime is not None and _new_boot(uptime, read_at, (u0, baseline_at))
 
     def hints(state: WaitState, *, cleared: bool = False) -> None:
         """Every hint's state in one progress event. The app shows the latest
@@ -1252,7 +1431,7 @@ def _wait(
 
     callbacks.message("Waiting for the device to restart...")
     callbacks.stage("wait_for_reboot_down")
-    state = WaitState(started=started, silence=DeviceSilence(held=macos_may_hold_this_process()))
+    state = WaitState(started=started, silence=DeviceSilence())
     can_look = ssh is not None and restart_marker == "written"
     asked_ssh = False
 
@@ -1263,8 +1442,8 @@ def _wait(
 
     while True:
         time.sleep(REBOOT_POLL_SECONDS)
-        read_started = time.monotonic()
-        uptime, mac, error = _read_uptime(host, password)
+        read_started, read_at = time.monotonic(), clock_counting_sleep()
+        uptime, mac, error = _read_uptime(host, password, home, baseline=(u0, baseline_at))
         now = time.monotonic()
         read_kind: str | None = None
         if error is not None:
@@ -1278,21 +1457,21 @@ def _wait(
             uptime = None
             read_kind = "other_device"
             fields["other_device_at_address"] = True
-        if is_new_boot(uptime, read_started):
+        if is_new_boot(uptime, read_at):
             break
         if uptime is not None:
             advance(Answered(), now)
             end(verdict(state, now, terms))
             continue
-        advance(Read(read_kind, str(error)), now)
+        advance(Read(read_kind), now)
         # This poll's place, when it is one of the regular readings.
         place: PlaceComparison | None = None
-        if place_before is not None and state.place_due(now):
-            place = _compare_now(place_before, device_networks, device_is_router=bool(device_is_gateway))
+        if watched and state.place_due(now):
+            place = home.now(host)
             if place.verdict == "moved" and place.evidence == "router":
                 fields["router_mac_away"] = place.router_now
-        advance(Surroundings(place, _client_away(watched_link) if watched_link is not None else None), now)
-        if can_look and state.look_due(now):
+        advance(Surroundings(place, home.joined() if watched else None), now)
+        if can_look and state.look_due(now) and state.client is Client.HOME:
             fields["restart_looks"] = int(fields.get("restart_looks", 0)) + 1
             # The port check ends at once where SSH to a device that is off would
             # wait out the marker read's timeout. A read that fails with the port
@@ -1333,9 +1512,9 @@ def _wait(
             )
             if located.host is not None and located.outcome != "password_rejected":
                 candidate = endpoint_host(located.host)
-                read_started = time.monotonic()
-                uptime, _mac, _error = _read_uptime(candidate, password)
-                if is_new_boot(uptime, read_started):
+                read_at = clock_counting_sleep()
+                uptime, _mac, _error = _read_uptime(candidate, password, home, following=True)
+                if is_new_boot(uptime, read_at):
                     host, moved = candidate, located.host
                     now = time.monotonic()
                     fields["followed"] = True
@@ -1344,8 +1523,11 @@ def _wait(
                     callbacks.update(current_host=located.host)
                     break
             advance(Located(located if located.outcome == "password_rejected" else None), now)
-        end(verdict(state, now, terms, lambda errors: _local_network_block(host, errors, ssh)))
+        end(verdict(state, now, terms))
 
+    callbacks.work.boot_observed = True
+    callbacks.debug(boot_observed=True)
+    boot_reference = (uptime, clock_counting_sleep())
     fields["reset_seen_after_sec"] = round(now - started, 3)
     if state.away_polls:
         # The device answered, so this Mac is back on its network.
@@ -1363,23 +1545,36 @@ def _wait(
     fields["uptime_at_return_sec"] = uptime
     if not state.went_down:
         callbacks.stage("wait_for_reboot_up")
+
+    def port_22(seconds: float) -> tuple[bool | None, Diagnosis | None]:
+        wait = HomeWait(host, home, seconds, callbacks, "wait_for_reboot_up", wifi_name, password=password)
+        try:
+            return _port_22_after_restart(host, wait, expect_ssh=expect_ssh, boot=boot_reference)
+        finally:
+            wait.clear()
+
     if expect_ssh:
         fields["ssh_timeout_sec"] = REBOOT_SSH_TIMEOUT_SECONDS
-        deadline = now + REBOOT_SSH_TIMEOUT_SECONDS
-        while not tcp_open(host, SSH_PORT):
-            if time.monotonic() >= deadline:
-                finish("ssh_not_open", ErrorCode.REBOOT_NOT_FINISHED, ssh_closed_message)
-            time.sleep(REBOOT_POLL_SECONDS)
+        ssh_on, found = port_22(REBOOT_SSH_TIMEOUT_SECONDS)
+        if not ssh_on:
+            # A caller with an `ssh_closed_message` says that SSH stayed off,
+            # which only a refusal shows.
+            if ssh_on is None and (ssh_closed_message is not None or found.own_fault or found.elsewhere):
+                not_checked(found)
+            finish(
+                "ssh_not_open", ErrorCode.REBOOT_NOT_FINISHED, ssh_closed_message or up_timeout_message,
+                unplug_may_help=found.unplug_may_help,
+            )
     else:
         # The device's uptime now is the reading plus the time since it.
         time.sleep(max(0.0, SSH_CLOSED_CHECK_UPTIME_SECONDS - uptime - (time.monotonic() - now)))
-        # A lost connection attempt also reads as closed, so SSH counts as
-        # off only when a second check a poll later agrees.
-        for attempt in range(2):
-            if attempt:
-                time.sleep(REBOOT_POLL_SECONDS)
-            if tcp_open(host, SSH_PORT):
-                finish("ssh_still_open", ErrorCode.SSH_STILL_ENABLED, SSH_STILL_OPEN_MESSAGE)
+        # Only a refusal shows that SSH is off. Another failure may be a lost
+        # packet, or this computer off the network.
+        ssh_on, found = port_22(SSH_CLOSED_CHECK_TIMEOUT_SECONDS)
+        if ssh_on:
+            finish("ssh_still_open", ErrorCode.SSH_STILL_ENABLED, SSH_STILL_OPEN_MESSAGE)
+        if ssh_on is None:
+            not_checked(found)
     fields["ssh_ready_after_sec"] = round(time.monotonic() - started, 3)
     callbacks.update(device_came_back_after_reboot=True)
     callbacks.message("Device is back online.")

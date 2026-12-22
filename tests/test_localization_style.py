@@ -8,13 +8,15 @@ import ast
 import plistlib
 import re
 import unittest
+from functools import lru_cache
 from pathlib import Path
 
 from timecapsulesmb.app.confirmations import DISK_FAILING_PRESENTATION_IDS
-from tests.test_summaries import LANGUAGES, RESOURCES, STRING_LINE
+from tests.test_summaries import LANGUAGES, RESOURCES, STRING_LINE, check_translation
 
 
-def catalog_texts(language: str) -> list[tuple[str, str]]:
+@lru_cache(maxsize=None)
+def catalog_texts(language: str) -> tuple[tuple[str, str], ...]:
     """Every text a language shows: each Localizable.strings value and every
     form of every plural entry."""
     path = RESOURCES / f"{language}.lproj" / "Localizable.strings"
@@ -25,7 +27,7 @@ def catalog_texts(language: str) -> list[tuple[str, str]]:
                 for form, text in forms.items() if isinstance(forms, dict) else [("format", forms)]:
                     if isinstance(text, str) and not form.startswith("NSString"):
                         texts.append((f"{key} {name} {form}", text))
-    return texts
+    return tuple(texts)
 
 
 class LocalizationStyleTests(unittest.TestCase):
@@ -37,7 +39,7 @@ class LocalizationStyleTests(unittest.TestCase):
         for language in LANGUAGES:
             foreign = marks - set(own[language])
             for key, text in catalog_texts(language):
-                with self.subTest(language=language, key=key):
+                with check_translation(self, language=language, key=key):
                     self.assertNotIn('\\"', text)
                     self.assertEqual(set(text) & foreign, set(), text)
 
@@ -45,14 +47,14 @@ class LocalizationStyleTests(unittest.TestCase):
         straight = re.compile(r"(?<=[^\W\d_])'(?=[^\W\d_])")
         for language in ("fr", "it"):
             for key, text in catalog_texts(language):
-                with self.subTest(language=language, key=key):
+                with check_translation(self, language=language, key=key):
                     self.assertIsNone(straight.search(text), text)
 
     def test_english_and_dutch_write_straight_apostrophes(self) -> None:
         curly = re.compile(r"(?<=[^\W\d_])’(?=[^\W\d_])")
         for language in ("en", "nl"):
             for key, text in catalog_texts(language):
-                with self.subTest(language=language, key=key):
+                with check_translation(self, language=language, key=key):
                     self.assertIsNone(curly.search(text), text)
 
     def test_french_uses_a_non_breaking_space_before_double_punctuation(self) -> None:
@@ -60,13 +62,13 @@ class LocalizationStyleTests(unittest.TestCase):
         # line of its own, or leaves an opening "«" alone at a line's end.
         plain = re.compile(r" [?!:;»]|« ")
         for key, text in catalog_texts("fr"):
-            with self.subTest(key=key):
+            with check_translation(self, key=key):
                 self.assertIsNone(plain.search(text), text)
 
     def test_ellipses_are_three_periods_except_in_chinese(self) -> None:
         for language in LANGUAGES:
             for key, text in catalog_texts(language):
-                with self.subTest(language=language, key=key):
+                with check_translation(self, language=language, key=key):
                     if language != "zh-Hans":
                         self.assertNotIn("…", text)
                         continue
@@ -86,7 +88,7 @@ class LocalizationStyleTests(unittest.TestCase):
         # As netbsd.org writes them: NetBSD 4, never NetBSD4.
         for language in LANGUAGES:
             for key, text in catalog_texts(language):
-                with self.subTest(language=language, key=key):
+                with check_translation(self, language=language, key=key):
                     self.assertIsNone(re.search(r"NetBSD\d", text), text)
 
     def test_german_hyphenates_netbsd_compounds(self) -> None:
@@ -94,7 +96,7 @@ class LocalizationStyleTests(unittest.TestCase):
         # NetBSD 4-Gerät, NetBSD 4 Gerät or NetBSD-4 Gerät. A name that
         # follows is no compound (auf NetBSD 4 Samba starten).
         for key, text in catalog_texts("de"):
-            with self.subTest(key=key):
+            with check_translation(self, key=key):
                 self.assertNotRegex(text, r"NetBSD \d-|NetBSD \d (?!Samba|Bonjour|Netatalk|AirPort)[A-ZÄÖÜ][a-zäöüß]|NetBSD-\d(?!-)")
 
     def test_dutch_joins_netbsd_compounds_with_a_hyphen(self) -> None:
@@ -102,7 +104,7 @@ class LocalizationStyleTests(unittest.TestCase):
         # lowercase like the words around them, so the nouns are listed.
         nouns = r"apparaat|apparaten|activering|herstart|opstart|opstart-hook|services|software"
         for key, text in catalog_texts("nl"):
-            with self.subTest(key=key):
+            with check_translation(self, key=key):
                 self.assertNotRegex(text, rf"NetBSD \d ({nouns})\b")
 
     def test_only_german_hyphenates_netbsd(self) -> None:
@@ -110,7 +112,7 @@ class LocalizationStyleTests(unittest.TestCase):
             if language == "de":
                 continue
             for key, text in catalog_texts(language):
-                with self.subTest(language=language, key=key):
+                with check_translation(self, language=language, key=key):
                     self.assertNotRegex(text, r"NetBSD-\d")
 
     def test_helper_strings_have_a_space_before_the_netbsd_release(self) -> None:
@@ -126,29 +128,29 @@ class LocalizationStyleTests(unittest.TestCase):
             }
             for node in ast.walk(tree):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
-                    with self.subTest(path=path.name, line=node.lineno):
+                    with check_translation(self, path=path.name, line=node.lineno):
                         self.assertNotRegex(node.value, r"NetBSD\d")
 
     def test_chinese_uses_full_width_punctuation(self) -> None:
         half_width = re.compile(r"[()]|[一-鿿][,;:!?]")
         for key, text in catalog_texts("zh-Hans"):
-            with self.subTest(key=key):
+            with check_translation(self, key=key):
                 self.assertIsNone(half_width.search(text), text)
 
     def test_russian_writes_ye_never_yo(self) -> None:
         for key, text in catalog_texts("ru"):
-            with self.subTest(key=key):
+            with check_translation(self, key=key):
                 self.assertNotRegex(text, "[ёЁ]")
 
     def test_spanish_mac_is_masculine(self) -> None:
         for key, text in catalog_texts("es"):
-            with self.subTest(key=key):
+            with check_translation(self, key=key):
                 self.assertNotRegex(text, r"\b(esta|la|una|otra|nueva) Mac\b")
 
     def test_lithuanian_keeps_apple_names_unquoted(self) -> None:
         for key, text in catalog_texts("lt"):
             for name in ("„Apple“", "„Mac“"):
-                with self.subTest(key=key, name=name):
+                with check_translation(self, key=key, name=name):
                     self.assertNotIn(name, text)
 
     def test_each_language_addresses_the_user_one_way(self) -> None:
@@ -175,7 +177,7 @@ class LocalizationStyleTests(unittest.TestCase):
         }
         for language, pattern in other_form.items():
             for key, text in catalog_texts(language):
-                with self.subTest(language=language, key=key):
+                with check_translation(self, language=language, key=key):
                     self.assertIsNone(re.search(pattern, text), text)
 
     def test_forget_never_uses_the_uninstall_verb(self) -> None:

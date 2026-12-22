@@ -152,6 +152,15 @@ def is_ssh_timeout_error(exc: BaseException | None) -> bool:
     return any(isinstance(error, SshCommandTimeout) for error in exception_chain(exc))
 
 
+def ssh_connection_failed(exc: TransportError) -> bool:
+    """Whether SSH did not get through or was cut off, so that the same
+    command may work once the network does. Not a rejected login, an algorithm
+    or an ssh program that failed, or a connection this computer filters."""
+    return isinstance(exc, SshError) and not isinstance(
+        exc, (SshAuthenticationError, SshAlgorithmNegotiationError, SshClientError, SshLocalNetworkFilteredError),
+    )
+
+
 def bare_timeout(exc: BaseException | None) -> bool:
     """An SSH timeout that no error in its chain names a cause for: none has
     an error code, or only remote_error, the code of a failure the helper

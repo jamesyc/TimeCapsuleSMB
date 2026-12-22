@@ -42,6 +42,7 @@ from timecapsulesmb.flash_workflow import (
     plan_patch_primary,
     plan_restore_apple,
 )
+from timecapsulesmb.services.acp_ssh import SshTurnedOn
 from timecapsulesmb.services.flash import (
     FlashInputs,
     manifest_from_inspection,
@@ -80,8 +81,12 @@ def _set_ssh_results() -> list[tuple[str, SetSshResult]]:
     ssh_open = SetSshStatusResult(host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=True)
     ssh_closed = SetSshStatusResult(host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False)
     with (
-        mock.patch("timecapsulesmb.services.set_ssh.enable_ssh_with_port_preflight", side_effect=lambda host, *_args, **_kwargs: host),
+        # The generator also runs outside pytest, on a different LAN from the fake device.
+        mock.patch("timecapsulesmb.checks.home.read_network_place", return_value=None),
+        mock.patch("timecapsulesmb.services.set_ssh.enable_ssh_with_port_preflight", side_effect=lambda host, *_args, **_kwargs: SshTurnedOn(host)),
         mock.patch("timecapsulesmb.services.set_ssh.disable_ssh_over_ssh"),
+        # A no-wait disable also checks for a DHCPv6 release over SSH.
+        mock.patch("timecapsulesmb.services.reboot.clear_release_before_restart"),
         # Disabling restarts the device, so it runs the restart guard (its own
         # tests are in tests/test_wipe_disk.py): here it finds nothing, without
         # an SSH read of the made-up address.
@@ -456,7 +461,9 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
         ("ssh_status_reachable", result, "set-ssh", True, contracts.set_ssh_payload(SetSshStatusResult(
             host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=True))),
         ("ssh_status_acp_only", result, "set-ssh", True, contracts.set_ssh_payload(SetSshStatusResult(
-            host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False))),
+            host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False, ssh_port_error="Connection refused"))),
+        ("ssh_status_unanswered", result, "set-ssh", True, contracts.set_ssh_payload(SetSshStatusResult(
+            host="10.0.0.2", acp_port_reachable=True, ssh_port_reachable=False, ssh_port_error="timed out"))),
         ("ssh_status_unreachable", result, "set-ssh", True, contracts.set_ssh_payload(SetSshStatusResult(
             host="10.0.0.2", acp_port_reachable=False, ssh_port_reachable=False))),
         ("deploy_completed", result, "deploy", True, contracts.deploy_result_payload(payload_dir="/Volumes/dk2/.samba4")),

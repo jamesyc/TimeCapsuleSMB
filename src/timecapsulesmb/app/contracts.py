@@ -151,13 +151,20 @@ def set_ssh_payload(result: SetSshStatusResult | SetSshResult) -> dict[str, obje
     payload = jsonable(result)
     if not isinstance(payload, dict):
         payload = {}
+    # A transport selection is local to the command. The profile keeps its name.
+    payload.pop("ssh_peer", None)
     if "ssh_port_reachable" not in payload:
         payload["ssh_port_reachable"] = bool(getattr(result, "ssh_final_reachable", False))
     if "acp_port_error" not in payload:
         payload["acp_port_error"] = None
     if "ssh_port_error" not in payload:
         payload["ssh_port_error"] = None
-    payload["ssh_disabled_likely"] = bool(payload.get("acp_port_reachable")) and not bool(payload.get("ssh_port_reachable"))
+    # The dashboard offers Enable SSH on this flag. A pending restart tells
+    # us nothing about the port on the new boot.
+    payload["ssh_disabled_likely"] = (
+        result.ssh_disabled_likely if isinstance(result, SetSshStatusResult)
+        else not result.ssh_verification_skipped and result.acp_port_reachable and not result.ssh_final_reachable
+    )
     payload.update(result.summary.fields())
     return _with_schema(payload)
 
