@@ -1,8 +1,8 @@
 diff --git a/flist.c b/flist.c
-index 236a375..0946804 100644
+index 282fe81..e042f02 100644
 --- a/flist.c
 +++ b/flist.c
-@@ -1254,6 +1254,23 @@ static struct file_struct *recv_file_entry(int f, struct file_list *flist, int x
+@@ -1620,6 +1620,23 @@ static struct file_struct *recv_file_entry(int f, struct file_list *flist, int x
  	return file;
  }
  
@@ -26,7 +26,7 @@ index 236a375..0946804 100644
  /* Create a file_struct for a named file by reading its stat() information
   * and performing extensive checks against global options.
   *
-@@ -1345,6 +1362,8 @@ struct file_struct *make_file(const char *fname, struct file_list *flist,
+@@ -1705,6 +1722,8 @@ struct file_struct *make_file(const char *fname, struct file_list *flist,
  		return NULL;
  	}
  

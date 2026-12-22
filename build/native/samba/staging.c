@@ -128,9 +128,9 @@ static int finish(FILE *file) {
  * Anyone on the network writes to every module as root, so each module keeps
  * clients inside its folder and away from what the manager runs as root.
  *
- * Every module sets "use chroot = yes". Without a chroot, rsync 3.4's daemon
- * guards against symlink races with openat()-family calls (secure_relative_open,
- * do_*_at) that Apple's kernels do not have, so transfers fail with ENOSYS.
+ * Every module sets "use chroot = yes". Without a chroot, rsync's daemon guards
+ * against symlink races with openat()-family calls that Apple's kernels do not
+ * have, and rsync patch 0001 leaves those out: nothing would replace the chroot.
  * Left unset, rsync silently drops the chroot when a test chroot fails; set, a
  * failure refuses the connection.
  *

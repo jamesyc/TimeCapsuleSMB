@@ -232,16 +232,8 @@ validate_samba4x_smbd_map() {
 # these stubs; there a missed caller fails to link instead.) A binary that
 # makes no *at calls, like the migrator, links no emulation either.
 verify_at_emulation() {
-    vae_binary=$1
-    vae_symbols="$("$TOOLDIR/bin/$TRIPLE-nm" "$vae_binary")"
-    for vae_name in openat fstatat mkdirat unlinkat readlinkat renameat linkat \
-        symlinkat mknodat mkfifoat utimensat futimens fchmodat fchownat faccessat; do
-        if printf '%s\n' "$vae_symbols" | grep -Eq " [TtWw] _*${vae_name}\$"; then
-            echo "$vae_binary: links libc's $vae_name instead of the emulation"
-            return 1
-        fi
-    done
-    echo "$vae_binary: no libc *at stubs; *at calls go through the emulation"
+    verify_no_libc_at_stubs "$1" futimens || return 1
+    echo "$1: *at calls go through the emulation"
 }
 
 samba4x_max_stripped_bytes() {

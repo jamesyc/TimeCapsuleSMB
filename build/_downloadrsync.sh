@@ -31,7 +31,7 @@ mkdir -p "$OUT" "$RSYNC_SOURCE_WORK"
     tar -xzf "$archive" -C "$RSYNC_SOURCE_WORK"
 
     if [ ! -f "$RSYNC_SRC_DIR/configure" ] && [ -f "$RSYNC_SRC_DIR/configure.sh" ]; then
-        # rsync 3.4.x ships configure.sh as the generated autoconf entrypoint.
+        # rsync ships configure.sh as the generated autoconf entrypoint.
         # Keep a stable configure path so the build helper does not need
         # version-specific entrypoint logic.
         cp "$RSYNC_SRC_DIR/configure.sh" "$RSYNC_SRC_DIR/configure"

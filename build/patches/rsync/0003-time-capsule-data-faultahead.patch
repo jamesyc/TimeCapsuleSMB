@@ -1,10 +1,10 @@
 diff --git a/main.c b/main.c
-index 229a889..4076bb0 100644
+index 63c35a1..b3b3492 100644
 --- a/main.c
 +++ b/main.c
-@@ -1729,6 +1729,43 @@ static void unset_env_var(const char *var)
+@@ -1838,6 +1838,43 @@ static void raise_fd_limit(void)
+ #endif
  }
- 
  
 +#if defined(__NetBSD__)
 +#include <sys/mman.h>

@@ -1,0 +1,34 @@
+diff --git a/rsync.h b/rsync.h
+--- a/rsync.h
++++ b/rsync.h
+@@ -427,6 +427,30 @@ enum delret {
+ #undef O_DIRECTORY
+ #endif
+ 
++/* Time Capsule appliance builds. Neither Apple kernel has the *at() system
++ * calls (openat, fstatat, renameat and the rest all fail with ENOSYS), but the
++ * NetBSD 7 SDK the NetBSD 6 build uses declares them and its libc links them,
++ * so rsync would pick them, and its daemon could not even open its config.
++ * Hide them, so rsync takes its path-based code for systems without *at().
++ * NetBSD 4's SDK declares none of them; it needs HAVE_DIRFD hidden all the
++ * same: send_directory() keeps the scanned directory's descriptor wherever
++ * dirfd() exists and stats each entry through do_lstat_atfd(), which without
++ * AT_FDCWD only returns ENOSYS. delete.c names AT_REMOVEDIR unguarded, in a
++ * branch that is never taken without AT_FDCWD. */
++#ifdef __NetBSD__
++#undef AT_FDCWD
++#undef AT_SYMLINK_NOFOLLOW
++#undef HAVE_DIRFD
++#undef HAVE_FDOPENDIR
++#undef HAVE_LINKAT
++#undef HAVE_MKFIFOAT
++#undef HAVE_MKNODAT
++#undef HAVE_UTIMENSAT
++#ifndef AT_REMOVEDIR
++#define AT_REMOVEDIR 0
++#endif
++#endif
++
+ #ifdef HAVE_SYS_IOCTL_H
+ #include <sys/ioctl.h>
+ #endif

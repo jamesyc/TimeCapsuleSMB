@@ -148,6 +148,7 @@ class RsyncBuildScriptTests(unittest.TestCase):
             self.assertIn("--disable-openssl", args)
             self.assertIn("--disable-xattr-support", args)
             self.assertIn("--disable-iconv-open", args)
+            self.assertIn("--disable-idn", args)
             self.assertIn("--disable-locale", args)
             configure_env = env_capture.read_text()
             self.assertIn("--sysroot=", configure_env)
@@ -315,6 +316,30 @@ class RsyncBuildScriptTests(unittest.TestCase):
             log = Path(env["RSYNC_NETBSD7_LOG"]).read_text()
             self.assertIn("links libc's _fork without the fork repair's wrapper", log)
             self.assertFalse((Path(env["RSYNC_NETBSD7_STAGE"]) / "rsync.stripped").exists())
+
+    def test_a_binary_with_libc_at_stubs_is_never_staged(self) -> None:
+        # Patch 0001 lost, or a new call it does not cover: NetBSD 6's libc
+        # links the stub and only the device's kernel refuses the call.
+        base = "00012000 T open\n00013000 T futimens\n"
+        for name, symbols, staged in (
+            ("no *at call", base, True),
+            ("openat", base + "00014000 T openat\n", False),
+            ("weak _fstatat", base + "00014000 W _fstatat\n", False),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                env = self.env_for_lane(root, "netbsd7", root / "configure-args.txt", root / "configure-env.txt")
+                nm = root / "nm.txt"
+                nm.write_text(symbols)
+                env["TEST_NM_SYMBOLS"] = str(nm)
+
+                result = self.run_wrapper("rsync.sh", env)
+
+                stage, log = Path(env["RSYNC_NETBSD7_STAGE"]), Path(env["RSYNC_NETBSD7_LOG"]).read_text()
+                self.assertEqual(result.returncode == 0, staged, log)
+                self.assertEqual((stage / "rsync.stripped").exists(), staged)
+                self.assertEqual((stage / "bin" / "rsync").exists(), staged)
+                self.assertIn("no libc *at stubs" if staged else "links libc's " + name.split("_")[-1], log)
 
     def test_missing_source_fails_before_configure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -116,3 +116,22 @@ verify_fork_repair() {
     fi
     echo "$vfr_binary: fork() and the mmap family go through the fork repair"
 }
+
+# verify_no_libc_at_stubs <unstripped binary> [more libc functions to refuse]
+# Neither Apple kernel has the *at() system calls. The NetBSD 6 lane's libc
+# links their stubs all the same, and each fails with ENOSYS only on the
+# device, so refuse a binary that holds one. NetBSD 4's libc has no stubs:
+# there such a call fails to link.
+verify_no_libc_at_stubs() {
+    vna_binary=$1
+    shift
+    vna_symbols="$("$TOOLDIR/bin/$TRIPLE-nm" "$vna_binary")"
+    for vna_name in openat fstatat mkdirat unlinkat readlinkat renameat linkat \
+        symlinkat mknodat mkfifoat utimensat fchmodat fchownat faccessat "$@"; do
+        if printf '%s\n' "$vna_symbols" | grep -Eq " [TtWw] _*${vna_name}\$"; then
+            echo "$vna_binary: links libc's $vna_name, which Apple's kernels do not support"
+            return 1
+        fi
+    done
+    echo "$vna_binary: no libc *at stubs"
+}

@@ -2,15 +2,15 @@
   "artifacts": {
     "rsync": {
       "path": "bin/rsync/rsync",
-      "sha256": "cb34587bc5001e0cbae0a168a6a7834b012724e0416149ef8ca8c7ab599b04e4"
+      "sha256": "1e3430b51c449dd1d340dfe8cb8953bf3333d835037a3e5ae274fb60b42eaadd"
     },
     "rsync-netbsd4le": {
       "path": "bin/rsync-netbsd4le/rsync",
-      "sha256": "2c98da69731da35947d9192a2b7c3a8809fac1dda3deb47cd425ca5f7dacd5af"
+      "sha256": "0589bb5e9db333224a99b743b999240b6b61e72d6c3f464309a7944c4c7d7103"
     },
     "rsync-netbsd4be": {
       "path": "bin/rsync-netbsd4be/rsync",
-      "sha256": "6869507bafd49ecc39b4ec42272e0c1de18228dfa3f253b2bb41beb0e98ebcad"
+      "sha256": "62b5d99575cc57865a5fde1af0c9b23c966c5f817128b7d7f88294a897afa480"
     },
     "smbd": {
       "path": "bin/samba4/smbd",

@@ -110,6 +110,7 @@ mkdir -p "$RSYNC_WORK" "$RSYNC_BUILD" "$RSYNC_STAGE" "$RSYNC_STAGE/bin" "$(dirna
         --disable-xattr-support \
         --disable-iconv-open \
         --disable-iconv \
+        --disable-idn \
         --disable-locale \
         --disable-md2man
 
@@ -138,6 +139,9 @@ mkdir -p "$RSYNC_WORK" "$RSYNC_BUILD" "$RSYNC_STAGE" "$RSYNC_STAGE/bin" "$(dirna
 
     # rsync patch 0003's constructor keeps .data writes on Apple's kernels.
     verify_data_faultahead "$RSYNC_BUILD/rsync" tc_disable_data_faultahead || exit 1
+    # rsync patch 0001 keeps rsync off the *at() calls. futimens may stay:
+    # NetBSD 6 has it, and rsync never passes the UTIME_OMIT it mishandles.
+    verify_no_libc_at_stubs "$RSYNC_BUILD/rsync" || exit 1
     if [ "$SDK_FAMILY" = "netbsd4" ]; then
         netbsd4_require_notes "$RSYNC_BUILD/rsync" || exit 1
     else
