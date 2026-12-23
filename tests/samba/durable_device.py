@@ -923,6 +923,8 @@ def _awaited_break(conn, session_id: int):
     from smbprotocol.header import SMB2HeaderRequest
 
     header = SMB2HeaderRequest()
+    # smbprotocol 1.18 refuses an answer whose command is not the request's.
+    header["command"] = SMB2_OPLOCK_BREAK
     header["message_id"] = UNSOLICITED_MESSAGE_ID
     request = Request(header, None, conn, session_id)
     conn.outstanding_requests[UNSOLICITED_MESSAGE_ID] = request
