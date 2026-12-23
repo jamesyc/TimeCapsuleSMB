@@ -7,7 +7,7 @@
 [![macOS App](https://img.shields.io/badge/macOS%20app-download-brightgreen)](https://github.com/jamesyc/TimeCapsuleSMB/releases/latest)
 [![Website](https://img.shields.io/badge/website-jamesyc.github.io-blue)](https://jamesyc.github.io/TimeCapsuleSMB/)
 
-Apple AirPort Time Capsules only support AFP and SMB1 natively. Apple has removed AFP support in macOS 27 (and removed SMB1 support from macOS a long time ago). **TimeCapsuleSMB** is a Samba setup that runs directly on the Time Capsule itself and makes it compatible with macOS 27+ computers. A computer running macOS 27+ can connect to the Time Capsule as a network share, and use it for Time Machine backups. Your old backup will automatically work after updating, no wipe required!
+Apple AirPort Time Capsules only support AFP and SMB1 natively. Apple has removed AFP support in macOS 27 (and removed SMB1 support from macOS a long time ago). **TimeCapsuleSMB** is a Samba setup that runs directly on the Time Capsule itself and makes it compatible with macOS 27+ computers. A computer running macOS 27+ can connect to the Time Capsule as a network share, and use it for Time Machine backups. Your old backup will automatically work after updating, no wipe required! TimeCapsuleSMB now has performance optimizations that make it run faster than the original Apple AFP server on the Time Capsule, and handles MacOS backup bugs better than Samba itself. 
 
 This project has 2 parts:
 - a fork of Samba 4, modified to work on the Apple Time Capsule 
