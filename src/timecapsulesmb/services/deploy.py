@@ -108,7 +108,6 @@ from timecapsulesmb.device.migration_jobs import (
 from timecapsulesmb.device.storage import (
     MAST_DISCOVERY_ATTEMPTS,
     MAST_DISCOVERY_DELAY_SECONDS,
-    MaStDiskSnapshot,
     MaStDiscoveryResult,
     MaStVolume,
     PayloadHome,
@@ -118,8 +117,9 @@ from timecapsulesmb.device.storage import (
     VolumeSpace,
     build_dry_run_payload_home,
     disk_size_misreported,
+    disks_unreadable_error,
+    mast_disk_inventory_debug_summary,
     payload_candidate_checks_debug_summary,
-    parse_mast_inventory,
     read_volume_space_conn,
     seagate_disk_failed,
     select_payload_home_with_diagnostics_conn,
@@ -180,6 +180,9 @@ DEPLOY_UPLOAD_BOOT_SOURCES = frozenset({
     PACKAGED_BOOT_SOURCE,
 })
 INSTALL_INTERRUPTED_MESSAGE = "The install was interrupted."
+INSTALL_DISKS_UNREADABLE_MESSAGE = (
+    "The AirPort service on the device did not return its list of disks during the install."
+)
 MANAGER_STOP_TIMEOUT_MESSAGE = "A service on the device is stuck and did not stop for the install. It may be waiting on the disk."
 PAYLOAD_UPLOAD_TIMEOUT_MESSAGE = (
     "Copying the SMB payload timed out. A slow connection between this computer and the device can cause this, "
@@ -726,26 +729,6 @@ def mast_volumes_detail(volume_count: int) -> str:
     return f"MaSt found {volume_count} deployable HFS volume(s)."
 
 
-def mast_disk_inventory_debug_summary(disks: tuple[MaStDiskSnapshot, ...]) -> list[dict[str, object]]:
-    return [
-        {
-            "disk": disk.device,
-            "name": disk.name,
-            "size": disk.size,
-            "builtin": disk.builtin,
-            "partitions": [
-                {
-                    "part": partition.device,
-                    "format": partition.format,
-                    "name": partition.name,
-                }
-                for partition in disk.partitions
-            ],
-        }
-        for disk in disks
-    ]
-
-
 HFS_ON_DISK_NOT_MOUNTED_MESSAGE = (
     "The disk has an HFS volume, but the device has not mounted it, and did not when asked."
 )
@@ -768,11 +751,9 @@ def mast_no_volume_error(
     lists nothing, or a disk with no partitions; the process list shows it
     (processes.disk_io_stalls), so it is read before any verdict whose card
     could offer the wipe. A failed or misreported disk keeps its own verdict,
-    which offers none."""
-    try:
-        disks = parse_mast_inventory(mast_discovery.raw_output)
-    except Exception:
-        disks = ()
+    which offers none. A read that gave no list at all says nothing about any
+    disk (disks_unreadable)."""
+    disks = mast_discovery.disks
     if disks:
         failed = next((disk for disk in disks if seagate_disk_failed(disk)), None)
         if failed is not None:
@@ -794,6 +775,8 @@ def mast_no_volume_error(
             if callbacks is not None:
                 callbacks.debug(disk_io_stalls=[stall.describe() for stall in stalls])
             return disk_stall_error(stalls)
+    if disks is None:
+        return disks_unreadable_error(mast_discovery, DeployDeviceError)
     if disks:
         verdicts = {disk.device: read_gpt_verdict_conn(connection, disk.device) for disk in disks} if connection else {}
         if callbacks is not None and verdicts:
@@ -850,7 +833,9 @@ def _install_window(connection: SshConnection, callbacks: OperationCallbacks) ->
     message: a slow disk or link shows up as one, and so does a device that did
     not answer a new login in time (transport.errors.SshConnectTimeout). A
     failure the device reported, or our own command killing its shell, leaves
-    the shared connection up and keeps its own message too.
+    the shared connection up and keeps its own message too. An unread disk
+    list gets the window's own code: its usual card says to try again or
+    restart, and here Samba is stopped and the boot hook gone.
     """
     try:
         yield
@@ -858,6 +843,10 @@ def _install_window(connection: SshConnection, callbacks: OperationCallbacks) ->
         callbacks.debug(install_interrupted_by="keyboard_interrupt")
         raise DeployDeviceError(INSTALL_INTERRUPTED_MESSAGE, code=ErrorCode.INSTALL_INTERRUPTED) from exc
     except Exception as exc:
+        if isinstance(exc, DeviceError) and exc.code == ErrorCode.DISKS_UNREADABLE:
+            raise DeployDeviceError(
+                INSTALL_DISKS_UNREADABLE_MESSAGE, code=ErrorCode.DEPLOY_DISKS_UNREADABLE, detail=exc.detail,
+            ) from exc
         if is_ssh_timeout_error(exc) or ssh_master_alive(connection):
             raise
         callbacks.debug(install_interrupted_by="connection_lost")
@@ -1191,11 +1180,9 @@ def select_deploy_payload_home(
         delay_seconds=MAST_DISCOVERY_DELAY_SECONDS,
         wait_for_mast_volumes=wait_for_mast_volumes,
     )
-    try:
-        disks = parse_mast_inventory(mast_discovery.raw_output)
-    except Exception as e:
-        disks = ()
-        callbacks.update(erase_log={"error": f"MaSt: {e or type(e).__name__}"})
+    disks = mast_discovery.disks
+    if disks is None:
+        callbacks.update(erase_log={"error": f"MaSt: {mast_discovery.failure}"})
     else:
         # Deploy ends by restarting the device: stop before anything is
         # claimed, written or stopped while a volume exists only until then,
@@ -1204,7 +1191,7 @@ def select_deploy_payload_home(
             connection, callbacks, disks=disks, error=DeployDeviceError,
         )
     if not mast_discovery.volumes:
-        callbacks.debug(mast_disk_inventory=mast_disk_inventory_debug_summary(disks))
+        callbacks.debug(mast_disk_inventory=mast_disk_inventory_debug_summary(disks or ()))
         raise mast_no_volume_error(
             mast_discovery, no_internal_disk=no_internal_disk, connection=connection, callbacks=callbacks,
         )

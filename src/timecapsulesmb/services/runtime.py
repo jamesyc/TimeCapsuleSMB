@@ -34,6 +34,7 @@ from timecapsulesmb.device.probe import (
     probe_connection_state,
 )
 from timecapsulesmb.device import probe as device_probe
+from timecapsulesmb.device.acp import AcpNoAnswer
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.disk_errors import (
     PROCESS_LIST_UNREADABLE_MESSAGE,
@@ -47,13 +48,14 @@ from timecapsulesmb.device.processes import (
     Process, StuckProcess, disk_io_stalls, disk_jobs_running, is_disk_check, listing_complete, preflight_stalls,
     wifi_client,
 )
+from timecapsulesmb.device.storage import StorageDeviceError, raise_if_acpd_silent
 from timecapsulesmb.integrations.acp import ACP_PORT
 from timecapsulesmb.services.acpd_release import settled_reading
 from timecapsulesmb.services.callbacks import OperationCallbacks, OperationProgress
 from timecapsulesmb.services.locate import locate_airport
 from timecapsulesmb.transport.local import connect_answered, connect_unanswered, tcp_connect_error
 from timecapsulesmb.transport.errors import SshAuthenticationError, TransportError, bare_timeout, ssh_connection_failed
-from timecapsulesmb.transport.ssh import SshConnection
+from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection
 
 PasswordProvider = Callable[[str], str]
 
@@ -350,7 +352,10 @@ def _slow_link_symptom(exc: BaseException) -> bool:
     coded = coded_error_in(exc)
     if coded is not None and coded.code in _SLOW_LINK_CODES:
         return True
-    return bare_timeout(exc)
+    # The device ends an acp that waits too long (AcpNoAnswer): the link brought
+    # that answer back, and is no reason for it.
+    return bare_timeout(exc) and any(
+        isinstance(error, SshCommandTimeout) and not isinstance(error, AcpNoAnswer) for error in exception_chain(exc))
 
 
 def left_network_error(
@@ -795,13 +800,26 @@ def ssh_login_rejection(
     return error
 
 
+def acpd_silence(probe_result: ProbeResult, connection: SshConnection) -> StorageDeviceError | None:
+    """Why Apple's AirPort service left the probe's model read waiting
+    (storage.raise_if_acpd_silent): None when it answers by now, or when the
+    probe ended otherwise."""
+    if isinstance(probe_result.timeout, AcpNoAnswer):
+        try:
+            raise_if_acpd_silent(connection, after=probe_result.timeout)
+        except StorageDeviceError as exc:
+            return exc
+    return None
+
+
 def probe_failure_error(
     probe_result: ProbeResult, connection: SshConnection, *,
     reading: device_probe.AirportAcpReading | None = None,
-) -> DeviceAccessError:
-    """The error for a probe that did not log in. A closed SSH port says why:
+) -> DeviceError:
+    """The error for a probe that did not finish. A closed SSH port says why:
     probe_managed_connection_state found out, or it is diagnosed here
-    (checks.connection)."""
+    (checks.connection). So does an AirPort service that left the probe's
+    model read waiting (acpd_silence)."""
     if probe_result.ssh_status == SshAccessStatus.CLOSED:
         if isinstance(probe_result.closed_port_error, DeviceAccessError):
             return probe_result.closed_port_error
@@ -809,6 +827,9 @@ def probe_failure_error(
         return connection_error(diagnose(connection.host, home_of(connection), ssh=ssh))
     if probe_result.ssh_status == SshAccessStatus.AUTH_REJECTED:
         return ssh_password_error(connection, probe_result.error, reading=reading)
+    silence = acpd_silence(probe_result, connection)
+    if silence is not None:
+        return silence
     if probe_result.timeout is not None:
         # The device did not answer in time; nothing closed the connection.
         # The timeout stays the cause, so the error gets its guidance.

@@ -13,9 +13,8 @@ from timecapsulesmb.device.storage import (
     VolumeClaims,
     mast_volumes_debug_summary,
     mounted_mast_volumes_conn,
-    parse_mast_inventory,
+    read_mast_list_conn,
     read_mast_volumes_conn,
-    read_mast_volumes_with_output_conn,
     wait_for_mast_volumes_conn,
 )
 from timecapsulesmb.device.wipe import in_memory_volume_message, read_in_memory_volumes_conn
@@ -123,12 +122,13 @@ def wait_for_mast_volumes_with_diagnostics(
     mast_volumes = mast_discovery.volumes
     fields: dict[str, object] = {
         "mast_read_attempts": mast_discovery.attempts,
+        "mast_reads_without_a_list": mast_discovery.unread,
         "mast_volume_count": len(mast_volumes),
         "mast_candidates": _best_effort_mast_debug_summary(mast_volumes),
     }
     if not mast_volumes:
-        fields["mast_acp_output_chars"] = len(mast_discovery.raw_output)
-        fields["mast_acp_output"] = mast_acp_output_debug_text(mast_discovery.raw_output)
+        fields["mast_acp_output_chars"] = len(mast_discovery.reply.text)
+        fields["mast_acp_output"] = mast_acp_output_debug_text(mast_discovery.reply.text)
     callbacks.debug(**fields)
     return mast_discovery
 
@@ -148,22 +148,26 @@ def require_no_in_memory_volumes(
     Uninstall, Wipe Internal Disk, Disable SSH) before it changes anything while a volume
     exists only until the next restart (device.wipe.read_in_memory_volumes_conn):
     the restart would take the volume and everything saved on it. `disks`
-    defaults to a MaSt read; one that fails, or a log that cannot be read,
-    gives no verdict. usb_only: Wipe Internal Disk, whose wipe is what fixes
-    the internal disk. The internal disk's volume is named first: its
+    defaults to a MaSt read; without a list the log of this boot's erases,
+    which is in RAM, still shows them. A log that cannot be read, or shows no
+    such erase, stops nothing. usb_only: Wipe Internal Disk, whose wipe is what
+    fixes the internal disk. The internal disk's volume is named first: its
     recovery is the Wipe button."""
+    unread = None
     if disks is None:
         try:
-            disks = parse_mast_inventory(read_mast_volumes_with_output_conn(connection).raw_output)
+            read = read_mast_list_conn(connection)
+            disks = read.disks
+            if disks is None:
+                unread = f"MaSt: {read.failure}"
         except Exception as e:
-            callbacks.update(erase_log={"error": f"MaSt: {e or type(e).__name__}"})
-            return
-    if not any(disk.partitions for disk in disks):
+            unread = f"MaSt: {e or type(e).__name__}"
+    if disks is not None and not any(disk.partitions for disk in disks):
         # Nothing to flag: no log read.
         return
     check = read_in_memory_volumes_conn(connection, disks)
     # On the finished event, so commands that went on count too.
-    callbacks.update(erase_log=check.debug())
+    callbacks.update(erase_log={**check.debug(), **({"disk_list_error": unread} if unread else {})})
     flagged = [pair for pair in check.flagged if not (usb_only and pair[0].builtin)]
     if not flagged:
         return

@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 import shlex
 import time
 
 from timecapsulesmb.core.config import MANAGED_PAYLOAD_DIR_NAME
 from timecapsulesmb.core.error_codes import ErrorCode
+from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.deploy.commands import managed_stop_actions, render_remote_actions
 from timecapsulesmb.deploy.planner import UninstallPlan, build_runtime_start_actions, build_uninstall_plan
 from timecapsulesmb.deploy.verify import render_post_uninstall_verification, verify_post_uninstall
@@ -16,7 +17,12 @@ from timecapsulesmb.device.disk_errors import PROCESS_LIST_UNREADABLE_MESSAGE, D
 from timecapsulesmb.device.errors import AcpdQuitError, DeviceError, DiskPayloadError, RsyncNotRunningError
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.processes import DISK_CHECK_UCOMM, render_process_present, stop_failure
-from timecapsulesmb.device.storage import UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER, MaStVolume, VolumeClaims
+from timecapsulesmb.device.storage import (
+    UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER,
+    MaStVolume,
+    VolumeClaims,
+    read_mounted_hfs_volumes_conn,
+)
 from timecapsulesmb.services import storage as storage_service
 from timecapsulesmb.services.activation import (
     MANUAL_START_AFTER_REBOOT_MESSAGE,
@@ -37,6 +43,12 @@ UNINSTALL_REBOOT_NO_DOWN_MESSAGE = (
     "The uninstall removed managed TimeCapsuleSMB files before the reboot."
 )
 UNINSTALL_FILES_REMAIN_MESSAGE = "Managed TimeCapsuleSMB files are still present after reboot."
+# The warning before the removal, and the app's result.
+UNINSTALL_DISKS_UNREAD = Summary(
+    "uninstall_disks_unread",
+    "The device did not return its list of disks, so TimeCapsuleSMB files may remain on a disk that was not mounted. "
+    "A later uninstall removes them.",
+)
 FSCK_STATUS_PREFIX = "tcapsule-fsck: fsck_hfs exit status "
 FSCK_DID_NOT_RUN_MESSAGE = (
     "fsck did not run: file sharing could not be stopped, or the connection "
@@ -618,30 +630,45 @@ def prepare_uninstall(
     mount_wait: int,
     callbacks: OperationCallbacks,
 ) -> UninstallPlan:
-    """Mount the HFS volumes (placeholders for a dry run) and plan the removal."""
+    """Mount the HFS volumes (placeholders for a dry run) and plan the removal.
+
+    A device that does not return its list of disks is still uninstalled, with
+    a warning: the volumes mounted now stand in for the list."""
+    unreached: tuple[Summary, ...] = ()
     if dry_run:
         volume_roots = [UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER]
     else:
         if reboot:
             callbacks.stage("check_in_memory_volumes")
             storage_service.require_no_in_memory_volumes(connection, callbacks)
-        mounted_volumes = storage_service.mount_mast_volumes_with_diagnostics(
-            connection,
-            callbacks=callbacks,
-            wait_seconds=mount_wait,
-            claims=VolumeClaims(),
-        )
+        try:
+            mounted_volumes = storage_service.mount_mast_volumes_with_diagnostics(
+                connection,
+                callbacks=callbacks,
+                wait_seconds=mount_wait,
+                claims=VolumeClaims(),
+            )
+        except DeviceError as exc:
+            if exc.code != ErrorCode.DISKS_UNREADABLE:
+                raise
+            unreached = (UNINSTALL_DISKS_UNREAD,)
+            callbacks.update(uninstall_disks_unread=True)
+            callbacks.message(UNINSTALL_DISKS_UNREAD)
+            # Nothing is claimed: that goes through ACPd too, and the removal
+            # follows at once.
+            mounted_volumes = read_mounted_hfs_volumes_conn(connection)
         volume_roots = [volume.volume_root for volume in mounted_volumes]
     payload_dirs = [f"{volume_root}/{MANAGED_PAYLOAD_DIR_NAME}" for volume_root in volume_roots]
     callbacks.update(volume_roots=volume_roots, payload_dirs=payload_dirs)
     callbacks.stage("build_uninstall_plan")
-    return build_uninstall_plan(
+    plan = build_uninstall_plan(
         connection.host,
         volume_roots,
         payload_dirs,
         reboot_after_uninstall=reboot,
         wait_after_reboot=wait,
     )
+    return replace(plan, unreached=unreached)
 
 
 def reboot_after_uninstall(connection: SshConnection, plan: UninstallPlan, *, callbacks: OperationCallbacks) -> bool:

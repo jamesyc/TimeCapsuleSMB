@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from timecapsulesmb.core.error_codes import ErrorCode
+from timecapsulesmb.device.acp import AcpNoAnswer, read_acp_conn
+from timecapsulesmb.device.command import SSH_MARGIN_SECONDS
 from timecapsulesmb.device.diskd import stuck_diskd
 from timecapsulesmb.device.errors import DeviceRestartingError
 from timecapsulesmb.device.probe import AirportAcpReading, read_kern_limits_conn
@@ -32,7 +34,7 @@ from timecapsulesmb.device.processes import (
     smbd_running,
 )
 from timecapsulesmb.integrations import acp
-from timecapsulesmb.integrations.acp import ACP_PORT, DEVICE_ACP_PATH
+from timecapsulesmb.integrations.acp import ACP_PORT
 from timecapsulesmb.transport.errors import TransportError
 from timecapsulesmb.transport import deadline
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh, ssh_local_forward
@@ -41,20 +43,9 @@ from timecapsulesmb.transport.ssh import SshConnection, run_ssh, ssh_local_forwa
 # minutes, so one more try costs only a loaded NetBSD 4 device's slow moment.
 ACPD_READ_DEADLINE_SECONDS = 15
 ACPD_READ_ATTEMPTS = 2
-# The device ends a read that ACPd leaves waiting, so a hung acp neither
-# piles up on the device nor looks like a slow device: the shell answers with
-# no output. Only an SSH session that itself hangs reaches the SSH timeout.
-# acp's own stderr (its failed-get text) joins its stdout; the outer 2>/dev/null
-# drops the shell's "Terminated" job notice, and the watchdog's sleep gets
-# /dev/null, or it would hold the session open (checked on NetBSD 6 and 4 LE,
-# 2026-10-12: answer 0.1-0.7 s, a 40 s sleep in acp's place ended at 15.1 s
-# with no output and nothing left running).
-ACPD_SYUT_COMMAND = (
-    f"({DEVICE_ACP_PATH} -q syUT 2>&1 & p=$!; "
-    f"(sleep {ACPD_READ_DEADLINE_SECONDS}; kill $p) </dev/null >/dev/null 2>&1 & w=$!; "
-    "wait $p; kill $w) 2>/dev/null"
-)
-ACPD_SSH_TIMEOUT_SECONDS = ACPD_READ_DEADLINE_SECONDS + 15
+# A read that ACPd leaves waiting ends on the device (acp.read_acp_conn), so
+# only an SSH session that itself hangs reaches the SSH timeout.
+ACPD_SSH_TIMEOUT_SECONDS = ACPD_READ_DEADLINE_SECONDS + SSH_MARGIN_SECONDS
 _HEX_LINE = re.compile(r"0x[0-9A-Fa-f]+")
 # Written over SSH just before every ACP restart request that SSH can see. A
 # real restart empties Apple's RAM disk, so a marker that is still there proves
@@ -210,15 +201,21 @@ def pause(seconds: float) -> None:
 def acpd_answers(connection: SshConnection) -> bool:
     """True when the device's own acp reads syUT: one hex line, whatever the exit status.
 
-    A read the device ended at its deadline, twice, is ACPd's fault. An SSH
+    A read the device ended at its deadline, or one that acp left without a
+    word, twice, is ACPd's fault. An acp that could not start, or an SSH
     failure, a session that hangs included, is the device's or the network's,
     and is raised.
     """
     for _attempt in range(ACPD_READ_ATTEMPTS):
-        output = (run_ssh(connection, ACPD_SYUT_COMMAND, check=False, timeout=ACPD_SSH_TIMEOUT_SECONDS).stdout or "").strip()
-        if output:
-            # The uptime, or acp's failed-get text: either way ACPd's answer.
-            return _HEX_LINE.fullmatch(output) is not None
+        try:
+            reply = read_acp_conn(connection, "syUT", timeout=ACPD_READ_DEADLINE_SECONDS)
+        except AcpNoAnswer:
+            continue
+        if _HEX_LINE.fullmatch(reply.text.strip()):
+            return True
+        if reply.text and reply.status == 0:
+            # acp's failed-get text: ACPd's answer too.
+            return False
     return False
 
 

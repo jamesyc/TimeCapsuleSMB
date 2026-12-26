@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
-import time
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
@@ -16,8 +15,10 @@ from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.probe import AirportAcpReading
 from timecapsulesmb.integrations import acp
+from tests.acp_replies import acp_key, acp_ran, ended_at_deadline, failed_get
 from tests.device_ps import FakePs, process
 from timecapsulesmb.device.acpd import RestartMarker, RestartVerdict, acpd_stuck_children
+from timecapsulesmb.device.command import NEVER_RAN
 from timecapsulesmb.device.errors import DeviceRestartingError
 from timecapsulesmb.device.processes import PS_LISTING_END, parse_ps_rows
 from timecapsulesmb.transport.errors import SshClientError, SshCommandTimeout, SshError
@@ -136,68 +137,51 @@ class AcpdStuckChildrenTests(unittest.TestCase):
 
 class AcpdAnswersTests(unittest.TestCase):
     def answers(self, *outcomes) -> tuple[bool, mock.Mock]:
-        run = mock.Mock(side_effect=list(outcomes))
-        with mock.patch("timecapsulesmb.device.acpd.run_ssh", run):
+        """`outcomes`: what acp printed, None for a read the device ended, or an error."""
+        run = mock.Mock(side_effect=[
+            ended_at_deadline() if outcome is None else acp_ran(outcome) if isinstance(outcome, str) else outcome
+            for outcome in outcomes])
+        with mock.patch("timecapsulesmb.device.command.run_ssh", run):
             result = REAL_ACPD_ANSWERS(CONNECTION)
         for call in run.call_args_list:
-            self.assertEqual(call, mock.call(CONNECTION, acpd.ACPD_SYUT_COMMAND, check=False, timeout=30))
+            self.assertEqual(acp_key(call.args[1]), "syUT")
+            self.assertEqual(call.kwargs, {
+                "check": False, "name": "/usr/bin/acp -q syUT", "timeout": acpd.ACPD_SSH_TIMEOUT_SECONDS})
         return result, run
 
-    def run_on_this_host(self, fake_acp: str, deadline: int = acpd.ACPD_READ_DEADLINE_SECONDS) -> tuple[str, float]:
-        """ACPD_SYUT_COMMAND in a local sh, with `fake_acp` as acp. A fake that
-        answers keeps the real deadline: on a loaded Mac, starting a script
-        written a moment ago can take most of a second, and a shorter
-        deadline would kill it before it prints."""
-        with tempfile.TemporaryDirectory() as tmp:
-            acp_path = Path(tmp) / "acp"
-            acp_path.write_text(f"#!/bin/sh\n{fake_acp}\n")
-            acp_path.chmod(0o755)
-            command = acpd.ACPD_SYUT_COMMAND.replace("/usr/bin/acp", str(acp_path)).replace(
-                f"sleep {acpd.ACPD_READ_DEADLINE_SECONDS};", f"sleep {deadline};",
-            )
-            started = time.monotonic()
-            proc = subprocess.run(["/bin/sh", "-c", command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20)
-            return proc.stdout, time.monotonic() - started
-
-    def test_the_device_side_command_answers_fails_or_ends_a_hung_read(self) -> None:
-        # The answer and acp's own failure text both come back, stderr included.
-        self.assertEqual(self.run_on_this_host("echo 0x00015A4B")[0], "0x00015A4B\n")
-        failed = "echo \"### get 'syUT' failed: <<UNKNOWN FORMAT CONVERSION CODE %m>>\" >&2"
-        self.assertIn("### get 'syUT' failed", self.run_on_this_host(failed)[0])
-        # A read ACPd never answers ends at the deadline with no output: no
-        # job notice, and the watchdog does not hold the session open.
-        # exec: acp is one process, so the kill closes its output.
-        output, seconds = self.run_on_this_host("exec sleep 15", deadline=1)
-        self.assertEqual(output, "")
-        self.assertLess(seconds, 5)
-        self.assertLess(acpd.ACPD_READ_DEADLINE_SECONDS, acpd.ACPD_SSH_TIMEOUT_SECONDS)
-
     def test_one_hex_line_is_an_answer_whatever_the_exit_status(self) -> None:
-        for returncode in (0, 22):
-            with self.subTest(returncode=returncode):
-                self.assertTrue(self.answers(completed("0x00015A4B\n", returncode))[0])
+        for status in (0, 22):
+            with self.subTest(status=status):
+                self.assertTrue(self.answers(acp_ran("0x00015A4B\n", status))[0])
 
     def test_a_failed_get_is_not_an_answer_and_is_not_retried(self) -> None:
-        for stdout in (
-            "### get 'syUT' failed: <<UNKNOWN FORMAT CONVERSION CODE %m>>\n",
-            "0x00015A4B\n### get 'syUT' failed: <<UNKNOWN FORMAT CONVERSION CODE %m>>\n",
-            "sh: /usr/bin/acp: not found\n",
-        ):
-            with self.subTest(stdout=stdout):
-                result, run = self.answers(completed(stdout))
+        for text in (failed_get("syUT"), f"0x00015A4B\n{failed_get('syUT')}", "\n"):
+            with self.subTest(text=text):
+                result, run = self.answers(text)
                 self.assertFalse(result)
                 self.assertEqual(run.call_count, 1)
 
-    def test_one_read_the_device_ended_is_retried(self) -> None:
-        # The deadline killed acp: the shell answered, with nothing to say.
-        result, run = self.answers(completed(""), completed("0x00015A4B\n"))
-        self.assertTrue(result)
-        self.assertEqual(run.call_count, 2)
+    # Ended at its deadline, then acp that left without a word or crashed.
+    NO_ANSWERS = (None, "", acp_ran("", 1), acp_ran("[1]   Segmentation fault      /bin/sh -c\n", 139))
 
-    def test_a_read_the_device_ended_twice_is_acpd_s_fault(self) -> None:
-        result, run = self.answers(completed(""), completed("\n", returncode=143))
-        self.assertFalse(result)
-        self.assertEqual(run.call_count, 2)
+    def test_one_read_without_an_answer_is_retried(self) -> None:
+        for outcome in self.NO_ANSWERS:
+            with self.subTest(outcome=outcome):
+                result, run = self.answers(outcome, "0x00015A4B\n")
+                self.assertTrue(result)
+                self.assertEqual(run.call_count, 2)
+
+    def test_two_reads_without_an_answer_are_acpd_s_fault(self) -> None:
+        for outcome in self.NO_ANSWERS:
+            with self.subTest(outcome=outcome):
+                result, run = self.answers(outcome, None)
+                self.assertFalse(result)
+                self.assertEqual(run.call_count, 2)
+
+    def test_an_acp_that_never_ran_is_raised_not_blamed_on_acpd(self) -> None:
+        for printed, status in (("exec: /usr/bin/acp: permission denied\n", 126), ("sh: /bin/sh: not enough memory\n", 2)):
+            with self.subTest(printed=printed), self.assertRaises(NEVER_RAN):
+                self.answers(acp_ran(printed, status))
 
     def test_an_ssh_failure_is_raised_not_blamed_on_acpd(self) -> None:
         # A session that hangs is the device or the network: the device's own
@@ -209,7 +193,7 @@ class AcpdAnswersTests(unittest.TestCase):
 
     def test_an_ssh_failure_on_the_retry_is_raised_too(self) -> None:
         with self.assertRaises(SshCommandTimeout):
-            self.answers(completed(""), SshCommandTimeout("timed out"))
+            self.answers(None, SshCommandTimeout("timed out"))
 
 
 # The LAN NetBSD 4 device's last listing before its kernel stopped in a real

@@ -7,7 +7,7 @@ from typing import Optional
 from timecapsulesmb.checks.doctor_debug import (
     _add_bonjour_debug_fields,
     _doctor_add_fatal_runtime_log_tails,
-    _doctor_add_mast_probe_on_disk_failure,
+    _doctor_add_disk_evidence_on_failure,
 )
 from timecapsulesmb.checks.doctor_state import DoctorInputs, DoctorOptions, DoctorSink
 from timecapsulesmb.checks.doctor_steps import (
@@ -159,7 +159,7 @@ def run_doctor_checks(
         _doctor_add_fatal_runtime_log_tails(target, remote, sink, processes)
         return sink.results, sink.fatal()
     if _doctor_check_disk_mounting(manager, sink).stop:
-        _doctor_add_mast_probe_on_disk_failure(target, remote, sink, always=True)
+        _doctor_add_disk_evidence_on_failure(target, remote, sink, always=True)
         _doctor_add_fatal_runtime_log_tails(target, remote, sink, processes)
         return sink.results, sink.fatal()
     startup_age = manager.manager_started_seconds_ago if manager is not None else None
@@ -220,7 +220,7 @@ def run_doctor_checks(
             _doctor_check_authenticated_smb(
                 inputs, target, remote, smb_config, naming, bonjour_result, direct_smb, processes, device_smb, sink,
             )
-    _doctor_add_mast_probe_on_disk_failure(target, remote, sink)
+    _doctor_add_disk_evidence_on_failure(target, remote, sink)
     _doctor_check_disk_errors_after_failure(target, remote, manager, sink, samba_serving=smbd_serving is True)
     _doctor_check_disk_errors_while_serving(target, remote, sink, samba_serving=smbd_serving is True)
     _doctor_add_fatal_runtime_log_tails(target, remote, sink, processes)

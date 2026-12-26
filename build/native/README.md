@@ -10,7 +10,7 @@ the same unified source list.
 | `service manager` | Event-driven supervision, Apple volume activation, guarded RAM staging, Samba configuration and child lifetimes. |
 | `service discovery` | Bonjour registrations through Apple's mDNSResponder and one owned native wcifsnd child. |
 | `service telemetry --daemon` | Heartbeat collection, POST and scheduling. |
-| `service --print-*` | Existing identity, hashing, MaSt and network diagnostics. |
+| `service --print-*` | Existing identity, hashing and network diagnostics. |
 
 Build the device image with `build/service.sh`, `build/serviceoldle.sh`, or
 `build/serviceoldbe.sh` using the existing NetBSD SDK lanes. Boot executes the
@@ -113,11 +113,10 @@ disabled or its payload is gone, including files an earlier manager left. A
 symlink at the RAM path is a test build linked in by hand: it must be readable
 but need not match. A payload without a `checksums` file is not checked.
 
-`service --print-mast [--timeout-seconds N]` performs a bounded `acp -A MaSt`
-read without starting a daemon. The manager uses the same collector asynchronously,
-with a native parser, five-second topology confirmation and ten-second recovery
-poll. Apple EVFILT_DEVICE notifications trigger earlier storage observations
-even if a brief detach/replug leaves inventory unchanged.
+The manager reads `acp -q MaSt` asynchronously, with a native parser,
+five-second topology confirmation and ten-second recovery poll. Apple
+EVFILT_DEVICE notifications trigger earlier storage observations even if a brief
+detach/replug leaves inventory unchanged.
 
 `service --print-file-locks FILE...` prints each `fcntl()` byte-range lock
 other processes hold on the files (`F_GETLK` from offset 0, resuming after each

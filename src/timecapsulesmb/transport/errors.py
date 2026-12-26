@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import signal
 import sys
 
@@ -38,6 +39,70 @@ class SshClientConfigError(SshClientError):
 
 class SshNetworkError(SshError):
     """Raised when the SSH client reports a network-level failure."""
+
+
+class SshConnectionLostError(SshError):
+    """ssh itself failed (its exit status 255) instead of the command it ran:
+    the connection never came up or was lost, so what the command did is not
+    known. A command that fails on the device is a plain SshError. The message
+    is ssh's own reason when it logged one before the login, never what the
+    command had printed by then: half an answer reads like a cause, and may be
+    a password."""
+
+    def __init__(self, message: str = "") -> None:
+        # 255 is also a remote shell that was killed, so "ended", not "lost".
+        super().__init__(message or "The SSH connection to the device ended before the command finished.")
+
+
+# The device's sh, or acp, saying that the kernel refused it a new process: the
+# process table is full, or memory is short. sh names itself or the script it
+# runs first. The process can also exist and get no memory for its program: sh
+# then names the program too ("sh: /usr/bin/acp: not enough memory", status 2).
+# A program's own words for its own memory have no such pair of names.
+_CANNOT_FORK_LINE = re.compile(r"(?:\S+: )*Cannot v?fork|\S+: \S+: not enough memory", re.IGNORECASE)
+
+
+def is_cannot_fork_line(line: str) -> bool:
+    """Whether a line of a remote command's output says the device could not
+    start a process (_CANNOT_FORK_LINE)."""
+    return _CANNOT_FORK_LINE.fullmatch(line.strip()) is not None
+
+
+class SshCannotForkError(SshError):
+    """The command failed on the device because the device could not start a
+    process (is_cannot_fork_line), not because of what it was asked to do."""
+
+    def __init__(self, output: str) -> None:
+        super().__init__(f"{CANNOT_START_PROGRAMS_MESSAGE}\n{output}")
+        # What the command printed; its last line is sh's.
+        self.output = output
+
+
+def remote_command_error(output: str, fallback: str, *, stderr: str | None = None) -> SshError:
+    """The error for a command that ended with a failure status on the device:
+    its own output, or `fallback` when it printed nothing. Only the last line
+    of what it printed, or of its `stderr` when that was kept apart, can say
+    the device could not start a process: sh exits there, and an earlier one,
+    such as in a log the command printed, is not why it failed."""
+    output = output.strip()
+    if ends_cannot_fork(output if stderr is None else stderr):
+        return SshCannotForkError(output)
+    return SshError(output or fallback)
+
+
+def ends_cannot_fork(output: str) -> bool:
+    """Whether the last line of a failed remote command's output says the
+    device could not start a process (is_cannot_fork_line)."""
+    last = output.strip().splitlines()[-1:]
+    return bool(last) and is_cannot_fork_line(last[0])
+
+
+# What sh's "Cannot fork" means. The device's disk is left out on purpose:
+# commands that cannot start read nothing from it, so it looks missing.
+CANNOT_START_PROGRAMS_MESSAGE = (
+    "The device could not start a new program: it is running too many already, or it is short of memory. "
+    "This says nothing about its disk."
+)
 
 
 class SshLocalNetworkFilteredError(SshNetworkError):
@@ -155,9 +220,11 @@ def is_ssh_timeout_error(exc: BaseException | None) -> bool:
 def ssh_connection_failed(exc: TransportError) -> bool:
     """Whether SSH did not get through or was cut off, so that the same
     command may work once the network does. Not a rejected login, an algorithm
-    or an ssh program that failed, or a connection this computer filters."""
+    or an ssh program that failed, a connection this computer filters, or a
+    device that logged in but could not start the command."""
     return isinstance(exc, SshError) and not isinstance(
-        exc, (SshAuthenticationError, SshAlgorithmNegotiationError, SshClientError, SshLocalNetworkFilteredError),
+        exc, (SshAuthenticationError, SshAlgorithmNegotiationError, SshClientError, SshLocalNetworkFilteredError,
+              SshCannotForkError),
     )
 
 

@@ -110,7 +110,7 @@ static int start_acp_child(struct acp_collector *c, struct acp_request *request,
             if (limit < 0) limit = 1024;
             for (fd = 3; fd < limit; fd++) close(fd);
         }
-        execl(TC_ACP_PATH, "acp", request->form == ACP_ARRAY ? "-A" : "-q", request->key, (char *)NULL);
+        execl(TC_ACP_PATH, "acp", "-q", request->key, (char *)NULL);
         _exit(127);
     }
     if (child < 0) {
@@ -253,8 +253,7 @@ int acp_collect_begin(struct acp_collector *c, struct acp_request *requests, siz
         r->error = 0;
         if (r->output && r->capacity) r->output[0] = '\0';
         if (!r->output || !r->capacity || !r->key || strlen(r->key) != 4 ||
-            strspn(r->key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 4 ||
-            (r->form != ACP_QUERY && r->form != ACP_ARRAY)) invalid = 1;
+            strspn(r->key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 4) invalid = 1;
     }
     now = acp_monotonic_ms();
     /* Validate arithmetic before forking; deadlines must not wrap. */

@@ -14,6 +14,7 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from tests.acp_replies import acp_ran
 from timecapsulesmb.services import set_ssh
 from timecapsulesmb.integrations import acp
 from timecapsulesmb.transport.ssh import SshAuthenticationError, SshConnection
@@ -331,15 +332,18 @@ class ACPTests(unittest.TestCase):
     def test_disable_ssh_over_ssh_removes_dbug_with_device_acp(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
         messages: list[str] = []
-        with mock.patch("timecapsulesmb.services.set_ssh.run_ssh", return_value=ssh_result(0, "ok")) as run_ssh_mock:
+        with mock.patch("timecapsulesmb.device.command.run_ssh", return_value=acp_ran("")) as run_ssh_mock:
             set_ssh.disable_ssh_over_ssh(connection, log=messages.append)
 
-        run_ssh_mock.assert_called_once_with(connection, "/usr/bin/acp remove dbug", check=False, timeout=30)
+        run_ssh_mock.assert_called_once_with(
+            connection, mock.ANY, check=False, name="/usr/bin/acp remove dbug", timeout=30)
+        # Nothing on the device ends the request early.
+        self.assertIn("; /usr/bin/acp remove dbug; status=$?;", run_ssh_mock.call_args.args[1])
         self.assertEqual(messages, ["Removed 'dbug' via: /usr/bin/acp remove dbug"])
 
     def test_disable_ssh_over_ssh_failure_raises(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
-        with mock.patch("timecapsulesmb.services.set_ssh.run_ssh", return_value=ssh_result(1, "nope")) as run_ssh_mock:
+        with mock.patch("timecapsulesmb.device.command.run_ssh", return_value=acp_ran("nope", 1)) as run_ssh_mock:
             with self.assertRaisesRegex(RuntimeError, r"Failed to remove 'dbug' via on-device acp \(rc=1\)\. Output: nope"):
                 set_ssh.disable_ssh_over_ssh(connection)
 
@@ -349,18 +353,18 @@ class ACPTests(unittest.TestCase):
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
         messages: list[str] = []
         with mock.patch(
-            "timecapsulesmb.services.set_ssh.run_ssh",
-            return_value=ssh_result(22, "### remove property error: -10"),
+            "timecapsulesmb.device.command.run_ssh",
+            return_value=acp_ran("### remove property error: -10", 22),
         ) as run_ssh_mock:
             set_ssh.disable_ssh_over_ssh(connection, log=messages.append)
 
-        run_ssh_mock.assert_called_once_with(connection, "/usr/bin/acp remove dbug", check=False, timeout=30)
+        self.assertEqual(run_ssh_mock.call_args.kwargs["name"], "/usr/bin/acp remove dbug")
         self.assertEqual(messages, ["SSH debug flag 'dbug' already absent via: /usr/bin/acp remove dbug"])
 
     def test_disable_ssh_over_ssh_reports_bad_ssh_password_as_auth_failure(self) -> None:
         connection = SshConnection("root@10.0.0.2", "bad", "-o foo")
         with mock.patch(
-            "timecapsulesmb.services.set_ssh.run_ssh",
+            "timecapsulesmb.device.command.run_ssh",
             side_effect=SshAuthenticationError("root@device: Permission denied (password)."),
         ):
             with self.assertRaises(RuntimeError) as exc:

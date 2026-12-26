@@ -433,6 +433,7 @@
 "backend.summary.telemetry_enabled" = "遥测已启用。";
 "backend.summary.uninstall_completed" = "卸载已完成。";
 "backend.summary.uninstall_unverified" = "卸载已完成，但未在重启后验证。";
+"backend.summary.uninstall_disks_unread" = "设备没有返回磁盘列表，因此未挂载的磁盘上可能仍有 TimeCapsuleSMB 文件。以后再次卸载时会将其移除。";
 "backend.summary.update_required" = "需要更新。";
 "backend.summary.version_metadata_unavailable" = "版本元数据不可用。";
 "backend.summary.version_supported" = "此版本的 TimeCapsuleSMB 受支持。";
@@ -815,6 +816,7 @@
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "如果磁盘修复正在运行，请先再等几分钟：拔掉电源会中断修复。";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "如果文件共享不可用，请先运行“卸载”。它会从磁盘上删除 TimeCapsuleSMB 的文件，包括早期版本保存但尚未迁移的 Samba 元数据，例如访达标签；文件仍保留在磁盘上。";
 "backend.recovery.step.If it fails again, the disk may be failing." = "如果再次失败，磁盘可能出现故障。";
+"backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "如果以同样的方式失败，请重启设备，然后重新运行“安装 / 更新 Samba”。";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "如果以同样的方式失败，请对该磁盘运行“磁盘修复”，然后重新运行“安装 / 更新 Samba”。";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "如果再次发生，请尝试拔掉设备电源 10 秒钟，再插回并等待 2 分钟。";
 "backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "如果磁盘没有显示，请再次运行“重新格式化内部磁盘”。";
@@ -1108,6 +1110,8 @@
 "backend.recovery.deploy.unsupported_device.message" = "此 AirPort 型号无法运行 TimeCapsuleSMB。";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "未检测到内部磁盘";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "设备未报告任何内部磁盘。";
+"backend.recovery.deploy.deploy_disks_unreadable.title" = "无法读取磁盘列表";
+"backend.recovery.deploy.deploy_disks_unreadable.message" = "安装期间，设备上的苹果 AirPort 服务没有返回磁盘列表。Samba 已为安装而停止，目前未运行。";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "未检测到 USB 磁盘";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "AirPort Extreme 没有内部磁盘，且设备未报告任何 USB 磁盘。";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "磁盘尚未准备好用于安装";
@@ -1324,6 +1328,8 @@
 "backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "设备已在抹掉这个磁盘，可能是在 AirPort 实用工具中开始的安全抹掉，可能需要数小时。磁盘的分区表已被清除，因此它的卷在任何地方都不会显示；在设备重启之前，文件共享会保持关闭。现在重启设备可能导致磁盘无法使用。";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "苹果 ACPd 在重新格式化期间停止";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "磁盘的分区表被清除后，设备上的苹果 AirPort 服务（ACPd）停止响应，因此设备无法自行重启。这是苹果固件的缺陷，不是 TimeCapsuleSMB 的问题。";
+"backend.recovery.disks_unreadable.title" = "无法读取磁盘列表";
+"backend.recovery.disks_unreadable.message" = "设备上的苹果 AirPort 服务没有返回磁盘列表，因此无法知道连接了哪些磁盘。";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "此设备没有内部磁盘";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "“重新格式化内部磁盘”用于格式化 Time Capsule 的内部磁盘，而此设备没有内部磁盘。";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "重新格式化期间磁盘停止响应";

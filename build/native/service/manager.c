@@ -777,7 +777,6 @@ static int mast_job(void *unused) {
     (void)unused;
     tc_worker_begin("inventory");
     request.key = "MaSt";
-    request.form = ACP_ARRAY;
     request.multiline = 1;
     request.output = result.text;
     request.capacity = sizeof(result.text);

@@ -23,7 +23,7 @@ def test_production_service_rejects_fixtures_and_keeps_role_entrypoints(tmp_path
     rejected = run("--print-link-plan", "--facts-file", str(tmp_path / "missing"))
     assert rejected.returncode == 3 and "Usage:" in rejected.stderr
     for removed in (("--version",), ("discovery", "--version"),
-                    ("discovery", "--print-link-plan"), ("discovery", "--print-mast")):
+                    ("discovery", "--print-link-plan"), ("--print-mast",)):
         rejected = run(*removed)
         assert rejected.returncode == 3 and "Usage:" in rejected.stderr
 

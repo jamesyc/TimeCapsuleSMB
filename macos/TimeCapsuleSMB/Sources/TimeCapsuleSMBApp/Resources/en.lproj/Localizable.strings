@@ -477,6 +477,7 @@
 "backend.summary.telemetry_enabled" = "Telemetry is enabled.";
 "backend.summary.uninstall_completed" = "Uninstall completed.";
 "backend.summary.uninstall_unverified" = "Uninstall completed without post-reboot verification.";
+"backend.summary.uninstall_disks_unread" = "The device did not return its list of disks, so TimeCapsuleSMB files may remain on a disk that was not mounted. A later uninstall removes them.";
 "backend.summary.update_required" = "Update required.";
 "backend.summary.version_metadata_unavailable" = "Version metadata is unavailable.";
 "backend.summary.version_supported" = "This version of TimeCapsuleSMB is supported.";
@@ -873,6 +874,7 @@
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "If a disk repair is running, give it a few more minutes first: unplugging the device stops it.";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk.";
 "backend.recovery.step.If it fails again, the disk may be failing." = "If it fails again, the disk may be failing.";
+"backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "If it fails the same way, restart the device, then run “Install / Update Samba” again.";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again.";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes.";
 "backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "If it is missing, run “Wipe Internal Disk” again.";
@@ -1198,6 +1200,8 @@
 "backend.recovery.deploy.unsupported_device.message" = "This AirPort model cannot run TimeCapsuleSMB.";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "No internal disk detected";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "The device did not report any internal disk.";
+"backend.recovery.deploy.deploy_disks_unreadable.title" = "Could not read the list of disks";
+"backend.recovery.deploy.deploy_disks_unreadable.message" = "Apple's AirPort service on the device did not return its list of disks during the install. Samba was stopped for the install and is not running now.";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "No USB disk detected";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "An AirPort Extreme has no internal disk, and the device reported no USB disk.";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "The disk is not ready for installation";
@@ -1459,6 +1463,8 @@
 "backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "The device is already erasing this disk, perhaps with a secure erase started in AirPort Utility, which can take hours. The disk's partition table is cleared, so its volumes do not show up anywhere, and file sharing stays off until the device restarts. Restarting the device now could leave the disk unusable.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Apple ACPd stopped during the wipe";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "Apple's AirPort service (ACPd) on the device stopped answering after the disk's partition table was cleared, so the device cannot restart itself. This is a bug in Apple's firmware, not TimeCapsuleSMB.";
+"backend.recovery.disks_unreadable.title" = "Could not read the list of disks";
+"backend.recovery.disks_unreadable.message" = "Apple's AirPort service on the device did not return its list of disks, so it is not known which disks are connected.";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "This device has no internal disk";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "Wipe Internal Disk formats a Time Capsule's internal disk, and this device has none.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "The disk stopped responding during the wipe";

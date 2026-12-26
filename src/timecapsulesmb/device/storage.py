@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-import plistlib
 import re
 import shlex
 import time
@@ -13,11 +12,14 @@ from typing import Literal
 from timecapsulesmb.core.config import MANAGED_PAYLOAD_DIR_NAME
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device import acpd
+from timecapsulesmb.device.acp import (
+    ACP_TIMEOUT_SECONDS, DEVICE_ACP_PATH, AcpReply, ask_acp_conn, read_acp_conn, run_acp_conn,
+)
+from timecapsulesmb.device.command import NEVER_RAN
 from timecapsulesmb.device.disk_errors import disk_stall_code, disk_stall_facts, disk_stall_message
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.device.processes import disk_io_stalls
 from timecapsulesmb.device.wipe import parse_payload_home_probe, payload_home_probe_command
-from timecapsulesmb.integrations.acp import DEVICE_ACP_PATH
 from timecapsulesmb.transport.errors import TransportError
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, run_ssh
 
@@ -26,16 +28,10 @@ MAST_DISCOVERY_ATTEMPTS = 10
 MAST_DISCOVERY_DELAY_SECONDS = 3
 # 60 s of reads while every disk shows no partitions (wait_for_mast_volumes_conn).
 MAST_PARTITIONLESS_ATTEMPTS = 20
-MAST_ACP_COMMAND = f"{DEVICE_ACP_PATH} MaSt"
-MAST_PROBE_COMMAND = f"{DEVICE_ACP_PATH} -A MaSt"
-MAST_PROBE_TIMEOUT_SECONDS = 30
-MAST_PROBE_OUTPUT_DEBUG_LIMIT = 8192
 DISKD_USE_VOLUME_GUARD_ATTEMPTS = 2
 DRY_RUN_VOLUME_ROOT_PLACEHOLDER = "resolved from MaSt at deploy time"
 DRY_RUN_DEVICE_PATH_PLACEHOLDER = "resolved from MaSt at deploy time"
 UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER = "resolved from MaSt at uninstall time"
-# acp's text for any failed get; it blames ACPd only when syUT fails too.
-MAST_GET_FAILED_TEXT = "### get 'MaSt' failed"
 ACPD_DISKS_UNREADABLE_MESSAGE = acpd.acpd_broken_message(
     "the AirPort service on this device is not answering", note="Its disks cannot be read. ",
 )
@@ -161,6 +157,12 @@ def wipe_refusal(disk: MaStDiskSnapshot) -> WipeRefusal | None:
     return None
 
 
+def usable_partitions(disk: MaStDiskSnapshot) -> tuple[MaStPartitionSnapshot, ...]:
+    """The disk's HFS volumes that Samba and Install can use (MaStReadResult.volumes)."""
+    return tuple(partition for partition in disk.partitions
+                 if partition.device.startswith("dk") and partition.format == "hfs" and partition.uuid)
+
+
 PAYLOAD_HOME_PROBE_TIMEOUT_SECONDS = 60
 
 
@@ -168,15 +170,14 @@ def payload_on_disk(connection: SshConnection, disks: tuple[MaStDiskSnapshot, ..
     """Whether the disk `disk_device` holds, or may hold, the TimeCapsuleSMB
     files: a volume of it has them, is not mounted, or was not read, or no
     mounted volume elsewhere has them. `disks`: MaSt's, whose HFS volumes
-    (those parse_mast_plist lists) are looked at. Reads only the volumes
+    (usable_partitions) are looked at. Reads only the volumes
     already mounted; nothing is mounted or claimed. Wipe Internal Disk
     offers Install afterwards when this is so, and the failing-disk warning
     applies the manager's verdict, which is about the disk holding the
     files, only to such a disk."""
     roots = {
         f"/Volumes/{partition.device}": disk.device
-        for disk in disks for partition in disk.partitions
-        if partition.device.startswith("dk") and partition.format == "hfs" and partition.uuid
+        for disk in disks for partition in usable_partitions(disk)
     }
     if not roots:
         return True
@@ -214,29 +215,41 @@ class PayloadHome:
         return PurePosixPath(self.volume_root).name
 
 
-@dataclass(frozen=True)
-class MaStDiscoveryResult:
-    volumes: tuple[MaStVolume, ...]
-    attempts: int
-    raw_output: str = ""
-
-
+# What one MaSt read says about the disks, and what a caller may conclude:
+#
+#   disks                      means                      a caller may say
+#   None                       acp gave no list           disks_unreadable, nothing about any disk
+#   ()                         the device lists none      no disk detected
+#   disks, none `builtin`      only USB disks             no internal disk detected (none exists on an Extreme)
+#   disks, one `builtin`       the internal disk's state  its volumes, size and so on
+#
+# Callers read `disks`, or read_mast_volumes_conn, which raises for the first
+# row: `volumes` is () for it too.
 @dataclass(frozen=True)
 class MaStReadResult:
-    volumes: tuple[MaStVolume, ...]
-    raw_output: str
-    # acp printed its failed-get text: ACPd, or MaSt itself, did not answer.
-    get_failed: bool = False
+    disks: tuple[MaStDiskSnapshot, ...] | None
+    reply: AcpReply
+
+    @property
+    def failure(self) -> str:
+        """Why `disks` is None, as one short line."""
+        if self.reply.failure:
+            return self.reply.failure
+        printed = f": {self.reply.value}" if isinstance(self.reply.value, str) else ""
+        return f"MaSt is not a list of disks{printed}"[:200]
+
+    @property
+    def volumes(self) -> tuple[MaStVolume, ...]:
+        return mast_volumes(self.disks or ())
 
 
 @dataclass(frozen=True)
-class MaStProbeDiagnostics:
-    command: str
-    returncode: int | None
-    volumes: tuple[MaStVolume, ...]
-    stdout: str
-    stderr: str
-    error: str | None = None
+class MaStDiscoveryResult(MaStReadResult):
+    """What wait_for_mast_volumes_conn ended with: the last read that gave a
+    list, or the last read when none did. `attempts` counts every read, and
+    `unread` those without a list."""
+    attempts: int
+    unread: int = 0
 
 
 @dataclass(frozen=True)
@@ -270,133 +283,33 @@ def build_dry_run_payload_home(payload_dir_name: str) -> PayloadHome:
     )
 
 
+def mast_volumes(disks: Iterable[MaStDiskSnapshot]) -> tuple[MaStVolume, ...]:
+    """The volumes Samba and Install can use, in Apple's order."""
+    return tuple(
+        MaStVolume(
+            disk_device=disk.device,
+            partition_device=partition.device,
+            volume_root=f"/Volumes/{partition.device}",
+            name=partition.name or partition.device,
+            adisk_uuid=partition.uuid,
+            builtin=disk.builtin,
+            format=partition.format,
+        )
+        for disk in disks for partition in usable_partitions(disk)
+    )
+
+
 def _uuid_from_value(value: object) -> str:
-    if isinstance(value, uuid.UUID):
-        return str(value)
-    if isinstance(value, bytes):
-        if len(value) == 16:
-            return str(uuid.UUID(bytes=value))
-        text = value.hex()
-    else:
-        text = str(value or "").strip()
-    text = text.split("|", 1)[0].strip()
-    leading_hex = re.match(r"^<?\s*([0-9A-Fa-f][0-9A-Fa-f\s-]*)", text)
-    if leading_hex:
-        text = leading_hex.group(1)
-    text = text.replace("<", "").replace(">", "").replace(" ", "").replace("-", "")
-    if len(text) != 32:
-        return ""
-    try:
-        return str(uuid.UUID(hex=text))
-    except ValueError:
-        return ""
-
-
-def _plist_root_items(root: object) -> list[dict[str, object]]:
-    if isinstance(root, list):
-        return [item for item in root if isinstance(item, dict)]
-    if isinstance(root, dict):
-        if isinstance(root.get("MaSt"), list):
-            return [item for item in root["MaSt"] if isinstance(item, dict)]
-        if isinstance(root.get("disks"), list):
-            return [item for item in root["disks"] if isinstance(item, dict)]
-        return [root]
-    return []
-
-
-def _strip_mast_assignment_prefix(text: str) -> str:
-    return re.sub(r"^\s*MaSt\s*=\s*", "", text.strip(), count=1)
-
-
-def _openstep_assignment_value(line: str, key: str) -> str | None:
-    match = re.match(rf"^{re.escape(key)}\s*=\s*(.+?)\s*;?\s*,?$", line)
-    if not match:
-        return None
-    value = match.group(1).strip()
-    value = value.rstrip(",").rstrip(";").strip()
-    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-        return value[1:-1].replace(r"\"", '"').replace(r"\\", "\\")
-    return value
-
-
-def _openstep_bool_assignment(line: str, key: str) -> bool | None:
-    value = _openstep_assignment_value(line, key)
-    if value is None:
-        return None
-    lowered = value.lower()
-    if lowered in {"true", "yes", "1"}:
-        return True
-    if lowered in {"false", "no", "0"}:
-        return False
-    return None
-
-
-def _openstep_object_open(line: str) -> bool:
-    return line == "{"
-
-
-def _openstep_object_close(line: str) -> bool:
-    return re.fullmatch(r"\}\s*[;,]?", line) is not None
-
-
-def _openstep_collection_close(line: str) -> bool:
-    return re.fullmatch(r"[\)\]]\s*[;,]?", line) is not None
-
-
-def _volumes_from_plist_root(root: object) -> tuple[MaStVolume, ...]:
-    volumes: list[MaStVolume] = []
-    for disk in _plist_root_items(root):
-        disk_device = str(disk.get("deviceName") or "")
-        builtin = bool(disk.get("builtin"))
-        partitions = disk.get("partitions")
-        if not isinstance(partitions, list):
-            continue
-        for partition in partitions:
-            if not isinstance(partition, dict):
-                continue
-            partition_device = str(partition.get("deviceName") or "")
-            fmt = str(partition.get("format") or "")
-            name = str(partition.get("name") or partition_device or "")
-            adisk_uuid = _uuid_from_value(partition.get("uuid"))
-            if not partition_device.startswith("dk"):
-                continue
-            if fmt.lower() != "hfs":
-                continue
-            if not name or not adisk_uuid:
-                continue
-            volumes.append(
-                MaStVolume(
-                    disk_device=disk_device,
-                    partition_device=partition_device,
-                    volume_root=f"/Volumes/{partition_device}",
-                    name=name,
-                    adisk_uuid=adisk_uuid,
-                    builtin=builtin,
-                    format=fmt.lower(),
-                )
-            )
-    return tuple(volumes)
+    """All zeros is none, as for the service (mast.c, uuid_value)."""
+    return str(uuid.UUID(bytes=value)) if isinstance(value, bytes) and len(value) == 16 and any(value) else ""
 
 
 def _whole_number(value: object) -> int | None:
-    """A count or size MaSt gave as an integer (XML) or its digits (acp's text form)."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if value >= 0 else None
-    # isdigit() alone takes "²", which int() refuses.
-    return int(value) if isinstance(value, str) and value.isascii() and value.isdigit() else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 def _optional_text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
-
-
-def _optional_bool(value: object) -> bool | None:
-    """A boolean MaSt gave as itself (XML) or as `true`/`false` (acp's text form)."""
-    if isinstance(value, bool):
-        return value
-    return {"true": True, "false": False}.get(value) if isinstance(value, str) else None
 
 
 def _partition_snapshot_from_mapping(partition: dict[str, object]) -> MaStPartitionSnapshot:
@@ -413,158 +326,60 @@ def _partition_snapshot_from_mapping(partition: dict[str, object]) -> MaStPartit
 
 
 def _disk_snapshot_from_mapping(disk: dict[str, object]) -> MaStDiskSnapshot:
-    partitions = disk.get("partitions")
+    lost = disk.get("softDisconnected")
     return MaStDiskSnapshot(
         device=str(disk.get("deviceName") or ""),
-        name=str(disk.get("name") or disk.get("model") or ""),
-        size=disk.get("size") or disk.get("capacity") or disk.get("totalSize"),
+        name=str(disk.get("name") or ""),
+        size=disk.get("size"),
         builtin=bool(disk.get("builtin")),
-        partitions=tuple(
-            _partition_snapshot_from_mapping(partition)
-            for partition in partitions
-            if isinstance(partition, dict)
-        )
-        if isinstance(partitions, list)
-        else (),
+        partitions=tuple(map(_partition_snapshot_from_mapping, disk.get("partitions", ()))),
         label=_optional_text(disk.get("info")),
         smart_status=_optional_text(disk.get("smartStatus")),
         model=_optional_text(disk.get("vendor")),
         revision=_optional_text(disk.get("revision")),
-        soft_disconnected=_optional_bool(disk.get("softDisconnected")),
+        soft_disconnected=lost if isinstance(lost, bool) else None,
         product=_optional_text(disk.get("product")),
         uuid=_uuid_from_value(disk.get("uuid")),
     )
 
 
-def _disk_snapshots_from_plist_root(root: object) -> tuple[MaStDiskSnapshot, ...]:
-    return tuple(_disk_snapshot_from_mapping(disk) for disk in _plist_root_items(root))
-
-
-def _openstep_disks(content: str) -> list[dict[str, object]]:
-    """Decode acp's text MaSt, one key per line, into the disk dictionaries
-    the XML plist gives, so both forms go through the same converters.
-    Objects are tracked by their braces: a disk or partition is whatever its
-    braces enclose, whichever keys it has.
-
-    Plain `acp MaSt` prints XML. `acp -A MaSt` prints Apple's own text form
-    (PrintFUtils), an array opened with "[": every "{", "}", "[" and "]"
-    alone on a line, entries as `key=value`, a data value as its hex, " |",
-    the bytes as text (0x20-0x7e as themselves, anything else as "^") and
-    "| (N bytes)", and a string value as its raw UTF-8 between quotes with
-    nothing escaped, so a name may hold quotes, backslashes or line breaks.
-    The OpenStep form (`key = "value";`, opened with "(") escapes quotes and
-    backslashes."""
-    text = _strip_mast_assignment_prefix(content)
-    native = text.lstrip().startswith("[")
-    lines = text.split("\n")
-    disks: list[dict[str, object]] = []
-    disk: dict[str, object] | None = None
-    partitions: list[dict[str, object]] = []
-    partition: dict[str, object] | None = None
-    in_partitions = False
-    index = 0
-    while index < len(lines):
-        raw_line = lines[index]
-        index += 1
-        line = raw_line.strip()
-        if _openstep_object_open(line):
-            if not in_partitions:
-                disk = {}
-                disks.append(disk)
-            else:
-                partition = {}
-                partitions.append(partition)
-            continue
-        if re.match(r"^partitions\s*=", line):
-            # The list opens on this line or the next; "( )" closes it here.
-            in_partitions = not re.search(r"[\)\]]\s*[;,]?$", line)
-            partitions = []
-            if disk is not None:
-                disk["partitions"] = partitions
-            continue
-        if _openstep_collection_close(line):
-            in_partitions = False
-            partition = None
-            continue
-        if _openstep_object_close(line):
-            if in_partitions:
-                partition = None
-            else:
-                disk = None
-            continue
-        key = re.match(r"^\s*([A-Za-z_]\w*)\s*=(.*)$", raw_line.removesuffix("\r"))
-        target = partition if in_partitions else disk
-        if key is None or target is None:
-            continue
-        name, rest = key.group(1), key.group(2)
-        if native and rest.startswith('"'):
-            # The value ends at the first line that ends with a quote, this
-            # one or a later one when the name holds a line break.
-            value = rest[1:]
-            while not value.rstrip(" \t").endswith('"') and index < len(lines):
-                value += "\n" + lines[index].removesuffix("\r")
-                index += 1
-            if value.rstrip(" \t").endswith('"'):
-                target[name] = value.rstrip(" \t")[:-1]
-            continue
-        if name == "builtin":
-            builtin = _openstep_bool_assignment(line, "builtin")
-            if builtin is not None:
-                target["builtin"] = builtin
-            continue
-        value = _openstep_assignment_value(line, name)
-        if value is not None:
-            target[name] = value
-    return disks
-
-
-def _mast_root(content: str | bytes) -> object:
-    """MaSt as its XML plist root, or acp's text form decoded to the same
-    list of disk dictionaries."""
-    text: str | None = None
-    if isinstance(content, bytes):
-        data = content
-    else:
-        text = content.strip()
-        xml_start = text.find("<?xml")
-        if xml_start >= 0:
-            text = text[xml_start:]
-        else:
-            text = _strip_mast_assignment_prefix(text)
-        data = text.encode("utf-8", errors="replace")
-    try:
-        return plistlib.loads(data)
-    except plistlib.InvalidFileException:
-        if text is None:
-            text = content.decode("utf-8", errors="replace")
-        return _openstep_disks(text)
-
-
-def parse_mast_plist(content: str | bytes) -> tuple[MaStVolume, ...]:
-    return _volumes_from_plist_root(_mast_root(content))
-
-
-def parse_mast_inventory(content: str | bytes) -> tuple[MaStDiskSnapshot, ...]:
-    return _disk_snapshots_from_plist_root(_mast_root(content))
-
-
-def parse_mast_xml_inventory(output: str) -> tuple[MaStDiskSnapshot, ...]:
-    """`acp MaSt`'s XML output, strictly: a plist whose root is an array of
-    disk dictionaries, each one's partitions (when listed) an array of
-    dictionaries. Anything else raises ValueError (ExpatError for XML that
-    does not parse), so a malformed read is never taken for a device without
-    disks; an empty array is one."""
-    start = output.find("<?xml")
-    if start < 0:
-        raise ValueError("acp printed no MaSt plist")
-    root = plistlib.loads(output[start:].encode("utf-8"))
-    if not isinstance(root, list) or not all(isinstance(disk, dict) for disk in root):
-        raise ValueError("MaSt is not an array of disks")
-    for disk in root:
+def disks_from_mast(mast: object) -> tuple[MaStDiskSnapshot, ...] | None:
+    """The disks MaSt lists, () for an empty list, and None for anything but
+    an array of disks, each one's partitions (when listed) an array too: a
+    malformed read is never taken for a device without disks."""
+    if not isinstance(mast, list) or not all(isinstance(disk, dict) for disk in mast):
+        return None
+    for disk in mast:
         partitions = disk.get("partitions", [])
         if not isinstance(partitions, list) or not all(isinstance(partition, dict) for partition in partitions):
-            raise ValueError(f"MaSt lists {disk.get('deviceName') or 'a disk'}'s partitions as something else")
-    return tuple(_disk_snapshot_from_mapping(disk) for disk in root)
+            return None
+    return tuple(map(_disk_snapshot_from_mapping, mast))
+
+
+DISKS_UNREADABLE_MESSAGE = "The AirPort service on the device did not return its list of disks."
+
+
+def disks_unreadable_error(read: MaStReadResult, error: Callable[..., DeviceError] = StorageDeviceError) -> DeviceError:
+    """The error for a MaSt read whose `disks` is None. An ACPd that does not
+    answer syUT, and a process stuck on the disk, have errors of their own
+    (raise_if_acpd_silent), so nothing here blames either."""
+    return error(DISKS_UNREADABLE_MESSAGE, code=ErrorCode.DISKS_UNREADABLE, detail=f"acp: {read.failure}")
+
+
+def mast_disk_inventory_debug_summary(disks: tuple[MaStDiskSnapshot, ...]) -> list[dict[str, object]]:
+    return [
+        {
+            "disk": disk.device,
+            "name": disk.name,
+            "size": disk.size,
+            "builtin": disk.builtin,
+            "partitions": [
+                {"part": partition.device, "format": partition.format, "name": partition.name}
+                for partition in disk.partitions
+            ],
+        }
+        for disk in disks
+    ]
 
 
 def raise_if_acpd_silent(connection: SshConnection, *, after: SshCommandTimeout | None = None) -> None:
@@ -575,9 +390,14 @@ def raise_if_acpd_silent(connection: SshConnection, *, after: SshCommandTimeout 
     when ACPd itself does not answer syUT, or acpd_quit when it is not running
     at all (acpd.acpd_quit). `after` is the hang being explained: when SSH
     cannot run the syUT read either, that hang is re-raised, with the SSH
-    error as its cause, and nothing more is read."""
+    error as its cause, and nothing more is read. A syUT read the device could
+    not start says nothing of ACPd, and is raised when the process list does
+    not name the cause either."""
+    answers: bool | TransportError
     try:
         answers = acpd.acpd_answers(connection)
+    except NEVER_RAN as exc:
+        answers = exc
     except TransportError as exc:
         if after is None:
             raise
@@ -589,6 +409,9 @@ def raise_if_acpd_silent(connection: SshConnection, *, after: SshCommandTimeout 
             disk_stall_message(stalls), code=disk_stall_code(stalls, disk_check=False),
             detail=disk_stall_facts(stalls),
         )
+    if isinstance(answers, TransportError):
+        # Not `after`'s doing, so not read as that timeout (errors.bare_timeout).
+        raise answers from None
     if answers:
         return
     gone = acpd.acpd_quit(connection, listing)
@@ -599,77 +422,64 @@ def raise_if_acpd_silent(connection: SshConnection, *, after: SshCommandTimeout 
     raise StorageDeviceError(ACPD_DISKS_UNREADABLE_MESSAGE, code=ErrorCode.ACPD_BROKEN)
 
 
-def read_mast_volumes_with_output_conn(
-    connection: SshConnection, *, check_acpd: bool = True, timeout: int = 60, explain_failure: bool = True,
-) -> MaStReadResult:
-    """One MaSt read. A failed get is checked against ACPd unless the caller
-    already checked it (`check_acpd`); a read that hangs is too, unless the
-    caller only wants the answer if there is one (`explain_failure=False`):
-    then the hang itself is raised, with no ACPd or process reads after it."""
+def read_mast_conn(connection: SshConnection, *, timeout: int = ACP_TIMEOUT_SECONDS) -> MaStReadResult:
+    """One MaSt read, for a caller that only wants the answer if there is one:
+    a failure is raised as it is, with no ACPd or process reads after it."""
+    reply = read_acp_conn(connection, "MaSt", timeout=timeout)
+    return MaStReadResult(disks_from_mast(reply.value), reply)
+
+
+def read_mast_volumes_with_output_conn(connection: SshConnection, *, check_acpd: bool = True) -> MaStReadResult:
+    """One MaSt read, with ACPd checked after one that hangs, and after one
+    without a list unless the caller already checked it (`check_acpd`)."""
     try:
-        proc = run_ssh(connection, MAST_ACP_COMMAND, timeout=timeout)
+        read = read_mast_conn(connection, timeout=60)
     except SshCommandTimeout as exc:
-        if explain_failure:
-            raise_if_acpd_silent(connection, after=exc)
+        raise_if_acpd_silent(connection, after=exc)
         raise
-    get_failed = MAST_GET_FAILED_TEXT in proc.stdout
-    if get_failed and check_acpd:
+    if read.disks is None and check_acpd:
         raise_if_acpd_silent(connection)
-    return MaStReadResult(parse_mast_plist(proc.stdout), proc.stdout, get_failed)
+    return read
+
+
+MAST_LIST_READS = 3
+
+
+def read_mast_list_conn(connection: SshConnection) -> MaStReadResult:
+    """MaSt, asked again when it gave no list (the result's disks are None):
+    a read can fail once."""
+    read = read_mast_volumes_with_output_conn(connection)
+    for _attempt in range(MAST_LIST_READS - 1):
+        if read.disks is not None:
+            break
+        time.sleep(MAST_DISCOVERY_DELAY_SECONDS)
+        read = read_mast_volumes_with_output_conn(connection)
+    return read
 
 
 def read_mast_volumes_conn(connection: SshConnection) -> tuple[MaStVolume, ...]:
-    return read_mast_volumes_with_output_conn(connection).volumes
+    """The HFS volumes MaSt lists. Raises disks_unreadable when it gave no
+    list, which the callers would otherwise take for a device with no volumes;
+    the metadata migration reads it with Samba already stopped."""
+    read = read_mast_list_conn(connection)
+    if read.disks is None:
+        raise disks_unreadable_error(read)
+    return read.volumes
 
 
-def _mast_probe_output_debug_text(raw_output: str) -> str:
-    if not raw_output:
-        return "<empty>"
-    if len(raw_output) <= MAST_PROBE_OUTPUT_DEBUG_LIMIT:
-        return raw_output
-    omitted = len(raw_output) - MAST_PROBE_OUTPUT_DEBUG_LIMIT
-    return f"{raw_output[:MAST_PROBE_OUTPUT_DEBUG_LIMIT]}...<truncated {omitted} chars>"
+_MOUNTED_HFS_VOLUME = re.compile(r"^/dev/(dk\d+) on (/Volumes/\1) type hfs\b", re.MULTILINE)
 
 
-def probe_mast_diagnostics_conn(connection: SshConnection) -> MaStProbeDiagnostics:
-    proc = run_ssh(
-        connection,
-        MAST_PROBE_COMMAND,
-        check=False,
-        timeout=MAST_PROBE_TIMEOUT_SECONDS,
+def read_mounted_hfs_volumes_conn(connection: SshConnection) -> tuple[MaStVolume, ...]:
+    """The data volumes the kernel has mounted now, for a caller whose MaSt
+    read gave no list. The mount table does not say which disk a volume is on,
+    nor its name, so those stay empty; a volume diskd has not mounted, or
+    unmounted to let its disk sleep, is not in it."""
+    proc = run_ssh(connection, "/sbin/mount", timeout=30)
+    return tuple(
+        MaStVolume(disk_device="", partition_device=device, volume_root=root, name="", adisk_uuid="", builtin=False, format="hfs")
+        for device, root in _MOUNTED_HFS_VOLUME.findall(proc.stdout or "")
     )
-    stdout = proc.stdout or ""
-    stderr = getattr(proc, "stderr", "") or ""
-    volumes: tuple[MaStVolume, ...] = ()
-    error = None
-    try:
-        volumes = parse_mast_plist(stdout)
-    except Exception as e:
-        error = f"{type(e).__name__}: {e}"
-    return MaStProbeDiagnostics(
-        command=MAST_PROBE_COMMAND,
-        returncode=getattr(proc, "returncode", None),
-        volumes=volumes,
-        stdout=stdout,
-        stderr=stderr,
-        error=error,
-    )
-
-
-def mast_probe_debug_summary(diagnostics: MaStProbeDiagnostics) -> dict[str, object]:
-    summary: dict[str, object] = {
-        "mast_probe_command": diagnostics.command,
-        "mast_probe_returncode": diagnostics.returncode,
-        "mast_probe_volume_count": len(diagnostics.volumes),
-        "mast_probe_candidates": mast_volumes_debug_summary(diagnostics.volumes),
-        "mast_probe_stdout_chars": len(diagnostics.stdout),
-        "mast_probe_stdout": _mast_probe_output_debug_text(diagnostics.stdout),
-        "mast_probe_stderr_chars": len(diagnostics.stderr),
-        "mast_probe_stderr": _mast_probe_output_debug_text(diagnostics.stderr),
-    }
-    if diagnostics.error:
-        summary["mast_probe_error"] = diagnostics.error
-    return summary
 
 
 def wait_for_mast_volumes_conn(
@@ -684,30 +494,26 @@ def wait_for_mast_volumes_conn(
     No disk at all is waited out for `attempts` reads. Disks that all show no
     partitions are waited out for `partitionless_attempts`: healthy disks show
     `partitions: []` for a while after they appear, and the internal disk that
-    reports the wrong size sometimes recovers. Either way the last read is
-    returned for the caller to explain."""
+    reports the wrong size sometimes recovers. A read without a list counts as
+    a read, and says nothing of the disks: the last list, if there was one,
+    still sets the wait and is what the caller gets to explain."""
     attempts = max(attempts, 1)
-    volumes: tuple[MaStVolume, ...] = ()
-    raw_output = ""
-    # One syUT check per wait: ACPd that answered it once is not asked again.
-    acpd_checked = False
+    listed: MaStReadResult | None = None
+    unread = 0
     attempt = 0
     while True:
         attempt += 1
-        read_result = read_mast_volumes_with_output_conn(connection, check_acpd=not acpd_checked)
-        acpd_checked = acpd_checked or read_result.get_failed
-        volumes = read_result.volumes
-        raw_output = read_result.raw_output
-        if volumes:
-            return MaStDiscoveryResult(volumes, attempt, raw_output)
-        try:
-            disks = parse_mast_inventory(raw_output)
-        except Exception:
-            disks = ()
-        if any(disk.partitions for disk in disks):
-            return MaStDiscoveryResult(volumes, attempt, raw_output)
-        if attempt >= (max(partitionless_attempts, attempts) if disks else attempts):
-            return MaStDiscoveryResult(volumes, attempt, raw_output)
+        # One syUT check per wait: ACPd that answered it once is not asked again.
+        read = read_mast_volumes_with_output_conn(connection, check_acpd=not unread)
+        if read.disks is None:
+            unread += 1
+        else:
+            listed = read
+        last = listed or read
+        disks = last.disks or ()
+        limit = max(partitionless_attempts, attempts) if disks else attempts
+        if any(disk.partitions for disk in disks) or attempt >= limit:
+            return MaStDiscoveryResult(last.disks, last.reply, attempts=attempt, unread=unread)
         time.sleep(delay_seconds)
 
 
@@ -723,7 +529,6 @@ def _remote_mounted_test(volume_root: str) -> str:
 ACP_RPC_ERROR_CODE_SED = r"""sed -n 's/.*failed: \(-*[0-9][0-9]*\).*/\1/p' | sed -n '$p'"""
 
 
-DISKD_RPC_EXIT_PREFIX = "tcapsule-rpc-exit "
 _RPC_STATUS = re.compile(r"<key>status</key>\s*<integer>\s*(-?\d+)\s*</integer>")
 _RPC_FAILED = re.compile(r"### RPC function .* failed: (-?\d+)")
 
@@ -735,7 +540,7 @@ class DiskdRpcReply:
     ACPd could not route (an RPC name that is not registered) makes acp print
     `### RPC function "NAME" failed: CODE` on stderr and exit 22."""
 
-    exit_status: int | None
+    exit_status: int
     status: int | None
     error_code: str | None
 
@@ -745,23 +550,16 @@ class DiskdRpcReply:
 
 
 def diskd_rpc_conn(connection: SshConnection, name: str, *arguments: str, timeout: int = 30) -> DiskdRpcReply:
-    """Call a diskd RPC through ACPd. `arguments` are acp's `name:type:value`
-    words, each passed as one shell word."""
-    words = " ".join(shlex.quote(argument) for argument in (f"diskd.{name}", *arguments))
-    script = (
-        f"rpc_out=$({DEVICE_ACP_PATH} rpc {words} 2>&1); rpc_rc=$?; "
-        f"""printf '%s\\n' "$rpc_out"; echo "{DISKD_RPC_EXIT_PREFIX}$rpc_rc\""""
-    )
-    proc = run_ssh(connection, f"/bin/sh -c {shlex.quote(script)}", check=False, timeout=timeout)
-    output = proc.stdout or ""
-    exit_status = None
-    for line in output.splitlines():
-        if line.startswith(DISKD_RPC_EXIT_PREFIX):
-            exit_status = _whole_number(line.removeprefix(DISKD_RPC_EXIT_PREFIX).strip())
-    status = _RPC_STATUS.search(output)
-    failed = _RPC_FAILED.findall(output)
+    """Call a diskd RPC that changes something, through ACPd. `arguments` are
+    acp's `name:type:value` words."""
+    return _diskd_rpc_reply(run_acp_conn(connection, "rpc", f"diskd.{name}", *arguments, timeout=timeout))
+
+
+def _diskd_rpc_reply(reply: AcpReply) -> DiskdRpcReply:
+    status = _RPC_STATUS.search(reply.text)
+    failed = _RPC_FAILED.findall(reply.text)
     return DiskdRpcReply(
-        exit_status=exit_status,
+        exit_status=reply.status,
         status=int(status.group(1)) if status else None,
         error_code=failed[-1] if failed else None,
     )
@@ -772,7 +570,7 @@ def diskd_rpc_status_conn(connection: SshConnection) -> str:
 
     getVolumeCounts is the second diskd RPC name a colliding diskd deletes, so
     it is gone before diskd.useVolume (see boot.sh's diskd guard)."""
-    reply = diskd_rpc_conn(connection, "getVolumeCounts")
+    reply = _diskd_rpc_reply(ask_acp_conn(connection, "rpc", "diskd.getVolumeCounts"))
     if reply.answered:
         return "answered"
     return reply.error_code or "?"
@@ -810,7 +608,7 @@ class VolumeClaims:
 
 
 def render_ensure_volume_root_mounted_script(
-    volume_root: str, _device_path: str, wait_seconds: int, *, held: bool = False,
+    volume_root: str, wait_seconds: int, *, held: bool = False,
 ) -> str:
     root = shlex.quote(volume_root)
     mounted_test = shlex.quote(_remote_mounted_test(volume_root))
@@ -886,13 +684,12 @@ class VolumeMountResult:
 def ensure_volume_root_mounted_conn(
     connection: SshConnection,
     volume_root: str,
-    device_path: str,
     *,
     wait_seconds: int,
     claims: VolumeClaims,
 ) -> VolumeMountResult:
     script = render_ensure_volume_root_mounted_script(
-        volume_root, device_path, wait_seconds, held=claims.holds(volume_root),
+        volume_root, wait_seconds, held=claims.holds(volume_root),
     )
     timeout = max(30, wait_seconds * DISKD_USE_VOLUME_GUARD_ATTEMPTS + 45)
     try:
@@ -922,7 +719,6 @@ def verify_payload_home_conn(
     if not ensure_volume_root_mounted_conn(
         connection,
         payload_home.volume_root,
-        payload_home.device_path,
         wait_seconds=wait_seconds,
         claims=claims,
     ):
@@ -957,7 +753,6 @@ def mounted_mast_volumes_conn(
         if ensure_volume_root_mounted_conn(
             connection,
             volume.volume_root,
-            volume.device_path,
             wait_seconds=wait_seconds,
             claims=claims,
         ):
@@ -1089,7 +884,6 @@ def select_payload_home_with_diagnostics_conn(
         mount = ensure_volume_root_mounted_conn(
             connection,
             volume.volume_root,
-            volume.device_path,
             wait_seconds=wait_seconds,
             claims=claims,
         )

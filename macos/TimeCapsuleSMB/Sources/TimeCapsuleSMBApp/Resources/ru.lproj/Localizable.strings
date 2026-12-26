@@ -433,6 +433,7 @@
 "backend.summary.telemetry_enabled" = "Телеметрия включена.";
 "backend.summary.uninstall_completed" = "Удаление завершено.";
 "backend.summary.uninstall_unverified" = "Удаление завершено без проверки после перезагрузки.";
+"backend.summary.uninstall_disks_unread" = "Устройство не вернуло список дисков, поэтому на диске, который не был смонтирован, могли остаться файлы TimeCapsuleSMB. Их удалит последующее удаление.";
 "backend.summary.update_required" = "Требуется обновление.";
 "backend.summary.version_metadata_unavailable" = "Метаданные версии недоступны.";
 "backend.summary.version_supported" = "Эта версия TimeCapsuleSMB поддерживается.";
@@ -815,6 +816,7 @@
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "Если выполняется исправление диска, сначала подождите еще несколько минут: отключение устройства от питания прервет его.";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "Если общий доступ к файлам не работает, сначала запустите «Удалить». Эта операция удаляет файлы TimeCapsuleSMB с диска, включая еще не перенесенные метаданные Samba предыдущей версии, например теги Finder; ваши файлы остаются на диске.";
 "backend.recovery.step.If it fails again, the disk may be failing." = "Если снова не удастся, диск, возможно, неисправен.";
+"backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "Если та же ошибка повторится, перезагрузите устройство, затем снова запустите «Установить/обновить Samba».";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "Если та же ошибка повторится, запустите «Исправление диска» для этого диска, затем снова запустите «Установить/обновить Samba».";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Если это повторится, попробуйте отключить устройство от питания на 10 секунд, снова подключить и подождать 2 минуты.";
 "backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "Если диска нет, снова запустите «Переформатировать внутренний диск».";
@@ -1108,6 +1110,8 @@
 "backend.recovery.deploy.unsupported_device.message" = "Эта модель AirPort не может запускать TimeCapsuleSMB.";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "Внутренний диск не обнаружен";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "Устройство не сообщило ни об одном внутреннем диске.";
+"backend.recovery.deploy.deploy_disks_unreadable.title" = "Не удалось прочитать список дисков";
+"backend.recovery.deploy.deploy_disks_unreadable.message" = "Служба AirPort от Apple на устройстве не вернула список дисков во время установки. Samba остановлен на время установки и сейчас не работает.";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "USB-диск не обнаружен";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "У AirPort Extreme нет внутреннего диска, а устройство не сообщило ни об одном USB-диске.";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "Диск не готов к установке";
@@ -1324,6 +1328,8 @@
 "backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "Устройство уже стирает этот диск, возможно, безопасным стиранием, запущенным в Утилите AirPort, которое может занять несколько часов. Таблица разделов диска стерта, поэтому его тома нигде не отображаются, а общий доступ к файлам останется выключенным до перезагрузки устройства. Перезагрузка устройства сейчас может сделать диск непригодным.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Служба Apple ACPd остановилась во время переформатирования";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "Служба AirPort от Apple (ACPd) на устройстве перестала отвечать после того, как таблица разделов диска была стерта, поэтому устройство не может перезагрузиться само. Это ошибка в прошивке Apple, а не в TimeCapsuleSMB.";
+"backend.recovery.disks_unreadable.title" = "Не удалось прочитать список дисков";
+"backend.recovery.disks_unreadable.message" = "Служба AirPort от Apple на устройстве не вернула список дисков, поэтому неизвестно, какие диски подключены.";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "У этого устройства нет внутреннего диска";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "«Переформатировать внутренний диск» форматирует внутренний диск Time Capsule, а у этого устройства его нет.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "Диск перестал отвечать во время переформатирования";

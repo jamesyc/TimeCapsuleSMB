@@ -52,6 +52,7 @@ from timecapsulesmb.services.runtime import (
     PROBE_STATUS_ERROR_CODES,
     SSH_PASSWORD_REJECTED_MESSAGE,
     DeviceAccessError,
+    acpd_silence,
     confirm_device_address,
     left_network_error,
     ssh_password_error,
@@ -528,6 +529,9 @@ def run_configure_flow(
         )
     elif probe.ssh_status in (SshAccessStatus.TRANSPORT_FAILED, SshAccessStatus.LOCAL_NETWORK_FILTERED):
         callbacks.update(ssh_final_reachable=probe.ssh_port_reachable)
+        silence = acpd_silence(probe, connection)
+        if silence is not None:
+            raise ConfigureFlowError(str(silence), code=silence.code, debug=silence.detail)
         if probe.timeout is not None:
             # The device did not answer in time: the timeout stays the cause.
             raise ConfigureFlowError(probe.error or str(probe.timeout), code=ErrorCode.REMOTE_ERROR) from probe.timeout

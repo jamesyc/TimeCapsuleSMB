@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
     const char *key = getenv("TC_TEST_ACP_KEY");
     const char *value = "";
     int i;
-    if (argc != 3 || (strcmp(argv[1], "-q") && strcmp(argv[1], "-A"))) return 91;
+    if (argc != 3 || strcmp(argv[1], "-q")) return 91;
     if (!key) key = "syAP";
     if (!mode || !key_selected(key, argv[2])) mode = "normal";
     if (!strcmp(mode, "ignore_term")) signal(SIGTERM, SIG_IGN);

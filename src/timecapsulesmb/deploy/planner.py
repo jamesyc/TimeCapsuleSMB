@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.deploy.commands import (
     EnsureVolumeMountedAction,
     InstallPermissionsAction,
@@ -120,6 +121,9 @@ class UninstallPlan:
     reboot_required: bool
     wait_after_reboot: bool
     post_uninstall_checks: list[PlannedCheck]
+    # What the removal could not reach, for the app's result
+    # (services.maintenance.prepare_uninstall).
+    unreached: tuple[Summary, ...] = ()
 
 
 RUNTIME_ACTIVATION_CHECKS = [

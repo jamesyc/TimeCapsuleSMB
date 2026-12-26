@@ -433,6 +433,7 @@
 "backend.summary.telemetry_enabled" = "Telemetrie ist aktiviert.";
 "backend.summary.uninstall_completed" = "Deinstallation abgeschlossen.";
 "backend.summary.uninstall_unverified" = "Deinstallation ohne Überprüfung nach dem Neustart abgeschlossen.";
+"backend.summary.uninstall_disks_unread" = "Das Gerät hat seine Liste der Festplatten nicht zurückgegeben, daher sind auf einer nicht eingebundenen Festplatte möglicherweise noch Dateien von TimeCapsuleSMB vorhanden. Eine spätere Deinstallation entfernt sie.";
 "backend.summary.update_required" = "Update erforderlich.";
 "backend.summary.version_metadata_unavailable" = "Versionsmetadaten sind nicht verfügbar.";
 "backend.summary.version_supported" = "Diese Version von TimeCapsuleSMB wird unterstützt.";
@@ -815,6 +816,7 @@
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "Wenn eine Festplattenreparatur läuft, warten Sie zuerst noch ein paar Minuten: Das Trennen vom Strom bricht sie ab.";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "Wenn die Dateifreigabe nicht funktioniert, führen Sie zuerst „Deinstallieren“ aus. Es entfernt die Dateien von TimeCapsuleSMB von der Festplatte, auch die Samba-Metadaten einer früheren Version, die noch nicht migriert sind, etwa Finder-Tags; Ihre Dateien bleiben auf der Festplatte.";
 "backend.recovery.step.If it fails again, the disk may be failing." = "Wenn es erneut fehlschlägt, fällt die Festplatte möglicherweise aus.";
+"backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "Wenn es auf dieselbe Weise fehlschlägt, starten Sie das Gerät neu und führen Sie dann „Samba installieren / aktualisieren“ erneut aus.";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "Wenn es auf dieselbe Weise fehlschlägt, führen Sie die „Festplattenreparatur“ für die Festplatte und danach erneut „Samba installieren / aktualisieren“ aus.";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Wenn das erneut passiert, versuchen Sie, das Gerät 10 Sekunden lang vom Strom zu trennen, es wieder anzuschließen und 2 Minuten zu warten.";
 "backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "Fehlt sie, führen Sie „Interne Festplatte neu formatieren“ erneut aus.";
@@ -1108,6 +1110,8 @@
 "backend.recovery.deploy.unsupported_device.message" = "Dieses AirPort-Modell kann TimeCapsuleSMB nicht ausführen.";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "Keine interne Festplatte erkannt";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "Das Gerät hat keine interne Festplatte gemeldet.";
+"backend.recovery.deploy.deploy_disks_unreadable.title" = "Die Liste der Festplatten konnte nicht gelesen werden";
+"backend.recovery.deploy.deploy_disks_unreadable.message" = "Der AirPort-Dienst von Apple auf dem Gerät hat während der Installation seine Liste der Festplatten nicht zurückgegeben. Samba wurde für die Installation beendet und läuft gerade nicht.";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "Keine USB-Festplatte erkannt";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "Eine AirPort Extreme hat keine interne Festplatte, und das Gerät hat keine USB-Festplatte gemeldet.";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "Die Festplatte ist nicht bereit für die Installation";
@@ -1324,6 +1328,8 @@
 "backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "Das Gerät löscht diese Festplatte bereits, vielleicht mit einem sicheren Löschen, das im AirPort-Dienstprogramm gestartet wurde und Stunden dauern kann. Die Partitionstabelle der Festplatte ist gelöscht, sodass ihre Datenträger nirgends angezeigt werden, und die Dateifreigabe bleibt aus, bis das Gerät neu startet. Ein Neustart des Geräts jetzt könnte die Festplatte unbrauchbar machen.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Apple ACPd ist beim Neuformatieren ausgefallen";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "Der AirPort-Dienst von Apple (ACPd) auf dem Gerät antwortet nicht mehr, nachdem die Partitionstabelle der Festplatte gelöscht wurde, daher kann sich das Gerät nicht selbst neu starten. Das ist ein Fehler in der Firmware von Apple, nicht in TimeCapsuleSMB.";
+"backend.recovery.disks_unreadable.title" = "Die Liste der Festplatten konnte nicht gelesen werden";
+"backend.recovery.disks_unreadable.message" = "Der AirPort-Dienst von Apple auf dem Gerät hat seine Liste der Festplatten nicht zurückgegeben, daher ist nicht bekannt, welche Festplatten angeschlossen sind.";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "Dieses Gerät hat keine interne Festplatte";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "„Interne Festplatte neu formatieren“ formatiert die interne Festplatte einer Time Capsule, und dieses Gerät hat keine.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "Die Festplatte hat beim Neuformatieren nicht mehr reagiert";

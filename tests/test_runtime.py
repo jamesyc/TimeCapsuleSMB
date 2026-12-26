@@ -32,6 +32,7 @@ from timecapsulesmb.core.paths import AppPaths
 from timecapsulesmb.services import runtime as service_runtime
 from timecapsulesmb.services.runtime import resolve_env_connection
 from timecapsulesmb.device.compat import classify_device_compatibility
+from timecapsulesmb.device.acp import AcpNoAnswer
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.probe import AirportAcpReading, ProbeResult, ProbedDeviceState, SshAccessStatus
@@ -1932,6 +1933,42 @@ class ProbeTimeoutErrorTests(unittest.TestCase):
         self.assertEqual(error.code, ErrorCode.REMOTE_ERROR)
         self.assertIs(error.__cause__, timeout)
         self.assertTrue(bare_timeout(error))
+
+    RUNNING = "  107 1 15 S 0 select 0:00.32 sshd\n  190 1 15 Sa 8 kqread 0:00.00 ACPd\ntcapsule-ps: end\n"
+    STUCK = RUNNING.replace("tcapsule-ps: end", "  421 379 39 D 127 biolock 0:00.00 mount_hfs\ntcapsule-ps: end")
+
+    def acp_left_waiting(self, *, answers: bool | Exception, listing: str = RUNNING) -> DeviceError:
+        """The error of a probe whose model read ACPd left waiting; `answers`
+        is ACPd's answer to the syUT read after it."""
+        waiting = AcpNoAnswer("acp -q syAP got no answer from the device's AirPort service within 30 seconds")
+        probe = ProbeResult(ssh_status=SshAccessStatus.TRANSPORT_FAILED, error=str(waiting), os_name="",
+                            os_release="", arch="", elf_endianness="unknown", timeout=waiting)
+        with mock.patch("timecapsulesmb.device.acpd.acpd_answers", side_effect=[answers]), \
+                mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing):
+            return service_runtime.probe_failure_error(probe, SshConnection("root@10.0.0.2", "pw", ""))
+
+    def test_a_model_read_that_acpd_left_waiting_names_what_holds_it(self) -> None:
+        for name, listing, code in (
+            ("ACPd itself", self.RUNNING, ErrorCode.ACPD_BROKEN),
+            ("a disk behind it", self.STUCK, ErrorCode.DISK_NOT_RESPONDING),
+            ("a stuck disk with an ACPd that still answers", self.STUCK, ErrorCode.DISK_NOT_RESPONDING),
+        ):
+            with self.subTest(name):
+                error = self.acp_left_waiting(answers="still answers" in name, listing=listing)
+                self.assertEqual(error.code, code)
+                self.assertFalse(service_runtime.wifi_link_error(error, known=True))
+
+    def test_a_model_read_acpd_only_answered_late_keeps_the_timeout(self) -> None:
+        error = self.acp_left_waiting(answers=True)
+        self.assertEqual(error.code, ErrorCode.REMOTE_ERROR)
+        self.assertIsInstance(error.__cause__, AcpNoAnswer)
+        # SSH brought the device's own verdict back: the link is not slow.
+        self.assertFalse(service_runtime.wifi_link_error(error, known=True))
+
+    def test_a_model_read_followed_by_a_dead_link_is_the_link_s(self) -> None:
+        with self.assertRaises(AcpNoAnswer) as raised:
+            self.acp_left_waiting(answers=SshCommandTimeout("Timed out waiting for ssh command to finish: acp"))
+        self.assertTrue(service_runtime.wifi_link_error(raised.exception, known=True))
 
     def test_a_probe_whose_connection_closed_keeps_its_own_code(self) -> None:
         probe = ProbeResult(ssh_status=SshAccessStatus.TRANSPORT_FAILED, error="Connection closed by remote host",

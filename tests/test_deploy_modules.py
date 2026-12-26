@@ -5,7 +5,6 @@ import subprocess
 import sys
 import tempfile
 import os
-import plistlib
 import re
 import unittest
 from contextlib import ExitStack
@@ -90,6 +89,11 @@ from timecapsulesmb.deploy.verify import (
     verify_post_uninstall,
 )
 from timecapsulesmb.core.config import AppConfig
+from tests.acp_replies import device_acp, failed_get
+from timecapsulesmb.device.wipe import GptVerdict
+from tests.disk_lists import (
+    INTERNAL, INTERNAL_BLANK, INTERNAL_FAILED, USB_BLANK, found_text, list_of,
+)
 from tests.device_ps import FakePs, process, stop_stuck_line, stuck_stop_output
 from timecapsulesmb.device.processes import (
     PS_CAPTURE_COMMAND,
@@ -122,8 +126,6 @@ from timecapsulesmb.device.probe import (
     _parse_link_plan,
     apple_bonjour_host_label,
     derive_runtime_naming_identity,
-    extract_airport_identity_from_acp_output,
-    extract_airport_identity_from_text,
     probe_remote_runtime_naming_identity_conn,
     probe_device_conn,
     probe_managed_runtime_conn,
@@ -131,10 +133,8 @@ from timecapsulesmb.device.probe import (
     probe_managed_mdns_conn,
     probe_managed_rsync_conn,
     probe_managed_smbd_conn,
-    probe_remote_airport_identity_conn,
 )
 from timecapsulesmb.device.storage import (
-    MaStDiscoveryResult,
     MaStVolume,
     PayloadHome,
     PayloadHomeSelection,
@@ -369,94 +369,6 @@ class DeployModuleTests(unittest.TestCase):
         with boot_asset_path("boot.sh") as path:
             self.assertEqual(load_boot_asset_text("boot.sh"), path.read_text())
 
-    def test_extract_airport_identity_from_text_finds_time_capsule_model(self) -> None:
-        result = extract_airport_identity_from_text("prefix\x00psyAM\x00pTimeCapsule6,113\x00suffix")
-        self.assertEqual(result.model, "TimeCapsule6,113")
-        self.assertEqual(result.syap, "113")
-        self.assertIn("TimeCapsule6,113", result.detail)
-
-    def test_extract_airport_identity_from_text_ignores_garbage(self) -> None:
-        result = extract_airport_identity_from_text("prefix\x00not a model\x00suffix")
-        self.assertIsNone(result.model)
-        self.assertIsNone(result.syap)
-        self.assertIn("no supported AirPort model", result.detail)
-
-    def test_extract_airport_identity_from_text_finds_airport_extreme_model(self) -> None:
-        result = extract_airport_identity_from_text("prefix\x00psyAM\x00pAirPort7,120\x00suffix")
-        self.assertEqual(result.model, "AirPort7,120")
-        self.assertEqual(result.syap, "120")
-        self.assertIn("AirPort7,120", result.detail)
-
-    def test_extract_airport_identity_from_acp_output_parses_labeled_hex_syap_and_model(self) -> None:
-        result = extract_airport_identity_from_acp_output("syAP=0x00000077\nsyAM=TimeCapsule8,119\n")
-        self.assertEqual(result.model, "TimeCapsule8,119")
-        self.assertEqual(result.syap, "119")
-
-    def test_extract_airport_identity_from_acp_output_parses_airport_extreme_model(self) -> None:
-        result = extract_airport_identity_from_acp_output("syAP=0x00000078\nsyAM=AirPort7,120\n")
-        self.assertEqual(result.model, "AirPort7,120")
-        self.assertEqual(result.syap, "120")
-
-    def test_extract_airport_identity_from_acp_output_parses_decimal_syap(self) -> None:
-        result = extract_airport_identity_from_acp_output("syAP=113\n")
-        self.assertEqual(result.model, "TimeCapsule6,113")
-        self.assertEqual(result.syap, "113")
-
-    def test_extract_airport_identity_from_acp_output_parses_unlabeled_numeric_syap(self) -> None:
-        result = extract_airport_identity_from_acp_output("noise\n0x00000077\n")
-        self.assertEqual(result.model, "TimeCapsule8,119")
-        self.assertEqual(result.syap, "119")
-
-    def test_extract_airport_identity_from_acp_output_ignores_punctuated_unlabeled_numeric_like_lines(self) -> None:
-        result = extract_airport_identity_from_acp_output("119:\n113/extra\n")
-        self.assertIsNone(result.model)
-        self.assertIsNone(result.syap)
-        self.assertIn("no supported AirPort identity found", result.detail)
-
-    def test_extract_airport_identity_from_acp_output_derives_syap_from_model_without_syap(self) -> None:
-        result = extract_airport_identity_from_acp_output("syAM=TimeCapsule6,106\n")
-        self.assertEqual(result.model, "TimeCapsule6,106")
-        self.assertEqual(result.syap, "106")
-
-    def test_extract_airport_identity_from_acp_output_reports_model_syap_mismatch(self) -> None:
-        result = extract_airport_identity_from_acp_output("syAP=0x00000078\nsyAM=TimeCapsule8,119\n")
-        self.assertIsNone(result.model)
-        self.assertIsNone(result.syap)
-        self.assertIn("expects syAP 119, got 120", result.detail)
-
-    def test_extract_airport_identity_from_acp_output_reports_malformed_syap_without_model(self) -> None:
-        result = extract_airport_identity_from_acp_output("syAP=not-a-number\n")
-        self.assertIsNone(result.model)
-        self.assertIsNone(result.syap)
-        self.assertIn("not parseable", result.detail)
-
-    def test_probe_remote_airport_identity_reads_optional_mac_in_one_session(self) -> None:
-        import shlex
-        from timecapsulesmb.device import probe
-        connection = SshConnection("host", "pw", "-o foo")
-        with tempfile.TemporaryDirectory() as tmp:
-            acp = Path(tmp) / "acp"
-            for status, expected in ((0, "02:aa:bb:cc:dd:ee"), (1, None)):
-                with self.subTest(mac_status=status):
-                    # Execute the real remote shell with a stand-in ACP that accepts
-                    # only read-only queries. Failed waMA output must not be trusted.
-                    acp.write_text("#!/bin/sh\ncase \"$1:$2\" in\n"
-                        "-q:syAP) echo 0x00000071;;\n"
-                        "-q:syAM) echo TimeCapsule6,113;;\n"
-                        f"-q:waMA) echo 02-AA-BB-CC-DD-EE; exit {status};;\n"
-                        "*) exit 99;;\nesac\n")
-                    acp.chmod(0o755)
-                    def execute(_connection, command, **kwargs):
-                        return subprocess.run(shlex.split(command), capture_output=True, text=True, **kwargs)
-                    with mock.patch.object(probe, "DEVICE_ACP_PATH", str(acp)), mock.patch.object(
-                        probe, "run_ssh", side_effect=execute
-                    ) as ssh:
-                        result = probe_remote_airport_identity_conn(connection)
-                    self.assertEqual(result.model, "TimeCapsule6,113")
-                    self.assertEqual(result.syap, "113")
-                    self.assertEqual(result.airport_mac, expected)
-                    self.assertEqual(ssh.call_count, 1)
-
     def test_runtime_naming_identity_derives_effective_names(self) -> None:
         result = derive_runtime_naming_identity("A.B.'s AirPort Time Capsule", "Time Capsule.local")
 
@@ -473,28 +385,27 @@ class DeployModuleTests(unittest.TestCase):
         self.assertEqual(result.mdns_host_label, "timecapsule")
         self.assertEqual(result.netbios_name, "TimeCapsule")
 
+    def read_naming(self, hostname: str = "time-capsule.local\n", **printed: str):
+        answer = hostname if isinstance(hostname, Exception) else None
+        with mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=device_acp(**printed)), \
+                mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=answer,
+                           return_value=subprocess.CompletedProcess(["ssh"], 0, hostname, "")) as run_ssh:
+            result = probe_remote_runtime_naming_identity_conn(SshConnection("host", "pw", "-o foo"))
+        run_ssh.assert_called_once_with(mock.ANY, "/bin/hostname", timeout=30)
+        return result
+
     def test_probe_remote_runtime_naming_identity_reads_acp_and_hostname(self) -> None:
-        proc = mock.Mock(stdout="system_name=Time Capsule\nhostname=time-capsule.local\n", returncode=0)
-        connection = SshConnection("host", "pw", "-o foo")
-        with mock.patch("timecapsulesmb.device.probe.run_ssh", return_value=proc) as run_ssh_mock:
-            result = probe_remote_runtime_naming_identity_conn(connection)
+        result = self.read_naming("Warning: added host key\ntime-capsule.local\n", syNm="Time Capsule\n")
 
         self.assertEqual(result.system_name, "Time Capsule")
         self.assertEqual(result.hostname, "time-capsule.local")
         self.assertEqual(result.mdns_instance_name, "Time Capsule")
         self.assertEqual(result.mdns_host_label, "time-capsule")
         self.assertEqual(result.netbios_name, "time-capsule")
-        command = run_ssh_mock.call_args.args[1]
-        self.assertIn("/usr/bin/acp -q syNm", command)
-        self.assertIn("/usr/bin/acp -q syDN", command)
-        self.assertIn("/bin/hostname", command)
 
     def test_probe_remote_runtime_naming_identity_fails_on_remote_error(self) -> None:
-        proc = mock.Mock(stdout="", returncode=1)
-        connection = SshConnection("host", "pw", "-o foo")
-        with mock.patch("timecapsulesmb.device.probe.run_ssh", return_value=proc):
-            with self.assertRaisesRegex(RuntimeError, "could not read runtime naming identity: rc=1"):
-                probe_remote_runtime_naming_identity_conn(connection)
+        with self.assertRaisesRegex(SshError, "hostname: not found"):
+            self.read_naming(SshError("hostname: not found"), syNm="Time Capsule\n")
 
     def test_runtime_naming_identity_keeps_apples_label_whitespace(self) -> None:
         # Apple advertises syNm byte for byte as its default Bonjour name,
@@ -587,56 +498,25 @@ class DeployModuleTests(unittest.TestCase):
         self.assertEqual((named.mdns_instance_name, named.mdns_host_label), ("Office", "office"))
 
     def test_probe_remote_runtime_naming_identity_keeps_syNm_bytes(self) -> None:
-        import shlex
-        from timecapsulesmb.device import probe
-        connection = SshConnection("host", "pw", "-o foo")
-        with tempfile.TemporaryDirectory() as tmp:
-            acp, value, radio, system_dns = Path(tmp) / "acp", Path(tmp) / "syNm", Path(tmp) / "raMA", Path(tmp) / "syDN"
-            # Execute the real remote shell; command substitution drops only the
-            # trailing newline, and the parser must not trim what is left. A
-            # failed query prints its error on stderr and still exits zero, as
-            # both NetBSD 4 and NetBSD 6 do for an unset syDN.
-            acp.write_text("#!/bin/sh\nshow() {\n  case \"$(cat \"$1\")\" in\n"
-                           "    \"### get \"*) cat \"$1\" >&2;;\n    *) cat \"$1\";;\n  esac\n}\n"
-                           "case \"$1:$2\" in\n"
-                           f"-q:syNm) show {shlex.quote(str(value))};;\n"
-                           f"-q:syDN) show {shlex.quote(str(system_dns))};;\n"
-                           f"-q:raMA) show {shlex.quote(str(radio))};;\n"
-                           "-q:waMA) echo E8:8D:28:58:F1:5C;;\n*) exit 99;;\nesac\n")
-            acp.chmod(0o755)
-            def execute(_connection, command, **kwargs):
-                return subprocess.run(shlex.split(command), capture_output=True, text=True, encoding="utf-8", **kwargs)
-            unset = "### get 'syDN' failed: <<UNKNOWN FORMAT CONVERSION CODE %m>>"
-            cases = [
-                (" AirPort Time\u00a0Capsule ", unset, "E8:8D:28:61:9B:7D", "airport-time-capsule"),
-                ("   ", unset, "E8:8D:28:61:9B:7D", "base-station-619b7d"),
-                ("   ", unset, "### get 'raMA' failed: <<UNKNOWN FORMAT CONVERSION CODE %m>>", "base-station-58f15c"),
-                ("Capsule\u2028Office ", unset, "E8:8D:28:61:9B:7D", "capsule-office"),
-                ("AirPort Time Capsule", "Dn Test.Name\u2019s", "E8:8D:28:61:9B:7D", "dn-test-names"),
-                ("AirPort Time Capsule", "!!!", "E8:8D:28:61:9B:7D", "airport-time-capsule"),
-                ("AirPort Time Capsule", "", "E8:8D:28:61:9B:7D", "airport-time-capsule"),  # cleared
-            ]
-            for name, system_dns_name, radio_mac, host in cases:
-                with self.subTest(name=name, system_dns_name=system_dns_name, radio_mac=radio_mac):
-                    value.write_text(name + "\n", encoding="utf-8")
-                    system_dns.write_text(system_dns_name + "\n", encoding="utf-8")
-                    radio.write_text(radio_mac + "\n", encoding="utf-8")
-                    with mock.patch.object(probe, "DEVICE_ACP_PATH", str(acp)), mock.patch.object(
-                        probe, "run_ssh", side_effect=execute
-                    ):
-                        result = probe_remote_runtime_naming_identity_conn(connection)
-                    self.assertEqual(result.system_name, name)
-                    self.assertEqual(result.system_dns_name, None if system_dns_name == unset else system_dns_name or None)
-                    self.assertEqual(result.mdns_instance_name, name)
-                    self.assertEqual(result.mdns_host_label, host)
-
-    def test_probe_remote_runtime_naming_identity_strips_only_line_endings(self) -> None:
-        proc = mock.Mock(stdout="system_name= Capsule \r\nhostname= time-capsule.local \r\n", returncode=0)
-        with mock.patch("timecapsulesmb.device.probe.run_ssh", return_value=proc):
-            result = probe_remote_runtime_naming_identity_conn(SshConnection("host", "pw", "-o foo"))
-        self.assertEqual(result.mdns_instance_name, " Capsule ")
-        self.assertEqual(result.hostname, "time-capsule.local")
-        self.assertEqual(result.mdns_host_label, "capsule")
+        unset, radio = failed_get("syDN"), "E8:8D:28:61:9B:7D\n"
+        cases = [
+            (" AirPort Time\u00a0Capsule ", unset, radio, "airport-time-capsule"),
+            ("   ", unset, radio, "base-station-619b7d"),
+            ("   ", unset, failed_get("raMA"), "base-station-58f15c"),
+            ("Capsule\u2028Office ", unset, radio, "capsule-office"),
+            ("AirPort Time Capsule", "Dn Test.Name\u2019s\n", radio, "dn-test-names"),
+            ("AirPort Time Capsule", "!!!\n", radio, "airport-time-capsule"),
+            ("AirPort Time Capsule", "\n", radio, "airport-time-capsule"),  # cleared
+        ]
+        for name, system_dns_name, radio_mac, host in cases:
+            with self.subTest(name=name, system_dns_name=system_dns_name, radio_mac=radio_mac):
+                result = self.read_naming(
+                    syNm=f"{name}\n", syDN=system_dns_name, raMA=radio_mac, waMA="E8:8D:28:58:F1:5C\n")
+                self.assertEqual(result.system_name, name)
+                self.assertEqual(result.system_dns_name,
+                                 None if system_dns_name == unset else system_dns_name.strip() or None)
+                self.assertEqual(result.mdns_instance_name, name)
+                self.assertEqual(result.mdns_host_label, host)
 
     def test_deployment_uses_one_native_runtime_and_small_boot_scripts(self) -> None:
         plan = self._prepared_deploy_plan().plan
@@ -661,8 +541,8 @@ class DeployModuleTests(unittest.TestCase):
         self.assertEqual(
             mount_mock.call_args_list,
             [
-                mock.call(connection, internal.volume_root, internal.device_path, wait_seconds=17, claims=claims),
-                mock.call(connection, external.volume_root, external.device_path, wait_seconds=17, claims=claims),
+                mock.call(connection, internal.volume_root, wait_seconds=17, claims=claims),
+                mock.call(connection, external.volume_root, wait_seconds=17, claims=claims),
             ],
         )
 
@@ -2640,7 +2520,7 @@ class DeployModuleTests(unittest.TestCase):
         self.assertIn("/Volumes/dk2 was not mounted before the upload", raised.exception.detail)
 
         mount_mock.assert_called_once_with(
-            connection, "/Volumes/dk2", "/dev/dk2", wait_seconds=DEFAULT_APPLE_MOUNT_WAIT_SECONDS, claims=mock.ANY,
+            connection, "/Volumes/dk2", wait_seconds=DEFAULT_APPLE_MOUNT_WAIT_SECONDS, claims=mock.ANY,
         )
         upload_mock.assert_not_called()
 
@@ -5488,17 +5368,19 @@ describe_managed_smbd_status "" ""
                 claims.record(home.volume_root)
             return PayloadHomeSelection(home, ())
 
-        return prepare_deployment_plan(
-            SshConnection("host", "pw", ""),
-            None,
-            DeployPayloadContext(None, "netbsd6_samba4", False, DEPLOY_STARTUP_REBOOT_THEN_VERIFY, False),
-            dry_run=False,
-            payload_dir_name=".samba4",
-            mount_wait_seconds=30,
-            wait_for_mast_volumes=mock.Mock(return_value=MaStDiscoveryResult((mock.Mock(),), 1, "")),
-            select_payload_home=select,
-            artifacts=DeployArtifactPaths(Path("bin/smbd"), Path("bin/xattr-hfs-migrate"), Path("bin/rsync"), Path("bin/service")),
-        )
+        with mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"):
+            return prepare_deployment_plan(
+                SshConnection("host", "pw", ""),
+                None,
+                DeployPayloadContext(None, "netbsd6_samba4", False, DEPLOY_STARTUP_REBOOT_THEN_VERIFY, False),
+                dry_run=False,
+                payload_dir_name=".samba4",
+                mount_wait_seconds=30,
+                wait_for_mast_volumes=mock.Mock(return_value=list_of(INTERNAL)),
+                select_payload_home=select,
+                artifacts=DeployArtifactPaths(
+                    Path("bin/smbd"), Path("bin/xattr-hfs-migrate"), Path("bin/rsync"), Path("bin/service")),
+            )
 
     def test_deployment_plan_guards_reuse_the_claim_that_chose_the_payload_home(self) -> None:
         prepared = self._plan_after_selection(claim=True)
@@ -5656,7 +5538,16 @@ describe_managed_smbd_status "" ""
 class NoDiskErrorTests(unittest.TestCase):
     """An empty MaSt means different things on a Time Capsule and an Extreme."""
 
-    EMPTY_MAST = MaStDiscoveryResult((), 10, "MaSt=<plist><array/></plist>")
+    EMPTY_MAST = list_of(attempts=10)
+    CONNECTION = SshConnection("root@10.0.0.2", "pw", "")
+
+    def no_volume_error(self, found, *, listing="", gpt="blank", no_internal_disk=False):
+        """mast_no_volume_error on a device with these processes, where `gpt
+        show` finds `gpt` on each disk (self.gpt)."""
+        with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing), \
+                mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn",
+                           return_value=GptVerdict(gpt)) as self.gpt:
+            return mast_no_volume_error(found, connection=self.CONNECTION, no_internal_disk=no_internal_disk)
 
     def compatibility(self, syaps: tuple[str, ...] = (), models: tuple[str, ...] = ()) -> DeviceCompatibility:
         return DeviceCompatibility(
@@ -5679,30 +5570,36 @@ class NoDiskErrorTests(unittest.TestCase):
         self.assertFalse(device_has_no_internal_disk(None))
 
     def test_empty_mast_on_an_extreme_asks_for_a_usb_disk(self) -> None:
-        error = mast_no_volume_error(self.EMPTY_MAST, no_internal_disk=True)
+        error = self.no_volume_error(self.EMPTY_MAST, no_internal_disk=True)
 
         self.assertEqual(error.code, "deploy_no_usb_disk_detected")
         self.assertTrue(str(error).startswith("No USB disk was detected."))
         self.assertEqual(error.detail, "After 10 MaSt queries spaced 3 seconds apart.")
 
     def test_empty_mast_on_a_time_capsule_still_reports_the_internal_disk(self) -> None:
-        error = mast_no_volume_error(self.EMPTY_MAST)
+        error = self.no_volume_error(self.EMPTY_MAST)
 
         self.assertEqual(error.code, "deploy_no_disk_detected")
         self.assertIn("No internal disk was detected", str(error))
 
     def test_an_unformatted_usb_disk_on_an_extreme_is_a_partition_problem(self) -> None:
-        raw = plistlib.dumps([{"deviceName": "sd0", "name": "USB HDD", "builtin": False, "partitions": []}]).decode()
-        error = mast_no_volume_error(MaStDiscoveryResult((), 1, raw), no_internal_disk=True)
+        error = self.no_volume_error(list_of(USB_BLANK), no_internal_disk=True)
 
         self.assertEqual(error.code, "deploy_no_hfs_partition")
+
+    def test_a_read_without_a_list_is_not_an_empty_one(self) -> None:
+        # Neither "no disk" (reseat it) nor "no USB disk" (connect one).
+        for text in ("", failed_get("MaSt"), "<?xml version=\"1.0\"?>\n<plist><array>"):
+            for no_internal_disk in (False, True):
+                with self.subTest(text=text, no_internal_disk=no_internal_disk):
+                    error = self.no_volume_error(found_text(text, attempts=10), no_internal_disk=no_internal_disk)
+                    self.assertEqual(error.code, "disks_unreadable")
 
     def test_an_empty_mast_behind_a_stuck_diskd_is_a_disk_that_stopped_responding(self) -> None:
         # Apple's diskd stuck on the disk lists nothing: that is not "no
         # disk", whose card asks to reseat it. A stuck checker keeps its own code.
         from timecapsulesmb.device.processes import PS_LISTING_END
 
-        connection = SshConnection("root@10.0.0.2", "pw", "")
         cases = (
             ("diskd on any wait channel", "  204 1 204 D 572 tstile 0:03.00 diskd", False, "disk_not_responding"),
             ("diskd on an Extreme", "  204 1 204 D 572 xscmd 0:03.00 diskd", True, "disk_not_responding"),
@@ -5714,8 +5611,7 @@ class NoDiskErrorTests(unittest.TestCase):
         for name, row, no_internal_disk, code in cases:
             with self.subTest(name):
                 listing = "" if row is None else f"{row}\n{PS_LISTING_END}"
-                with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing):
-                    error = mast_no_volume_error(self.EMPTY_MAST, no_internal_disk=no_internal_disk, connection=connection)
+                error = self.no_volume_error(self.EMPTY_MAST, listing=listing, no_internal_disk=no_internal_disk)
                 expected = "deploy_no_usb_disk_detected" if no_internal_disk and code == "deploy_no_disk_detected" else code
                 self.assertEqual(error.code, expected)
                 if code.endswith("not_responding"):
@@ -5729,27 +5625,14 @@ class NoDiskErrorTests(unittest.TestCase):
         # responding. A failed Seagate keeps its own verdict, which offers none.
         from timecapsulesmb.device.processes import PS_LISTING_END
 
-        connection = SshConnection("root@10.0.0.2", "pw", "")
         stuck = f"  204 1 204 D 572 tstile 0:03.00 diskd\n{PS_LISTING_END}"
-        partitionless = plistlib.dumps(
-            [{"deviceName": "wd0", "name": "Internal", "builtin": True, "size": 1907729, "partitions": []}],
-        ).decode()
-        seagate = plistlib.dumps(
-            [{"deviceName": "wd0", "name": "Internal", "builtin": True, "size": 3950, "partitions": [],
-              "model": "ST2000DM001"}],
-        ).decode()
         # diskd waiting for kernel memory cannot list the disk either.
         memory = f"  377 1 39 D 127 vmmapva 0:00.40 diskd\n{PS_LISTING_END}"
         for listing, code in ((stuck, "disk_not_responding"), (memory, "kernel_memory_low")):
-            with self.subTest(code=code), \
-                    mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing), \
-                    mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn") as gpt:
-                error = mast_no_volume_error(MaStDiscoveryResult((), 1, partitionless), connection=connection)
-                self.assertEqual(error.code, code)
-                gpt.assert_not_called()
-        with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=stuck):
-            error = mast_no_volume_error(MaStDiscoveryResult((), 1, seagate), connection=connection)
-            self.assertEqual(error.code, "disk_seagate_failed")
+            with self.subTest(code=code):
+                self.assertEqual(self.no_volume_error(list_of(INTERNAL_BLANK), listing=listing).code, code)
+                self.gpt.assert_not_called()
+        self.assertEqual(self.no_volume_error(list_of(INTERNAL_FAILED), listing=stuck).code, "disk_seagate_failed")
 
     def test_a_sync_timeout_names_a_stuck_disk_and_keeps_any_other(self) -> None:
         from timecapsulesmb.device.processes import PS_LISTING_END

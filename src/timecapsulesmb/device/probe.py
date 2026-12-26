@@ -5,7 +5,7 @@ import shlex
 import subprocess
 import time
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, Union
@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Literal, Union
 from timecapsulesmb.transport import deadline as transport_deadline
 from timecapsulesmb.core.runtime_settings import COMPARED_FLASH_KEYS
 from timecapsulesmb.core.smb_config import parse_active_payload_dir
+from timecapsulesmb.device.acp import read_acp_conn
+from timecapsulesmb.device.command import ProgramNotStarted
 from timecapsulesmb.device.compat import compatibility_from_probe_result
 from timecapsulesmb.device.diskd import DiskdHandoff, parse_diskd_handoff
 from timecapsulesmb.device.errors import (
@@ -41,7 +43,6 @@ from timecapsulesmb.device.processes import (
 )
 from timecapsulesmb.core.net import endpoint_host
 from timecapsulesmb.integrations import acp
-from timecapsulesmb.integrations.acp import DEVICE_ACP_PATH
 from timecapsulesmb.transport.local import mac_network_filters, tcp_connect_error
 from timecapsulesmb.transport.errors import (
     SshAlgorithmNegotiationError,
@@ -51,7 +52,12 @@ from timecapsulesmb.transport.errors import (
     TransportError,
     ssh_connection_failed,
 )
-from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, close_ssh_masters, run_ssh
+from timecapsulesmb.transport.ssh import (
+    SshCommandTimeout,
+    SshConnection,
+    close_ssh_masters,
+    run_ssh,
+)
 from timecapsulesmb.core.config import (
     AIRPORT_IDENTITIES_BY_MODEL,
     AIRPORT_IDENTITIES_BY_SYAP,
@@ -883,106 +889,47 @@ def _summarize_elf_endianness_stdout(stdout: str | None, *, limit: int = 240) ->
     return escaped[: limit - 3] + "..."
 
 
-def extract_airport_identity_from_text(text: str) -> AirportIdentityProbeResult:
-    for model, identity in AIRPORT_IDENTITIES_BY_MODEL.items():
-        if model in text:
-            return AirportIdentityProbeResult(model=model, syap=identity.syap, detail=f"found AirPort model {model}")
-    return AirportIdentityProbeResult(model=None, syap=None, detail="no supported AirPort model found")
-
-
-def _parse_airport_syap_value(value: str) -> str | None:
-    stripped = value.strip()
-    if not re.fullmatch(r"(?:0[xX][0-9A-Fa-f]+|[0-9]+)", stripped):
-        return None
-    try:
-        syap = int(stripped, 0)
-    except ValueError:
-        return None
-    return str(syap)
-
-
-def _extract_airport_syap_from_acp_output(text: str) -> tuple[str | None, str | None]:
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        match = re.match(r"^syAP\s*=\s*(\S+)", line)
-        if match:
-            parsed = _parse_airport_syap_value(match.group(1))
-            if parsed is None:
-                return None, f"AirPort identity syAP was not parseable: {match.group(1)}"
-            return parsed, None
-
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not re.fullmatch(r"(?:0[xX][0-9A-Fa-f]+|[0-9]+)", line):
-            continue
-        parsed = _parse_airport_syap_value(line)
-        if parsed is not None:
-            return parsed, None
-
-    return None, None
-
-
-def extract_airport_identity_from_acp_output(text: str) -> AirportIdentityProbeResult:
-    model_result = extract_airport_identity_from_text(text)
-    syap, syap_error = _extract_airport_syap_from_acp_output(text)
-    if syap_error is not None and model_result.model is None:
-        return AirportIdentityProbeResult(model=None, syap=None, detail=syap_error)
-
-    if model_result.model is not None:
-        expected_syap = model_result.syap
-        if syap is not None and syap != expected_syap:
+def airport_identity(model: str | None, syap: str | None) -> AirportIdentityProbeResult:
+    """The device `acp -q syAM` and `acp -q syAP` name. Either one is enough;
+    two that disagree name none."""
+    by_model = AIRPORT_IDENTITIES_BY_MODEL.get((model or "").strip())
+    number = _airport_syap(syap)
+    unreadable = f"AirPort identity syAP was not parseable: {syap}" if syap and number is None else None
+    if by_model is not None:
+        if number is not None and number != by_model.syap:
             return AirportIdentityProbeResult(
-                model=None,
-                syap=None,
-                detail=f"AirPort identity mismatch: syAM {model_result.model} expects syAP {expected_syap}, got {syap}",
-            )
-        if syap_error is not None:
-            return AirportIdentityProbeResult(
-                model=model_result.model,
-                syap=model_result.syap,
-                detail=f"{model_result.detail}; {syap_error}",
-            )
-        return model_result
-
-    if syap is not None:
-        identity = AIRPORT_IDENTITIES_BY_SYAP.get(syap)
-        if identity is None:
-            return AirportIdentityProbeResult(model=None, syap=None, detail=f"unsupported AirPort syAP {syap}")
+                model=None, syap=None,
+                detail=f"AirPort identity mismatch: syAM {by_model.mdns_model} expects syAP {by_model.syap}, got {number}")
+        found = f"found AirPort model {by_model.mdns_model}"
         return AirportIdentityProbeResult(
-            model=identity.mdns_model,
-            syap=identity.syap,
-            detail=f"found AirPort syAP {identity.syap}",
-        )
+            model=by_model.mdns_model, syap=by_model.syap, detail=f"{found}; {unreadable}" if unreadable else found)
+    if number is None:
+        return AirportIdentityProbeResult(
+            model=None, syap=None, detail=unreadable or "no supported AirPort identity found")
+    by_syap = AIRPORT_IDENTITIES_BY_SYAP.get(number)
+    if by_syap is None:
+        return AirportIdentityProbeResult(model=None, syap=None, detail=f"unsupported AirPort syAP {number}")
+    return AirportIdentityProbeResult(
+        model=by_syap.mdns_model, syap=by_syap.syap, detail=f"found AirPort syAP {by_syap.syap}")
 
-    if syap_error is not None:
-        return AirportIdentityProbeResult(model=None, syap=None, detail=syap_error)
-    return AirportIdentityProbeResult(model=None, syap=None, detail="no supported AirPort identity found")
+
+def _airport_syap(value: str | None) -> str | None:
+    """syAP in decimal: `acp -q` prints it as 0x00000077."""
+    value = (value or "").strip()
+    return str(int(value, 16)) if re.fullmatch(r"0[xX][0-9A-Fa-f]+", value) else None
 
 
 def probe_remote_airport_identity_conn(connection: SshConnection) -> AirportIdentityProbeResult:
-    script = rf"""
-if [ ! -x {DEVICE_ACP_PATH} ]; then
-  exit 0
-fi
-{DEVICE_ACP_PATH} -q syAP 2>/dev/null
-{DEVICE_ACP_PATH} -q syAM 2>/dev/null
-# waMA is optional. Keep model output even if this property is unavailable.
-if airport_mac=$({DEVICE_ACP_PATH} -q waMA 2>/dev/null); then
-  printf '\n%s\n' "$airport_mac"
-fi
-exit 0
-"""
-    proc = run_ssh(connection, f"/bin/sh -c {shlex.quote(script)}", check=False, timeout=30)
-    if proc.returncode != 0:
-        return AirportIdentityProbeResult(model=None, syap=None, detail=f"could not read AirPort identity: rc={proc.returncode}")
-    if not proc.stdout:
-        return AirportIdentityProbeResult(model=None, syap=None, detail=f"AirPort identity unavailable: {DEVICE_ACP_PATH} missing or empty output")
-    identity = extract_airport_identity_from_acp_output(proc.stdout)
-    mac = next((value for line in proc.stdout.splitlines()
-                if (value := normalize_airport_mac(re.sub(r"^waMA\s*=\s*", "", line.strip())))), None)
-    return replace(identity, airport_mac=mac)
+    try:
+        syap, model, mac = (_acp_line(connection, key) for key in ("syAP", "syAM", "waMA"))
+    except ProgramNotStarted as exc:
+        return AirportIdentityProbeResult(model=None, syap=None, detail=f"AirPort identity unavailable: {exc}")
+    return replace(airport_identity(model, syap), airport_mac=normalize_airport_mac(mac))
+
+
+def _acp_line(connection: SshConnection, key: str) -> str | None:
+    value = read_acp_conn(connection, key).value
+    return value if isinstance(value, str) else None
 
 
 def _truncate_utf8(value: str, max_bytes: int) -> str:
@@ -1207,42 +1154,13 @@ def derive_runtime_naming_identity(
     )
 
 
-def _parse_runtime_naming_probe_output(text: str) -> RuntimeNamingIdentityProbeResult:
-    values: dict[str, str] = {}
-    # The device's sed already cut syNm at LF; U+2028 and spaces are label text.
-    for raw_line in text.split("\n"):
-        key, separator, value = raw_line.removesuffix("\r").partition("=")
-        if separator:
-            values[key.strip()] = value
-    return derive_runtime_naming_identity(values.get("system_name"), values.get("hostname"),
-                                          system_dns_name=values.get("system_dns_name"),
-                                          radio_mac=values.get("radio_mac"), airport_mac=values.get("airport_mac"))
-
-
 def probe_remote_runtime_naming_identity_conn(connection: SshConnection) -> RuntimeNamingIdentityProbeResult:
-    script = rf"""
-system_name=
-system_dns_name=
-radio_mac=
-airport_mac=
-if [ -x {DEVICE_ACP_PATH} ]; then
-  system_name=$({DEVICE_ACP_PATH} -q syNm 2>/dev/null | /usr/bin/sed -n '1p')
-  # An unset syDN prints its failure on stderr and exits 0.
-  system_dns_name=$({DEVICE_ACP_PATH} -q syDN 2>/dev/null | /usr/bin/sed -n '1p')
-  radio_mac=$({DEVICE_ACP_PATH} -q raMA 2>/dev/null | /usr/bin/sed -n '1p')
-  airport_mac=$({DEVICE_ACP_PATH} -q waMA 2>/dev/null | /usr/bin/sed -n '1p')
-fi
-hostname=$(/bin/hostname 2>/dev/null | /usr/bin/sed -n '1p')
-printf 'system_name=%s\n' "$system_name"
-printf 'system_dns_name=%s\n' "$system_dns_name"
-printf 'radio_mac=%s\n' "$radio_mac"
-printf 'airport_mac=%s\n' "$airport_mac"
-printf 'hostname=%s\n' "$hostname"
-"""
-    proc = run_ssh(connection, f"/bin/sh -c {shlex.quote(script)}", check=False, timeout=30)
-    if getattr(proc, "returncode", 0) != 0:
-        raise RuntimeError(f"could not read runtime naming identity: rc={proc.returncode}")
-    return _parse_runtime_naming_probe_output(proc.stdout or "")
+    system_name, system_dns_name, radio_mac, airport_mac = (
+        _acp_line(connection, key) for key in ("syNm", "syDN", "raMA", "waMA"))
+    # The last line: ssh's own messages can come first.
+    hostname = (run_ssh(connection, "/bin/hostname", timeout=30).stdout or "").strip().split("\n")[-1]
+    return derive_runtime_naming_identity(
+        system_name, hostname, system_dns_name=system_dns_name, radio_mac=radio_mac, airport_mac=airport_mac)
 
 
 def read_active_smb_conf_conn(
@@ -2090,58 +2008,25 @@ class UsbPrinterProbeResult:
     model: str | None = None
 
 
-def _prni_string_value(raw: str) -> str:
-    value = raw.strip()
-    if value.startswith('"') and value.endswith('"') and len(value) >= 2:
-        value = value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-    return value
-
-
-def parse_prni_printers(text: str) -> UsbPrinterProbeResult:
-    """Parse `acp -A prni` output: `printers=[ { key=value ... } ... ]`.
-    String values are quoted on NetBSD 6 and bare on NetBSD 4."""
-    entry: dict[str, str] = {}
-    entries: list[dict[str, str]] = []
-    depth = 0
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("{"):
-            depth += 1
-            if depth >= 2:
-                entry = {}
-            continue
-        if stripped.startswith("}"):
-            if depth >= 2 and entry:
-                entries.append(entry)
-                entry = {}
-            depth = max(0, depth - 1)
-            continue
-        key, sep, value = stripped.partition("=")
-        if sep and depth >= 2:
-            entry[key.strip()] = value
-    for candidate in entries:
-        if candidate.get("pluggedIn", "").strip() != "true":
-            continue
-        name = _prni_string_value(candidate.get("name", ""))
-        if not name:
-            continue
-        return UsbPrinterProbeResult(
-            present=True,
-            name=name,
-            make=_prni_string_value(candidate.get("make", "")) or None,
-            model=_prni_string_value(candidate.get("model", "")) or None,
-        )
+def usb_printer_from_prni(prni: object) -> UsbPrinterProbeResult:
+    """The first printer that is plugged in, of `acp -q prni`'s
+    {"printers": [{"name": ..., "pluggedIn": true, ...}]}."""
+    printers = prni.get("printers") if isinstance(prni, dict) else None
+    for printer in printers if isinstance(printers, list) else ():
+        if isinstance(printer, dict) and printer.get("pluggedIn") is True and printer.get("name"):
+            return UsbPrinterProbeResult(
+                present=True, name=printer["name"], make=printer.get("make") or None, model=printer.get("model") or None)
     return UsbPrinterProbeResult(present=False, name=None)
 
 
 def probe_usb_printer_conn(connection: SshConnection, *, timeout_seconds: int = REMOTE_STATE_PROBE_TIMEOUT_SECONDS) -> UsbPrinterProbeResult:
     try:
-        proc = run_ssh(connection, f"{DEVICE_ACP_PATH} -A prni 2>/dev/null", check=False, timeout=timeout_seconds)
-    except SshCommandTimeout:
-        return UsbPrinterProbeResult(present=False, name=None, error="acp -A prni timed out")
-    if proc.returncode != 0:
-        return UsbPrinterProbeResult(present=False, name=None, error=f"acp -A prni exited {proc.returncode}")
-    return parse_prni_printers(proc.stdout or "")
+        reply = read_acp_conn(connection, "prni", timeout=timeout_seconds)
+    except TransportError as exc:
+        return UsbPrinterProbeResult(present=False, name=None, error=str(exc))
+    if reply.value is None:
+        return UsbPrinterProbeResult(present=False, name=None, error=reply.failure)
+    return usb_printer_from_prni(reply.value)
 
 
 def _managed_runtime_detail(
@@ -3487,18 +3372,25 @@ def read_kern_limits_conn(connection: SshConnection) -> str:
     return proc.stdout or ""
 
 
-# What the kernel said about the disks, and diskd's threads: on a disk that
-# stopped mounting, these tell a drive timeout or reset from an idle unmount,
-# and one long-lived diskd thread from a new one per claim. Neither reads the
-# data disk, and each is its own command so that one timing out keeps the
-# other. dmesg's buffer is 16 KB on NetBSD 6 and 4 KB on NetBSD 4, and Wi-Fi
+# The kernel's disks, what it said about them, and diskd's threads: on a disk
+# that is missing or stopped mounting, these tell a drive timeout or reset from
+# an idle unmount, and one long-lived diskd thread from a new one per claim.
+# None reads the data disk, and each is its own command so that one timing out
+# keeps the others. dmesg's buffer is 16 KB on NetBSD 6 and 4 KB on NetBSD 4, and Wi-Fi
 # lines fill NetBSD 6's, so only disk lines are kept. The wd0/sd0 patterns also
 # keep the wedge lines (`dk2 at wd0: APdata`, `dk0 at sd0 (primary) deleted`),
 # which show the partition table the kernel found; device sed has no \|.
 # `ps -s` lists threads, with no argv column on NetBSD 6 so it never waits on a
 # process's map lock. NetBSD 4's adds its default columns, the command line
 # among them, and its diskd has one thread, so it is not run there.
+#
+# Every disk the kernel attached: an internal disk (wd0 on NetBSD 6, sd0 on
+# NetBSD 4) here but not in MaSt is one diskd could not open; one in neither is
+# a disk the kernel, which looks for it only while it starts, did not find. A
+# USB disk is an sd too, so on NetBSD 4 this says something only beside MaSt.
+KERNEL_DISKS_COMMAND = "/sbin/sysctl -n hw.disknames"
 DISK_EVIDENCE_COMMANDS = {
+    "remote_kernel_disknames": KERNEL_DISKS_COMMAND,
     "remote_kernel_disk_messages": "/sbin/dmesg | sed -n"
     + "".join(
         f" -e '/{pattern}/p'"
@@ -3515,6 +3407,29 @@ def read_remote_command_conn(connection: SshConnection, command: str) -> str:
     """A diagnostic command's output, errors included."""
     proc = run_ssh(connection, f"{{ {command}; }} 2>&1", check=False, timeout=PROCESS_SNAPSHOT_TIMEOUT_SECONDS)
     return proc.stdout or ""
+
+
+def read_disk_evidence_conn(connection: SshConnection, *, stop_at_failure: bool = False) -> dict[str, object]:
+    """DISK_EVIDENCE_COMMANDS' output as debug fields (_read_evidence_conn)."""
+    return _read_evidence_conn(connection, DISK_EVIDENCE_COMMANDS, stop_at_failure=stop_at_failure)
+
+
+def _read_evidence_conn(
+    connection: SshConnection, commands: Mapping[str, str], *, stop_at_failure: bool,
+) -> dict[str, object]:
+    """The commands' output as debug fields; a read that fails is
+    recorded as `<field>_error` and never raised. `stop_at_failure`: a command
+    about to report its own error asks nothing more of a device that did not
+    answer one read, so a dead link costs one timeout, not one per command."""
+    evidence: dict[str, object] = {}
+    for field, command in commands.items():
+        try:
+            evidence[field] = limit_remote_log_tail(read_remote_command_conn(connection, command).rstrip() or "(empty)")
+        except Exception as e:
+            evidence[f"{field}_error"] = f"{type(e).__name__}: {e}"
+            if stop_at_failure:
+                break
+    return evidence
 
 
 # Samba's TDBs in RAM: the lock, state and private directories.

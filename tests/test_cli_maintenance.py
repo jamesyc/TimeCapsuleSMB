@@ -28,6 +28,7 @@ from timecapsulesmb.deploy.commands import (
     managed_stop_actions,
     render_remote_actions,
 )
+from timecapsulesmb.deploy.planner import build_uninstall_plan
 from timecapsulesmb.deploy.verify import VerificationResult
 
 from tests.cli_support import AUTH_FAILED_CLI_STEPS, CliTestCase, FakeCommandContext
@@ -804,6 +805,38 @@ class CliMaintenanceTests(CliTestCase):
         self.assertEqual(plan.volume_roots, [])
         self.assertEqual(plan.payload_dirs, [])
         self.assertIn("No mounted HFS volumes found; removing flash hooks and runtime state only.", output.getvalue())
+
+    def test_uninstall_ends_by_saying_what_it_removed_and_what_may_remain(self) -> None:
+        # The warning before the removal has scrolled by; the last line must
+        # not claim more than what is gone.
+        remains = " Files may remain on a disk the device could not use."
+        everything = "Removed managed payload, flash hooks, and runtime state."
+        no_disk = "Removed the flash hooks and runtime state."
+        mounted = "Removed the managed payload from the mounted disks, the flash hooks, and runtime state."
+        usb = "/Volumes/dk5/.samba4"
+        unread = maintenance_service.UNINSTALL_DISKS_UNREAD
+        for name, payload_dirs, unreached, expected in (
+            ("every disk", [usb], (), everything),
+            ("no list of disks", [usb], (unread,), mounted + remains),
+            ("no list of disks and none mounted", [], (unread,), no_disk + remains),
+            ("no disk at all", [], (), no_disk),
+        ):
+            output = io.StringIO()
+            plan = replace(
+                build_uninstall_plan("root@10.0.0.2", [path.removesuffix("/.samba4") for path in payload_dirs],
+                                     payload_dirs, reboot_after_uninstall=False),
+                unreached=unreached)
+
+            with self.subTest(name), ExitStack() as stack:
+                stack.enter_context(mock.patch("timecapsulesmb.cli.uninstall.load_env_config",
+                                               return_value=self.make_app_config(self.make_valid_env())))
+                self._patch_mast_volume_flow(stack, "uninstall", mounted_volumes=(), read_volumes=())
+                stack.enter_context(mock.patch("timecapsulesmb.cli.uninstall.prepare_uninstall", return_value=plan))
+                stack.enter_context(mock.patch("timecapsulesmb.cli.uninstall.remote_uninstall_payload"))
+                with redirect_stdout(output):
+                    self.assertEqual(uninstall.main(["--no-reboot"]), 0)
+                said = [line for line in output.getvalue().splitlines() if line.startswith("Removed ")]
+                self.assertEqual(said, [expected])
 
     def test_uninstall_declined_reboot_skips_reboot_and_returns_success(self) -> None:
         output = io.StringIO()

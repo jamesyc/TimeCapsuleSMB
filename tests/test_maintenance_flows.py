@@ -1,6 +1,7 @@
 """The fsck, uninstall and activation steps the CLI and the app share."""
 from __future__ import annotations
 
+import subprocess
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -37,6 +38,7 @@ from timecapsulesmb.services.maintenance import (
     FSCK_OUTPUT_TAIL_LINES,
     FSCK_REMOTE_COMMAND_TIMEOUT_SECONDS,
     FSCK_SESSION_DROPPED_MESSAGE,
+    UNINSTALL_DISKS_UNREAD,
     UNINSTALL_FILES_REMAIN_MESSAGE,
     UNINSTALL_REBOOT_NO_DOWN_MESSAGE,
     FsckTarget,
@@ -50,7 +52,7 @@ from timecapsulesmb.services.maintenance import (
 )
 from timecapsulesmb.integrations.acp import ACPConnectionError
 from timecapsulesmb.services.reboot import REBOOT_NO_DOWN_MESSAGE, REBOOT_UP_TIMEOUT_MESSAGE, REBOOT_UP_TIMEOUT_SECONDS, RebootFlowError
-from timecapsulesmb.transport.errors import SshNetworkError, TransportError
+from timecapsulesmb.transport.errors import SshConnectionLostError, SshNetworkError, TransportError
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection
 from tests.device_ps import stop_stuck_line, stuck_stop_output
 from tests.reboot_support import FakeAcpDevice, FakeInstalledRuntime
@@ -987,11 +989,57 @@ class UninstallTests(unittest.TestCase):
         mount.assert_not_called()
         self.assertEqual(plan.volume_roots, [UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER])
 
+    def test_an_unread_disk_list_warns_and_the_mounted_volumes_are_uninstalled(self) -> None:
+        unread = DeviceError("no list", code=ErrorCode.DISKS_UNREADABLE)
+        table = "/dev/md0a on / type ffs (local)\n/dev/dk2 on /Volumes/dk2 type hfs (local)\n"
+        for mounts, payload_dirs in ((table, ["/Volumes/dk2/.samba4"]), ("", [])):
+            recorder = RecordingCallbacks()
+            with self.subTest(payload_dirs=payload_dirs), \
+                    mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", side_effect=unread), \
+                    mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
+                    mock.patch("timecapsulesmb.device.storage.run_ssh",
+                               return_value=subprocess.CompletedProcess([], 0, mounts, "")) as run:
+                plan = prepare_uninstall(
+                    CONNECTION, dry_run=False, reboot=True, wait=True, mount_wait=13, callbacks=recorder.callbacks)
+                # Only the mount table: nothing asks ACPd to claim a volume.
+                self.assertEqual([call.args[1] for call in run.call_args_list], ["/sbin/mount"])
+                self.assertEqual(plan.payload_dirs, payload_dirs)
+                self.assertIn("/mnt/Flash/rc.local", plan.verify_absent_targets)
+                self.assertEqual(plan.unreached, (UNINSTALL_DISKS_UNREAD,))
+                self.assertEqual([str(line) for line in recorder.messages], [UNINSTALL_DISKS_UNREAD.text])
+                self.assertIs(recorder.fields["uninstall_disks_unread"], True)
+
+    def test_a_session_lost_reading_the_mounted_volumes_stops_the_uninstall(self) -> None:
+        # Taken for a device with nothing mounted, it left the files on the
+        # disks without a word. Without a plan nothing is removed, so it can
+        # run again.
+        unread = DeviceError("no list", code=ErrorCode.DISKS_UNREADABLE)
+        lost = subprocess.CompletedProcess([], 255, b"Connection to 10.0.0.2 closed by remote host.", b"")
+        with mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", side_effect=unread), \
+                mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
+                mock.patch("timecapsulesmb.transport.ssh._run_ssh", return_value=lost), \
+                self.assertRaises(SshConnectionLostError):
+            prepare_uninstall(CONNECTION, dry_run=False, reboot=True, wait=True, mount_wait=13,
+                              callbacks=RecordingCallbacks().callbacks)
+
+    def test_a_silent_acpd_or_a_stuck_disk_still_refuses_the_uninstall(self) -> None:
+        for code in (ErrorCode.ACPD_BROKEN, ErrorCode.DISK_NOT_RESPONDING):
+            refused = DeviceError("refused", code=code)
+            with self.subTest(code=code), \
+                    mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", side_effect=refused), \
+                    mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
+                    self.assertRaises(DeviceError) as raised:
+                prepare_uninstall(CONNECTION, dry_run=False, reboot=True, wait=True, mount_wait=13,
+                                  callbacks=RecordingCallbacks().callbacks)
+            self.assertIs(raised.exception, refused)
+
     def test_prepare_without_volumes_still_plans_the_flash_cleanup(self) -> None:
         plan, _recorder, _mount = self.prepare(volume_roots=())
 
         self.assertEqual(plan.payload_dirs, [])
         self.assertIn("/mnt/Flash/rc.local", plan.verify_absent_targets)
+        # A list with no volumes was read: nothing to warn of.
+        self.assertEqual(plan.unreached, ())
 
     def test_prepare_never_waits_without_a_reboot(self) -> None:
         plan, _recorder, _mount = self.prepare(reboot=False, wait=True)

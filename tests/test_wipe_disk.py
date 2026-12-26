@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import functools
-import plistlib
+import itertools
 import re
 import shlex
 import subprocess
@@ -14,6 +14,11 @@ import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from tests.acp_replies import acp_key, acp_ran, failed_get, plist
+from tests.disk_lists import (
+    USB_BLANK, found_text, list_of, listed_disk, mast_text, read_of, read_text,
+)
 
 from tests.device_ps import ps_row, stuck_stop_output
 from timecapsulesmb.app.confirmations import build_confirmation
@@ -24,15 +29,12 @@ from timecapsulesmb.device import wipe
 from timecapsulesmb.device.storage import (
     DiskdRpcReply,
     MaStDiskSnapshot,
-    MaStDiscoveryResult,
     MaStPartitionSnapshot,
-    MaStReadResult,
     MaStVolume,
     PayloadHome,
     PayloadHomeSelection,
     VolumeClaims,
     disk_size_misreported,
-    parse_mast_inventory,
     seagate_disk_failed,
 )
 from timecapsulesmb.device.errors import DeviceError
@@ -536,10 +538,8 @@ class EraseLogTests(unittest.TestCase):
 
 # The internal disk wd0 (its data volume dk2) and a USB disk sd1 (dk5).
 MAST_DISKS = [
-    {"deviceName": "wd0", "info": "Disk 1", "builtin": True,
-     "partitions": [{"deviceName": "dk2", "name": "AirPort Disk", "format": "hfs"}]},
-    {"deviceName": "sd1", "info": "Disk 2", "builtin": False,
-     "partitions": [{"deviceName": "dk5", "name": "Backups", "format": "hfs"}]},
+    listed_disk("wd0", True, "dk2", "AirPort Disk", info="Disk 1"),
+    listed_disk("sd1", False, "dk5", "Backups", info="Disk 2"),
 ]
 # sd1's erase, rejected the same way, formatted dk3..dk5.
 REJECTED_USB_ERASE = (REJECTED_ERASE.replace("rwd0c", "rsd1c").replace("rdk2", "rdk5")
@@ -577,14 +577,20 @@ class InMemoryVolumeTests(unittest.TestCase):
         # What `gpt show` finds per disk: output, or an error to raise.
         self.tables: dict[str, object] = {"wd0": REJECTED, "sd1": REJECTED}
         self.device_commands: list[str] = []
-        patcher = mock.patch.object(wipe, "run_ssh", side_effect=self.device)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.mast = plist(MAST_DISKS)
+        for module in ("wipe", "command"):
+            patcher = mock.patch(f"timecapsulesmb.device.{module}.run_ssh", side_effect=self.device)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def device(self, connection, command, **kwargs):
         self.device_commands.append(command)
         if command.startswith("/bin/cat "):
+            if isinstance(self.log, BaseException):
+                raise self.log
             return subprocess.CompletedProcess([], 0, self.log, "")
+        if acp_key(command) == "MaSt":
+            return acp_ran(self.mast)
         table = self.tables[re.search(r"/sbin/gpt show (\w+) ", command).group(1)]
         if isinstance(table, BaseException):
             raise table
@@ -598,13 +604,10 @@ class InMemoryVolumeTests(unittest.TestCase):
         from types import SimpleNamespace
         from timecapsulesmb.checks import doctor_steps
         from timecapsulesmb.checks.doctor_state import DoctorSink
-        self.log = log
-        mast = subprocess.CompletedProcess([], 0, "MaSt=" + plistlib.dumps(mast).decode(), "")
+        self.log, self.mast = log, plist(mast)
         sink = DoctorSink(on_result=None, debug_fields={})
-        with mock.patch.object(doctor_steps, "run_ssh", return_value=mast) as mast_read:
-            doctor_steps._doctor_check_disk_health(SimpleNamespace(connection=CONNECTION),
-                                                   SimpleNamespace(remote_checks_enabled=True), sink)
-        self.device_commands[:0] = [call.args[1] for call in mast_read.call_args_list]
+        doctor_steps._doctor_check_disk_health(SimpleNamespace(connection=CONNECTION),
+                                               SimpleNamespace(remote_checks_enabled=True), sink)
         return [result for result in sink.results if result.status == "FAIL"], sink.debug_fields
 
     def test_doctor_fails_each_in_memory_volume_and_offers_the_wipe_only_for_the_internal_disk(self) -> None:
@@ -626,8 +629,8 @@ class InMemoryVolumeTests(unittest.TestCase):
         self.assertEqual((debug["erase_log"]["in_memory"], debug["erase_log"]["tables"]),
                          (["dk2", "dk5"], {"wd0": "bogus_map", "sd1": "bogus_map"}))
         # MaSt and the manager's log, then only the two flagged disks' tables.
-        self.assertEqual(self.device_commands[:2],
-                         ["/usr/bin/acp MaSt", "/bin/cat /mnt/Memory/samba4/var/runtime.log 2>/dev/null; true"])
+        self.assertEqual(acp_key(self.device_commands[0]), "MaSt")
+        self.assertEqual(self.device_commands[1], "/bin/cat /mnt/Memory/samba4/var/runtime.log 2>/dev/null; true")
         self.assertEqual(self.disks_read(), ["wd0", "sd1"])
 
     def test_doctor_passes_a_clean_erase_and_a_log_without_erases_without_reading_a_disk(self) -> None:
@@ -643,15 +646,13 @@ class InMemoryVolumeTests(unittest.TestCase):
         from types import SimpleNamespace
         from timecapsulesmb.checks import doctor_steps
         from timecapsulesmb.checks.doctor_state import DoctorSink
-        bare = [{"deviceName": "wd0", "info": "Disk 1", "builtin": True, "partitions": []}]
-        mast = subprocess.CompletedProcess([], 0, "MaSt=" + plistlib.dumps(bare).decode(), "")
-        with mock.patch.object(doctor_steps, "run_ssh", return_value=mast), \
-                mock.patch.object(doctor_steps, "_doctor_check_disks_without_hfs") as without_hfs:
+        self.mast = mast_text(USB_BLANK)
+        with mock.patch.object(doctor_steps, "_doctor_check_disks_without_hfs") as without_hfs:
             doctor_steps._doctor_check_disk_health(SimpleNamespace(connection=CONNECTION),
                                                    SimpleNamespace(remote_checks_enabled=True),
                                                    DoctorSink(on_result=None, debug_fields={}))
         without_hfs.assert_called_once()
-        self.assertEqual(self.device_commands, [])
+        self.assertEqual([acp_key(command) for command in self.device_commands], ["MaSt"])
 
     def test_a_disk_that_now_holds_a_table_gpt_reads_is_not_in_memory(self) -> None:
         # The log is this boot's history: sd1 was erased and rejected, then
@@ -666,7 +667,7 @@ class InMemoryVolumeTests(unittest.TestCase):
                 self.assertEqual(self.deploy(REJECTED_USB_ERASE, "sd1", "dk5").volume_root, "/Volumes/dk5")
 
     def test_a_rejected_table_left_on_the_disk_keeps_the_volume_in_memory(self) -> None:
-        disks = parse_mast_inventory("MaSt=" + plistlib.dumps(MAST_DISKS).decode())
+        disks = read_of(*MAST_DISKS).disks
         cases = (
             (REJECTED, "bogus_map"),
             # The MBR-to-end case: only the protective MBR is on the disk.
@@ -687,7 +688,7 @@ class InMemoryVolumeTests(unittest.TestCase):
         # then one that worked: a clean gpt prints nothing to start over at,
         # so the log alone ties the old rejection to the new format.
         log = REJECTED + "Initialized /dev/rdk2 as a 464 GB HFS Plus volume with a 40960k journal\n"
-        disks = parse_mast_inventory("MaSt=" + plistlib.dumps(MAST_DISKS).decode())
+        disks = read_of(*MAST_DISKS).disks
         self.assertEqual([(d.device, p.device) for d, p in wipe.in_memory_volumes(disks, wipe.wedge_formats(log))],
                          [("wd0", "dk2")])
         self.tables["wd0"] = APPLE_SHOW.replace("EFI System", "Apple HFS")
@@ -695,7 +696,7 @@ class InMemoryVolumeTests(unittest.TestCase):
         self.assertEqual(wipe.read_in_memory_volumes_conn(CONNECTION, disks).flagged, ())
 
     def test_each_flagged_disk_is_read_once(self) -> None:
-        two = [dict(MAST_DISKS[0], partitions=[{"deviceName": "dk1", "name": "Spare", "format": "hfs"},
+        two = [dict(MAST_DISKS[0], partitions=[{"deviceName": "dk1", "name": "Spare", "format": "hfs", "uuid": bytes(range(16))},
                                                {"deviceName": "dk2", "name": "AirPort Disk", "format": "hfs"}])]
         fails, _debug = self.doctor(REJECTED_ERASE, mast=two)
         self.assertEqual([r.details["volume"] for r in fails], ["dk1", "dk2"])
@@ -709,6 +710,8 @@ class InMemoryVolumeTests(unittest.TestCase):
         fields: dict[str, object] = {}
         self.fields = fields
         self.select = mock.Mock(return_value=PayloadHomeSelection(home, ()))
+        disks = MAST_DISKS if mounted else [
+            {**item, "partitions": [{**part, "uuid": b""} for part in item["partitions"]]} for item in MAST_DISKS]
         return select_deploy_payload_home(
             CONNECTION,
             dry_run=False,
@@ -716,8 +719,7 @@ class InMemoryVolumeTests(unittest.TestCase):
             mount_wait_seconds=1,
             callbacks=OperationCallbacks(update_fields=fields.update),
             claims=VolumeClaims(),
-            wait_for_mast_volumes=mock.Mock(return_value=MaStDiscoveryResult(
-                (volume,) if mounted else (), 1, "MaSt=" + plistlib.dumps(MAST_DISKS).decode())),
+            wait_for_mast_volumes=mock.Mock(return_value=list_of(*disks)),
             select_payload_home=self.select,
         )
 
@@ -768,50 +770,68 @@ class InMemoryVolumeTests(unittest.TestCase):
                 self.assertEqual((len(erase_log["formats"]), erase_log["in_memory"], erase_log["error"],
                                   erase_log["tables"]), (formats, [], None, {}))
 
-    def test_deploy_goes_on_when_mast_cannot_be_parsed_and_says_so(self) -> None:
-        volume = MaStVolume("wd0", "dk2", "/Volumes/dk2", "Data", "", True, "hfs")
-        fields: dict[str, object] = {}
-        home = select_deploy_payload_home(
-            CONNECTION, dry_run=False, payload_dir_name=".samba4", mount_wait_seconds=1,
-            callbacks=OperationCallbacks(update_fields=fields.update), claims=VolumeClaims(),
-            wait_for_mast_volumes=mock.Mock(
-                return_value=MaStDiscoveryResult((volume,), 1, 'MaSt=<?xml version="1.0"?><plist><array>')),
-            select_payload_home=mock.Mock(return_value=PayloadHomeSelection(
-                PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"), ())),
-        )
-        self.assertEqual(home.volume_root, "/Volumes/dk2")
-        self.assertTrue(str(fields["erase_log"]["error"]).startswith("MaSt: "))
-        self.assertEqual(self.device_commands, [])
-
     def guard(self, **kwargs):
         fields: dict[str, object] = {}
         self.fields = fields
         return storage_service.require_no_in_memory_volumes(
             CONNECTION, OperationCallbacks(update_fields=fields.update), **kwargs)
 
-    def test_the_restart_guard_reads_mast_itself_and_goes_on_without_it(self) -> None:
-        raw = "MaSt=" + plistlib.dumps(MAST_DISKS).decode()
+    def list_answers(self, *answers):
+        """What MaSt answers each time it is asked."""
+        return mock.patch("timecapsulesmb.device.storage.read_mast_volumes_with_output_conn", side_effect=[
+            answer if isinstance(answer, BaseException) else read_text(answer) for answer in answers])
+
+    def test_the_restart_guard_reads_the_disk_list_itself_and_asks_again(self) -> None:
+        raw = mast_text(*MAST_DISKS)
         self.log = REJECTED_ERASE
-        with mock.patch.object(storage_service, "read_mast_volumes_with_output_conn",
-                               return_value=MaStReadResult((), raw)), self.assertRaises(DeviceError) as raised:
-            self.guard()
-        self.assertEqual(raised.exception.code, ErrorCode.DISK_VOLUMES_IN_MEMORY)
-        self.assertEqual(self.fields["erase_log"]["in_memory"], ["dk2"])
-        self.device_commands.clear()
-        with mock.patch.object(storage_service, "read_mast_volumes_with_output_conn",
-                               side_effect=SshNetworkError("ssh: connect to host 10.0.0.2: No route to host")):
-            self.guard()
-        self.assertTrue(str(self.fields["erase_log"]["error"]).startswith("MaSt: ssh: connect"))
-        self.assertEqual(self.device_commands, [])
+        for answers in ((raw,), ("", raw), ("", "", raw)):
+            with self.subTest(answers=len(answers)), self.list_answers(*answers), \
+                    mock.patch("timecapsulesmb.device.storage.time.sleep"), self.assertRaises(DeviceError) as raised:
+                self.guard()
+            self.assertEqual(raised.exception.code, ErrorCode.DISK_VOLUMES_IN_MEMORY)
+            self.assertEqual(self.fields["erase_log"]["in_memory"], ["dk2"])
+            self.assertNotIn("disk_list_error", self.fields["erase_log"])
+
+    def test_without_a_disk_list_the_log_in_ram_still_stops_a_restart(self) -> None:
+        no_list = failed_get("MaSt")
+        silent = SshNetworkError("ssh: connect to host 10.0.0.2: No route to host")
+        lost = SshNetworkError("ssh: connect to host 10.0.0.2 port 22: Operation timed out")
+        internal, usb = ErrorCode.DISK_VOLUMES_IN_MEMORY, ErrorCode.USB_DISK_VOLUMES_IN_MEMORY
+        cases = (
+            # name, the log, the disks' tables, the refusal
+            ("no erase", "2026-10-24 21:40:02 manager: started\n", {}, None),
+            ("a clean erase", CLEAN_ERASE, {}, None),
+            ("a log that cannot be read", lost, {}, None),
+            ("the internal disk's erase", REJECTED_ERASE, {"wd0": REJECTED}, internal),
+            ("a USB disk's erase", REJECTED_USB_ERASE, {"sd1": PMBR_SHOW}, usb),
+            ("both", REJECTED_USB_ERASE + REJECTED_ERASE, {"wd0": REJECTED, "sd1": REJECTED}, internal),
+            ("the disk was erased on a Mac since", REJECTED_USB_ERASE, {"sd1": APPLE_SHOW}, None),
+            # A disk that is gone has nothing left to lose, and would keep
+            # every command from restarting the device.
+            ("the disk is unplugged", REJECTED_USB_ERASE, {"sd1": lost}, None),
+        )
+        for (name, log, tables, code), answers in itertools.product(cases, ((no_list,) * 3, (silent,))):
+            with self.subTest(name, listing=answers[0]), self.list_answers(*answers), \
+                    mock.patch("timecapsulesmb.device.storage.time.sleep"):
+                self.log, self.tables = log, tables
+                try:
+                    self.guard()
+                    error = None
+                except DeviceError as refused:
+                    error = refused
+                self.assertEqual(error and error.code, code)
+                self.assertTrue(str(self.fields["erase_log"]["disk_list_error"]).startswith("MaSt: "))
+                if error is not None:
+                    self.assertIn("exists only until the next restart", str(error))
 
     def test_the_restart_guard_reads_nothing_when_no_disk_has_a_volume(self) -> None:
         self.log = REJECTED_ERASE
-        bare = parse_mast_inventory("MaSt=" + plistlib.dumps([dict(MAST_DISKS[0], partitions=[])]).decode())
+        bare = read_of(dict(MAST_DISKS[0], partitions=[])).disks
         self.guard(disks=bare)
         self.assertEqual(self.device_commands, [])
 
     def test_the_wipe_refuses_only_usb_volumes_in_memory(self) -> None:
-        disks = parse_mast_inventory("MaSt=" + plistlib.dumps(MAST_DISKS).decode())
+        disks = read_of(*MAST_DISKS).disks
         error = functools.partial(wipe_disk.WipeDiskError, reason="volumes_in_memory")
         self.log = REJECTED_ERASE
         self.guard(disks=disks, usb_only=True, error=error)
@@ -953,14 +973,12 @@ class FakeDevice:
             if isinstance(self.wipe_output, BaseException):
                 raise self.wipe_output
             return subprocess.CompletedProcess(command, self.wipe_returncode, self.wipe_output, "")
-        if script.startswith("/usr/bin/acp MaSt"):
+        if acp_key(script) == "MaSt":
             self.calls.append("mast")
-            if self.mast_after_erase:
-                answer = self._next(self.mast_after_erase)
-                if isinstance(answer, BaseException):
-                    raise answer
-                return subprocess.CompletedProcess(command, 0, answer, "")
-            return subprocess.CompletedProcess(command, 0, mast_xml(self.after), "")
+            answer = self._next(self.mast_after_erase) if self.mast_after_erase else mast_xml(self.after)
+            if isinstance(answer, BaseException):
+                raise answer
+            return acp_ran(answer) if isinstance(answer, str) else answer
         raise AssertionError(f"unexpected command {command}")
 
     def capture(self, _connection, command, **_kwargs):
@@ -989,6 +1007,7 @@ class FakeDevice:
             mock.patch("timecapsulesmb.device.acpd.pause"),
             mock.patch.object(wipe_disk, "diskd_rpc_conn", side_effect=self.rpc),
             mock.patch.object(wipe_disk, "run_ssh", side_effect=self.run_ssh),
+            mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=self.run_ssh),
             mock.patch.object(wipe_disk, "run_ssh_input", side_effect=self.capture),
             mock.patch.object(wipe_disk, "reboot_and_restart_sharing", side_effect=self.reboot),
             mock.patch.object(wipe_disk, "disks_with_apple_labels", side_effect=self.apple_labels),
@@ -1459,9 +1478,13 @@ class RunWipeTests(unittest.TestCase):
     def test_the_wait_keeps_going_while_diskd_works_even_when_mast_does_not_answer(self) -> None:
         device = FakeDevice()
         # A slow teardown unmount, then the format, for well over the idle
-        # minute, while MaSt reads time out; then the new volume appears.
+        # minute, while MaSt reads time out or come back failed, empty or cut
+        # off; then the new volume appears.
         device.wait_jobs = [("umount",)] * 30 + [("newfs_hfs",)] * 30 + [()]
-        device.mast_after_erase = [SshCommandTimeout("acp MaSt")] * 60 + [mast_xml(device.after)]
+        device.mast_after_erase = [
+            *[SshCommandTimeout("acp -q MaSt")] * 30,
+            *["### get 'MaSt' failed: x\n", "", mast_xml(device.after)[:-30]] * 10, mast_xml(device.after),
+        ]
         outcome = device.run()
         self.assertEqual(outcome.new_volume_uuid, NEW_VOLUME_UUID)
         self.assertGreater(device.now, wipe_disk.ERASE_IDLE_SECONDS)
@@ -1551,7 +1574,7 @@ class PrepareWipeTests(unittest.TestCase):
             raise AssertionError(command)
 
         with (
-            mock.patch.object(wipe_disk, "read_mast_volumes_with_output_conn", return_value=MaStReadResult((), raw)),
+            mock.patch.object(wipe_disk, "read_mast_list_conn", return_value=read_text(raw)),
             mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=ps_listing(jobs)),
             mock.patch("timecapsulesmb.device.acpd.pause"),
             mock.patch.object(wipe_disk, "run_ssh", side_effect=run_ssh),
@@ -1570,6 +1593,12 @@ class PrepareWipeTests(unittest.TestCase):
             plan = wipe_disk.prepare_wipe(CONNECTION, callbacks=self.callbacks)
         self.commands = commands
         return plan
+
+    def test_a_disk_list_that_failed_once_is_asked_for_again(self) -> None:
+        reads = [read_text(""), read_text(mast_xml((disk(),)))]
+        with mock.patch("timecapsulesmb.device.storage.read_mast_volumes_with_output_conn", side_effect=reads), \
+                mock.patch("timecapsulesmb.device.storage.time.sleep"):
+            self.assertEqual([found.device for found in wipe_disk.read_disks_conn(CONNECTION)], [disk().device])
 
     def test_the_preflight_reads_only_and_claims_nothing(self) -> None:
         plan = self.prepare(disk(), payload="/Volumes/dk2 no\n")
@@ -1755,8 +1784,9 @@ class ConfirmationTests(unittest.TestCase):
 
 class DeployVerdictTests(unittest.TestCase):
     def error(self, disks: tuple[MaStDiskSnapshot, ...], verdict: wipe.GptVerdict) -> DeployDeviceError:
-        with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=verdict):
-            return mast_no_volume_error(MaStDiscoveryResult((), 20, mast_xml(disks)), connection=CONNECTION)
+        with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=verdict), \
+                mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=ps_listing(())):
+            return mast_no_volume_error(found_text(mast_xml(disks), attempts=20), connection=CONNECTION)
 
     def test_the_verdict_picks_the_code_whose_guidance_fits(self) -> None:
         blank = disk(partitions=())
@@ -1781,10 +1811,6 @@ class DeployVerdictTests(unittest.TestCase):
         self.assertEqual(foreign.code, ErrorCode.DEPLOY_NO_HFS_PARTITION)
         self.assertIn("This disk is formatted as APFS.", str(foreign))
         self.assertEqual(self.error((blank,), wipe.GptVerdict("bogus_map")).code, ErrorCode.DEPLOY_NO_HFS_PARTITION)
-
-    def test_without_ssh_the_old_code_stays(self) -> None:
-        error = mast_no_volume_error(MaStDiscoveryResult((), 20, mast_xml((disk(partitions=()),))))
-        self.assertEqual(error.code, ErrorCode.DEPLOY_NO_HFS_PARTITION)
 
 
 class SharedMaintenanceTests(unittest.TestCase):
@@ -1861,9 +1887,8 @@ class DoctorDiskVerdictTests(unittest.TestCase):
         from timecapsulesmb.checks import doctor_steps
         from timecapsulesmb.checks.doctor_state import DoctorSink
         sink = DoctorSink(on_result=None, debug_fields={})
-        mast = subprocess.CompletedProcess([], 0, "MaSt=" + mast_xml(disks), "")
         with (
-            mock.patch.object(doctor_steps, "run_ssh", return_value=mast),
+            mock.patch("timecapsulesmb.device.command.run_ssh", return_value=acp_ran(mast_xml(disks))),
             mock.patch.object(doctor_steps, "read_gpt_verdict_conn", return_value=verdict) as gpt,
             mock.patch.object(doctor_steps, "read_in_memory_volumes_conn",
                               return_value=wipe.InMemoryCheck(wipe.EraseLog())) as in_memory,
@@ -2321,16 +2346,18 @@ class PersistenceAfterRestartTests(unittest.TestCase):
             asked.append(answer)
             if isinstance(answer, BaseException):
                 raise answer
-            return answer
+            return read_text(answer if isinstance(answer, str) else mast_xml(answer))
 
         check = wipe_disk._check_persisted(FakeDevice().plan(), NEW_VOLUME_UUID, lambda _seconds: None)
-        with mock.patch.object(wipe_disk, "read_disks_conn", side_effect=read):
+        with mock.patch.object(wipe_disk, "read_mast_list_conn", side_effect=read):
             check(CONNECTION)
         return asked
 
-    TIMEOUT = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp MaSt")
+    TIMEOUT = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp -q MaSt")
     WITH_VOLUME = (disk(partitions=(MaStPartitionSnapshot("dk2", "Data", "hfs", uuid=NEW_VOLUME_UUID),)),)
     WITHOUT_VOLUME = (disk(partitions=()),)
+    NO_LIST = failed_get("MaSt")
+    CUT_OFF = '<?xml version="1.0"?>\n<plist><array>'
 
     def test_reads_that_never_answer_leave_the_volume_unconfirmed_after_three(self) -> None:
         with self.assertRaises(wipe_disk.WipeDiskError) as raised:
@@ -2373,10 +2400,11 @@ class PersistenceAfterRestartTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, ErrorCode.WIPE_DISK_UNCONFIRMED)
 
     def test_output_that_cannot_be_parsed_counts_as_no_usable_answer(self) -> None:
-        with self.assertRaises(wipe_disk.WipeDiskError) as raised:
-            self.check([ValueError("bad plist")] * wipe_disk.PERSIST_READS)
-        self.assertEqual(raised.exception.code, ErrorCode.WIPE_DISK_UNCONFIRMED)
-        self.assertEqual(raised.exception.message, wipe_disk.UNCONFIRMED_MESSAGE)
+        for output in (self.NO_LIST, self.CUT_OFF, ""):
+            with self.subTest(output=output), self.assertRaises(wipe_disk.WipeDiskError) as raised:
+                self.check([output] * wipe_disk.PERSIST_READS)
+            self.assertEqual(raised.exception.code, ErrorCode.WIPE_DISK_UNCONFIRMED)
+            self.assertEqual(raised.exception.message, wipe_disk.UNCONFIRMED_MESSAGE)
 
     def test_a_dropped_connection_counts_as_no_usable_answer(self) -> None:
         dropped = SshNetworkError("Connection closed by remote host")
@@ -2386,8 +2414,8 @@ class PersistenceAfterRestartTests(unittest.TestCase):
         self.assertIs(raised.exception.__cause__, dropped)
 
     def test_two_reads_without_an_answer_do_not_end_the_wait(self) -> None:
-        asked = self.check([ValueError("bad plist"), self.TIMEOUT, self.WITHOUT_VOLUME,
-                            ValueError("bad plist"), self.TIMEOUT, self.WITH_VOLUME])
+        asked = self.check([self.CUT_OFF, self.TIMEOUT, self.WITHOUT_VOLUME,
+                            self.NO_LIST, self.TIMEOUT, self.WITH_VOLUME])
         self.assertEqual(len(asked), 6)
 
     def test_a_late_answer_with_the_volume_confirms_it(self) -> None:

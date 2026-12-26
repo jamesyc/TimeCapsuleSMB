@@ -429,7 +429,7 @@ At runtime it:
 - shows `nbns=disabled|waiting|starting|ready|none`, the payload state and the Samba name in its process title, which doctor reads
 - logs registrations and network changes to `discovery.log`
 
-`service --print-link-plan` and `service --print-mast` print the live plan and disk list.
+`service --print-link-plan` prints the live plan.
 
 ## Native NBNS scope
 
@@ -1018,6 +1018,7 @@ Run it after setup, after a deploy, and after a reboot.
 - uploads `smbd`, `rsync` and `rsyncd.conf` to the payload, and the `service` image, `boot.sh` and `dfree.sh` to flash
 - checks the uploaded sizes and sets file and directory permissions, then runs `sync`
 - names a write the device refuses by the device's own answer, in every step that writes the payload, the flash files, `tcapsulesmb.conf` or `rc.local`. An HFS volume that fills up during the upload gives `deploy_disk_filled_up`. An input/output error gives `disk_failing` when the kernel logged disk errors this boot, and `deploy_disk_io_error` otherwise. A read-only volume, or a folder `mkdir` could not create there, gives `deploy_disk_refused_folder`. Both of those cards offer Disk Repair after running the install again. A full flash gives `insufficient_flash_space`. Any other error, such as one on `/mnt/Memory`, is shown as the device printed it
+- uses a code of its own when Apple's AirPort service does not return the disk list once Samba is stopped, `deploy_disks_unreadable`, because its card says that Samba is not running now
 - uploads no password files; the device writes them to RAM at boot from the AirPort password (`syPW`). So when SSH rejects a password the AirPort service accepts, the device may not have applied its current password yet. Deploy, Activate, flash, configure, uninstall, Wipe Internal Disk, Disk Repair, `set-ssh` and Checkup all say so (`ssh_password_not_applied`), and a restart applies it
 - writes the new `/mnt/Flash/tcapsulesmb.conf` and `rc.local` last, then runs `sync` again
 - reboots

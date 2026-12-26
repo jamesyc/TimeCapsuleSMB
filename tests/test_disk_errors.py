@@ -8,6 +8,8 @@ import re
 import unittest
 from contextlib import redirect_stderr
 from unittest import mock
+from tests.acp_replies import acp_key, acp_ran, ended_at_deadline, failed_get
+from tests.disk_lists import INTERNAL, mast_text
 
 from timecapsulesmb.cli.runtime import confirm_despite_failing_disk
 from timecapsulesmb.core.error_codes import ErrorCode
@@ -449,25 +451,22 @@ class DiskInventoryLookupTests(unittest.TestCase):
     instead of failing the preflight, and stops there."""
 
     CONNECTION = SshConnection("root@10.0.0.2", "pw", "")
-    DISK = (
-        "<dict><key>deviceName</key><string>sd0</string><key>builtin</key><true/>"
-        "<key>partitions</key><array/></dict>"
-    )
-    MAST = f'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><array>{DISK}</array></plist>'
-
     def lookup(self, run_ssh):
         acpd = mock.Mock(side_effect=AssertionError("a failed lookup must not check ACPd"))
-        with mock.patch("timecapsulesmb.device.storage.run_ssh", run_ssh):
+        with mock.patch("timecapsulesmb.device.command.run_ssh", run_ssh):
             with mock.patch("timecapsulesmb.device.storage.raise_if_acpd_silent", acpd):
                 return read_disk_inventory_conn(self.CONNECTION)
 
     def test_an_answer_lists_the_disks_with_a_short_wait(self) -> None:
+        from timecapsulesmb.device.command import SSH_MARGIN_SECONDS
         from timecapsulesmb.device.disk_errors import DISK_INVENTORY_TIMEOUT_SECONDS
-        from timecapsulesmb.device.storage import MAST_ACP_COMMAND
-        run_ssh = mock.Mock(return_value=mock.Mock(stdout=self.MAST, returncode=0))
+        run_ssh = mock.Mock(return_value=acp_ran(mast_text(INTERNAL)))
         disks = self.lookup(run_ssh)
-        self.assertEqual([(disk.device, disk.builtin) for disk in disks], [("sd0", True)])
-        run_ssh.assert_called_once_with(self.CONNECTION, MAST_ACP_COMMAND, timeout=DISK_INVENTORY_TIMEOUT_SECONDS)
+        self.assertEqual([(disk.device, disk.builtin) for disk in disks], [("wd0", True)])
+        run_ssh.assert_called_once_with(
+            self.CONNECTION, mock.ANY, check=False, name="/usr/bin/acp -q MaSt",
+            timeout=DISK_INVENTORY_TIMEOUT_SECONDS + SSH_MARGIN_SECONDS)
+        self.assertEqual(acp_key(run_ssh.call_args.args[1]), "MaSt")
         # Short against the 60 s a read that matters waits.
         self.assertLess(DISK_INVENTORY_TIMEOUT_SECONDS, 60)
 
@@ -476,8 +475,8 @@ class DiskInventoryLookupTests(unittest.TestCase):
         for name, run_ssh in (
             ("timeout", mock.Mock(side_effect=SshCommandTimeout("timed out"))),
             ("connection", mock.Mock(side_effect=SshNetworkError("reset"))),
-            ("failed get", mock.Mock(return_value=mock.Mock(
-                stdout="### get 'MaSt' failed: <<UNKNOWN FORMAT CONVERSION CODE %m>>", returncode=0))),
+            ("ended on the device", mock.Mock(return_value=ended_at_deadline())),
+            ("failed get", mock.Mock(return_value=acp_ran(failed_get("MaSt")))),
         ):
             with self.subTest(name):
                 self.assertIsNone(self.lookup(run_ssh))

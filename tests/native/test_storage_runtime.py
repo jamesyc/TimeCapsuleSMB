@@ -51,8 +51,8 @@ def storage(storage_tools):
     mounts=root/'mounts';mounts.write_text('')
     claims=root/'claims';claims.write_text('')
     config.write_text('DISKD_USE_VOLUME_ATTEMPTS=1\nDISKD_USE_VOLUME_MOUNT_TIMEOUT_SECONDS=0\n')
-    disks=[dict(deviceName='sd0',builtin=True,partitions=[dict(deviceName='dk2',name='Data',format='hfs',users=1,uuid='11111111-1111-1111-1111-111111111111')]),
-           dict(deviceName='sd1',partitions=[dict(deviceName='dk3',name='USB',format='hfs',users=1,uuid='22222222-2222-2222-2222-222222222222')])]
+    disks=[dict(deviceName='sd0',builtin=True,partitions=[dict(deviceName='dk2',name='Data',format='hfs',users=1,uuid=bytes([0x11])*16)]),
+           dict(deviceName='sd1',partitions=[dict(deviceName='dk3',name='USB',format='hfs',users=1,uuid=bytes([0x22])*16)])]
     def run(*args,fail=0):
         return subprocess.run([str(binary),*args],input=plistlib.dumps(disks),capture_output=True,timeout=10,
                               env={**os.environ,'TC_TEST_MOUNTS':str(mounts),'CLAIMS':str(claims),'CLAIM_FAIL':str(int(fail))})

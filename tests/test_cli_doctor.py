@@ -9,11 +9,6 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 from timecapsulesmb.cli import doctor
-from timecapsulesmb.device.storage import (
-    MAST_PROBE_COMMAND,
-    MaStProbeDiagnostics,
-    mast_probe_debug_summary,
-)
 
 from tests.cli_support import CliTestCase, FakeCommandContext
 
@@ -285,37 +280,6 @@ class CliDoctorTests(CliTestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("nbns_subnet", self._telemetry_client.emit.call_args_list[-1].kwargs)
         self.assertNotIn("bonjour_link", self._telemetry_client.emit.call_args_list[-1].kwargs)
-
-    def test_doctor_failure_telemetry_includes_bounded_mast_probe_debug_fields(self) -> None:
-        output = io.StringIO()
-        raw_stdout = "a" * 10000
-        results = [doctor.CheckResult("FAIL", "one or more managed share volumes are not mounted")]
-
-        def fake_run_doctor_checks(*_args, **kwargs):
-            kwargs["debug_fields"].update(
-                mast_probe_debug_summary(
-                    MaStProbeDiagnostics(
-                        command=MAST_PROBE_COMMAND,
-                        returncode=0,
-                        volumes=(),
-                        stdout=raw_stdout,
-                        stderr="",
-                    )
-                )
-            )
-            return results, True
-
-        with mock.patch("timecapsulesmb.cli.doctor.load_env_config", return_value=self.make_app_config({})):
-            with mock.patch("timecapsulesmb.cli.doctor.run_doctor_checks", side_effect=fake_run_doctor_checks):
-                with redirect_stdout(output):
-                    rc = doctor.main([])
-        self.assertEqual(rc, 1)
-        telemetry_error = self._telemetry_client.emit.call_args_list[-1].kwargs["error"]
-        self.assertIn(f"mast_probe_command={MAST_PROBE_COMMAND}", telemetry_error)
-        self.assertIn("mast_probe_volume_count=0", telemetry_error)
-        self.assertIn("mast_probe_stdout_chars=10000", telemetry_error)
-        self.assertIn("<truncated", telemetry_error)
-        self.assertNotIn(raw_stdout, telemetry_error)
 
     def test_doctor_failure_telemetry_reports_empty_neutral_query(self) -> None:
         results = [doctor.CheckResult("FAIL", "no discovered _smb._tcp instance matched expected device instance 'Home'")]

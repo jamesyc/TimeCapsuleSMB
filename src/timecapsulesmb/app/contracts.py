@@ -284,12 +284,15 @@ def uninstall_result_payload(
     verified: bool,
     reboot_requested: bool | None = None,
     waited: bool | None = None,
+    left: Summary | None = None,
 ) -> dict[str, object]:
+    """`left`: what the uninstall left on a disk, or may have."""
     payload: dict[str, object] = {
         "rebooted": rebooted,
         "verified": verified,
         "requires_reboot": bool(rebooted or reboot_requested),
-        **(Summary("uninstall_completed", "Uninstall completed.") if verified
+        **(left if left is not None
+           else Summary("uninstall_completed", "Uninstall completed.") if verified
            else Summary("uninstall_unverified", "Uninstall completed without post-reboot verification.")).fields(),
     }
     if reboot_requested is not None:

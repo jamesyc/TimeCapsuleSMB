@@ -10,8 +10,10 @@ from timecapsulesmb.checks.network import SSH_PORT
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.net import canonical_ssh_target, endpoint_host, ipv4_literal, ipv6_literal
 from timecapsulesmb.core.summaries import Summary
+from timecapsulesmb.device.acp import DEVICE_ACP_PATH, run_acp_conn
+from timecapsulesmb.device.command import NEVER_RAN
 from timecapsulesmb.device.errors import DeviceError
-from timecapsulesmb.integrations.acp import ACP_PORT, DEVICE_ACP_PATH, ACPConnectionError
+from timecapsulesmb.integrations.acp import ACP_PORT, ACPConnectionError
 from timecapsulesmb.services import storage as storage_service
 from timecapsulesmb.services.acp_ssh import ACPUnreachableError, enable_ssh_with_port_preflight
 from timecapsulesmb.services.callbacks import OperationCallbacks
@@ -25,7 +27,7 @@ from timecapsulesmb.transport.errors import (
     TransportError,
     ssh_connection_failed,
 )
-from timecapsulesmb.transport.ssh import SshConnection, run_ssh
+from timecapsulesmb.transport.ssh import SshConnection
 
 
 @dataclass(frozen=True)
@@ -366,16 +368,17 @@ class SettingRejected(RuntimeError):
 def disable_ssh_over_ssh(connection: SshConnection, *, log: Callable[[str], None] | None = None) -> None:
     command = f"{DEVICE_ACP_PATH} remove dbug"
     try:
-        proc = run_ssh(connection, command, check=False, timeout=30)
+        reply = run_acp_conn(connection, "remove", "dbug")
     except SshAuthenticationError as exc:
         raise SettingRejected("SSH authentication failed while trying to disable SSH over SSH.") from exc
-    out = proc.stdout or ""
-    if proc.returncode == 0:
+    except NEVER_RAN as exc:
+        raise SettingRejected(f"Failed to remove 'dbug': the device did not run acp. Output: {exc}") from exc
+    if reply.status == 0:
         _emit(log, f"Removed 'dbug' via: {command}")
-    elif _dbug_property_already_absent(out):
+    elif _dbug_property_already_absent(reply.text):
         _emit(log, f"SSH debug flag 'dbug' already absent via: {command}")
     else:
-        raise SettingRejected(f"Failed to remove 'dbug' via on-device acp (rc={proc.returncode}). Output: {out}")
+        raise SettingRejected(f"Failed to remove 'dbug' via on-device acp (rc={reply.status}). Output: {reply.text}")
 
 
 def _dbug_property_already_absent(output: str) -> bool:

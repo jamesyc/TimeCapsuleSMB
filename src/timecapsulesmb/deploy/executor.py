@@ -126,7 +126,6 @@ def _ensure_payload_volume_before_transfer(
     if ensure_volume_root_mounted_conn(
         connection,
         plan.volume_root,
-        plan.device_path,
         wait_seconds=plan.apple_mount_wait_seconds,
         claims=claims,
     ):

@@ -1,4 +1,4 @@
-"""The same ACP process engine serves scalar, multiline, password and MaSt reads."""
+"""The same ACP process engine serves scalar, multiline and password reads."""
 import os
 import socket
 import subprocess
@@ -92,6 +92,8 @@ def test_capture_options(capture_tools, tmp_path, async_driver, multiline, trim,
     (b"abc", 4, 1, 0), (b"abcd", 4, 1, -2), (b"  x  ", 4, 1, -2),
     (b"a\0b", 20, 1, -2), (b"a\n\0b", 20, 0, 0), (b"a\n\0b", 20, 1, -2),
     (b"", 0, 1, -2), (b"a\n" + b"x" * 65536, 4, 0, 0),
+    # The largest disk list the manager takes (TC_MAST_MAX), over many reads.
+    (b"<key>name</key>\n" * 4095 + b"x" * 16, 65537, 1, 0), (b"x\n" * 32768 + b"x", 65537, 1, -2),
 ])
 def test_capture_bounds_and_discarded_tail(capture_tools, tmp_path, data, cap, multiline, expected):
     result = subprocess.run([str(capture_tools[0]), str(multiline), "1", str(cap), "1", "4000"],
@@ -99,6 +101,7 @@ def test_capture_bounds_and_discarded_tail(capture_tools, tmp_path, data, cap, m
     header, output = result.stdout.split(b"\n", 1)
     assert int(header.split()[0]) == expected
     if expected: assert output == b"" and header.split()[1] == b"0"
+    else: assert output == (data if multiline else data.split(b"\n", 1)[0]).strip()
 
 
 def test_capture_keeps_child_exit_and_aborts_unstarted_requests(capture_tools, tmp_path):
@@ -124,37 +127,6 @@ def test_device_hash_matches_original_transport(capture_tools, tmp_path, data):
 def test_device_hash_rejects_invalid_or_oversized_input(capture_tools, tmp_path, data):
     result = subprocess.run([str(capture_tools[1]), "--print-device-nt-hash"], env=raw_env(tmp_path, data, key="syPW"), capture_output=True, timeout=5)
     assert result.returncode != 0 and result.stdout == b""
-
-
-@pytest.mark.parametrize("data,success", [(b"MaSt = (\n  item\n);", True), (b"x" * 65536, True),
-                                         (b"x" * 65537, False), (b"\n\n", False)])
-def test_mast_command_preserves_all_text(capture_tools, tmp_path, data, success):
-    result = subprocess.run([str(capture_tools[1]), "--print-mast"], env=raw_env(tmp_path, data), capture_output=True, timeout=5)
-    assert (result.returncode == 0) == success
-    assert result.stdout == (data if success else b"")
-
-
-def test_mast_command_accepts_bounded_timeout(capture_tools, tmp_path):
-    # The largest accepted bound (3601 is rejected below). A 1-second bound
-    # expired under a full parallel run: the first exec of the just-compiled
-    # fake acp can take that long while other workers compile. Timeouts that
-    # fire are covered by the device and telemetry hang tests.
-    result = subprocess.run([str(capture_tools[1]), "--print-mast", "--timeout-seconds", "3600"],
-                            env=raw_env(tmp_path, b"MaSt\n"), capture_output=True, timeout=5)
-    assert result.returncode == 0 and result.stdout == b"MaSt\n"
-
-
-@pytest.mark.parametrize("args", [
-    ("--print-mast", "--timeout-seconds"),
-    ("--print-mast", "--timeout-seconds", "0"),
-    ("--print-mast", "--timeout-seconds", "-1"),
-    ("--print-mast", "--timeout-seconds", "nope"),
-    ("--print-mast", "--timeout-seconds", "3601"),
-    ("--print-mast", "extra"),
-])
-def test_mast_command_rejects_invalid_timeout_arguments(capture_tools, args):
-    result = subprocess.run([str(capture_tools[1]), *args], capture_output=True, timeout=5)
-    assert result.returncode == 3 and result.stdout == b""
 
 
 @pytest.mark.parametrize("value,model", [(b"0x77\n", "TimeCapsule8,119"), (b"106\n", "TimeCapsule6,106"),

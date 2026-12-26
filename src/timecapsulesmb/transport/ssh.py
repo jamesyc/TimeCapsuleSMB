@@ -31,12 +31,14 @@ from timecapsulesmb.transport.errors import (
     SshClientCrashedError as SshClientCrashedError,
     ssh_signal_error,
     SshCommandTimeout,
+    SshConnectionLostError,
     SshConnectTimeout,
     SshError,
     SshLocalNetworkFilteredError,
     SshNetworkError,
     SshUploadTimeout,
     local_network_filtered_message,
+    remote_command_error,
 )
 
 if TYPE_CHECKING:
@@ -68,6 +70,8 @@ class SshClientDiagnostics:
     unbound_forward_addresses: frozenset[tuple[str, int]] = frozenset()
 
 
+# ssh's exit status when it failed itself; any other is the command's own.
+SSH_FAILED_STATUS = 255
 # ssh's lines when its ConnectTimeout runs out: on the TCP connection (macOS
 # says "Operation timed out", Linux "Connection timed out"), or on the SSH
 # banner exchange.
@@ -967,26 +971,35 @@ def run_ssh(
     tty: bool = False,
     on_line: Callable[[str], None] | None = None,
     logs_in: bool = True,
+    name: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a command and return its stdout and stderr joined, as text.
 
     `tty`, `on_line` and `logs_in` are _run_ssh's: a program that buffers its
-    output on a pipe writes each line at once on a terminal.
+    output on a pipe writes each line at once on a terminal. `name` is what a
+    timeout calls the command, when its shell text would say less.
     """
     proc = _run_ssh(
         connection,
         remote_cmd,
         merge_stderr=True,
         timeout=timeout,
-        timeout_message=f"Timed out waiting for ssh command to finish: {_summarize_remote_command(remote_cmd)}",
+        timeout_message=f"Timed out waiting for ssh command to finish: {name or _summarize_remote_command(remote_cmd)}",
         tty=tty,
         on_line=on_line,
         logs_in=logs_in,
     )
     stdout = proc.stdout.decode("utf-8", errors="replace")
     if check and proc.returncode != 0:
-        raise SshError(stdout.strip() or f"ssh command failed with rc={proc.returncode}")
+        raise failed_run_error(proc.returncode, stdout)
     return subprocess.CompletedProcess(proc.args, proc.returncode, stdout=stdout, stderr="")
+
+
+def failed_run_error(returncode: int, output: str) -> SshError:
+    """The error run_ssh raises for this status and output."""
+    if returncode == SSH_FAILED_STATUS:
+        return SshConnectionLostError()
+    return remote_command_error(output, f"ssh command failed with rc={returncode}")
 
 
 def run_ssh_input(

@@ -90,10 +90,10 @@ def stage(stage_tools):
         # The payload's internal (or, builtin=False, external) volume dk2 named
         # name, then one external disk per name in usb, as dk3, dk4 and so on.
         disks = [dict(deviceName="sd0", builtin=builtin, partitions=[dict(
-            deviceName="dk2", name=name, format="hfs", uuid="11111111-1111-1111-1111-111111111111")])]
+            deviceName="dk2", name=name, format="hfs", uuid=bytes([0x11]) * 16)])]
         for i, name in enumerate(usb):
             disks.append(dict(deviceName=f"sd{i + 1}", builtin=False, partitions=[dict(
-                deviceName=f"dk{i + 3}", name=name, format="hfs", uuid=f"22222222-2222-2222-2222-22222222222{i}")]))
+                deviceName=f"dk{i + 3}", name=name, format="hfs", uuid=bytes([0x22]) * 15 + bytes([i]))]))
         return subprocess.run([str(binary), command], input=plistlib.dumps(disks), capture_output=True,
                               timeout=10, env={**os.environ, "TC_TEST_MOUNTS": str(mounts), **env})
     return root, payload, run

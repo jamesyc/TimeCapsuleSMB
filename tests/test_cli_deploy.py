@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import io
 import json
-import plistlib
 import unittest
 from contextlib import ExitStack
 from dataclasses import replace
@@ -48,6 +47,7 @@ from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection
 from timecapsulesmb.cli.util import ANSI_RED, ANSI_RESET
 from timecapsulesmb.core.release import CLI_VERSION_CODE, RELEASE_TAG
 
+from tests import disk_lists
 from tests.cli_support import CliTestCase
 from tests.device_ps import stuck_stop_output
 from tests.reboot_support import FakeAcpDevice, acp_password_answer
@@ -96,7 +96,7 @@ class CliDeployTests(CliTestCase):
         if mast_volumes is None:
             mast_volumes = (self._mast_volume(mount_root.rstrip("/").rsplit("/", 1)[-1]),)
         if mast_discovery is None:
-            mast_discovery = MaStDiscoveryResult(mast_volumes, 1)
+            mast_discovery = disk_lists.list_with(*mast_volumes)
         if payload_home_selection is None:
             checks = (PayloadCandidateCheck(mast_volumes[0], VolumeMountResult(True), True),) if mast_volumes else ()
             payload_home_selection = PayloadHomeSelection(payload_home, checks)
@@ -118,6 +118,8 @@ class CliDeployTests(CliTestCase):
             mocks.wait_for_mast_volumes_conn = stack.enter_context(
                 mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=mast_discovery)
             )
+            # No install yet: neither the Flash config nor an smb.conf names a disk.
+            stack.enter_context(mock.patch("timecapsulesmb.device.probe.read_active_smb_conf_conn", return_value=""))
             if select_payload_home_side_effect is None:
                 mocks.select_payload_home_with_diagnostics_conn = stack.enter_context(
                     mock.patch(
@@ -885,11 +887,10 @@ class CliDeployTests(CliTestCase):
         self.assertIn("mount:use_volume_rcs=1,1 mounted=yes", telemetry_error)
 
     def test_deploy_exits_when_mast_discovery_never_finds_disks(self) -> None:
-        raw_mast_output = "MaSt=<plist><array/></plist>"
         result = self.run_deploy_cli(
             ["--yes"],
             mast_volumes=(),
-            mast_discovery=MaStDiscoveryResult((), 10, raw_mast_output),
+            mast_discovery=disk_lists.list_of(attempts=10),
             patch_actions=True,
             patch_upload=True,
             raises=SystemExit,
@@ -911,35 +912,22 @@ class CliDeployTests(CliTestCase):
         self.assertIn("mast_read_attempts=10", telemetry_error)
         self.assertIn("mast_volume_count=0", telemetry_error)
         self.assertIn("mast_candidates=[]", telemetry_error)
-        self.assertIn(f"mast_acp_output_chars={len(raw_mast_output)}", telemetry_error)
-        self.assertIn(f"mast_acp_output={raw_mast_output}", telemetry_error)
+        self.assertIn(f"mast_acp_output_chars={len(disk_lists.mast_text())}", telemetry_error)
+        self.assertIn("mast_acp_output=<?xml", telemetry_error)
         self.assertIn("mast_disk_inventory=[]", telemetry_error)
 
     def test_deploy_exits_when_mast_finds_disk_without_hfs_partition(self) -> None:
-        raw_mast_output = plistlib.dumps(
-            [
-                {
-                    "deviceName": "wd0",
-                    "name": "Seagate Expansion HDD",
-                    "size": 8_000_000_000_000,
-                    "builtin": True,
-                    "partitions": [
-                        {
-                            "deviceName": "dk2",
-                            "name": "PS3FAT",
-                            "format": "msdos",
-                        }
-                    ],
-                }
-            ]
-        ).decode()
+        fat_disk = {
+            "deviceName": "wd0", "name": "Seagate Expansion HDD", "size": 8_000_000_000_000, "builtin": True,
+            "partitions": [{"deviceName": "dk2", "name": "PS3FAT", "format": "msdos"}],
+        }
         # gpt finds the FAT partition MaSt listed, and no Apple HFS one.
         verdict = GptVerdict("foreign", ("fat32",))
         with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=verdict) as gpt:
             result = self.run_deploy_cli(
                 ["--yes"],
                 mast_volumes=(),
-                mast_discovery=MaStDiscoveryResult((), 1, raw_mast_output),
+                mast_discovery=disk_lists.list_of(fat_disk),
                 patch_actions=True,
                 patch_upload=True,
                 raises=SystemExit,
@@ -973,9 +961,7 @@ class CliDeployTests(CliTestCase):
         # An AirPort Extreme's USB disk with no usable volume: wipe-internal-disk
         # refuses an Extreme, so the steps say to erase the disk on a Mac. The
         # same disk on a Time Capsule keeps the wipe.
-        raw_mast_output = plistlib.dumps(
-            [{"deviceName": "sd0", "name": "USB HDD", "builtin": False, "partitions": []}],
-        ).decode()
+        usb_disk = disk_lists.list_of(disk_lists.listed_disk("sd0", False, None, ""))
         supported = self.make_supported_compatibility()
         extreme = replace(supported, syap_candidates=("120",), model_candidates=("AirPort7,120",))
         extreme_values = self.make_valid_env(TC_AIRPORT_SYAP="120", TC_MDNS_DEVICE_MODEL="AirPort7,120")
@@ -992,7 +978,7 @@ class CliDeployTests(CliTestCase):
                 with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=verdict):
                     result = self.run_deploy_cli(
                         ["--yes"], values=extreme_values, compatibility=extreme, mast_volumes=(),
-                        mast_discovery=MaStDiscoveryResult((), 1, raw_mast_output), patch_actions=True,
+                        mast_discovery=usb_disk, patch_actions=True,
                         patch_upload=True, raises=SystemExit,
                     )
                 text = str(result.exception)
@@ -1007,7 +993,7 @@ class CliDeployTests(CliTestCase):
 
                 with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=verdict):
                     result = self.run_deploy_cli(
-                        ["--yes"], mast_volumes=(), mast_discovery=MaStDiscoveryResult((), 1, raw_mast_output),
+                        ["--yes"], mast_volumes=(), mast_discovery=usb_disk,
                         patch_actions=True, patch_upload=True, raises=SystemExit,
                     )
                 self.assertIn("`tcapsule wipe-internal-disk`", str(result.exception))
@@ -1390,7 +1376,7 @@ class CliDeployTests(CliTestCase):
                 return stuck_smbd if len(synced) >= failing_sync else PS_LISTING_END
             return {"flush": sync, "ps": listing}
         stuck_diskd = f"  204 1 204 D 572 tstile 0:03.00 diskd\n{PS_LISTING_END}"
-        empty_mast = MaStDiscoveryResult((), 10, "MaSt=<plist><array/></plist>")
+        empty_mast = disk_lists.list_of(attempts=10)
         cases = (
             ("a process that will not stop", "manager_stop_timeout", "A service on the device is stuck",
              {"remote": SshError(stuck_stop_output().strip())}),
@@ -1436,7 +1422,8 @@ class CliDeployTests(CliTestCase):
         with ExitStack() as stack:
             self._payload_disk.return_value = VolumeSpace(available_bytes=0, freed_bytes=0)
             stack.enter_context(mock.patch("timecapsulesmb.services.deploy.inventory_metadata",
-                                           return_value=MigrationInventory((), [], ["/Volumes/dk2/.samba4"], [], "")))
+                                           return_value=MigrationInventory((self._mast_volume("dk2"),), [],
+                                                                           ["/Volumes/dk2/.samba4"], [], "")))
             remote = stack.enter_context(mock.patch("timecapsulesmb.services.deploy.run_remote_actions"))
             result = self.run_deploy_cli(["--yes"], patch_upload=True, raises=SystemExit)
         text = str(result.exception)

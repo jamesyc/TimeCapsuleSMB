@@ -433,6 +433,7 @@
 "backend.summary.telemetry_enabled" = "Telemetrija įjungta.";
 "backend.summary.uninstall_completed" = "Pašalinimas baigtas.";
 "backend.summary.uninstall_unverified" = "Pašalinimas baigtas be patikrinimo po paleidimo iš naujo.";
+"backend.summary.uninstall_disks_unread" = "Įrenginys nepateikė diskų sąrašo, todėl neprijungtame diske gali būti likę TimeCapsuleSMB failų. Vėlesnis pašalinimas juos ištrins.";
 "backend.summary.update_required" = "Reikalingas naujinimas.";
 "backend.summary.version_metadata_unavailable" = "Versijos metaduomenys nepasiekiami.";
 "backend.summary.version_supported" = "Ši TimeCapsuleSMB versija palaikoma.";
@@ -815,6 +816,7 @@
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "Jei vykdomas disko taisymas, pirma palaukite dar kelias minutes: atjungus įrenginį nuo maitinimo, jis bus nutrauktas.";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "Jei failų bendrinimas neveikia, pirmiausia paleiskite operaciją „Pašalinimas“. Ji pašalina TimeCapsuleSMB failus iš disko, įskaitant dar neperkeltus ankstesnės versijos Samba metaduomenis, pvz., Finder žymas; jūsų failai lieka diske.";
 "backend.recovery.step.If it fails again, the disk may be failing." = "Jei vėl nepavyks, diskas gali gesti.";
+"backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "Jei vėl nepavyksta taip pat, paleiskite įrenginį iš naujo, tada vėl paleiskite „Įdiegti / atnaujinti Samba“.";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "Jei vėl nepavyksta taip pat, paleiskite operaciją „Disko taisymas“ šiam diskui, tada vėl paleiskite „Įdiegti / atnaujinti Samba“.";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Jei tai pasikartos, pabandykite atjungti įrenginį nuo maitinimo 10 sekundžių, vėl prijungti ir palaukti 2 minutes.";
 "backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "Jei jo nėra, vėl paleiskite „Performatuoti vidinį diską“.";
@@ -1108,6 +1110,8 @@
 "backend.recovery.deploy.unsupported_device.message" = "Šis AirPort modelis negali paleisti TimeCapsuleSMB.";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "Vidinis diskas neaptiktas";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "Įrenginys nepranešė apie jokį vidinį diską.";
+"backend.recovery.deploy.deploy_disks_unreadable.title" = "Nepavyko perskaityti diskų sąrašo";
+"backend.recovery.deploy.deploy_disks_unreadable.message" = "Diegimo metu Apple AirPort tarnyba įrenginyje nepateikė diskų sąrašo. Samba buvo sustabdyta diegimui ir dabar neveikia.";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "USB diskas neaptiktas";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "AirPort Extreme neturi vidinio disko, o įrenginys nepranešė apie jokį USB diską.";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "Diskas neparuoštas diegimui";
@@ -1324,6 +1328,8 @@
 "backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "Įrenginys jau trina šį diską, galbūt saugiu ištrynimu, paleistu iš AirPort Utility, kuris gali užtrukti kelias valandas. Disko skaidinių lentelė išvalyta, todėl jo tomai niekur nesimato, o failų bendrinimas liks išjungtas, kol įrenginys bus paleistas iš naujo. Paleidus įrenginį iš naujo dabar, diskas gali tapti netinkamas naudoti.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Apple ACPd sustojo performatuojant";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "Apple AirPort tarnyba (ACPd) įrenginyje nustojo atsakinėti po to, kai buvo išvalyta disko skaidinių lentelė, todėl įrenginys negali pats pasileisti iš naujo. Tai Apple programinės įrangos klaida, o ne TimeCapsuleSMB.";
+"backend.recovery.disks_unreadable.title" = "Nepavyko perskaityti diskų sąrašo";
+"backend.recovery.disks_unreadable.message" = "Apple AirPort tarnyba įrenginyje nepateikė diskų sąrašo, todėl nežinoma, kokie diskai prijungti.";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "Šis įrenginys neturi vidinio disko";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "Paleidus „Performatuoti vidinį diską“, formatuojamas Time Capsule vidinis diskas, o šis įrenginys jo neturi.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "Diskas nustojo atsakyti performatavimo metu";

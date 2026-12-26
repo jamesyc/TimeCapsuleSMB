@@ -53,6 +53,7 @@ SUMMARY_KEYS: dict[str, tuple[str, ...]] = {
     "activation_completed_followup": (),
     "uninstall_completed": (),
     "uninstall_unverified": (),
+    "uninstall_disks_unread": (),
     "hfs_volumes_found": ("int",),
     "fsck_plan_generated": (),
     "fsck_completed": (),

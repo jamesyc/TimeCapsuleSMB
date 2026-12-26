@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 import zlib
 
 import pytest
@@ -382,9 +383,9 @@ def manager(manager_tools):
     (root/'events').write_text('')
     (root/'hostname').write_text('capsule\n')
     volumes=[dict(deviceName='sd0',builtin=True,partitions=[dict(deviceName='dk2',name='Data',format='hfs',users=1,
-                  uuid='11111111-1111-1111-1111-111111111111')]),
+                  uuid=bytes([0x11])*16)]),
              dict(deviceName='sd1',partitions=[dict(deviceName='dk3',name='USB',format='hfs',users=1,
-                  uuid='22222222-2222-2222-2222-222222222222')])]
+                  uuid=bytes([0x22])*16)])]
     def inventory(disks): (root/'inventory').write_bytes(plistlib.dumps(disks))
     inventory(volumes)
     process=None
@@ -3217,7 +3218,7 @@ def test_discovery_receives_exact_applied_names_devices_and_uuids_as_argv(manage
     conf.read(root/'ram/etc/smb.conf')
     assert [row[0] for row in rows]==conf.sections()[1:]
     assert [row[1] for row in rows]==['dk2','dk3']
-    assert [row[2] for row in rows]==[disk['partitions'][0]['uuid'] for disk in volumes]
+    assert [row[2] for row in rows]==[str(uuid.UUID(bytes=disk['partitions'][0]['uuid'])) for disk in volumes]
     assert all(row[3]=='0x82' for row in rows)
     assert not (root/'PWNED').exists()
 
@@ -5201,7 +5202,7 @@ def test_cancelled_storage_passes_do_not_stop_later_claims(manager):
     def blocked():return sum(e['role']=='activation' and e['kind']=='blocked' for e in events())
     wait(lambda _:blocked()>=1)
     extra=dict(deviceName='sd2',partitions=[dict(deviceName='dk4',name='Spare',format='hfs',users=0,
-                                                 uuid='44444444-4444-4444-4444-444444444444')])
+                                                 uuid=bytes([0x44])*16)])
     for change in (lambda:volumes.append(extra),lambda:volumes.remove(extra)):
         # A confirmed topology change cancels the pass blocked in useVolume.
         count=blocked()

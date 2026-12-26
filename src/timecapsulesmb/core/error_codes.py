@@ -159,6 +159,9 @@ class ErrorCode(str, Enum):
     WIPE_DISK_ERASE_RUNNING = "wipe_disk_erase_running"
     WIPE_DISK_JOB_RUNNING = "wipe_disk_job_running"
     WIPE_DISK_OTHER_DISK = "wipe_disk_other_disk"
+    # ACPd runs, but acp gave no list of disks (storage.disks_unreadable_error):
+    # nothing is known about them, which is not the same as listing none.
+    DISKS_UNREADABLE = "disks_unreadable"
     # The device has no internal disk to wipe, as an AirPort Extreme
     # (services.wipe_disk.internal_disk): a USB disk is erased on a Mac.
     WIPE_DISK_NO_INTERNAL_DISK = "wipe_disk_no_internal_disk"
@@ -179,6 +182,9 @@ class ErrorCode(str, Enum):
 
     # Installing.
     DEPLOY_NO_DISK_DETECTED = "deploy_no_disk_detected"
+    # disks_unreadable after the install stopped Samba and removed the boot
+    # hook (services.deploy._install_window).
+    DEPLOY_DISKS_UNREADABLE = "deploy_disks_unreadable"
     DEPLOY_NO_USB_DISK_DETECTED = "deploy_no_usb_disk_detected"
     DEPLOY_NO_HFS_PARTITION = "deploy_no_hfs_partition"
     # A volume exists only until the next restart (AirPort Utility's erase

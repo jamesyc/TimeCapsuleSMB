@@ -12,7 +12,8 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from timecapsulesmb.device.storage import MaStDiscoveryResult, MaStVolume, VolumeClaims
+from tests.disk_lists import list_of, mast_text
+from timecapsulesmb.device.storage import MaStVolume, VolumeClaims
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.storage import (
     mount_mast_volumes_with_diagnostics,
@@ -101,7 +102,7 @@ class MaStStorageServiceTests(unittest.TestCase):
     def test_wait_for_mast_volumes_records_raw_output_only_when_empty(self) -> None:
         recorder = RecordingMaStCallbacks()
         connection = self.make_connection()
-        discovery = MaStDiscoveryResult((), 10, "MaSt=[]")
+        discovery = list_of(attempts=10)
         wait_mock = mock.Mock(return_value=discovery)
 
         result = wait_for_mast_volumes_with_diagnostics(
@@ -117,8 +118,8 @@ class MaStStorageServiceTests(unittest.TestCase):
         self.assertEqual(recorder.stages, ["read_mast"])
         self.assertEqual(recorder.debug_fields["mast_read_attempts"], 10)
         self.assertEqual(recorder.debug_fields["mast_volume_count"], 0)
-        self.assertEqual(recorder.debug_fields["mast_acp_output_chars"], len("MaSt=[]"))
-        self.assertEqual(recorder.debug_fields["mast_acp_output"], "MaSt=[]")
+        self.assertEqual(recorder.debug_fields["mast_acp_output_chars"], len(mast_text()))
+        self.assertEqual(recorder.debug_fields["mast_acp_output"], mast_text())
 
     def test_bad_mounted_candidate_shape_does_not_block_operation(self) -> None:
         recorder = RecordingMaStCallbacks()

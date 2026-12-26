@@ -110,7 +110,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             print("No mounted HFS volumes found; removing flash hooks and runtime state only.")
         remote_uninstall_payload(connection, plan, callbacks=command_context.to_operation_callbacks())
-        print("Removed managed payload, flash hooks, and runtime state.")
+        if not plan.payload_dirs:
+            removed = "Removed the flash hooks and runtime state."
+        elif plan.unreached:
+            removed = "Removed the managed payload from the mounted disks, the flash hooks, and runtime state."
+        else:
+            removed = "Removed managed payload, flash hooks, and runtime state."
+        if plan.unreached:
+            removed += " Files may remain on a disk the device could not use."
+        print(removed)
 
         if args.no_reboot:
             print("Skipping reboot.")

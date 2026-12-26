@@ -176,7 +176,7 @@ def render_remote_action(action: RemoteAction) -> str:
         return f"/bin/sh -c {shlex.quote(render_stop_idle_jobs())}"
     if isinstance(action, EnsureVolumeMountedAction):
         script = render_ensure_volume_root_mounted_script(
-            action.volume_root, action.device_path, action.wait_seconds, held=action.held,
+            action.volume_root, action.wait_seconds, held=action.held,
         )
         return f"/bin/sh -c {shlex.quote(script)}"
     if isinstance(action, StopProcessesAction):

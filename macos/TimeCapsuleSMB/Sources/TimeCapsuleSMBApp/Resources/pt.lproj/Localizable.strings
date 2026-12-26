@@ -433,6 +433,7 @@
 "backend.summary.telemetry_enabled" = "A telemetria está habilitada.";
 "backend.summary.uninstall_completed" = "Desinstalação concluída.";
 "backend.summary.uninstall_unverified" = "Desinstalação concluída sem verificação pós-reinicialização.";
+"backend.summary.uninstall_disks_unread" = "O dispositivo não retornou sua lista de discos, então talvez ainda haja arquivos do TimeCapsuleSMB em um disco que não estava montado. Uma desinstalação posterior os remove.";
 "backend.summary.update_required" = "Atualização necessária.";
 "backend.summary.version_metadata_unavailable" = "Os metadados de versão não estão disponíveis.";
 "backend.summary.version_supported" = "Esta versão do TimeCapsuleSMB é suportada.";
@@ -815,6 +816,7 @@
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "Se um reparo de disco estiver em andamento, aguarde mais alguns minutos primeiro: desconectar o dispositivo da tomada o interrompe.";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "Se o compartilhamento de arquivos não funcionar, execute “Desinstalar” primeiro. Ele remove os arquivos do TimeCapsuleSMB do disco, incluindo os metadados do Samba de uma versão anterior que ainda não foram migrados, como as etiquetas do Finder; seus arquivos permanecem no disco.";
 "backend.recovery.step.If it fails again, the disk may be failing." = "Se falhar de novo, o disco pode estar falhando.";
+"backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "Se falhar da mesma forma, reinicie o dispositivo e execute “Instalar/atualizar Samba” novamente.";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "Se falhar da mesma forma, execute “Reparo de disco” no disco e depois execute “Instalar/atualizar Samba” novamente.";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Se isso acontecer de novo, tente desconectar o dispositivo da tomada por 10 segundos, conectá-lo de novo e aguardar 2 minutos.";
 "backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "Se ele não aparecer, execute “Reformatar disco interno” novamente.";
@@ -1108,6 +1110,8 @@
 "backend.recovery.deploy.unsupported_device.message" = "Este modelo de AirPort não pode executar o TimeCapsuleSMB.";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "Nenhum disco interno detectado";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "O dispositivo não informou nenhum disco interno.";
+"backend.recovery.deploy.deploy_disks_unreadable.title" = "Não foi possível ler a lista de discos";
+"backend.recovery.deploy.deploy_disks_unreadable.message" = "O serviço AirPort da Apple no dispositivo não retornou sua lista de discos durante a instalação. O Samba foi interrompido para a instalação e agora não está em execução.";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "Nenhum disco USB detectado";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "O AirPort Extreme não tem disco interno, e o dispositivo não informou nenhum disco USB.";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "O disco não está pronto para a instalação";
@@ -1324,6 +1328,8 @@
 "backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "O dispositivo já está apagando este disco, talvez com um apagamento seguro iniciado no Utilitário AirPort, que pode levar horas. A tabela de partições do disco foi apagada, então os volumes dele não aparecem em lugar nenhum, e o compartilhamento de arquivos fica desativado até o dispositivo reiniciar. Reiniciar o dispositivo agora pode deixar o disco inutilizável.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "O ACPd da Apple parou durante a reformatação";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "O serviço AirPort da Apple (ACPd) parou de responder no dispositivo depois que a tabela de partições do disco foi apagada, então o dispositivo não consegue reiniciar sozinho. Este é um erro no firmware da Apple, não no TimeCapsuleSMB.";
+"backend.recovery.disks_unreadable.title" = "Não foi possível ler a lista de discos";
+"backend.recovery.disks_unreadable.message" = "O serviço AirPort da Apple no dispositivo não retornou sua lista de discos, então não se sabe quais discos estão conectados.";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "Este dispositivo não tem disco interno";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "“Reformatar disco interno” formata o disco interno de uma Time Capsule, e este dispositivo não tem nenhum.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "O disco parou de responder durante a reformatação";

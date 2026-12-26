@@ -16,6 +16,7 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from timecapsulesmb.device.acp import AcpNoAnswer
 from timecapsulesmb.device.compat import compatibility_from_probe_result
 from timecapsulesmb.device.probe import AirportAcpReading, ProbeResult, ProbedDeviceState, SshAccessStatus
 from timecapsulesmb.discovery.bonjour import BonjourResolvedService
@@ -2002,6 +2003,19 @@ class ConfigureServiceTests(unittest.TestCase):
         self.assertNotIn("File sharing stays off", str(result))
         self.assertTrue(str(result).endswith("Its AirPort identity cannot be read."))
         self.assertIsNone(written)
+
+    def test_a_device_whose_acpd_left_the_identity_read_waiting_is_not_a_slow_one(self) -> None:
+        waiting = AcpNoAnswer("acp -q syAP got no answer from the device's AirPort service within 30 seconds")
+        probed = ProbedDeviceState(probe_result=ProbeResult(
+            ssh_status=SshAccessStatus.TRANSPORT_FAILED, error=str(waiting), os_name="", os_release="", arch="",
+            elf_endianness="unknown", timeout=waiting), compatibility=None)
+        for answers, code in ((False, "acpd_broken"), (True, "remote_error")):
+            with self.subTest(answers=answers), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=answers), \
+                    mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=self.RUNNING_LISTING), \
+                    self.assertRaises(ConfigureFlowError) as raised:
+                run_configure_flow(self.configure_request(Path(tmp) / ".env", mock.Mock(return_value=probed)))
+            self.assertEqual(raised.exception.code, code)
 
     def test_a_device_whose_acpd_runs_but_gave_no_mac_is_saved_without_one(self) -> None:
         for name, listing in (("running", self.RUNNING_LISTING), ("unread", "")):

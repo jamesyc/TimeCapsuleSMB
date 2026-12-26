@@ -209,6 +209,7 @@ def uninstall_operation(params: dict[str, object], context: AppOperationContext)
         verified=verified,
         reboot_requested=plan.reboot_required,
         waited=verified,
+        left=next(iter(plan.unreached), None),
     ))
 
 

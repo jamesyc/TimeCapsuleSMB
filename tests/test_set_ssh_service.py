@@ -4,7 +4,6 @@ import ipaddress
 import sys
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from dataclasses import replace
 from unittest import mock
 
@@ -46,6 +45,7 @@ from timecapsulesmb.transport.errors import (
     SshNetworkError,
 )
 from timecapsulesmb.transport.ssh import SshConnection
+from tests.acp_replies import acp_ran
 from tests.reboot_support import FakeAcpDevice, RecordingCallbacks
 
 
@@ -300,7 +300,9 @@ class SetSshServiceTests(unittest.TestCase):
             ("never connected", unopened, here, SshConnectTimeout, None, "unsent", "Operation timed out"),
             ("no ssh to run", no_program, here, SshClientError, None, "unsent", "Could not run"),
             # The device's own answer.
-            ("refused", SimpleNamespace(returncode=1, stdout="nope"), here, SettingRejected, None, "rejected", "nope"),
+            ("refused", acp_ran("nope", 22), here, SettingRejected, None, "rejected", "nope"),
+            # acp was never run, so nothing was changed.
+            ("no acp", acp_ran("sh: /usr/bin/acp: not found", 127), here, SettingRejected, None, "rejected", "not found"),
         ):
             now = [here]
 
@@ -316,7 +318,7 @@ class SetSshServiceTests(unittest.TestCase):
             with self.subTest(name), \
                     mock.patch("timecapsulesmb.checks.home.read_network_place", side_effect=lambda now=now: now[0]), \
                     mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
-                    mock.patch("timecapsulesmb.services.set_ssh.run_ssh", side_effect=run), \
+                    mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=run), \
                     mock.patch("timecapsulesmb.services.set_ssh.reboot_device") as restart:
                 with self.assertRaises(error) as raised:
                     disable_set_ssh(connection, no_wait=False, callbacks=callbacks, initial=SSH_OPEN)

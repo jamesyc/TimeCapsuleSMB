@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-import plistlib
+import itertools
 import shlex
 import subprocess
 import tempfile
 import textwrap
 import unittest
-from dataclasses import replace
 from pathlib import Path
-from xml.parsers.expat import ExpatError
 from unittest import mock
 
 from timecapsulesmb.core.config import AppConfig
@@ -19,375 +17,78 @@ from timecapsulesmb.deploy.planner import (
     GENERATED_FLASH_CONFIG_SOURCE,
     build_deployment_plan,
 )
+from timecapsulesmb.device.acp import AcpNoAnswer
 from timecapsulesmb.device.storage import (
     VolumeClaims,
     MaStDiskSnapshot,
     MaStPartitionSnapshot,
     MAST_PARTITIONLESS_ATTEMPTS,
-    MAST_PROBE_COMMAND,
     PayloadVerificationResult,
     StorageDeviceError,
-    MaStProbeDiagnostics,
-    MaStReadResult,
     MaStVolume,
     PayloadHome,
     diskd_rpc_status_conn,
+    disks_from_mast,
     ensure_volume_root_mounted_conn,
-    mast_probe_debug_summary,
-    mast_volumes_debug_summary,
     ordered_payload_candidate_volumes,
     payload_candidate_checks_debug_summary,
-    parse_mast_inventory,
-    parse_mast_xml_inventory,
-    parse_mast_plist,
-    probe_mast_diagnostics_conn,
     render_ensure_volume_root_mounted_script,
     select_payload_home_with_diagnostics_conn,
     verify_payload_home_conn,
     VolumeMountResult,
     volume_root_is_writable_conn,
     wait_for_mast_volumes_conn,
+    read_mast_volumes_conn,
+    read_mounted_hfs_volumes_conn,
+    read_mast_volumes_with_output_conn,
 )
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection
-from tests.storage_fixtures import MAST_FIXTURES, SHELL_MAST_FIXTURES, FakeDiskd
+from tests.acp_replies import acp_key, acp_ran, ended_at_deadline, failed_get
+from tests.disk_lists import (
+    INTERNAL, INTERNAL_BLANK, listed_disk, mast_text, netbsd6_internal_and_usb, read_of, read_text,
+)
+from tests.storage_fixtures import MAST_FIXTURES, FakeDiskd
 
 
-def netbsd6_internal_and_usb_xml(smart_status: str = "verified") -> str:
-    """`acp MaSt` on the LAN NetBSD 6 unit (serials and UUIDs replaced), the
-    same disks as StorageRuntimeTests.NETBSD6_INTERNAL_AND_USB."""
-    return "MaSt=" + plistlib.dumps([
-        {
-            "blockSize": 512, "builtin": True, "deviceName": "wd0", "info": "Disk 1",
-            "partitions": [{
-                "deviceName": "dk2", "format": "hfs", "name": "AirPort Disk", "size": 1905681,
-                "sizeFree": 513501, "sizeUsed": 1392180, "users": 1, "uuid": bytes([10] + [0] * 14 + [2]),
-            }],
-            "product": "SERIAL6", "revision": "PA45", "size": 1907729, "smartStatus": smart_status,
-            "softDisconnected": False, "uuid": bytes([10] + [0] * 14 + [1]), "vendor": "PALP EDH DTS0200MD00 1",
-        },
-        {
-            "blockSize": 512, "deviceName": "sd0", "info": "Disk 2",
-            "partitions": [{
-                "deviceName": "dk4", "format": "hfs", "name": "4TB", "size": 3815086,
-                "sizeFree": 3741102, "sizeUsed": 73984, "users": 1, "uuid": bytes([11] + [0] * 14 + [2]),
-            }],
-            "product": "Elements 25A1", "revision": "1014", "size": 3815415,
-            "softDisconnected": False, "uuid": bytes([11] + [0] * 14 + [1]), "vendor": "WD",
-        },
-    ]).decode()
+FAILED = failed_get("MaSt")
+CONNECTION = SshConnection("root@10.0.0.2", "pw", "")
 
 
 class StorageRuntimeTests(unittest.TestCase):
-
-
-    def test_parse_mast_plist_matches_golden_fixtures(self) -> None:
+    def test_the_volumes_of_a_list_are_the_ones_samba_can_use(self) -> None:
         for fixture in MAST_FIXTURES:
             with self.subTest(fixture=fixture.name):
-                self.assertEqual(parse_mast_plist(fixture.raw), fixture.expected)
+                self.assertEqual(read_text(fixture.raw).volumes, fixture.expected)
 
-    def test_parse_mast_openstep_fallback_handles_current_acp_line_format(self) -> None:
-        raw = """\
-MaSt = (
-    {
-        deviceName = "wd0";
-        builtin = true;
-        partitions = (
-            {
-                deviceName = "dk2";
-                name = "Data; Main";
-                format = "hfs";
-                uuid = <f42bdb83 c2655522 a0872560 6a4d0abf>;
-            },
-            {
-                deviceName = "dk1";
-                name = "APconfig";
-                format = "msdos";
-                uuid = <00000000 00000000 00000000 00000000>;
-            }
-        );
-    },
-    {
-        deviceName = "sd0";
-        builtin = false;
-        partitions = (
-            {
-                deviceName = "dk3";
-                name = "uuid = fake";
-                format = "hfs";
-                uuid = <51f93e6f dc69524d 986dcee4 d7cb3573>;
-            }
-        );
-    }
-);
-"""
+    def test_an_unnamed_hfs_partition_is_named_after_its_device(self) -> None:
+        read = read_of(listed_disk("sd1", False, "dk5", ""))
+        self.assertEqual([volume.name for volume in read.volumes], ["dk5"])
 
-        self.assertEqual(
-            parse_mast_plist(raw),
-            (
-                MaStVolume("wd0", "dk2", "/Volumes/dk2", "Data; Main", "f42bdb83-c265-5522-a087-25606a4d0abf", True, "hfs"),
-                MaStVolume("sd0", "dk3", "/Volumes/dk3", "uuid = fake", "51f93e6f-dc69-524d-986d-cee4d7cb3573", False, "hfs"),
-            ),
-        )
-
-    # One disk object and one partition object per brace pair, whichever
-    # keys they have. The XML plist and acp's text forms give the same answer.
-    TEXT_PARTITION_WITHOUT_DEVICE = """\
-MaSt = (
-    {
-        deviceName = "wd0";
-        builtin = true;
-        partitions = (
-            {
-                name = "Free";
-            },
-            {
-                deviceName = "dk2";
-                name = "Data";
-                format = "hfs";
-                uuid = <f42bdb83 c2655522 a0872560 6a4d0abf>;
-            }
-        );
-    },
-    {
-        deviceName = "sd0";
-        builtin = false;
-        partitions = ();
-    }
-);
-"""
-    XML_PARTITION_WITHOUT_DEVICE = plistlib.dumps([
-        {"deviceName": "wd0", "builtin": True, "partitions": [
-            {"name": "Free"},
-            {"deviceName": "dk2", "name": "Data", "format": "hfs",
-             "uuid": "f42bdb83-c265-5522-a087-25606a4d0abf"},
-        ]},
-        {"deviceName": "sd0", "builtin": False, "partitions": []},
-    ])
-
-    def test_a_partition_without_a_device_keeps_later_partitions_on_its_disk(self) -> None:
-        data = MaStVolume("wd0", "dk2", "/Volumes/dk2", "Data", "f42bdb83-c265-5522-a087-25606a4d0abf", True, "hfs")
-        inventory = (
-            MaStDiskSnapshot("wd0", "", None, True, (
-                MaStPartitionSnapshot("", "Free", ""),
-                MaStPartitionSnapshot("dk2", "Data", "hfs", uuid="f42bdb83-c265-5522-a087-25606a4d0abf"),
-            )),
-            MaStDiskSnapshot("sd0", "", None, False, ()),
-        )
-        for form, raw in (("text", self.TEXT_PARTITION_WITHOUT_DEVICE), ("xml", self.XML_PARTITION_WITHOUT_DEVICE)):
-            with self.subTest(form=form):
-                self.assertEqual(parse_mast_plist(raw), (data,))
-                self.assertEqual(parse_mast_inventory(raw), inventory)
-
-    def test_an_unnamed_hfs_partition_is_named_after_its_device_in_both_forms(self) -> None:
-        text = """\
-MaSt = (
-    {
-        deviceName = "sd0";
-        builtin = false;
-        partitions = (
-            {
-                deviceName = "dk3";
-                format = "hfs";
-                uuid = <51f93e6f dc69524d 986dcee4 d7cb3573>;
-            }
-        );
-    }
-);
-"""
-        xml = plistlib.dumps([{"deviceName": "sd0", "builtin": False, "partitions": [
-            {"deviceName": "dk3", "format": "hfs", "uuid": "51f93e6f-dc69-524d-986d-cee4d7cb3573"}]}])
-        expected = (MaStVolume("sd0", "dk3", "/Volumes/dk3", "dk3", "51f93e6f-dc69-524d-986d-cee4d7cb3573", False, "hfs"),)
-        self.assertEqual(parse_mast_plist(text), expected)
-        self.assertEqual(parse_mast_plist(xml), expected)
-
-    def test_inventory_keeps_every_disk_and_partition_with_typed_values(self) -> None:
-        # Diagnostics report what MaSt lists, usable or not: an empty object,
-        # a non-HFS partition and one with no uuid all stay. builtin is a
-        # real boolean and size keeps acp's text.
-        text = """\
-MaSt = (
-    {
-    },
-    {
-        deviceName = "sd0";
-        model = "USB Disk";
-        capacity = 1000;
-        size = 2000;
-        builtin = false;
-        partitions = (
-            {
-                deviceName = "dk1";
-                name = "APconfig";
-                format = "MSDOS";
-            },
-            {
-                deviceName = "dk2";
-                format = "hfs";
-            }
-        );
-    }
-);
-"""
-        self.assertEqual(parse_mast_inventory(text), (
+    def test_every_disk_and_partition_is_kept_whatever_it_lacks(self) -> None:
+        # Diagnostics report what MaSt lists, usable or not: an empty disk, a
+        # partition without a device or a uuid and a non-HFS one all stay.
+        read = read_of({}, {
+            "deviceName": "sd0", "name": "USB Disk", "size": 2000, "builtin": False, "partitions": [
+                {"name": "Free"}, {"deviceName": "dk1", "name": "APconfig", "format": "MSDOS"},
+                {"deviceName": "dk2", "format": "hfs"}],
+        })
+        self.assertEqual(read.disks, (
             MaStDiskSnapshot("", "", None, False, ()),
-            MaStDiskSnapshot("sd0", "USB Disk", "2000", False, (
+            MaStDiskSnapshot("sd0", "USB Disk", 2000, False, (
+                MaStPartitionSnapshot("", "Free", ""),
                 MaStPartitionSnapshot("dk1", "APconfig", "msdos"),
                 MaStPartitionSnapshot("dk2", "", "hfs"),
             )),
         ))
-        self.assertEqual(parse_mast_plist(text), ())
+        self.assertEqual(read.volumes, ())
 
-    # What `acp -A MaSt` prints, from disassembling acp's PrintFUtils printer
-    # (NetBSD 6 7.9.1 and NetBSD 4 7.8.1 alike). Plain `acp MaSt` prints XML.
-    # - A blank line, the array, a blank line, then acp's trailing "MaSt=".
-    # - Four spaces per level; "{", "}", "[" and "]" each alone on a line;
-    #   an empty array or dictionary inline as `key=[]` or `key={}`.
-    # - Entries as `key=value` in CFDictionary order, so a disk's deviceName
-    #   and builtin may follow its partitions.
-    # - Numbers as `%lld`, booleans as true/false.
-    # - Data up to 16 bytes inline: hex in groups of four bytes, " |", the
-    #   same bytes as text (0x20-0x7e as themselves, so braces, brackets,
-    #   bars and quotes too; anything else as "^"), "| (N bytes)".
-    # - A string value as its raw UTF-8 between quotes, nothing escaped:
-    #   quotes, backslashes and line breaks in a name appear as they are.
-    APPLE_ALTERNATE_FORM = (
-        '\n[\n'
-        '    {\n'
-        '        partitions=\n'
-        '        [\n'
-        '            {\n'
-        '                format="hfs"\n'
-        '                deviceName="dk2"\n'
-        '                size=1905681\n'
-        '                name="Say "hi" \\"q\\" \\\\ C:\\new\ttab  "\n'
-        '                uuid=105b5aa0 ebe65928 84d09b3f 959fe903 |^[Z^^^Y(^^^?^^^^| (16 bytes)\n'
-        '            }\n'
-        '            {\n'
-        '                deviceName="dk3"\n'
-        '                format="hfs"\n'
-        '                name="two\nlines"\n'
-        '                uuid=7b7d5b5d 7c220a0d 3d28293b 2c2041ff |{}[]|"^^=();, A^| (16 bytes)\n'
-        '                tags=[]\n'
-        '                options={}\n'
-        '            }\n'
-        '        ]\n'
-        '        size=1907729\n'
-        '        deviceName="wd0"\n'
-        '        builtin=true\n'
-        '    }\n'
-        ']\n'
-        '\n'
-        'MaSt=\n'
-    )
-
-    def test_acp_alternate_form_strings_are_read_as_apple_writes_them(self) -> None:
-        # Kept as printed: \" and \\ are not escapes, the tab and the
-        # trailing spaces are part of the name.
-        first = 'Say "hi" \\"q\\" \\\\ C:\\new\ttab  '
-        self.assertEqual(parse_mast_plist(self.APPLE_ALTERNATE_FORM), (
-            MaStVolume("wd0", "dk2", "/Volumes/dk2", first, "105b5aa0-ebe6-5928-84d0-9b3f959fe903", True, "hfs"),
-            MaStVolume("wd0", "dk3", "/Volumes/dk3", "two\nlines", "7b7d5b5d-7c22-0a0d-3d28-293b2c2041ff", True, "hfs"),
-        ))
-        self.assertEqual(parse_mast_inventory(self.APPLE_ALTERNATE_FORM), (
-            MaStDiskSnapshot("wd0", "", "1907729", True, (
-                MaStPartitionSnapshot("dk2", first, "hfs", size_mib=1905681, uuid="105b5aa0-ebe6-5928-84d0-9b3f959fe903"),
-                MaStPartitionSnapshot("dk3", "two\nlines", "hfs", uuid="7b7d5b5d-7c22-0a0d-3d28-293b2c2041ff"),
-            )),
-        ))
-        # The same text through ssh's terminal, with CRLF line ends.
-        crlf = self.APPLE_ALTERNATE_FORM.replace("\n", "\r\n")
-        self.assertEqual(parse_mast_plist(crlf), parse_mast_plist(self.APPLE_ALTERNATE_FORM))
-
-    def test_openstep_form_still_unescapes_its_strings(self) -> None:
-        text = (
-            'MaSt = (\n    {\n        deviceName = "sd0";\n        builtin = false;\n'
-            '        partitions = (\n            {\n                deviceName = "dk3";\n'
-            '                name = "Say \\"hi\\" \\\\ x";\n                format = "hfs";\n'
-            '                uuid = <51f93e6f dc69524d 986dcee4 d7cb3573>;\n            }\n        );\n    }\n);\n'
-        )
-        self.assertEqual(parse_mast_plist(text)[0].name, 'Say "hi" \\ x')
-
-    def test_an_unterminated_alternate_form_string_is_not_a_value(self) -> None:
-        # A cut-off read ends inside a name. The rest of the text is taken
-        # as that name until a line ends with a quote, so the partition gets
-        # no name and no uuid and is left out; the complete volume stays.
-        cut = self.APPLE_ALTERNATE_FORM.split('name="two')[0] + 'name="two\nli'
-        self.assertEqual([v.partition_device for v in parse_mast_plist(cut)], ["dk2"])
-
-    def test_inventory_reads_acps_native_text_form(self) -> None:
-        fixture = next(f for f in MAST_FIXTURES if f.name == "native_acp_array_internal_external")
-        self.assertEqual(parse_mast_inventory(fixture.raw), (
-            MaStDiskSnapshot("wd0", "", None, True, (
-                MaStPartitionSnapshot("dk2", "Data", "hfs", uuid="f42bdb83-c265-5522-a087-25606a4d0abf"),
-            )),
-            MaStDiskSnapshot("sd0", "", None, False, (
-                MaStPartitionSnapshot("dk3", "Untitled", "hfs", uuid="51f93e6f-dc69-524d-986d-cee4d7cb3573"),
-            )),
-        ))
-
-    # `acp -A MaSt` on the LAN NetBSD 6 unit (serials and UUIDs replaced): the
-    # internal disk is wd0, a USB disk sd0 with no builtin key and no smartStatus.
-    NETBSD6_INTERNAL_AND_USB = (
-        '\n[\n'
-        '    {\n'
-        '        product="SERIAL6"\n'
-        '        blockSize=512\n'
-        '        deviceName="wd0"\n'
-        '        size=1907729\n'
-        '        vendor="PALP EDH DTS0200MD00 1"\n'
-        '        partitions=\n'
-        '        [\n'
-        '            {\n'
-        '                format="hfs"\n'
-        '                sizeUsed=1392180\n'
-        '                deviceName="dk2"\n'
-        '                size=1905681\n'
-        '                users=1\n'
-        '                name="AirPort Disk"\n'
-        '                sizeFree=513501\n'
-        '                uuid=0a000000 00000000 00000000 00000002 |^^^^^^^^^^^^^^^^| (16 bytes)\n'
-        '            }\n'
-        '        ]\n'
-        '        builtin=true\n'
-        '        uuid=0a000000 00000000 00000000 00000001 |^^^^^^^^^^^^^^^^| (16 bytes)\n'
-        '        smartStatus="verified"\n'
-        '        info="Disk 1"\n'
-        '        revision="PA45"\n'
-        '        softDisconnected=false\n'
-        '    }\n'
-        '    {\n'
-        '        product="Elements 25A1"\n'
-        '        blockSize=512\n'
-        '        deviceName="sd0"\n'
-        '        size=3815415\n'
-        '        vendor="WD"\n'
-        '        partitions=\n'
-        '        [\n'
-        '            {\n'
-        '                format="hfs"\n'
-        '                sizeUsed=73984\n'
-        '                deviceName="dk4"\n'
-        '                size=3815086\n'
-        '                users=1\n'
-        '                name="4TB"\n'
-        '                sizeFree=3741102\n'
-        '                uuid=0b000000 00000000 00000000 00000002 |^^^^^^^^^^^^^^^^| (16 bytes)\n'
-        '            }\n'
-        '        ]\n'
-        '        uuid=0b000000 00000000 00000000 00000001 |^^^^^^^^^^^^^^^^| (16 bytes)\n'
-        '        info="Disk 2"\n'
-        '        revision="1014"\n'
-        '        softDisconnected=false\n'
-        '    }\n'
-        ']\n'
-        '\n'
-        'MaSt='
-    )
-
-    def test_inventory_reads_smart_status_label_and_sizes_from_the_text_form(self) -> None:
-        self.assertEqual(parse_mast_inventory(self.NETBSD6_INTERNAL_AND_USB), (
+    def test_a_disk_is_read_with_its_health_sizes_and_identity(self) -> None:
+        # Wipe Internal Disk addresses the disk by its uuid and reports its
+        # serial; the uuid survives a wipe because it hashes only the drive's
+        # identity.
+        self.assertEqual(read_of(*netbsd6_internal_and_usb()).disks, (
             MaStDiskSnapshot(
-                "wd0", "", "1907729", True,
+                "wd0", "", 1907729, True,
                 (MaStPartitionSnapshot(
                     "dk2", "AirPort Disk", "hfs", 1905681, 1392180, 513501, users=1,
                     uuid="0a000000-0000-0000-0000-000000000002",
@@ -398,7 +99,7 @@ MaSt = (
                 product="SERIAL6", uuid="0a000000-0000-0000-0000-000000000001",
             ),
             MaStDiskSnapshot(
-                "sd0", "", "3815415", False,
+                "sd0", "", 3815415, False,
                 (MaStPartitionSnapshot(
                     "dk4", "4TB", "hfs", 3815086, 73984, 3741102, users=1, uuid="0b000000-0000-0000-0000-000000000002",
                 ),),
@@ -407,114 +108,71 @@ MaSt = (
             ),
         ))
 
-    def test_inventory_reads_each_disks_identity_in_either_form(self) -> None:
-        # Wipe Internal Disk addresses the disk by its uuid and reports its
-        # serial; the uuid survives a wipe because it hashes only the drive's
-        # identity.
-        for raw in (self.NETBSD6_INTERNAL_AND_USB, netbsd6_internal_and_usb_xml()):
-            with self.subTest(form="xml" if "<?xml" in raw else "text"):
-                internal, usb = parse_mast_inventory(raw)
-                self.assertEqual((internal.product, internal.size_mib), ("SERIAL6", 1907729))
-                self.assertEqual(internal.uuid, "0a000000-0000-0000-0000-000000000001")
-                self.assertEqual(internal.partitions[0].uuid, "0a000000-0000-0000-0000-000000000002")
-                self.assertEqual((usb.product, usb.uuid), ("Elements 25A1", "0b000000-0000-0000-0000-000000000001"))
+    def test_diskd_s_hang_signature_is_read(self) -> None:
+        # The disk soft-disconnected, its volume held by no one.
+        hung, odd = read_of(
+            {"softDisconnected": True, "partitions": [{"users": 0}]}, {"softDisconnected": "maybe"}).disks
+        self.assertEqual((hung.soft_disconnected, hung.partitions[0].users), (True, 0))
+        self.assertIsNone(odd.soft_disconnected)
 
-    def test_inventory_reads_softdisconnected_and_users_in_either_form(self) -> None:
-        # diskd's hang signature: the disk soft-disconnected, its volume held by no one.
-        text = (
-            '[\n    {\n        softDisconnected=true\n        partitions=\n        [\n            {\n'
-            '                users=0\n            }\n        ]\n    }\n    {\n        softDisconnected=maybe\n    }\n]\n'
+    def test_only_whole_non_negative_numbers_are_sizes(self) -> None:
+        sizes = {15000: 15000, 0: 0, 2.5: None, -1: None, True: None, "12": None}
+        for size, expected in sizes.items():
+            with self.subTest(size=size):
+                [disk] = read_of({"partitions": [{"size": size}]}).disks
+                self.assertEqual(disk.partitions[0].size_mib, expected)
+
+    def test_only_an_array_of_disks_is_a_list(self) -> None:
+        cases = (
+            ("no disks", [], []),
+            ("a disk without partitions", [{"deviceName": "wd0"}], ["wd0"]),
+            ("a dictionary", {"MaSt": []}, None),
+            ("a disk that is not a dictionary", [{"deviceName": "wd0"}, "sd0"], None),
+            ("partitions that are not an array", [{"deviceName": "wd0", "partitions": "dk2"}], None),
+            ("a partition that is not a dictionary", [{"partitions": [{"deviceName": "dk2"}, 3]}], None),
+            ("one line of text", "wd0", None),
+            ("no value", None, None),
         )
-        xml = plistlib.dumps([
-            {"softDisconnected": True, "partitions": [{"users": 0}]}, {"softDisconnected": "maybe"},
-        ])
-        for raw in (text, xml):
-            with self.subTest(form="xml" if isinstance(raw, bytes) else "text"):
-                hung, odd = parse_mast_inventory(raw)
-                self.assertEqual((hung.soft_disconnected, hung.partitions[0].users), (True, 0))
-                self.assertIsNone(odd.soft_disconnected)
+        for name, value, devices in cases:
+            with self.subTest(name):
+                disks = disks_from_mast(value)
+                self.assertEqual(None if disks is None else [disk.device for disk in disks], devices)
 
-    def test_both_forms_of_the_same_mast_give_the_same_disks(self) -> None:
-        text, xml = parse_mast_inventory(self.NETBSD6_INTERNAL_AND_USB), parse_mast_inventory(netbsd6_internal_and_usb_xml())
-        # Only the disk's own size keeps its form: digits in text, an integer in XML.
-        self.assertEqual([replace(disk, size=None) for disk in text], [replace(disk, size=None) for disk in xml])
-        self.assertEqual([disk.size for disk in xml], [1907729, 3815415])
-
-    def test_strict_xml_inventory_reads_what_the_lenient_one_does(self) -> None:
-        xml = netbsd6_internal_and_usb_xml()
-        self.assertEqual(parse_mast_xml_inventory(xml), parse_mast_inventory(xml))
-        # Behind lines the SSH client printed, too.
-        self.assertEqual(parse_mast_xml_inventory(f"Warning: added host key\n{xml}"), parse_mast_inventory(xml))
-        # A device without disks: an empty array is an answer.
-        self.assertEqual(parse_mast_xml_inventory("MaSt=" + plistlib.dumps([]).decode()), ())
-        self.assertEqual(parse_mast_xml_inventory("MaSt=" + plistlib.dumps([{"deviceName": "sd0"}]).decode())[0].partitions, ())
-
-    def test_strict_xml_inventory_refuses_what_is_not_an_array_of_disks(self) -> None:
-        def xml(root: object) -> str:
-            return "MaSt=" + plistlib.dumps(root).decode()
-
-        cases = {
-            # The lenient parse reads each of these as no disks.
-            "bare property name": ("MaSt=", ValueError, "acp printed no MaSt plist"),
-            "not a plist": ("MaSt=not a plist", ValueError, "acp printed no MaSt plist"),
-            "text form": (self.NETBSD6_INTERNAL_AND_USB, ValueError, "acp printed no MaSt plist"),
-            "a dictionary": (xml({"MaSt": []}), ValueError, "MaSt is not an array of disks"),
-            "a disk that is not a dictionary": (xml([{"deviceName": "wd0"}, "sd0"]), ValueError,
-                                                "MaSt is not an array of disks"),
-            "partitions not an array": (xml([{"deviceName": "wd0", "partitions": "dk2"}]), ValueError,
-                                        "MaSt lists wd0's partitions as something else"),
-            "a partition that is not a dictionary": (xml([{"partitions": [{"deviceName": "dk2"}, 3]}]), ValueError,
-                                                     "MaSt lists a disk's partitions as something else"),
-            "a plist cut off": ('MaSt=<?xml version="1.0"?><plist><array><dict>', ExpatError, None),
-        }
-        for case, (output, error, message) in cases.items():
-            with self.subTest(case):
-                with self.assertRaises(error) as raised:
-                    parse_mast_xml_inventory(output)
-                if message is not None:
-                    self.assertEqual(str(raised.exception), message)
-        # Why doctor needs the strict one: the lenient parse reads these as no disks.
-        for output in ("MaSt=", "MaSt=not a plist"):
-            self.assertEqual(parse_mast_inventory(output), ())
-
-    def test_inventory_reads_the_same_fields_from_xml(self) -> None:
-        # `acp MaSt` on the LAN NetBSD 4 unit, whose internal disk is sd0.
-        raw = plistlib.dumps([{
-            "blockSize": 512, "builtin": True, "deviceName": "sd0", "info": "Disk 1",
-            "partitions": [{
-                "deviceName": "dk2", "format": "hfs", "name": "Data", "size": 1905681,
-                "sizeFree": 1896704, "sizeUsed": 8977, "users": 1, "uuid": bytes(16),
-            }],
-            "product": "SERIAL4", "revision": "12.01D04", "size": 1907729, "smartStatus": "verified",
-            "softDisconnected": False, "uuid": bytes(16), "vendor": "WDC WD20EARS-42S0XB0",
-        }]).decode()
-        self.assertEqual(parse_mast_inventory(f"MaSt={raw}"), (
-            MaStDiskSnapshot(
-                "sd0", "", 1907729, True,
-                (MaStPartitionSnapshot(
-                    "dk2", "Data", "hfs", 1905681, 8977, 1896704, users=1, uuid="00000000-0000-0000-0000-000000000000",
-                ),),
-                label="Disk 1", smart_status="verified",
-                model="WDC WD20EARS-42S0XB0", revision="12.01D04", soft_disconnected=False,
-                product="SERIAL4", uuid="00000000-0000-0000-0000-000000000000",
-            ),
-        ))
-
-    def test_inventory_keeps_only_sizes_that_are_whole_non_negative_numbers(self) -> None:
-        raw = plistlib.dumps([{"deviceName": "sd0", "partitions": [
-            {"deviceName": "dk1", "format": "msdos", "size": 15000, "sizeUsed": 2.5, "sizeFree": -1},
-            {"deviceName": "dk2", "format": "msdos", "size": True, "sizeUsed": "12"},
-        ]}])
-        partitions = parse_mast_inventory(raw)[0].partitions
-        # Digits read as the text form gives them; a bool, a fraction or a negative never.
-        self.assertEqual([(p.size_mib, p.used_mib, p.free_mib) for p in partitions], [(15000, None, None), (None, 12, None)])
-        text = (
-            '[\n    {\n        partitions=\n        [\n            {\n                size=12x\n'
-            '                sizeUsed=7\n                sizeFree=²\n            }\n        ]\n    }\n]\n'
+    def test_a_read_says_which_disks_there_are_or_that_it_does_not_know(self) -> None:
+        one = mast_text(INTERNAL)
+        cases = (
+            ("no disks", mast_text(), []), ("a disk", one, ["wd0"]), ("a failed get", FAILED, None),
+            ("cut-off XML", one[:-30], None), ("an empty line", "\n", None),
         )
-        partition = parse_mast_inventory(text)[0].partitions[0]
-        # "²" passes isdigit() but not int(): it is no size, not an error.
-        self.assertEqual((partition.size_mib, partition.used_mib, partition.free_mib), (None, 7, None))
+        for name, text, devices in cases:
+            with self.subTest(name), mock.patch(
+                    "timecapsulesmb.device.command.run_ssh", return_value=acp_ran(text)) as run_ssh:
+                read = read_mast_volumes_with_output_conn(CONNECTION)
+                self.assertEqual(None if read.disks is None else [disk.device for disk in read.disks], devices)
+                self.assertEqual(read.volumes, read_text(text).volumes)
+                self.assertEqual(read.reply.text, text)
+                self.assertEqual(acp_key(run_ssh.call_args.args[1]), "MaSt")
+
+    def test_volumes_are_asked_for_again_before_an_unread_list_is_an_error(self) -> None:
+        connection = SshConnection("root@10.0.0.2", "pw", "")
+        volume = MaStVolume("wd0", "dk2", "/Volumes/dk2", "Data", "f42bdb83-c265-5522-a087-25606a4d0abf", True, "hfs")
+        unread = read_text(FAILED)
+        listed = read_of(INTERNAL)
+        for reads, volumes in (([listed], (volume,)), ([unread, unread, listed], (volume,)),
+                               # A list with no disks is an answer: no second read.
+                               ([read_of()], ())):
+            with self.subTest(reads=len(reads)), \
+                    mock.patch("timecapsulesmb.device.storage.read_mast_volumes_with_output_conn", side_effect=reads), \
+                    mock.patch("timecapsulesmb.device.storage.time.sleep") as sleep:
+                self.assertEqual(read_mast_volumes_conn(connection), volumes)
+                self.assertEqual(sleep.call_count, len(reads) - 1)
+        with mock.patch("timecapsulesmb.device.storage.read_mast_volumes_with_output_conn", return_value=unread) as read, \
+                mock.patch("timecapsulesmb.device.storage.time.sleep"), \
+                self.assertRaises(StorageDeviceError) as raised:
+            read_mast_volumes_conn(connection)
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual(raised.exception.code, "disks_unreadable")
+        self.assertEqual(raised.exception.detail, f"acp: {FAILED.strip()}")
 
     def test_wait_for_mast_volumes_retries_until_available(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "")
@@ -523,9 +181,9 @@ MaSt = (
         with mock.patch(
             "timecapsulesmb.device.storage.read_mast_volumes_with_output_conn",
             side_effect=[
-                MaStReadResult((), "MaSt=first"),
-                MaStReadResult((), "MaSt=second"),
-                MaStReadResult((volume,), "MaSt=third"),
+                read_of(),
+                read_of(),
+                read_of(INTERNAL),
             ],
         ) as read_mock:
             with mock.patch("timecapsulesmb.device.storage.time.sleep") as sleep_mock:
@@ -533,7 +191,6 @@ MaSt = (
 
         self.assertEqual(result.volumes, (volume,))
         self.assertEqual(result.attempts, 3)
-        self.assertEqual(result.raw_output, "MaSt=third")
         self.assertEqual(read_mock.call_count, 3)
         self.assertEqual(sleep_mock.call_args_list, [mock.call(3), mock.call(3)])
 
@@ -542,68 +199,42 @@ MaSt = (
 
         with mock.patch(
             "timecapsulesmb.device.storage.read_mast_volumes_with_output_conn",
-            return_value=MaStReadResult((), "MaSt=[]"),
+            return_value=read_of(),
         ) as read_mock:
             with mock.patch("timecapsulesmb.device.storage.time.sleep") as sleep_mock:
                 result = wait_for_mast_volumes_conn(connection, attempts=3, delay_seconds=3)
 
         self.assertEqual(result.volumes, ())
         self.assertEqual(result.attempts, 3)
-        self.assertEqual(result.raw_output, "MaSt=[]")
+        self.assertEqual(result.disks, ())
         self.assertEqual(read_mock.call_count, 3)
         self.assertEqual(sleep_mock.call_args_list, [mock.call(3), mock.call(3)])
 
     def test_wait_for_mast_volumes_stops_when_disk_has_no_hfs_partitions(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "")
-        raw_output = """
-MaSt = (
-    {
-        deviceName = "wd0";
-        name = "Seagate Expansion HDD";
-        builtin = true;
-        partitions = (
-            {
-                deviceName = "dk2";
-                name = "PS3FAT";
-                format = "msdos";
-            }
-        );
-    }
-);
-"""
+        listed = read_of(listed_disk("wd0", True, "dk2", "PS3FAT", fmt="msdos"))
 
         with mock.patch(
             "timecapsulesmb.device.storage.read_mast_volumes_with_output_conn",
-            return_value=MaStReadResult((), raw_output),
+            return_value=listed,
         ) as read_mock:
             with mock.patch("timecapsulesmb.device.storage.time.sleep") as sleep_mock:
                 result = wait_for_mast_volumes_conn(connection, attempts=10, delay_seconds=3)
 
         self.assertEqual(result.volumes, ())
         self.assertEqual(result.attempts, 1)
-        self.assertEqual(result.raw_output, raw_output)
+        self.assertEqual(result.disks, listed.disks)
         # The first read still checks a failed get against ACPd.
         read_mock.assert_called_once_with(connection, check_acpd=True)
         sleep_mock.assert_not_called()
 
     def test_wait_for_mast_volumes_keeps_reading_while_every_disk_shows_no_partitions(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "")
-        raw_output = """
-MaSt = (
-    {
-        deviceName = "wd0";
-        model = "Seagate Expansion HDD";
-        size = 8000000000000;
-        builtin = true;
-        partitions = (
-        );
-    }
-);
-"""
+        listed = read_of(INTERNAL_BLANK)
 
         with mock.patch(
             "timecapsulesmb.device.storage.read_mast_volumes_with_output_conn",
-            return_value=MaStReadResult((), raw_output),
+            return_value=listed,
         ) as read_mock:
             with mock.patch("timecapsulesmb.device.storage.time.sleep") as sleep_mock:
                 result = wait_for_mast_volumes_conn(connection, attempts=10, delay_seconds=3)
@@ -611,111 +242,84 @@ MaSt = (
         # Healthy disks list no partitions for a while after they appear, so
         # the wait reads for 60 s (20 reads 3 s apart), then returns the last
         # read for the caller to explain.
-        inventory = parse_mast_inventory(raw_output)
         self.assertEqual(result.volumes, ())
         self.assertEqual(result.attempts, MAST_PARTITIONLESS_ATTEMPTS)
         self.assertEqual(MAST_PARTITIONLESS_ATTEMPTS * 3, 60)
-        self.assertEqual(result.raw_output, raw_output)
-        self.assertEqual(inventory[0].name, "Seagate Expansion HDD")
-        self.assertEqual(inventory[0].size, "8000000000000")
-        self.assertEqual(inventory[0].partitions, ())
+        self.assertEqual(result.disks, listed.disks)
         self.assertEqual(read_mock.call_count, MAST_PARTITIONLESS_ATTEMPTS)
         # Only the first read checks a failed get against ACPd.
         self.assertEqual(read_mock.call_args_list[0], mock.call(connection, check_acpd=True))
         self.assertEqual(sleep_mock.call_args_list, [mock.call(3)] * (MAST_PARTITIONLESS_ATTEMPTS - 1))
 
+    def test_a_wait_that_ends_without_a_list_keeps_the_last_disks_it_saw(self) -> None:
+        reads = itertools.chain([read_of(INTERNAL_BLANK)], itertools.repeat(read_text(FAILED)))
+        with mock.patch("timecapsulesmb.device.storage.read_mast_volumes_with_output_conn", side_effect=reads), \
+                mock.patch("timecapsulesmb.device.storage.time.sleep"):
+            result = wait_for_mast_volumes_conn(SshConnection("root@10.0.0.2", "pw", ""), attempts=10,
+                                                delay_seconds=3)
+        self.assertEqual((result.attempts, result.unread), (MAST_PARTITIONLESS_ATTEMPTS, MAST_PARTITIONLESS_ATTEMPTS - 1))
+        self.assertEqual([disk.device for disk in result.disks], ["wd0"])
+
     def test_wait_for_mast_volumes_stops_once_partitions_fill_in(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "")
-        empty = "MaSt = (\n{\ndeviceName = \"wd0\";\nbuiltin = true;\npartitions = (\n);\n}\n);\n"
-        filled = (
-            "MaSt = (\n{\ndeviceName = \"wd0\";\nbuiltin = true;\npartitions = (\n{\n"
-            "deviceName = \"dk2\";\nformat = \"msdos\";\n}\n);\n}\n);\n"
-        )
-        reads = [MaStReadResult((), empty), MaStReadResult((), empty), MaStReadResult((), filled)]
+        filled = read_of(listed_disk("wd0", True, "dk2", "PS3FAT", fmt="msdos"))
+        reads = [read_of(INTERNAL_BLANK), read_of(INTERNAL_BLANK), filled]
         with mock.patch("timecapsulesmb.device.storage.read_mast_volumes_with_output_conn", side_effect=reads):
             with mock.patch("timecapsulesmb.device.storage.time.sleep"):
                 result = wait_for_mast_volumes_conn(connection, attempts=10, delay_seconds=3)
         # A disk with any partition, even one deploy cannot use, ends the wait.
-        self.assertEqual((result.attempts, result.volumes, result.raw_output), (3, (), filled))
+        self.assertEqual((result.attempts, result.volumes, result.disks), (3, (), filled.disks))
+
+    def test_a_read_without_a_list_neither_ends_the_wait_nor_replaces_the_last_list(self) -> None:
+        connection = SshConnection("root@10.0.0.2", "pw", "")
+        disk, empty, failed = read_of(INTERNAL_BLANK), read_of(), read_text(FAILED)
+        longer = MAST_PARTITIONLESS_ATTEMPTS
+        cases = (
+            # name, the reads in order, what the caller gets, reads made, unread
+            ("a disk, then nothing", [disk] * 12 + [failed] * (longer - 12), disk, longer, longer - 12),
+            ("an empty list, then nothing", [empty] * 9 + [failed], empty, 10, 1),
+            ("never a list", [failed] * 10, failed, 10, 10),
+            ("a disk only after failures", [failed] * 9 + [disk] * (longer - 9), disk, longer, 9),
+        )
+        for name, reads, kept, attempts, unread in cases:
+            with self.subTest(name), mock.patch(
+                    "timecapsulesmb.device.storage.read_mast_volumes_with_output_conn",
+                    side_effect=reads) as read_mock, \
+                    mock.patch("timecapsulesmb.device.storage.time.sleep"):
+                result = wait_for_mast_volumes_conn(connection, attempts=10, delay_seconds=3)
+                self.assertEqual((result.disks, result.reply, result.attempts, result.unread),
+                                 (kept.disks, kept.reply, attempts, unread))
+                self.assertEqual(read_mock.call_count, attempts)
+
+    def test_mounted_volumes_are_read_from_the_kernel_when_mast_gives_no_list(self) -> None:
+        connection = SshConnection("root@10.0.0.2", "pw", "")
+        table = (
+            "/dev/md0a on / type ffs (local)\n"
+            "/dev/flash2a on /mnt/Flash type ffs (synchronous, local)\n"
+            "/dev/dk2 on /Volumes/dk2 type hfs (local)\n"
+            "/dev/dk5 on /Volumes/dk5 type hfs (asynchronous, local, journaled)\n"
+            # Not where Apple mounts it, not HFS, and not the same device.
+            "/dev/dk6 on /mnt/other type hfs (local)\n"
+            "/dev/dk7 on /Volumes/dk7 type msdos (local)\n"
+            "/dev/dk8 on /Volumes/dk80 type hfs (local)\n"
+        )
+        for output, roots in ((table, ["/Volumes/dk2", "/Volumes/dk5"]), ("", []), (None, [])):
+            with self.subTest(output=output), mock.patch(
+                    "timecapsulesmb.device.storage.run_ssh",
+                    return_value=subprocess.CompletedProcess(["ssh"], 0, output, "")):
+                volumes = read_mounted_hfs_volumes_conn(connection)
+                self.assertEqual([volume.volume_root for volume in volumes], roots)
+                self.assertEqual([volume.device_path for volume in volumes], [f"/dev/{root[9:]}" for root in roots])
 
     def test_wait_for_mast_volumes_waits_attempts_only_when_no_disk_appears(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "")
         with mock.patch(
             "timecapsulesmb.device.storage.read_mast_volumes_with_output_conn",
-            return_value=MaStReadResult((), "MaSt = (\n);\n"),
+            return_value=read_of(),
         ) as read_mock:
             with mock.patch("timecapsulesmb.device.storage.time.sleep"):
                 result = wait_for_mast_volumes_conn(connection, attempts=10, delay_seconds=3)
         self.assertEqual((result.attempts, read_mock.call_count), (10, 10))
-
-    def test_probe_mast_diagnostics_records_empty_success(self) -> None:
-        connection = SshConnection("root@10.0.0.2", "pw", "")
-        raw_output = "MaSt = (\n);\n"
-        proc = subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout=raw_output, stderr="")
-
-        with mock.patch("timecapsulesmb.device.storage.run_ssh", return_value=proc) as run_mock:
-            diagnostics = probe_mast_diagnostics_conn(connection)
-
-        self.assertEqual(diagnostics.command, MAST_PROBE_COMMAND)
-        self.assertEqual(diagnostics.returncode, 0)
-        self.assertEqual(diagnostics.volumes, ())
-        self.assertEqual(diagnostics.stdout, raw_output)
-        self.assertEqual(diagnostics.stderr, "")
-        run_mock.assert_called_once()
-        self.assertEqual(run_mock.call_args.args[:2], (connection, MAST_PROBE_COMMAND))
-        self.assertFalse(run_mock.call_args.kwargs["check"])
-        summary = mast_probe_debug_summary(diagnostics)
-        self.assertEqual(summary["mast_probe_volume_count"], 0)
-        self.assertEqual(summary["mast_probe_stdout_chars"], len(raw_output))
-        self.assertEqual(summary["mast_probe_stdout"], raw_output)
-        self.assertEqual(summary["mast_probe_stderr"], "<empty>")
-
-    def test_probe_mast_diagnostics_records_parsed_volume(self) -> None:
-        fixture = SHELL_MAST_FIXTURES[0]
-        raw_output = fixture.raw.decode("utf-8", errors="replace") if isinstance(fixture.raw, bytes) else fixture.raw
-        connection = SshConnection("root@10.0.0.2", "pw", "")
-        proc = subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout=raw_output, stderr="")
-
-        with mock.patch("timecapsulesmb.device.storage.run_ssh", return_value=proc):
-            diagnostics = probe_mast_diagnostics_conn(connection)
-
-        self.assertEqual(diagnostics.returncode, 0)
-        self.assertEqual(diagnostics.volumes, fixture.expected)
-        summary = mast_probe_debug_summary(diagnostics)
-        self.assertEqual(summary["mast_probe_volume_count"], len(fixture.expected))
-        self.assertEqual(summary["mast_probe_candidates"], mast_volumes_debug_summary(fixture.expected))
-
-    def test_probe_mast_diagnostics_captures_failure_stderr(self) -> None:
-        connection = SshConnection("root@10.0.0.2", "pw", "")
-        proc = subprocess.CompletedProcess(args=["ssh"], returncode=7, stdout="", stderr="acp failed\n")
-
-        with mock.patch("timecapsulesmb.device.storage.run_ssh", return_value=proc):
-            diagnostics = probe_mast_diagnostics_conn(connection)
-
-        self.assertEqual(diagnostics.returncode, 7)
-        self.assertEqual(diagnostics.volumes, ())
-        self.assertEqual(diagnostics.stderr, "acp failed\n")
-        summary = mast_probe_debug_summary(diagnostics)
-        self.assertEqual(summary["mast_probe_stderr_chars"], len("acp failed\n"))
-        self.assertEqual(summary["mast_probe_stderr"], "acp failed\n")
-
-    def test_mast_probe_debug_summary_bounds_long_output(self) -> None:
-        diagnostics = MaStProbeDiagnostics(
-            command=MAST_PROBE_COMMAND,
-            returncode=0,
-            volumes=(),
-            stdout="a" * 10000,
-            stderr="b" * 10001,
-        )
-
-        summary = mast_probe_debug_summary(diagnostics)
-
-        self.assertEqual(summary["mast_probe_stdout_chars"], 10000)
-        self.assertEqual(summary["mast_probe_stderr_chars"], 10001)
-        self.assertIn("<truncated", str(summary["mast_probe_stdout"]))
-        self.assertIn("<truncated", str(summary["mast_probe_stderr"]))
-        self.assertLess(len(str(summary["mast_probe_stdout"])), 10000)
-        self.assertLess(len(str(summary["mast_probe_stderr"])), 10001)
 
     def test_payload_candidate_order_is_internal_first_then_external_mast_order_in_python(self) -> None:
         external_a = MaStVolume("sd0", "dk3", "/Volumes/dk3", "USB A", "51f93e6f-dc69-524d-986d-cee4d7cb3573", False, "hfs")
@@ -737,7 +341,7 @@ MaSt = (
                 selection = select_payload_home_with_diagnostics_conn(connection, (external, internal), ".samba4", wait_seconds=30, claims=VolumeClaims())
 
         self.assertEqual(selection.payload_home, PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"))
-        mount_mock.assert_called_once_with(connection, "/Volumes/dk2", "/dev/dk2", wait_seconds=30, claims=mock.ANY)
+        mount_mock.assert_called_once_with(connection, "/Volumes/dk2", wait_seconds=30, claims=mock.ANY)
         writable_mock.assert_called_once_with(connection, "/Volumes/dk2")
 
     def test_ensure_volume_root_mounted_conn_claims_diskd_without_mount_hfs_fallback(self) -> None:
@@ -746,7 +350,7 @@ MaSt = (
             "timecapsulesmb.device.storage.run_ssh",
             return_value=mock.Mock(returncode=0, stdout="use_volume_rcs=0 mounted=yes\n"),
         ) as run_ssh_mock:
-            self.assertTrue(ensure_volume_root_mounted_conn(connection, "/Volumes/dk2", "/dev/dk2", wait_seconds=12, claims=VolumeClaims()))
+            self.assertTrue(ensure_volume_root_mounted_conn(connection, "/Volumes/dk2", wait_seconds=12, claims=VolumeClaims()))
 
         run_ssh_mock.assert_called_once()
         remote_command = run_ssh_mock.call_args.args[1]
@@ -767,7 +371,7 @@ MaSt = (
             "timecapsulesmb.device.storage.run_ssh",
             return_value=mock.Mock(returncode=1, stdout="use_volume_rcs=1,1 mounted=no\n"),
         ):
-            result = ensure_volume_root_mounted_conn(connection, "/Volumes/dk2", "/dev/dk2", wait_seconds=0, claims=VolumeClaims())
+            result = ensure_volume_root_mounted_conn(connection, "/Volumes/dk2", wait_seconds=0, claims=VolumeClaims())
         self.assertFalse(result)
         self.assertEqual(result.detail, "use_volume_rcs=1,1 mounted=no")
 
@@ -775,7 +379,7 @@ MaSt = (
         # An SSH failure produces no script output; the result is still usable.
         connection = SshConnection("root@10.0.0.2", "pw", "")
         with mock.patch("timecapsulesmb.device.storage.run_ssh", return_value=mock.Mock(returncode=255, stdout="")):
-            result = ensure_volume_root_mounted_conn(connection, "/Volumes/dk2", "/dev/dk2", wait_seconds=0, claims=VolumeClaims())
+            result = ensure_volume_root_mounted_conn(connection, "/Volumes/dk2", wait_seconds=0, claims=VolumeClaims())
         self.assertFalse(result)
         self.assertEqual(result.detail, "")
 
@@ -794,7 +398,7 @@ MaSt = (
             tmp, mounted=mounted_at_start, answers=zip(use_volume_rcs, errors), default=None,
             mounts=mounted_after_claim,
         )
-        script = render_ensure_volume_root_mounted_script("/Volumes/dk2", "/dev/dk2", 1, held=held)
+        script = render_ensure_volume_root_mounted_script("/Volumes/dk2", 1, held=held)
         result = diskd.run_ssh(None, f"/bin/sh -c {shlex.quote(script)}")
         return result, {"calls": diskd.calls}
 
@@ -909,7 +513,7 @@ MaSt = (
         with mock.patch("timecapsulesmb.device.storage.run_ssh", side_effect=diskd.run_ssh), \
                 mock.patch("timecapsulesmb.device.storage.raise_if_acpd_silent"):
             return ensure_volume_root_mounted_conn(
-                SshConnection("root@10.0.0.2", "pw", ""), "/Volumes/dk2", "/dev/dk2", wait_seconds=1, claims=claims,
+                SshConnection("root@10.0.0.2", "pw", ""), "/Volumes/dk2", wait_seconds=1, claims=claims,
             )
 
     def test_fake_diskd_fails_a_call_it_has_no_answer_for(self) -> None:
@@ -989,11 +593,16 @@ MaSt = (
                     script = shlex.split(command)[2].replace("/usr/bin/acp", str(acp))
                     return subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True)
 
-                with mock.patch("timecapsulesmb.device.storage.run_ssh", side_effect=run):
+                with mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=run):
                     self.assertEqual(diskd_rpc_status_conn(SshConnection("root@10.0.0.2", "pw", "")), expected)
 
+    def test_a_diskd_rpc_that_acpd_leaves_waiting_ends_on_the_device(self) -> None:
+        with mock.patch("timecapsulesmb.device.command.run_ssh", return_value=ended_at_deadline("")), \
+                self.assertRaisesRegex(AcpNoAnswer, "acp rpc diskd.getVolumeCounts got no answer"):
+            diskd_rpc_status_conn(CONNECTION)
+
     def test_render_ensure_volume_root_mounted_script_quotes_paths(self) -> None:
-        script = render_ensure_volume_root_mounted_script("/Volumes/dk 2", "/dev/dk2", 1)
+        script = render_ensure_volume_root_mounted_script("/Volumes/dk 2", 1)
         self.assertIn("mkdir -p '/Volumes/dk 2'", script)
         self.assertIn("diskd.useVolume path:s:'/Volumes/dk 2'", script)
 
@@ -1005,7 +614,7 @@ MaSt = (
                 result = verify_payload_home_conn(connection, payload_home, wait_seconds=5, claims=VolumeClaims())
 
         self.assertEqual(result, PayloadVerificationResult(True, "ok"))
-        mount_mock.assert_called_once_with(connection, "/Volumes/dk2", "/dev/dk2", wait_seconds=5, claims=mock.ANY)
+        mount_mock.assert_called_once_with(connection, "/Volumes/dk2", wait_seconds=5, claims=mock.ANY)
         remote_command = run_ssh_mock.call_args.args[1]
         self.assertIn("[ -d /Volumes/dk2/.samba4 ]", remote_command)
         self.assertIn("[ -x /Volumes/dk2/.samba4/smbd ]", remote_command)
@@ -1040,8 +649,8 @@ MaSt = (
         self.assertEqual(
             mount_mock.call_args_list,
             [
-                mock.call(connection, "/Volumes/dk2", "/dev/dk2", wait_seconds=9, claims=mock.ANY),
-                mock.call(connection, "/Volumes/dk3", "/dev/dk3", wait_seconds=9, claims=mock.ANY),
+                mock.call(connection, "/Volumes/dk2", wait_seconds=9, claims=mock.ANY),
+                mock.call(connection, "/Volumes/dk3", wait_seconds=9, claims=mock.ANY),
             ],
         )
         writable_mock.assert_called_once_with(connection, "/Volumes/dk3")
@@ -1550,15 +1159,14 @@ class AcpdDiskReadTests(unittest.TestCase):
     text for any property and exits 0."""
 
     CONNECTION = SshConnection("root@10.0.0.2", "pw", "")
-    FAILED_GET = "### get 'MaSt' failed: <<UNKNOWN FORMAT CONVERSION CODE %m>>\n"
 
-    def read(self, outcome, *, answers: bool):
+    def read(self, outcome, *, answers: bool | Exception):
+        """`outcome` of the MaSt read: what acp printed, how it ended or an error."""
         from timecapsulesmb.device import storage
 
-        run = mock.Mock(side_effect=outcome) if isinstance(outcome, Exception) else mock.Mock(
-            return_value=subprocess.CompletedProcess(["ssh"], 0, stdout=outcome, stderr=""))
-        with mock.patch("timecapsulesmb.device.storage.run_ssh", run), \
-                mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=answers) as answer:
+        ended = acp_ran(outcome) if isinstance(outcome, str) else outcome
+        with mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=[ended]), \
+                mock.patch("timecapsulesmb.device.acpd.acpd_answers", side_effect=[answers]) as answer:
             try:
                 return storage.read_mast_volumes_with_output_conn(self.CONNECTION), answer
             except Exception as exc:  # noqa: BLE001 - the test inspects what was raised
@@ -1567,7 +1175,7 @@ class AcpdDiskReadTests(unittest.TestCase):
     def test_a_failed_mast_get_with_a_silent_acpd_is_broken_acpd(self) -> None:
         from timecapsulesmb.device.storage import StorageDeviceError
 
-        error, answer = self.read(self.FAILED_GET, answers=False)
+        error, answer = self.read(FAILED, answers=False)
         self.assertIsInstance(error, StorageDeviceError)
         self.assertEqual(error.code, "acpd_broken")
         self.assertIn("Apple ACPd is broken", str(error))
@@ -1582,7 +1190,7 @@ class AcpdDiskReadTests(unittest.TestCase):
         from timecapsulesmb.device.storage import StorageDeviceError
 
         with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=self.QUIT_LISTING) as listing:
-            error, answer = self.read(self.FAILED_GET, answers=False)
+            error, answer = self.read(FAILED, answers=False)
         self.assertIsInstance(error, StorageDeviceError)
         self.assertEqual(error.code, "acpd_quit")
         self.assertEqual(
@@ -1598,7 +1206,7 @@ class AcpdDiskReadTests(unittest.TestCase):
 
         serving = self.QUIT_LISTING.replace("tcapsule-ps: end", "  320 300 320 Ss 1 select 0:01.20 smbd\ntcapsule-ps: end")
         with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=serving):
-            error, _answer = self.read(self.FAILED_GET, answers=False)
+            error, _answer = self.read(FAILED, answers=False)
         self.assertIsInstance(error, StorageDeviceError)
         self.assertEqual(error.code, "acpd_quit")
         self.assertEqual(
@@ -1612,7 +1220,7 @@ class AcpdDiskReadTests(unittest.TestCase):
         for name, listing in (("running", self.RUNNING_LISTING), ("unread", "")):
             with self.subTest(listing=name):
                 with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing):
-                    error, _answer = self.read(self.FAILED_GET, answers=False)
+                    error, _answer = self.read(FAILED, answers=False)
                 self.assertEqual(error.code, "acpd_broken")
                 self.assertIn("is not answering", str(error))
 
@@ -1621,7 +1229,7 @@ class AcpdDiskReadTests(unittest.TestCase):
         # listing is read for disk stalls; with none, the read is empty.
         with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=self.RUNNING_LISTING) as listing, \
                 mock.patch("timecapsulesmb.device.acpd.acpd_quit") as quit_check:
-            result, _answer = self.read(self.FAILED_GET, answers=True)
+            result, _answer = self.read(FAILED, answers=True)
         self.assertEqual(result.volumes, ())
         listing.assert_called_once_with(self.CONNECTION)
         quit_check.assert_not_called()
@@ -1636,8 +1244,8 @@ class AcpdDiskReadTests(unittest.TestCase):
         # is why MaSt does not come back: that is what is reported, not ACPd.
         from timecapsulesmb.device.storage import StorageDeviceError
 
-        timeout = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp MaSt")
-        for outcome in (self.FAILED_GET, timeout):
+        timeout = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp -q MaSt")
+        for outcome in (FAILED, timeout):
             for answers in (True, False):
                 with self.subTest(outcome=type(outcome).__name__, answers=answers):
                     with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=self.STALLED_LISTING):
@@ -1658,44 +1266,44 @@ class AcpdDiskReadTests(unittest.TestCase):
         for answers in (True, False):
             with self.subTest(answers=answers):
                 with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=memory):
-                    error, _answer = self.read(self.FAILED_GET, answers=answers)
+                    error, _answer = self.read(FAILED, answers=answers)
                 self.assertEqual(error.code, "kernel_memory_low")
                 self.assertTrue(str(error).startswith("The device has run short of memory"))
                 self.assertEqual(error.detail, "Waiting for kernel memory: diskd (pid 377) waiting on vmmapva for 127+ s.")
         checker = self.RUNNING_LISTING.replace(
             "tcapsule-ps: end", "  4211 4200 4200 D 127 biowait 1:12.04 fsck_hfs\ntcapsule-ps: end")
         with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=checker):
-            error, _answer = self.read(self.FAILED_GET, answers=True)
+            error, _answer = self.read(FAILED, answers=True)
         self.assertEqual(error.code, "disk_not_responding")
 
     def test_a_short_disk_wait_still_leaves_the_verdict_to_acpd(self) -> None:
         # A disk read takes a moment; only one asleep for minutes is a stall.
         short = self.STALLED_LISTING.replace(" D 127 biolock", " D 3 biolock")
         with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=short):
-            error, _answer = self.read(self.FAILED_GET, answers=False)
+            error, _answer = self.read(FAILED, answers=False)
         self.assertEqual(error.code, "acpd_broken")
 
     def test_a_failed_mast_get_with_a_working_acpd_is_an_empty_read(self) -> None:
-        result, _answer = self.read(self.FAILED_GET, answers=True)
+        result, _answer = self.read(FAILED, answers=True)
         self.assertEqual(result.volumes, ())
 
     def test_a_valid_empty_mast_never_asks_acpd(self) -> None:
-        result, answer = self.read("MaSt=[]\n", answers=False)
+        result, answer = self.read(mast_text(), answers=False)
         self.assertEqual(result.volumes, ())
         answer.assert_not_called()
 
     def test_a_hung_mast_read_blames_acpd_only_when_syut_fails(self) -> None:
-        timeout = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp MaSt")
-        for answers, code in ((False, "acpd_broken"), (True, None)):
-            with self.subTest(answers=answers):
-                error, _answer = self.read(timeout, answers=answers)
-                self.assertEqual(getattr(error, "code", None), code)
-                if code is None:
-                    self.assertIs(error, timeout)
+        timeout = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp -q MaSt")
+        # The session that hung, and the acp that the device ended.
+        for hang in (timeout, ended_at_deadline()):
+            with self.subTest(hang=hang):
+                error, _answer = self.read(hang, answers=False)
+                self.assertEqual(getattr(error, "code", None), "acpd_broken")
+                error, _answer = self.read(hang, answers=True)
+                self.assertIsInstance(error, SshCommandTimeout)
 
     def test_broken_acpd_stops_the_mast_retries(self) -> None:
-        with mock.patch("timecapsulesmb.device.storage.run_ssh", return_value=subprocess.CompletedProcess(
-                ["ssh"], 0, stdout=self.FAILED_GET, stderr="")) as run, \
+        with mock.patch("timecapsulesmb.device.command.run_ssh", return_value=acp_ran(FAILED)) as run, \
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=False), \
                 mock.patch("timecapsulesmb.device.storage.time.sleep") as sleep:
             with self.assertRaises(Exception) as raised:
@@ -1711,7 +1319,7 @@ class AcpdDiskReadTests(unittest.TestCase):
         with mock.patch("timecapsulesmb.device.storage.run_ssh", run), \
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=answers) as answer:
             try:
-                return ensure_volume_root_mounted_conn(self.CONNECTION, "/Volumes/dk2", "/dev/dk2", wait_seconds=1, claims=VolumeClaims()), answer
+                return ensure_volume_root_mounted_conn(self.CONNECTION, "/Volumes/dk2", wait_seconds=1, claims=VolumeClaims()), answer
             except Exception as exc:  # noqa: BLE001 - the test inspects what was raised
                 return exc, answer
 
@@ -1739,18 +1347,49 @@ class AcpdDiskReadTests(unittest.TestCase):
         from timecapsulesmb.device import storage
         from timecapsulesmb.transport.errors import SshError
 
-        timeout = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp MaSt")
+        timeout = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp -q MaSt")
         lost = SshError("Connection reset by peer")
-        with mock.patch("timecapsulesmb.device.storage.run_ssh", side_effect=timeout), \
+        with mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=timeout), \
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers", side_effect=lost):
             with self.assertRaises(SshCommandTimeout) as raised:
                 storage.read_mast_volumes_with_output_conn(self.CONNECTION)
         self.assertIs(raised.exception, timeout)
         self.assertIs(raised.exception.__cause__, lost)
 
+    def test_a_syut_read_the_device_could_not_start_does_not_blame_acpd_or_the_hang(self) -> None:
+        # The process list may name the cause; the refusal itself does otherwise.
+        from timecapsulesmb.device.command import ProgramNotStarted
+        from timecapsulesmb.transport.errors import SshCannotForkError, bare_timeout
+        hang = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp -q MaSt")
+        for never_ran in (SshCannotForkError("sh: Cannot fork"), ProgramNotStarted("sh: /usr/bin/acp: permission denied")):
+            for outcome in (hang, FAILED):
+                for listing, code in ((self.RUNNING_LISTING, None), (self.STALLED_LISTING, "disk_not_responding")):
+                    with self.subTest(never_ran=type(never_ran).__name__, outcome=str(outcome)[:12], code=code), \
+                            mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing):
+                        error, _answer = self.read(outcome, answers=never_ran)
+                        if code is None:
+                            self.assertIs(error, never_ran)
+                        else:
+                            self.assertEqual(error.code, code)
+                        # Its own guidance, not a slow connection's.
+                        self.assertFalse(bare_timeout(error))
+
+    def test_an_acp_that_fails_at_once_is_asked_again_and_is_no_timeout(self) -> None:
+        from timecapsulesmb.device.storage import MAST_LIST_READS, read_mast_volumes_conn
+        crash = "[1]   Segmentation fault      /bin/sh -c\n"
+        for printed, status, reason in (("", 1, "acp exited with status 1: no output"), ("", 0, "no output"),
+                                        (crash, 139, "acp was ended by signal 11")):
+            with self.subTest(status=status), \
+                    mock.patch("timecapsulesmb.device.command.run_ssh", return_value=acp_ran(printed, status)) as run, \
+                    mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=True), \
+                    mock.patch("timecapsulesmb.device.storage.time.sleep"):
+                with self.assertRaises(Exception) as raised:
+                    read_mast_volumes_conn(self.CONNECTION)
+                self.assertEqual((raised.exception.code, raised.exception.detail), ("disks_unreadable", f"acp: {reason}"))
+                self.assertEqual(run.call_count, MAST_LIST_READS)
+
     def test_one_mast_wait_asks_acpd_once(self) -> None:
-        with mock.patch("timecapsulesmb.device.storage.run_ssh", return_value=subprocess.CompletedProcess(
-                ["ssh"], 0, stdout=self.FAILED_GET, stderr="")) as run, \
+        with mock.patch("timecapsulesmb.device.command.run_ssh", return_value=acp_ran(FAILED)) as run, \
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=True) as answer, \
                 mock.patch("timecapsulesmb.device.storage.time.sleep"):
             result = wait_for_mast_volumes_conn(self.CONNECTION, attempts=10, delay_seconds=3)
@@ -1759,6 +1398,11 @@ class AcpdDiskReadTests(unittest.TestCase):
         answer.assert_called_once_with(self.CONNECTION)
 
     def test_a_single_failed_mast_read_asks_acpd_at_once(self) -> None:
-        result, answer = self.read(self.FAILED_GET, answers=True)
-        self.assertTrue(result.get_failed)
-        answer.assert_called_once_with(self.CONNECTION)
+        # Any output without a list, not only acp's own failed-get text.
+        for raw in (FAILED, "\n", mast_text(INTERNAL)[:-30]):
+            with self.subTest(raw=raw):
+                result, answer = self.read(raw, answers=True)
+                self.assertIsNone(result.disks)
+                answer.assert_called_once_with(self.CONNECTION)
+                error, _answer = self.read(raw, answers=False)
+                self.assertEqual(error.code, "acpd_broken")

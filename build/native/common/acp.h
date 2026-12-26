@@ -2,7 +2,7 @@
 #define TC_ACP_H
 #include "platform.h"
 
-/* ACP readers shared by the helpers. Only `acp -q/-A <key>` is ever run:
+/* ACP readers shared by the helpers. Only `acp -q <key>` is ever run:
  * `acp notelisten` reset a device's AirPort settings once and is forbidden.
  * The child-process discipline (pipe hygiene, 20 s per-key timeout, process
  * group cleanup, bounded output) came from telemetry/device.c.
@@ -30,10 +30,6 @@ struct acp_value {
     char text[ACP_VALUE_MAX];
 };
 
-/* Caller-owned buffers keep large MaSt/password captures out of every facts
- * snapshot. First-line scalar reads and raw multiline reads share one child
- * lifecycle; trimming never changes interior whitespace. */
-enum acp_read_form { ACP_QUERY, ACP_ARRAY };
 /* Why a request ended ACP_ABORT, so a caller can tell an ACPd that stopped
  * answering (TIMEOUT) from a device out of processes (FORK) or descriptors
  * (PIPE), a broken acp binary (EXEC), unusable output (OUTPUT), its own
@@ -48,9 +44,11 @@ enum acp_abort_reason {
     ACP_REASON_NONE = 0, ACP_REASON_TIMEOUT, ACP_REASON_BUDGET, ACP_REASON_FORK, ACP_REASON_PIPE,
     ACP_REASON_EXEC, ACP_REASON_OUTPUT, ACP_REASON_CANCELLED, ACP_REASON_LOCAL, ACP_REASON_SKIPPED
 };
+/* Caller-owned buffers keep large MaSt/password captures out of every facts
+ * snapshot. First-line scalar reads and raw multiline reads share one child
+ * lifecycle; trimming never changes interior whitespace. */
 struct acp_request {
     const char *key;
-    enum acp_read_form form;
     int multiline;
     int trim_whitespace;
     char *output;

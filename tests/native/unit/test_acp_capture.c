@@ -9,7 +9,6 @@ int main(int argc, char **argv) {
     assert(argc == 6);
     memset(&request, 0, sizeof(request));
     request.key = "MaSt";
-    request.form = ACP_ARRAY;
     request.multiline = atoi(argv[1]);
     request.trim_whitespace = atoi(argv[2]);
     request.capacity = (size_t)atoi(argv[3]);

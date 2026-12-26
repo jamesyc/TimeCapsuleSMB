@@ -3,7 +3,6 @@ from __future__ import annotations
 import ipaddress
 import json
 import signal
-import plistlib
 import re
 import sys
 import socket
@@ -63,7 +62,11 @@ from timecapsulesmb.checks.doctor_steps import (
     DOCTOR_CODE_DISK_SMART_FAILING,
     _decimal_size,
     _disk_health_result,
+    _doctor_check_device_compatibility,
     _doctor_check_disk_health,
+    _doctor_check_diskd_rpc,
+    _doctor_check_runtime_naming_identity,
+    _doctor_check_usb_printer,
     DOCTOR_CODE_PAYLOAD_MISSING_FROM_DISK,
     _doctor_device_blocks,
     NATIVE_NBNS_NOT_READY,
@@ -149,15 +152,11 @@ from timecapsulesmb.device.probe import (
 from timecapsulesmb.device.acpd import APPLE_ACPD_BROKEN_CODE
 from timecapsulesmb.device.wipe import EraseLog, InMemoryCheck
 from timecapsulesmb.device.storage import (
-    MAST_ACP_COMMAND,
-    MAST_PROBE_COMMAND,
-    MAST_PROBE_TIMEOUT_SECONDS,
     MaStDiskSnapshot,
     MaStPartitionSnapshot,
-    MaStProbeDiagnostics,
-    MaStVolume,
 )
-from tests import test_storage_runtime
+from tests import disk_lists
+from tests.acp_replies import acp_key, acp_ran, failed_get, plist
 from timecapsulesmb.discovery.models import _merge_snapshots
 from timecapsulesmb.discovery.bonjour import (
     BonjourDiscoveryDiagnostics,
@@ -314,25 +313,6 @@ class CheckTests(unittest.TestCase):
             return mock.Mock(returncode=returncode, stdout=other_stdout)
 
         return fake_run_ssh
-
-    def mast_probe_diagnostics(self) -> MaStProbeDiagnostics:
-        return MaStProbeDiagnostics(
-            command=MAST_PROBE_COMMAND,
-            returncode=0,
-            volumes=(
-                MaStVolume(
-                    "sd0",
-                    "dk2",
-                    "/Volumes/dk2",
-                    "Data",
-                    "f42bdb83-c265-5522-a087-25606a4d0abf",
-                    False,
-                    "hfs",
-                ),
-            ),
-            stdout="MaSt = (...)\n",
-            stderr="",
-        )
 
     def run_doctor_with_mocks(
         self,
@@ -674,11 +654,14 @@ class CheckTests(unittest.TestCase):
             mock.patch("timecapsulesmb.checks.doctor_steps.diskd_rpc_status_conn", return_value="answered")
         )
         # MaSt lists no disks unless a case gives it some.
-        # The disk health step's own read is doctor_steps' only run_ssh.
-        self._mast_read = self._exit_stack.enter_context(mock.patch(
-            "timecapsulesmb.checks.doctor_steps.run_ssh",
-            return_value=subprocess.CompletedProcess(["ssh"], 0, "MaSt=" + plistlib.dumps([]).decode(), ""),
-        ))
+        self._mast_read = mock.Mock(return_value=acp_ran(disk_lists.mast_text()))
+
+        def acp(connection, command, **kwargs):
+            if acp_key(command) == "MaSt":
+                return self._mast_read(connection, command, **kwargs)
+            self.assertEqual(acp_key(command), "prni")
+            return acp_ran(plist({"printers": []}))
+        self._exit_stack.enter_context(mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=acp))
         # The manager's log shows no erase unless a case gives it one.
         self._erase_log = self._exit_stack.enter_context(mock.patch(
             "timecapsulesmb.checks.doctor_steps.read_in_memory_volumes_conn", return_value=InMemoryCheck(EraseLog()),
@@ -5199,12 +5182,13 @@ class CheckTests(unittest.TestCase):
     )
 
     @staticmethod
-    def disk_evidence(*, kernel, threads):
+    def disk_evidence(*, kernel, threads, disknames="wd0 dk2\n"):
         """read_remote_command_conn for DISK_EVIDENCE_COMMANDS: each result is
         the output, or an exception it raises."""
         from timecapsulesmb.device.probe import DISK_EVIDENCE_COMMANDS
 
         outputs = {
+            DISK_EVIDENCE_COMMANDS["remote_kernel_disknames"]: disknames,
             DISK_EVIDENCE_COMMANDS["remote_kernel_disk_messages"]: kernel,
             DISK_EVIDENCE_COMMANDS["remote_diskd_threads"]: threads,
         }
@@ -5218,25 +5202,23 @@ class CheckTests(unittest.TestCase):
         return mock.Mock(side_effect=read)
 
     def run_doctor_with_unmounted_disk(self, *, evidence, debug_fields):
-        mast = mock.Mock(return_value=self.mast_probe_diagnostics())
         run, smbd = self.run_doctor_with_manager(
             ManagerStartupAgeProbeResult(14400.0, "manager started 14400s ago", unmounted_since=1260),
             debug_fields=debug_fields,
             log_tails={"remote_manager_log_tail": "storage: retry uuid=b035 root=/Volumes/dk2 stage=activate"},
             extra_patches={
-                "timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn": mast,
-                "timecapsulesmb.checks.doctor_debug.read_remote_command_conn": evidence,
+                "timecapsulesmb.device.probe.read_remote_command_conn": evidence,
             },
         )
-        return run, smbd, mast
+        return run, smbd
 
     def test_doctor_stops_at_a_disk_that_has_not_mounted_and_says_to_restart(self) -> None:
         # Samba stays off until a restart, so doctor gives that one verdict
         # instead of the smbd, rsync and Bonjour failures that follow from it,
-        # and keeps what shows why: MaSt, the kernel's disk lines, diskd's
-        # threads and the manager's log.
+        # and keeps what shows why: the kernel's disk lines, diskd's threads
+        # and the manager's log.
         debug_fields: dict[str, object] = {}
-        run, smbd, mast = self.run_doctor_with_unmounted_disk(
+        run, smbd = self.run_doctor_with_unmounted_disk(
             evidence=self.disk_evidence(kernel=self.HUNG_DISK_KERNEL + "\n", threads=self.HUNG_DISK_THREADS + "\n"),
             debug_fields=debug_fields,
         )
@@ -5247,8 +5229,7 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(run.fatal)
         smbd.assert_not_called()
         self.assertEqual(sum(result.status == "FAIL" for result in run.results), 1)
-        mast.assert_called_once()
-        self.assertEqual(debug_fields["mast_probe_volume_count"], 1)
+        self.assertEqual(debug_fields["remote_kernel_disknames"], "wd0 dk2")
         self.assertEqual(debug_fields["remote_kernel_disk_messages"], self.HUNG_DISK_KERNEL)
         self.assertEqual(debug_fields["remote_diskd_threads"], self.HUNG_DISK_THREADS)
         self.assertEqual(debug_fields["manager_startup_age"]["unmounted_since"], 1260)
@@ -5269,9 +5250,7 @@ class CheckTests(unittest.TestCase):
                     debug_fields={},
                     extra_patches={
                         "timecapsulesmb.checks.doctor_steps.read_process_snapshot_conn": mock.Mock(return_value=stuck),
-                        "timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn":
-                            mock.Mock(return_value=self.mast_probe_diagnostics()),
-                        "timecapsulesmb.checks.doctor_debug.read_remote_command_conn":
+                        "timecapsulesmb.device.probe.read_remote_command_conn":
                             self.disk_evidence(kernel=self.HUNG_DISK_KERNEL, threads=self.HUNG_DISK_THREADS),
                     },
                 )
@@ -5287,7 +5266,7 @@ class CheckTests(unittest.TestCase):
         # ps can wait on a process that holds its map lock; the kernel's disk
         # lines, read by a command of their own, are kept.
         debug_fields: dict[str, object] = {}
-        run, _, _ = self.run_doctor_with_unmounted_disk(
+        run, _ = self.run_doctor_with_unmounted_disk(
             evidence=self.disk_evidence(
                 kernel=self.HUNG_DISK_KERNEL,
                 threads=SshCommandTimeout("Timed out waiting for ssh command to finish: /bin/ps -axs"),
@@ -5299,7 +5278,6 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(debug_fields["remote_kernel_disk_messages"], self.HUNG_DISK_KERNEL)
         self.assertNotIn("remote_diskd_threads", debug_fields)
         self.assertIn("Timed out", debug_fields["remote_diskd_threads_error"])
-        self.assertEqual(debug_fields["mast_probe_volume_count"], 1)
 
     MAPPED = ("127.0.0.1\tcapsule capsule.local",)
     WAITING_MESSAGE = (
@@ -5585,9 +5563,9 @@ class CheckTests(unittest.TestCase):
         self.assertFalse(run.fatal)
         self.assertFalse(any(result.status == "FAIL" for result in run.results))
 
-    def test_run_doctor_checks_adds_mast_probe_for_xattr_parent_missing(self) -> None:
+    def test_run_doctor_checks_adds_disk_evidence_for_xattr_parent_missing(self) -> None:
         debug_fields: dict[str, object] = {}
-        mast_probe_mock = mock.Mock(return_value=self.mast_probe_diagnostics())
+        disk_evidence = mock.Mock(return_value={"remote_kernel_disk_messages": "sd0: drive offline"})
         smbd_probe = mock.Mock(
             ready=False,
             detail="xattr parent missing",
@@ -5605,14 +5583,13 @@ class CheckTests(unittest.TestCase):
             run_ssh_stdout="[global]\n xattr_tdb:file = /Volumes/dk2/.samba4/private/xattr.tdb\n[Data]\n",
             debug_fields=debug_fields,
             extra_patches={
-                "timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn": mast_probe_mock,
+                "timecapsulesmb.checks.doctor_debug.read_disk_evidence_conn": disk_evidence,
                 "timecapsulesmb.checks.doctor_debug.read_runtime_log_tails_conn": mock.Mock(return_value={}),
             },
         )
 
         self.assertTrue(run.fatal)
-        mast_probe_mock.assert_called_once()
-        self.assertEqual(debug_fields["mast_probe_command"], MAST_PROBE_COMMAND)
+        disk_evidence.assert_called_once()
         failures = [result for result in run.results if result.status == "FAIL"]
         payload_missing = [
             result
@@ -5621,13 +5598,10 @@ class CheckTests(unittest.TestCase):
         ]
         self.assertEqual(len(payload_missing), 1)
         self.assertEqual(payload_missing[0].details["code"], DOCTOR_CODE_PAYLOAD_MISSING_FROM_DISK)
-        self.assertEqual(debug_fields["mast_probe_returncode"], 0)
-        self.assertEqual(debug_fields["mast_probe_volume_count"], 1)
-        self.assertEqual(debug_fields["mast_probe_candidates"][0]["part"], "dk2")
+        self.assertEqual(debug_fields["remote_kernel_disk_messages"], "sd0: drive offline")
 
-    def test_run_doctor_checks_adds_mast_probe_for_unmounted_share_volume(self) -> None:
+    def test_run_doctor_checks_adds_disk_evidence_for_unmounted_share_volume(self) -> None:
         debug_fields: dict[str, object] = {}
-        mast_probe_mock = mock.Mock(return_value=self.mast_probe_diagnostics())
         evidence = self.disk_evidence(kernel="sd0: drive offline\n", threads="(not listed on NetBSD 4)\n")
         smbd_probe = mock.Mock(
             ready=False,
@@ -5645,21 +5619,17 @@ class CheckTests(unittest.TestCase):
             mdns_probe=mock.Mock(ready=True, detail="managed mDNS registrant active"),
             debug_fields=debug_fields,
             extra_patches={
-                "timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn": mast_probe_mock,
                 "timecapsulesmb.checks.doctor_debug.read_runtime_log_tails_conn": mock.Mock(return_value={}),
-                "timecapsulesmb.checks.doctor_debug.read_remote_command_conn": evidence,
+                "timecapsulesmb.device.probe.read_remote_command_conn": evidence,
             },
         )
 
-        mast_probe_mock.assert_called_once()
-        self.assertEqual(debug_fields["mast_probe_volume_count"], 1)
-        # The kernel's disk lines and diskd's threads go with every MaSt capture.
         self.assertEqual(debug_fields["remote_kernel_disk_messages"], "sd0: drive offline")
         self.assertEqual(debug_fields["remote_diskd_threads"], "(not listed on NetBSD 4)")
 
-    def test_run_doctor_checks_adds_mast_probe_for_bad_network_name_file_ops(self) -> None:
+    def test_run_doctor_checks_adds_disk_evidence_for_bad_network_name_file_ops(self) -> None:
         debug_fields: dict[str, object] = {}
-        mast_probe_mock = mock.Mock(return_value=self.mast_probe_diagnostics())
+        disk_evidence = mock.Mock(return_value={"remote_kernel_disk_messages": "sd0: drive offline"})
 
         self.run_doctor_with_mocks(
             real_device_smb=True,
@@ -5671,17 +5641,17 @@ class CheckTests(unittest.TestCase):
             mdns_probe=mock.Mock(ready=True, detail="managed mDNS registrant active"),
             debug_fields=debug_fields,
             extra_patches={
-                "timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn": mast_probe_mock,
+                "timecapsulesmb.checks.doctor_debug.read_disk_evidence_conn": disk_evidence,
                 "timecapsulesmb.checks.doctor_debug.read_runtime_log_tails_conn": mock.Mock(return_value={}),
             },
         )
 
-        mast_probe_mock.assert_called_once()
-        self.assertEqual(debug_fields["mast_probe_volume_count"], 1)
+        disk_evidence.assert_called_once()
+        self.assertEqual(debug_fields["remote_kernel_disk_messages"], "sd0: drive offline")
 
-    def test_run_doctor_checks_skips_mast_probe_for_unrelated_fatal(self) -> None:
+    def test_run_doctor_checks_skips_disk_evidence_for_unrelated_fatal(self) -> None:
         debug_fields: dict[str, object] = {}
-        mast_probe_mock = mock.Mock(return_value=self.mast_probe_diagnostics())
+        disk_evidence = mock.Mock(return_value={"remote_kernel_disk_messages": "sd0: drive offline"})
 
         self.run_doctor_with_mocks(
             ssh_login=mock.Mock(status="PASS", message="ssh ok"),
@@ -5693,71 +5663,41 @@ class CheckTests(unittest.TestCase):
             run_ssh_stdout="[global]\n xattr_tdb:file = /Volumes/dk2/.samba4/private/xattr.tdb\n[Data]\n",
             debug_fields=debug_fields,
             extra_patches={
-                "timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn": mast_probe_mock,
+                "timecapsulesmb.checks.doctor_debug.read_disk_evidence_conn": disk_evidence,
                 "timecapsulesmb.checks.doctor_debug.read_runtime_log_tails_conn": mock.Mock(return_value={}),
             },
         )
 
-        mast_probe_mock.assert_not_called()
-        self.assertNotIn("mast_probe_command", debug_fields)
+        disk_evidence.assert_not_called()
         self.assertNotIn("remote_kernel_disk_messages", debug_fields)
         self.assertNotIn("remote_diskd_threads", debug_fields)
 
-    def test_run_doctor_checks_records_mast_probe_exception_without_replacing_failure(self) -> None:
+    def test_run_doctor_checks_skips_disk_evidence_when_ssh_login_fails(self) -> None:
         debug_fields: dict[str, object] = {}
-        mast_probe_mock = mock.Mock(side_effect=RuntimeError("boom"))
-        smbd_probe = mock.Mock(
-            ready=False,
-            detail="share volume missing",
-            lines=("FAIL:one or more managed share volumes are not mounted",),
-        )
-
-        run = self.run_doctor_with_mocks(
-            ssh_login=mock.Mock(status="PASS", message="ssh ok"),
-            smb_port=mock.Mock(status="PASS", message="445 ok"),
-            smb_instance=[],
-            smb_listing=self.smb_listing_result(),
-            smb_file_ops=[],
-            smbd_probe=smbd_probe,
-            mdns_probe=mock.Mock(ready=True, detail="managed mDNS registrant active"),
-            debug_fields=debug_fields,
-            extra_patches={
-                "timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn": mast_probe_mock,
-                "timecapsulesmb.checks.doctor_debug.read_runtime_log_tails_conn": mock.Mock(return_value={}),
-            },
-        )
-
-        self.assertTrue(any(result.message == "one or more managed share volumes are not mounted" for result in run.results))
-        self.assertEqual(debug_fields["mast_probe_error"], "RuntimeError: boom")
-
-    def test_run_doctor_checks_skips_mast_probe_when_ssh_login_fails(self) -> None:
-        debug_fields: dict[str, object] = {}
-        mast_probe_mock = mock.Mock(return_value=self.mast_probe_diagnostics())
+        disk_evidence = mock.Mock(return_value={"remote_kernel_disk_messages": "sd0: drive offline"})
 
         self.run_doctor_with_mocks(
             ssh_login=mock.Mock(status="FAIL", message="ssh failed"),
             smb_listing=CheckResult("FAIL", "mock authenticated SMB listing failure"),
             debug_fields=debug_fields,
-            extra_patches={"timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn": mast_probe_mock},
+            extra_patches={"timecapsulesmb.checks.doctor_debug.read_disk_evidence_conn": disk_evidence},
         )
 
-        mast_probe_mock.assert_not_called()
-        self.assertNotIn("mast_probe_command", debug_fields)
+        disk_evidence.assert_not_called()
 
-    def test_run_doctor_checks_skips_mast_probe_when_ssh_is_skipped(self) -> None:
+    def test_run_doctor_checks_skips_disk_evidence_when_ssh_is_skipped(self) -> None:
         debug_fields: dict[str, object] = {}
-        mast_probe_mock = mock.Mock(return_value=self.mast_probe_diagnostics())
+        disk_evidence = mock.Mock(return_value={"remote_kernel_disk_messages": "sd0: drive offline"})
 
         self.run_doctor_with_mocks(
             skip_ssh=True,
             skip_bonjour=True,
             skip_smb=True,
             debug_fields=debug_fields,
-            extra_patches={"timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn": mast_probe_mock},
+            extra_patches={"timecapsulesmb.checks.doctor_debug.read_disk_evidence_conn": disk_evidence},
         )
 
-        mast_probe_mock.assert_not_called()
-        self.assertNotIn("mast_probe_command", debug_fields)
+        disk_evidence.assert_not_called()
 
     def test_run_doctor_checks_reports_managed_smbd_subchecks(self) -> None:
         smbd_probe = mock.Mock(
@@ -6457,16 +6397,15 @@ class CheckTests(unittest.TestCase):
         smbd_mock = mock.Mock(return_value=self._smbd_not_staged_probe())
         debug_fields: dict[str, object] = {}
 
-        # An unmounted share volume is a disk failure, so its MaSt is read too.
-        with mock.patch("timecapsulesmb.checks.doctor_debug.probe_mast_diagnostics_conn",
-                        return_value=self.mast_probe_diagnostics()) as mast:
+        # An unmounted share volume is a disk failure, so the kernel's disk lines are read too.
+        with mock.patch("timecapsulesmb.checks.doctor_debug.read_disk_evidence_conn", return_value={}) as evidence:
             run, sleeps = self._run_doctor_nbns(
                 mock.Mock(return_value=self._nbns_ready_probe()),
                 mock.Mock(return_value=CheckResult("PASS", "NBNS query for 'TimeCapsule' resolved to 10.0.0.2")),
                 startup_age=150.0, smbd_mock=smbd_mock, debug_fields=debug_fields,
             )
 
-        mast.assert_called_once()
+        evidence.assert_called_once()
 
         self.assertEqual(sleeps, [10, 10, 10])
         self.assertEqual(smbd_mock.call_count, 4)
@@ -10735,9 +10674,9 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
 
     DISK_CODES = {DOCTOR_CODE_DISK_INFO, DOCTOR_CODE_DISK_SMART_FAILING, DOCTOR_CODE_DISK_INFO_UNAVAILABLE}
 
-    def give_mast(self, stdout: str, *, returncode: int = 0, stderr: str = "") -> None:
+    def give_mast(self, text: str, *, status: int = 0, ssh_noise: str = "") -> None:
         self._mast_read.side_effect = None
-        self._mast_read.return_value = subprocess.CompletedProcess(["ssh"], returncode, stdout, stderr)
+        self._mast_read.return_value = acp_ran(text, status, ssh_noise=ssh_noise)
 
     def disk_rows(self, run) -> list[CheckResult]:
         return [result for result in run.results if result.details.get("code") in self.DISK_CODES]
@@ -10831,7 +10770,7 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
         )
 
     def test_doctor_lists_each_disk_mast_reports(self) -> None:
-        self.give_mast(test_storage_runtime.netbsd6_internal_and_usb_xml())
+        self.give_mast(disk_lists.mast_text(*disk_lists.netbsd6_internal_and_usb()))
         debug_fields: dict[str, object] = {}
         run = self.run_healthy_doctor(debug_fields=debug_fields)
 
@@ -10842,11 +10781,9 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
         ])
         self.assertTrue(all(row.domain == "device" for row in rows))
         self.assertEqual([(row.details["disk"], row.details["builtin"]) for row in rows], [("wd0", True), ("sd0", False)])
-        # One bounded read of the XML form, whose strings are escaped, unlike
-        # acp's text form; it never asks ACPd anything else.
-        self._mast_read.assert_called_once_with(
-            mock.ANY, MAST_ACP_COMMAND, check=False, timeout=MAST_PROBE_TIMEOUT_SECONDS,
-        )
+        # One read; it never asks ACPd anything else.
+        self._mast_read.assert_called_once()
+        self.assertEqual(acp_key(self._mast_read.call_args.args[1]), "MaSt")
         # Telemetry gets every disk whole: label, model, firmware, diskd's
         # state, and each volume's name and sizes. Never the serial number.
         health = debug_fields["disk_health"]
@@ -10865,8 +10802,8 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
         self.assertNotIn("SERIAL6", json.dumps(health))
 
     def test_doctor_reads_mast_behind_lines_the_ssh_client_printed(self) -> None:
-        self.give_mast("Warning: Permanently added '10.0.0.2' (RSA) to the list of known hosts.\n"
-                       + test_storage_runtime.netbsd6_internal_and_usb_xml())
+        self.give_mast(disk_lists.mast_text(*disk_lists.netbsd6_internal_and_usb()),
+                       ssh_noise="Warning: Permanently added '10.0.0.2' (RSA) to the list of known hosts.\n")
         rows = self.disk_rows(self.run_healthy_doctor())
         self.assertEqual([row.details["code"] for row in rows], [DOCTOR_CODE_DISK_INFO, DOCTOR_CODE_DISK_INFO])
 
@@ -10880,7 +10817,7 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
 
     def test_a_failing_disk_warns_without_failing_the_checkup(self) -> None:
         baseline = self.run_healthy_doctor()
-        self.give_mast(test_storage_runtime.netbsd6_internal_and_usb_xml("failing"))
+        self.give_mast(disk_lists.mast_text(*disk_lists.netbsd6_internal_and_usb("failing")))
         run = self.run_healthy_doctor()
 
         self.assertEqual([row.status for row in self.disk_rows(run)], ["WARN", "INFO"])
@@ -10918,25 +10855,18 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
 
     def test_doctor_says_when_mast_cannot_be_read_and_goes_on(self) -> None:
         prefix = "Attempt to read Apple ACPd's MaSt to get disk information failed: "
-        failed_get = "### get 'MaSt' failed: <<UNKNOWN FORMAT CONVERSION CODE %m>>"
-        ssh_warning = "Warning: Permanently added '10.0.0.2' (RSA) to the list of known hosts."
+        failed = failed_get("MaSt").strip()
+        ssh_warning = "Warning: Permanently added '10.0.0.2' (RSA) to the list of known hosts.\n"
         cases = {
             "transport error": (dict(side_effect=SshError("connection reset")), "connection reset"),
             "timeout": (dict(side_effect=SshCommandTimeout("Timed out waiting for ssh command")),
                         "Timed out waiting for ssh command"),
-            # acp's own text for a failed get, on stderr with exit 0; run_ssh
-            # joins stderr into stdout, behind what the SSH client printed.
-            "failed get": (dict(stdout=f"{ssh_warning}\n{failed_get}\n"), failed_get),
-            "failed get on stderr": (dict(stdout="", stderr=f"{ssh_warning}\n{failed_get}\n"), failed_get),
-            "failed get beside a non-zero exit": (dict(stdout=f"{failed_get}\nlater\n", returncode=1), failed_get),
-            "exit status": (dict(stdout="", returncode=255), "exit 255: no output"),
-            "exit status with output": (
-                dict(stdout="ssh: connect to host 10.0.0.2 port 22: Connection refused\n", returncode=255),
-                "exit 255: ssh: connect to host 10.0.0.2 port 22: Connection refused",
-            ),
-            "nothing printed": (dict(stdout="  \n"), "no output"),
-            # Exit 0 without "MaSt=": acp printed no property.
-            "only the SSH client spoke": (dict(stdout=f"{ssh_warning}\n"), ssh_warning),
+            "ended on the device": (
+                dict(text="", status=143), "acp -q MaSt got no answer from the device's AirPort service within 30 seconds"),
+            "failed get": (dict(text=failed_get("MaSt"), ssh_noise=ssh_warning), failed),
+            "another failure": (dict(text="### can't create socket\n", status=1), "acp exited with status 1: ### can't create socket"),
+            "an empty line": (dict(text="\n"), "no output"),
+            "no acp": (dict(text="sh: /usr/bin/acp: not found\n", status=127), "sh: /usr/bin/acp: not found"),
         }
         for case, (probe, reason) in cases.items():
             with self.subTest(case):
@@ -10957,13 +10887,12 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
     def test_doctor_says_when_mast_is_not_a_plist_it_can_read(self) -> None:
         prefix = "Attempt to read Apple ACPd's MaSt to get disk information failed: "
         cases = {
-            # Each of these once read as a device without disks.
-            "bare property name": ("MaSt=\n", "acp printed no MaSt plist"),
-            "not a plist": ("MaSt=not a plist\n", "acp printed no MaSt plist"),
-            "a dictionary": ("MaSt=" + plistlib.dumps({"MaSt": []}).decode(), "MaSt is not an array of disks"),
-            "partitions not an array": ("MaSt=" + plistlib.dumps([{"deviceName": "wd0", "partitions": "dk2"}]).decode(),
-                                        "MaSt lists wd0's partitions as something else"),
-            "a plist cut off": ("MaSt=<?xml version=\"1.0\"?><plist><array><dict>", None),
+            "not a plist": ("not a plist\n", "MaSt is not a list of disks: not a plist"),
+            "a dictionary": (plist({"MaSt": []}), "MaSt is not a list of disks"),
+            "partitions not an array": (
+                plist([{"deviceName": "wd0", "partitions": "dk2"}]), "MaSt is not a list of disks"),
+            "a plist cut off": ("<?xml version=\"1.0\"?>\n<plist><array><dict>",
+                                "acp's plist cannot be read: no element found: line 2, column 20"),
         }
         for case, (output, reason) in cases.items():
             with self.subTest(case):
@@ -10976,12 +10905,11 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
                 error = debug_fields["disk_health"]["error"]
                 self.assertEqual(rows[0].message, prefix + error)
                 self.assertEqual(debug_fields["disk_health"]["disks"], [])
-                if reason is not None:
-                    self.assertEqual(error, reason)
+                self.assertEqual(error, reason)
 
     def test_disks_are_listed_ahead_of_checks_that_stop_doctor(self) -> None:
         # Apple's diskd reports the disks whether or not the runtime is installed.
-        self.give_mast(test_storage_runtime.netbsd6_internal_and_usb_xml())
+        self.give_mast(disk_lists.mast_text(*disk_lists.netbsd6_internal_and_usb()))
         not_installed = self.run_healthy_doctor(deployed_config_present=False)
         missing = next(problem for problem in DISK_PAYLOAD_PROBLEMS if problem.token == "payload=missing")
         payload_missing, _ = self.run_doctor_with_disk_errors(
@@ -11026,7 +10954,7 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
 
     def test_disk_health_skips_only_an_acpd_that_cannot_answer_acp(self) -> None:
         # Each problem as _doctor_check_apple_acpd records it, ahead of this step.
-        self.give_mast(test_storage_runtime.netbsd6_internal_and_usb_xml())
+        self.give_mast(disk_lists.mast_text(*disk_lists.netbsd6_internal_and_usb()))
         target = SimpleNamespace(connection=SshConnection("root@10.0.0.2", "pw", ""))
         remote = SimpleNamespace(remote_checks_enabled=True)
         for problem, gone, asked in (("quit", True, False), ("restart_never_happened", True, False),
@@ -11051,6 +10979,36 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
         _doctor_check_disk_health(target, remote, sink)
         self._mast_read.assert_called_once()
 
+    def test_only_an_acpd_that_can_answer_acp_is_asked_by_the_later_checks(self) -> None:
+        # Four checks that each run acp, and would each wait out its deadline.
+        target = SimpleNamespace(connection=SshConnection("root@10.0.0.2", "pw", ""))
+        remote = SimpleNamespace(remote_checks_enabled=True)
+        checks = {
+            "probe_remote_runtime_naming_identity_conn": _doctor_check_runtime_naming_identity,
+            "probe_connection_state": lambda *args: _doctor_check_device_compatibility(
+                SimpleNamespace(precomputed_probe_state=None), *args),
+            "diskd_rpc_status_conn": _doctor_check_diskd_rpc,
+            "probe_usb_printer_conn": lambda *args: _doctor_check_usb_printer(
+                args[0], args[1], SimpleNamespace(target=None), args[2]),
+        }
+        for problem, asked in (("syut_silent", False), ("network_silent", True)):
+            for reads, check in checks.items():
+                with self.subTest(problem=problem, reads=reads), mock.patch(
+                        f"timecapsulesmb.checks.doctor_steps.{reads}", side_effect=OSError("not faked")) as read:
+                    sink = DoctorSink(on_result=None, debug_fields={})
+                    sink.add(CheckResult("FAIL", "Apple ACPd is broken", {
+                        "code": APPLE_ACPD_BROKEN_CODE, "acpd_problem": problem, "acpd_gone": False,
+                    }))
+                    try:
+                        check(target, remote, sink)
+                    except OSError:
+                        pass
+                    self.assertEqual(read.called, asked)
+                    if not asked:
+                        [_acpd, said] = sink.results
+                        self.assertIn("Apple ACPd is not answering", said.message)
+                        self.assertNotIn(said.status, {"FAIL", "PASS"})
+
     def test_disk_health_reads_nothing_without_remote_checks(self) -> None:
         sink = DoctorSink(on_result=None, debug_fields={})
         _doctor_check_disk_health(SimpleNamespace(connection=None), SimpleNamespace(remote_checks_enabled=False), sink)
@@ -11058,7 +11016,7 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
         self.assertEqual((sink.results, sink.debug_fields), ([], {}))
 
     def test_disk_health_keeps_no_telemetry_without_debug_fields(self) -> None:
-        self.give_mast(test_storage_runtime.netbsd6_internal_and_usb_xml())
+        self.give_mast(disk_lists.mast_text(*disk_lists.netbsd6_internal_and_usb()))
         sink = DoctorSink(on_result=None, debug_fields=None)
         _doctor_check_disk_health(SimpleNamespace(connection=None), SimpleNamespace(remote_checks_enabled=True), sink)
         self.assertEqual(len(sink.results), 2)

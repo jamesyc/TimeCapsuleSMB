@@ -20,7 +20,7 @@ struct tc_inventory {
 };
 
 /* A complete empty array is success. Malformed/truncated observations never
- * become a diskless inventory. Both Apple's text plist and XML are accepted. */
+ * become a diskless inventory. */
 int tc_mast_parse(struct tc_inventory *out, const char *text, size_t length);
 int tc_inventory_same_topology(const struct tc_inventory *a, const struct tc_inventory *b);
 #endif

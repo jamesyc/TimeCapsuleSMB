@@ -97,6 +97,11 @@ _MISMATCH_STEPS = (
 # Unplugging ends a restart that stopped partway (services.reboot); only a
 # computer on the device's network can tell that the device went silent.
 _UNPLUG_STEP = "Unplug the device, wait 10 seconds and plug it back in."
+# Inside the install window, where Samba is stopped until an install finishes.
+_INSTALL_AGAIN_STEPS = (
+    "Wait a minute, then run “Install / Update Samba” again.",
+    "If it fails the same way, restart the device, then run “Install / Update Samba” again.",
+)
 _UNPLUG_IF_ON_NETWORK_STEP = (
     "If this Mac is on the device's network, unplug the device, wait 10 seconds and plug it back in."
 )
@@ -1013,6 +1018,15 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         ("Wait half an hour.", "Then restart the device, or run “Wipe Internal Disk” again."),
         retryable=True,
     ),
+    # acp gave no list of disks (storage.disks_unreadable_error): nothing is
+    # known of any disk, so no step is about one.
+    ErrorCode.DISKS_UNREADABLE: RecoveryInfo(
+        "Could not read the list of disks",
+        "Apple's AirPort service on the device did not return its list of disks, so it is not known which disks are "
+        "connected.",
+        ("Wait a minute, then try again.", "If this keeps happening, restart the device."),
+        retryable=True,
+    ),
     # diskd is formatting a disk, or checking or mounting a volume, before the
     # wipe (services.wipe_disk.require_no_disk_jobs), or the process list did
     # not answer: diskd's jobs name no disk.
@@ -1571,6 +1585,16 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
             "Check that the disk is connected and seated.",
             "Power-cycle the device and retry after the disk spins up.",
         ),
+        retryable=True,
+        suggested_operation="deploy",
+    ),
+    # disks_unreadable inside the install window: a restart alone starts
+    # nothing, because the boot hook is gone until an install finishes.
+    ("deploy", ErrorCode.DEPLOY_DISKS_UNREADABLE): RecoveryInfo(
+        "Could not read the list of disks",
+        "Apple's AirPort service on the device did not return its list of disks during the install. Samba was stopped "
+        "for the install and is not running now.",
+        _INSTALL_AGAIN_STEPS,
         retryable=True,
         suggested_operation="deploy",
     ),

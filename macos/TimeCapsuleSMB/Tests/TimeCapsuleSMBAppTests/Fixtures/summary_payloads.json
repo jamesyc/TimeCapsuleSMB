@@ -748,6 +748,25 @@
   {
     "event": {
       "ok": true,
+      "operation": "uninstall",
+      "payload": {
+        "rebooted": true,
+        "requires_reboot": true,
+        "schema_version": 1,
+        "summary": "The device did not return its list of disks, so TimeCapsuleSMB files may remain on a disk that was not mounted. A later uninstall removes them.",
+        "summary_args": [],
+        "summary_key": "uninstall_disks_unread",
+        "verified": true
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "uninstall_disks_unread"
+  },
+  {
+    "event": {
+      "ok": true,
       "operation": "fsck",
       "payload": {
         "counts": {

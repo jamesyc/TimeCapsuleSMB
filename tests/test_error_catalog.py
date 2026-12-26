@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 from tests.test_summaries import LANGUAGES, catalog, placeholder_types
+from tests.disk_lists import list_with
 from timecapsulesmb.app import recovery
 from timecapsulesmb.app.ops import OPERATION_SPECS
 from timecapsulesmb.core.error_codes import GENERIC_CODES, ErrorCode
@@ -22,7 +23,6 @@ from timecapsulesmb.core.release import CLI_VERSION_CODE, RELEASE_TAG, release_m
 from timecapsulesmb.device.probe import DISK_PAYLOAD_PROBLEMS, DISK_UNREADABLE_PROBLEMS, DeployedVersionProbeResult
 from timecapsulesmb.device.storage import (
     VolumeClaims,
-    MaStDiscoveryResult,
     MaStVolume,
     PayloadCandidateCheck,
     PayloadHomeSelection,
@@ -190,7 +190,8 @@ class ErrorCodeCatalogTests(unittest.TestCase):
     VOLUME = MaStVolume("wd0", "dk2", "/Volumes/dk2", "Data", "f42bdb83-c265-5522-a087-25606a4d0abf", True, "hfs")
 
     def deploy_error(self, check: PayloadCandidateCheck) -> DeployDeviceError:
-        with self.assertRaises(DeployDeviceError) as raised:
+        with mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
+                self.assertRaises(DeployDeviceError) as raised:
             select_deploy_payload_home(
                 mock.Mock(),
                 dry_run=False,
@@ -198,7 +199,7 @@ class ErrorCodeCatalogTests(unittest.TestCase):
                 mount_wait_seconds=1,
                 callbacks=OperationCallbacks(),
                 claims=VolumeClaims(),
-                wait_for_mast_volumes=mock.Mock(return_value=MaStDiscoveryResult((self.VOLUME,), 1, "")),
+                wait_for_mast_volumes=mock.Mock(return_value=list_with(self.VOLUME)),
                 select_payload_home=mock.Mock(return_value=PayloadHomeSelection(None, (check,))),
             )
         return raised.exception

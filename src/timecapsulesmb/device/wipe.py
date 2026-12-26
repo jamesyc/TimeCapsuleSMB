@@ -611,15 +611,35 @@ class InMemoryCheck:
         }
 
 
-def read_in_memory_volumes_conn(connection: SshConnection, disks: tuple[MaStDiskSnapshot, ...]) -> InMemoryCheck:
+def _disks_in_log(formats: tuple[WedgeFormat, ...]) -> tuple[MaStDiskSnapshot, ...]:
+    """The disks with a rejected erase, as the log alone shows them, for a
+    device that gave no list. Only the internal disk is ever a wd; on some
+    models it is an sd, like a USB disk, and then counts as one: that card
+    offers no wipe."""
+    # storage imports this module.
+    from timecapsulesmb.device.storage import MaStDiskSnapshot, MaStPartitionSnapshot
+    wedges = {fmt.wedge: fmt.rejected_disk for fmt in formats}
+    return tuple(
+        MaStDiskSnapshot(disk, "", None, disk.startswith("wd"),
+                         tuple(MaStPartitionSnapshot(wedge, "", "hfs") for wedge, on in wedges.items() if on == disk))
+        for disk in dict.fromkeys(wedges.values()) if disk is not None
+    )
+
+
+def read_in_memory_volumes_conn(
+    connection: SshConnection, disks: tuple[MaStDiskSnapshot, ...] | None,
+) -> InMemoryCheck:
     """The log's candidates (in_memory_volumes), each confirmed by its disk's
     table. Only a disk the log flagged is read, so a normal run touches no
-    disk and wakes no sleeping one."""
+    disk and wakes no sleeping one. `disks` None: the device gave no list. The
+    log's disks stand in for it, and one whose table does not read is not
+    flagged, since the disk may have been unplugged since."""
     erase_log = read_erase_log_conn(connection)
-    candidates = in_memory_volumes(disks, erase_log.formats)
+    confirmed = IN_MEMORY_TABLES if disks is not None else IN_MEMORY_TABLES - {"unreadable"}
+    candidates = in_memory_volumes(_disks_in_log(erase_log.formats) if disks is None else disks, erase_log.formats)
     tables = {
         device: read_gpt_verdict_conn(connection, device).kind
         for device in dict.fromkeys(disk.device for disk, _ in candidates)
     }
-    flagged = tuple(pair for pair in candidates if tables[pair[0].device] in IN_MEMORY_TABLES)
+    flagged = tuple(pair for pair in candidates if tables[pair[0].device] in confirmed)
     return InMemoryCheck(erase_log, flagged, tables)

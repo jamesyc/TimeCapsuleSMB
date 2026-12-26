@@ -433,6 +433,7 @@
 "backend.summary.telemetry_enabled" = "Telemetrie is ingeschakeld.";
 "backend.summary.uninstall_completed" = "Deïnstallatie voltooid.";
 "backend.summary.uninstall_unverified" = "Het verwijderen is voltooid zonder verificatie na het opnieuw opstarten.";
+"backend.summary.uninstall_disks_unread" = "Het apparaat heeft zijn lijst met schijven niet teruggegeven, dus op een schijf die niet gekoppeld was, staan mogelijk nog bestanden van TimeCapsuleSMB. Een latere deïnstallatie verwijdert ze.";
 "backend.summary.update_required" = "Update vereist.";
 "backend.summary.version_metadata_unavailable" = "Versiemetadata zijn niet beschikbaar.";
 "backend.summary.version_supported" = "Deze versie van TimeCapsuleSMB wordt ondersteund.";
@@ -815,6 +816,7 @@
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "Als er een schijfreparatie bezig is, wacht dan eerst nog een paar minuten: als u de stekker eruit haalt, stopt deze.";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "Werkt bestandsdeling niet, voer dan eerst ‘Verwijderen’ uit. Dit verwijdert de bestanden van TimeCapsuleSMB van de schijf, ook Samba-metadata van een eerdere versie die nog niet zijn gemigreerd, zoals Finder-tags; uw bestanden blijven op de schijf staan.";
 "backend.recovery.step.If it fails again, the disk may be failing." = "Als het weer mislukt, is de schijf mogelijk defect.";
+"backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "Mislukt het op dezelfde manier, start het apparaat dan opnieuw op en voer daarna ‘Samba installeren / bijwerken’ opnieuw uit.";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "Mislukt het op dezelfde manier, voer dan ‘Schijfreparatie’ uit op de schijf en voer daarna ‘Samba installeren / bijwerken’ opnieuw uit.";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Als dit opnieuw gebeurt, probeer dan de stekker 10 seconden uit het apparaat te halen, hem er weer in te steken en 2 minuten te wachten.";
 "backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "Ontbreekt de schijf, voer dan ‘Interne schijf opnieuw formatteren’ opnieuw uit.";
@@ -1108,6 +1110,8 @@
 "backend.recovery.deploy.unsupported_device.message" = "Dit AirPort-model kan TimeCapsuleSMB niet uitvoeren.";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "Geen interne schijf gedetecteerd";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "Het apparaat heeft geen interne schijf gemeld.";
+"backend.recovery.deploy.deploy_disks_unreadable.title" = "Kan de lijst met schijven niet lezen";
+"backend.recovery.deploy.deploy_disks_unreadable.message" = "De AirPort-service van Apple op het apparaat heeft tijdens de installatie geen lijst met schijven teruggegeven. Samba is voor de installatie gestopt en is nu niet actief.";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "Geen USB-schijf gedetecteerd";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "Een AirPort Extreme heeft geen interne schijf en het apparaat heeft geen USB-schijf gemeld.";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "De schijf is niet klaar voor de installatie";
@@ -1324,6 +1328,8 @@
 "backend.recovery.wipe-disk.wipe_disk_busy.erase_disk.message" = "Het apparaat is deze schijf al aan het wissen, misschien met een veilige wisbewerking die in AirPort-configuratieprogramma is gestart en uren kan duren. De partitietabel van de schijf is gewist, dus de volumes ervan verschijnen nergens, en bestandsdeling blijft uit tot het apparaat opnieuw opstart. Als u het apparaat nu herstart, kan de schijf onbruikbaar worden.";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.title" = "Apple ACPd is gestopt tijdens het formatteren";
 "backend.recovery.wipe-disk.acpd_broken.erase_disk.message" = "De AirPort-service van Apple (ACPd) op het apparaat reageerde niet meer nadat de partitietabel van de schijf was gewist, dus het apparaat kan zichzelf niet herstarten. Dit is een fout in de firmware van Apple, niet in TimeCapsuleSMB.";
+"backend.recovery.disks_unreadable.title" = "Kan de lijst met schijven niet lezen";
+"backend.recovery.disks_unreadable.message" = "De AirPort-service van Apple op het apparaat heeft geen lijst met schijven teruggegeven, dus het is niet bekend welke schijven zijn aangesloten.";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "Dit apparaat heeft geen interne schijf";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "‘Interne schijf opnieuw formatteren’ formatteert de interne schijf van een Time Capsule, en dit apparaat heeft er geen.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "De schijf reageerde niet meer tijdens het formatteren";

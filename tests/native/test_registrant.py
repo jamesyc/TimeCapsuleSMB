@@ -301,8 +301,6 @@ def test_service_discovery_accepts_debug_logging_before_help(rig):
     ("--name", "TimeCapsule", "--auto-ip"),
     ("--check-auto-ip",),
     ("--print-link-plan",),
-    ("--print-mast",),
-    ("--print-mast", "--timeout-seconds", "1"),
 ])
 def test_service_discovery_rejects_removed_nbns_cli_modes(rig, args):
     result = run_discovery(rig[2], *args)

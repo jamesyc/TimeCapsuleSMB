@@ -30,6 +30,7 @@ from timecapsulesmb.device.probe import (
     read_runtime_log_tails_conn,
     runtime_ram_root_present_conn,
 )
+from tests.acp_replies import acp_ran, device_acp, ended_at_deadline, failed_get
 from timecapsulesmb.transport.errors import (
     SshAlgorithmNegotiationError,
     SshAuthenticationError,
@@ -1057,12 +1058,12 @@ class ProbeTests(unittest.TestCase):
                     args=["ssh"], returncode=0, stdout="NetBSD\n6.0\nearmv4\nno-rc.local-autostart\n")
             if "bs=1 skip=5" in remote_cmd:
                 return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="little\n")
-            if "/usr/bin/acp -q syAP" in remote_cmd:
-                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="syAP=0x00000077\nsyAM=TimeCapsule8,119\nwaMA = 02-AA-BB-CC-DD-EE\n")
             self.fail(f"unexpected remote command: {remote_cmd}")
 
         with mock.patch("timecapsulesmb.device.probe.tcp_connect_error", return_value=None):
-            with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=fake_run_ssh) as run_ssh_mock:
+            with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=fake_run_ssh) as run_ssh_mock, \
+                    mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=device_acp(
+                        syAP="0x00000077\n", syAM="TimeCapsule8,119\n", waMA="02-AA-BB-CC-DD-EE\n")) as acp_mock:
                 result = probe.probe_device_conn(connection)
 
         self.assertTrue(result.ssh_authenticated)
@@ -1071,25 +1072,39 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(result.airport_model, "TimeCapsule8,119")
         self.assertEqual(result.airport_mac, "02:aa:bb:cc:dd:ee")
         self.assertFalse(result.rc_local_autostart)
-        self.assertEqual(run_ssh_mock.call_count, 3)
-        for call in run_ssh_mock.call_args_list:
+        self.assertEqual(run_ssh_mock.call_count, 2)
+        for call in (*run_ssh_mock.call_args_list, *acp_mock.call_args_list):
             args, _kwargs = call
             self.assertEqual(args[0], connection)
             self.assertEqual(len(args), 2)
 
+    def test_a_device_whose_acp_hangs_or_is_missing(self) -> None:
+        connection = SshConnection("root@10.0.0.2", "pw", "")
+        cases = (
+            (ended_at_deadline(), SshAccessStatus.TRANSPORT_FAILED),
+            # Some other computer: the login works, and it is no AirPort.
+            (acp_ran("sh: /usr/bin/acp: not found\n", 127), SshAccessStatus.OPEN_AUTHENTICATED),
+        )
+        for answer, status in cases:
+            with self.subTest(status=status), \
+                    mock.patch("timecapsulesmb.device.probe.tcp_connect_error", return_value=None), \
+                    mock.patch("timecapsulesmb.device.probe._probe_remote_os_info_conn",
+                               return_value=("NetBSD", "6.0", "earmv4", False)), \
+                    mock.patch("timecapsulesmb.device.probe._probe_remote_elf_endianness_result_conn",
+                               return_value=probe.ElfEndiannessProbeResult("little")), \
+                    mock.patch("timecapsulesmb.device.command.run_ssh", return_value=answer):
+                result = probe.probe_device_conn(connection)
+                self.assertEqual(result.ssh_status, status)
+                self.assertIsNone(result.airport_model)
+
     def test_identity_probe_keeps_missing_or_invalid_mac_optional(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "")
-        for output, expected in (("02-AA-BB-CC-DD-EE\n", "02:aa:bb:cc:dd:ee"),
-                                 ("waMA = 02:aa:bb:cc:dd:ee\n", "02:aa:bb:cc:dd:ee"),
-                                 ("", None), ("unavailable\n", None),
-                                 ("waMA = 00:00:00:00:00:00\n", None)):
-            with self.subTest(output=output), mock.patch.object(probe, "run_ssh", return_value=subprocess.CompletedProcess(
-                [], 0, "syAP=0x00000077\nsyAM=TimeCapsule8,119\n" + output)) as query:
+        for printed, expected in (("02-AA-BB-CC-DD-EE\n", "02:aa:bb:cc:dd:ee"), ("02:aa:bb:cc:dd:ee\n", "02:aa:bb:cc:dd:ee"),
+                                  ("\n", None), (failed_get("waMA"), None), ("00:00:00:00:00:00\n", None)):
+            with self.subTest(printed=printed), mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=device_acp(
+                    syAP="0x00000077\n", syAM="TimeCapsule8,119\n", waMA=printed)):
                 result = probe.probe_remote_airport_identity_conn(connection)
-                self.assertEqual(result.airport_mac, expected)
-                self.assertEqual(result.syap, "119")
-                self.assertEqual(result.model, "TimeCapsule8,119")
-                self.assertEqual(query.call_count, 1)
+                self.assertEqual((result.model, result.syap, result.airport_mac), ("TimeCapsule8,119", "119", expected))
 
     def test_probe_device_conn_reports_closed_ssh_port_without_remote_probe(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o StrictHostKeyChecking=no")
@@ -1317,11 +1332,26 @@ class ProbeTests(unittest.TestCase):
         self.assertIn("sed_b5=unexpected", result.detail or "")
         self.assertIn("raw_compare=nomatch", result.detail or "")
 
-    def test_extract_airport_identity_from_text_finds_airport_extreme_model(self) -> None:
-        result = probe.extract_airport_identity_from_text("prefix\x00psyAM\x00pAirPort7,120\x00suffix")
-        self.assertEqual(result.model, "AirPort7,120")
-        self.assertEqual(result.syap, "120")
-        self.assertIn("AirPort7,120", result.detail)
+    def test_the_model_and_its_number_name_the_device(self) -> None:
+        unreadable = "AirPort identity syAP was not parseable: later"
+        cases = (
+            # syAM, syAP, the device found, why
+            ("TimeCapsule8,119", "0x00000077", ("TimeCapsule8,119", "119"), "found AirPort model TimeCapsule8,119"),
+            ("AirPort7,120", "0x00000078", ("AirPort7,120", "120"), "found AirPort model AirPort7,120"),
+            ("TimeCapsule6,106", None, ("TimeCapsule6,106", "106"), "found AirPort model TimeCapsule6,106"),
+            (None, "0x00000071", ("TimeCapsule6,113", "113"), "found AirPort syAP 113"),
+            ("NewCapsule9,1", "0x00000071", ("TimeCapsule6,113", "113"), "found AirPort syAP 113"),
+            ("TimeCapsule8,119", "0x00000078", (None, None),
+             "AirPort identity mismatch: syAM TimeCapsule8,119 expects syAP 119, got 120"),
+            ("TimeCapsule8,119", "later", ("TimeCapsule8,119", "119"), f"found AirPort model TimeCapsule8,119; {unreadable}"),
+            (None, "later", (None, None), unreadable),
+            (None, "0x00000001", (None, None), "unsupported AirPort syAP 1"),
+            (None, None, (None, None), "no supported AirPort identity found"),
+        )
+        for model, syap, found, detail in cases:
+            with self.subTest(model=model, syap=syap):
+                result = probe.airport_identity(model, syap)
+                self.assertEqual(((result.model, result.syap), result.detail), (found, detail))
 
 
 class AirportAcpReadingTests(unittest.TestCase):
@@ -1474,6 +1504,34 @@ class FileLocksCommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = self.run_command(Path(tmp), (f"{tmp}/none/*.tdb",))
         self.assertEqual((result.returncode, result.stdout), (0, ""))
+
+
+class DiskEvidenceTests(unittest.TestCase):
+    """read_disk_evidence_conn adds to a report; it never fails one."""
+
+    CONNECTION = SshConnection("root@10.0.0.2", "pw", "")
+
+    def read(self, answers, **kwargs):
+        with mock.patch("timecapsulesmb.device.probe.read_remote_command_conn", side_effect=answers) as read:
+            evidence = probe.read_disk_evidence_conn(self.CONNECTION, **kwargs)
+        self.commands = [call.args[1] for call in read.call_args_list]
+        return evidence
+
+    def test_the_kernels_disks_are_read_first_and_an_empty_answer_is_said(self) -> None:
+        evidence = self.read(["md0 dk0\n", "", "x" * 100_000])
+        self.assertEqual(self.commands[0], "/sbin/sysctl -n hw.disknames")
+        self.assertEqual(evidence["remote_kernel_disknames"], "md0 dk0")
+        self.assertEqual(evidence["remote_kernel_disk_messages"], "(empty)")
+        self.assertLess(len(evidence["remote_diskd_threads"]), 100_000)
+
+    def test_a_failed_read_is_recorded_and_ends_the_reads_only_when_asked(self) -> None:
+        timeout = SshCommandTimeout("Timed out")
+        evidence = self.read(["wd0", timeout, "threads"])
+        self.assertEqual(evidence, {"remote_kernel_disknames": "wd0", "remote_diskd_threads": "threads",
+                                    "remote_kernel_disk_messages_error": "SshCommandTimeout: Timed out"})
+        evidence = self.read([timeout, "unused", "unused"], stop_at_failure=True)
+        self.assertEqual(evidence, {"remote_kernel_disknames_error": "SshCommandTimeout: Timed out"})
+        self.assertEqual(len(self.commands), 1)
 
 
 class LockWaitersCommandTests(unittest.TestCase):

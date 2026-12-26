@@ -29,7 +29,7 @@ def renderer(tmp_path_factory):
 def render(renderer, options=None, *, inventory=None, args=()):
     binary, config = renderer
     config.write_text("".join(f"{k}={shlex.quote(str(v))}\n" for k, v in (options or {}).items()))
-    raw = inventory or next(f.raw for f in MAST_FIXTURES if f.name == "openstep_duplicate_internal_external_names")
+    raw = inventory or next(f.raw for f in MAST_FIXTURES if f.name == "the_same_name_on_two_disks")
     if isinstance(raw, str): raw = raw.encode()
     result = subprocess.run([str(binary), *args], input=raw, capture_output=True, timeout=5)
     assert result.returncode == 0, result.stderr
@@ -205,7 +205,7 @@ def test_unavailable_volume_not_projected_and_usb_payload_remains_a_share(render
 def test_names_sanitized_bounded_and_ascii_case_collisions_disambiguated(renderer):
     names = [' /Bad:*=Name[]?"<>|,\\ ', 'data', 'DATA', '中é' * 70]
     parts = [{"deviceName": f"dk{i+2}", "format": "hfs", "name": name,
-              "uuid": f"00000000-0000-0000-0000-{i+1:012x}"} for i, name in enumerate(names)]
+              "uuid": bytes(15) + bytes([i + 1])} for i, name in enumerate(names)]
     conf = render(renderer, inventory=plistlib.dumps([{"deviceName": "sd0", "partitions": parts}]))
     assert conf.sections()[1:4] == ['_Bad___Name_________', 'data', 'DATA (dk4)']
     last = conf.sections()[-1]
@@ -218,11 +218,17 @@ def test_space_runs_collapse_so_the_advertised_name_is_the_served_name(renderer)
     # volumes that differ only in spacing then collide and are disambiguated.
     names = ["Nicholas  McBride's Time Ca", "Nicholas McBride's Time Ca", "Tab\tName", "One Space"]
     parts = [{"deviceName": f"dk{i+2}", "format": "hfs", "name": name,
-              "uuid": f"00000000-0000-0000-0000-{i+1:012x}"} for i, name in enumerate(names)]
+              "uuid": bytes(15) + bytes([i + 1])} for i, name in enumerate(names)]
     conf = render(renderer, inventory=plistlib.dumps([{"deviceName": "sd0", "partitions": parts}]))
     assert conf.sections()[1:] == [
         "Nicholas McBride's Time Ca", "Nicholas McBride's Time Ca (dk3)", "Tab_Name", "One Space",
     ]
+
+
+def test_a_volume_without_a_name_is_shared_under_its_device(renderer):
+    inventory = plistlib.dumps([{"deviceName": "sd0", "partitions": [
+        {"deviceName": "dk2", "format": "hfs", "name": "", "uuid": bytes(15) + b"\1"}]}])
+    assert render(renderer, inventory=inventory).sections()[1:] == ["Disk dk2"]
 
 
 def render_names(renderer, names):
@@ -231,7 +237,7 @@ def render_names(renderer, names):
     raw section names, both as bytes, and smb.conf itself."""
     marker = "\ue000{}\ue001".format
     parts = [{"deviceName": f"dk{i+2}", "format": "hfs", "name": marker(i) if isinstance(name, bytes) else name,
-              "uuid": f"00000000-0000-0000-0000-{i+1:012x}"} for i, name in enumerate(names)]
+              "uuid": bytes(15) + bytes([i + 1])} for i, name in enumerate(names)]
     inventory = plistlib.dumps([{"deviceName": "sd0", "partitions": parts}])
     for i, name in enumerate(names):
         if isinstance(name, bytes):

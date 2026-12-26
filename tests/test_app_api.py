@@ -52,6 +52,8 @@ from timecapsulesmb.flash_boot import BootState, FollowUp
 from timecapsulesmb.flash_record import WriteRecord
 from tests.flash_fixtures import inspect_banks, make_inspection, make_payload, plan_full_restore
 from tests.device_ps import stuck_stop_output
+from tests import disk_lists
+from tests.acp_replies import failed_get
 from tests.reboot_support import DEVICE_AIRPORT_MAC, acp_reading, ssh_off_connect
 from tests.release_world import Release, ReleaseWorld
 from timecapsulesmb.services.acp_ssh import SshTurnedOn
@@ -81,7 +83,6 @@ from timecapsulesmb.device.probe import (
     SshCommandProbeResult,
 )
 from timecapsulesmb.device.storage import (
-    MaStDiscoveryResult,
     MaStDiskSnapshot,
     MaStPartitionSnapshot,
     MaStVolume,
@@ -389,6 +390,9 @@ def run_flash_write(
         )
     run.resolve_mock, run.validate_mock, run.write_mock, run.reboot_mock = resolve, validate_mock, write_mock, reboot_mock
     return run
+
+
+INTERNAL_VOLUME = MaStVolume("wd0", "dk2", "/Volumes/dk2", "Data", "f42bdb83-c265-5522-a087-25606a4d0abf", True, "hfs")
 
 
 class AppApiTests(unittest.TestCase):
@@ -7049,7 +7053,7 @@ class AppApiTests(unittest.TestCase):
                 with mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths", return_value=SimpleNamespace(distribution_root=REPO_ROOT)):
                     with mock.patch("timecapsulesmb.services.deploy.validate_artifacts", return_value=[("smbd", True, "ok")]):
                         with mock.patch("timecapsulesmb.services.deploy.resolve_payload_artifacts", return_value=artifacts):
-                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=SimpleNamespace(volumes=("dk2",), attempts=1, raw_output="")):
+                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=disk_lists.list_with(INTERNAL_VOLUME)):
                                 with mock.patch("timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn", return_value=PayloadHomeSelection(payload_home, ())):
                                     with mock.patch("timecapsulesmb.services.deploy.verify_payload_home_conn", return_value=SimpleNamespace(ok=True, detail="ok")):
                                         with mock.patch("timecapsulesmb.services.deploy.upload_deployment_payload") as upload:
@@ -7160,7 +7164,7 @@ class AppApiTests(unittest.TestCase):
                 with mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths", return_value=SimpleNamespace(distribution_root=REPO_ROOT)):
                     with mock.patch("timecapsulesmb.services.deploy.validate_artifacts", return_value=[("smbd", True, "ok")]):
                         with mock.patch("timecapsulesmb.services.deploy.resolve_payload_artifacts", return_value=artifacts):
-                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=SimpleNamespace(volumes=("dk2",), attempts=1, raw_output="")):
+                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=disk_lists.list_with(INTERNAL_VOLUME)):
                                 with mock.patch("timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn", return_value=PayloadHomeSelection(payload_home, ())):
                                     with mock.patch("timecapsulesmb.services.deploy.verify_payload_home_conn", return_value=SimpleNamespace(ok=True, detail="ok")):
                                         with mock.patch("timecapsulesmb.services.deploy.upload_deployment_payload") as upload:
@@ -7251,7 +7255,7 @@ class AppApiTests(unittest.TestCase):
                 with mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths", return_value=SimpleNamespace(distribution_root=REPO_ROOT)):
                     with mock.patch("timecapsulesmb.services.deploy.validate_artifacts", return_value=[("smbd", True, "ok")]):
                         with mock.patch("timecapsulesmb.services.deploy.resolve_payload_artifacts", return_value=artifacts):
-                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=SimpleNamespace(volumes=("dk2",), attempts=1, raw_output="")):
+                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=disk_lists.list_with(INTERNAL_VOLUME)):
                                 with mock.patch("timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn", return_value=PayloadHomeSelection(payload_home, ())):
                                     with mock.patch("timecapsulesmb.services.deploy.verify_payload_home_conn", return_value=SimpleNamespace(ok=True, detail="ok")):
                                         with mock.patch("timecapsulesmb.services.deploy.upload_deployment_payload", side_effect=fake_upload):
@@ -7345,7 +7349,7 @@ class AppApiTests(unittest.TestCase):
                         with mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths", return_value=SimpleNamespace(distribution_root=REPO_ROOT)):
                             with mock.patch("timecapsulesmb.services.deploy.validate_artifacts", return_value=[("smbd", True, "ok")]):
                                 with mock.patch("timecapsulesmb.services.deploy.resolve_payload_artifacts", return_value=artifacts):
-                                    with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=SimpleNamespace(volumes=("dk2",), attempts=1, raw_output="")):
+                                    with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=disk_lists.list_with(INTERNAL_VOLUME)):
                                         with mock.patch("timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn", return_value=PayloadHomeSelection(payload_home, ())):
                                             with mock.patch("timecapsulesmb.services.deploy.verify_payload_home_conn", return_value=SimpleNamespace(ok=True, detail="ok")):
                                                 with mock.patch("timecapsulesmb.services.deploy.inventory_metadata", side_effect=inventory):
@@ -7397,7 +7401,7 @@ class AppApiTests(unittest.TestCase):
                 with mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths", return_value=SimpleNamespace(distribution_root=REPO_ROOT)):
                     with mock.patch("timecapsulesmb.services.deploy.validate_artifacts", return_value=[("smbd", True, "ok")]):
                         with mock.patch("timecapsulesmb.services.deploy.resolve_payload_artifacts", return_value=artifacts):
-                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=SimpleNamespace(volumes=("dk2",), attempts=1, raw_output="")):
+                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=disk_lists.list_with(INTERNAL_VOLUME)):
                                 with mock.patch("timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn", return_value=PayloadHomeSelection(payload_home, ())):
                                     with mock.patch("timecapsulesmb.services.deploy.verify_payload_home_conn", return_value=SimpleNamespace(ok=True, detail="ok")):
                                         with mock.patch("timecapsulesmb.services.deploy.upload_deployment_payload"):
@@ -7455,7 +7459,7 @@ class AppApiTests(unittest.TestCase):
                 with mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths", return_value=SimpleNamespace(distribution_root=REPO_ROOT)):
                     with mock.patch("timecapsulesmb.services.deploy.validate_artifacts", return_value=[("smbd", True, "ok")]):
                         with mock.patch("timecapsulesmb.services.deploy.resolve_payload_artifacts", return_value=artifacts):
-                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=SimpleNamespace(volumes=("dk2",), attempts=1, raw_output="")):
+                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=disk_lists.list_with(INTERNAL_VOLUME)):
                                 with mock.patch("timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn", return_value=PayloadHomeSelection(payload_home, ())):
                                     with mock.patch("timecapsulesmb.services.deploy.verify_payload_home_conn", return_value=SimpleNamespace(ok=True, detail="ok")):
                                         with mock.patch("timecapsulesmb.services.deploy.upload_deployment_payload"):
@@ -7510,7 +7514,7 @@ class AppApiTests(unittest.TestCase):
                 with mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths", return_value=SimpleNamespace(distribution_root=REPO_ROOT)):
                     with mock.patch("timecapsulesmb.services.deploy.validate_artifacts", return_value=[("smbd", True, "ok")]):
                         with mock.patch("timecapsulesmb.services.deploy.resolve_payload_artifacts", return_value=artifacts):
-                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=SimpleNamespace(volumes=("dk2",), attempts=1, raw_output="")):
+                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=disk_lists.list_with(INTERNAL_VOLUME)):
                                 with mock.patch("timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn", return_value=PayloadHomeSelection(payload_home, ())):
                                     with mock.patch("timecapsulesmb.services.deploy.verify_payload_home_conn", return_value=SimpleNamespace(ok=True, detail="ok")):
                                         with mock.patch("timecapsulesmb.services.deploy.upload_deployment_payload"):
@@ -7573,7 +7577,7 @@ class AppApiTests(unittest.TestCase):
                 with mock.patch("timecapsulesmb.app.ops.deploy.resolve_app_paths", return_value=SimpleNamespace(distribution_root=REPO_ROOT)):
                     with mock.patch("timecapsulesmb.services.deploy.validate_artifacts", return_value=[("smbd", True, "ok")]):
                         with mock.patch("timecapsulesmb.services.deploy.resolve_payload_artifacts", return_value=artifacts):
-                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=SimpleNamespace(volumes=("dk2",), attempts=1, raw_output="")):
+                            with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=disk_lists.list_with(INTERNAL_VOLUME)):
                                 with mock.patch("timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn", return_value=PayloadHomeSelection(payload_home, ())):
                                     with mock.patch("timecapsulesmb.services.deploy.verify_payload_home_conn", return_value=SimpleNamespace(ok=True, detail="ok")):
                                         with mock.patch("timecapsulesmb.services.deploy.upload_deployment_payload"):
@@ -7737,7 +7741,7 @@ class AppApiTests(unittest.TestCase):
 
     def test_deploy_reports_no_mast_volumes_as_no_disk_code(self) -> None:
         rc, collector = self.run_confirmed_deploy_with_mast(
-            SimpleNamespace(volumes=(), attempts=1, raw_output="")
+            disk_lists.list_of()
         )
 
         self.assertEqual(rc, 1)
@@ -7758,6 +7762,19 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(finished["device_came_back_after_reboot"], False)
         self.assertEqual(finished["deploy_startup_mode"], "reboot_then_verify")
 
+    def test_deploy_that_gets_no_disk_list_does_not_say_there_is_no_disk(self) -> None:
+        # The failed get says nothing about the disks: no reseating, no wipe.
+        rc, collector = self.run_confirmed_deploy_with_mast(
+            disk_lists.found_text(failed_get("MaSt"), attempts=10))
+
+        self.assertEqual(rc, 1)
+        error = collector.events_of_type("error")[0]
+        self.assertEqual(error["code"], "disks_unreadable")
+        self.assertEqual(error["recovery"]["localization_key"], "disks_unreadable")
+        self.assertEqual(error["recovery"]["action_ids"], [])
+        self.assertTrue(error["recovery"]["retryable"])
+        self.assertNotIn("detected", error["message"])
+
     def airport_extreme_probed_state(self) -> ProbedDeviceState:
         state = probed_state()
         compatibility = replace(
@@ -7769,7 +7786,7 @@ class AppApiTests(unittest.TestCase):
         # An Extreme has no internal disk; "No internal disk detected" sent
         # AirPort Extreme owners to reseat a disk they do not have.
         rc, collector = self.run_confirmed_deploy_with_mast(
-            SimpleNamespace(volumes=(), attempts=10, raw_output="MaSt=<plist><array/></plist>"),
+            disk_lists.list_of(attempts=10),
             probe_state=self.airport_extreme_probed_state(),
         )
 
@@ -7780,22 +7797,10 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(error["recovery"]["title"], "No USB disk detected")
 
     def test_deploy_reports_disk_without_hfs_as_no_hfs_partition_code(self) -> None:
-        raw_mast_output = """
-MaSt = (
-    {
-        deviceName = "wd0";
-        model = "Seagate Expansion HDD";
-        size = 8000000000000;
-        builtin = true;
-        partitions = (
-        );
-    }
-);
-"""
         # gpt finds no partition table on the disk itself either.
         with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=GptVerdict("blank")) as gpt:
             rc, collector = self.run_confirmed_deploy_with_mast(
-                MaStDiscoveryResult((), 1, raw_mast_output)
+                disk_lists.list_of(disk_lists.INTERNAL_BLANK)
             )
 
         self.assertEqual(rc, 1)
@@ -7828,11 +7833,7 @@ MaSt = (
         # An AirPort Extreme's USB disk with no usable volume: Wipe Internal
         # Disk would refuse it, so the card says to erase it on a Mac and has
         # no wipe button. A Time Capsule's internal disk keeps the wipe.
-        import plistlib
-
-        raw_mast_output = plistlib.dumps(
-            [{"deviceName": "sd0", "name": "USB HDD", "builtin": False, "partitions": []}],
-        ).decode()
+        usb_disk = disk_lists.list_of(disk_lists.listed_disk("sd0", False, None, ""))
         erase_on_a_mac = [
             "If the USB disk holds nothing you need, erase it on a Mac in Disk Utility as "
             "“Mac OS Extended (Journaled)”. This deletes everything on it.",
@@ -7850,7 +7851,7 @@ MaSt = (
                     self._telemetry_client.emit.reset_mock()
                     with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=verdict):
                         rc, collector = self.run_confirmed_deploy_with_mast(
-                            MaStDiscoveryResult((), 1, raw_mast_output), probe_state=probe_state,
+                            usb_disk, probe_state=probe_state,
                         )
 
                     self.assertEqual(rc, 1)
@@ -7897,7 +7898,7 @@ MaSt = (
             with self.subTest(code=code):
                 self._telemetry_client.emit.reset_mock()
                 rc, collector = self.run_confirmed_deploy_with_mast(
-                    MaStDiscoveryResult((volume,), 1, ""),
+                    disk_lists.list_with(volume),
                     payload_home_selection=PayloadHomeSelection(None, (PayloadCandidateCheck(volume, mount, writable),)),
                 )
 
@@ -7925,7 +7926,7 @@ MaSt = (
             "hfs",
         )
         rc, collector = self.run_confirmed_deploy_with_mast(
-            MaStDiscoveryResult((volume,), 1, ""),
+            disk_lists.list_with(volume),
             select_payload_home_side_effect=StorageDeviceError(
                 "The device did not finish a test write to the disk in time. A slow connection to the device can "
                 "cause this, and so can a disk that is slow to respond.",
@@ -7957,7 +7958,7 @@ MaSt = (
         for name in ("service", "smbd", "mdns-advertiser"):
             with self.subTest(name=name):
                 rc, collector = self.run_confirmed_deploy_with_mast(
-                    MaStDiscoveryResult((volume,), 1, ""),
+                    disk_lists.list_with(volume),
                     payload_home_selection=PayloadHomeSelection(PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"), ()),
                     run_remote_actions_side_effect=SshError(stuck_stop_output(name).strip()),
                 )
@@ -7983,7 +7984,7 @@ MaSt = (
             raise SshError("dd: /Volumes/dk2/.samba4/smbd: No space left on device\n0+63 records in")
 
         rc, collector = self.run_confirmed_deploy_with_mast(
-            MaStDiscoveryResult((volume,), 1, ""),
+            disk_lists.list_with(volume),
             payload_home_selection=PayloadHomeSelection(PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"), ()),
             run_remote_actions_side_effect=lambda *args, **kwargs: None,
             upload_side_effect=full_upload,
@@ -8009,7 +8010,7 @@ MaSt = (
         with mock.patch("timecapsulesmb.services.deploy.inventory_metadata",
                         return_value=MigrationInventory((volume,), [], ["/Volumes/dk2/.samba4"], [], "")):
             rc, collector = self.run_confirmed_deploy_with_mast(
-                MaStDiscoveryResult((volume,), 1, ""),
+                disk_lists.list_with(volume),
                 payload_home_selection=PayloadHomeSelection(PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"), ()),
                 run_remote_actions_side_effect=lambda *args, **kwargs: remote_calls.append(args),
                 upload_side_effect=lambda *args, **kwargs: None,
@@ -8049,7 +8050,7 @@ MaSt = (
 
                 with mock.patch("timecapsulesmb.services.deploy.read_disk_errors_conn", return_value=()):
                     rc, collector = self.run_confirmed_deploy_with_mast(
-                        MaStDiscoveryResult((volume,), 1, ""),
+                        disk_lists.list_with(volume),
                         payload_home_selection=PayloadHomeSelection(PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"), ()),
                         run_remote_actions_side_effect=lambda *args, **kwargs: None,
                         upload_side_effect=failing_upload,
@@ -8086,7 +8087,7 @@ MaSt = (
         with mock.patch("timecapsulesmb.device.acpd.read_processes",
                         return_value="  107 1 15 S 0 select 0:00.32 sshd\n  190 1 15 Ia 127 select 0:01.40 ACPd\ntcapsule-ps: end") as listing:
             rc, collector = self.run_confirmed_deploy_with_mast(
-                MaStDiscoveryResult((volume,), 1, ""),
+                disk_lists.list_with(volume),
                 payload_home_selection=PayloadHomeSelection(PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"), ()),
                 run_remote_actions_side_effect=lambda *args, **kwargs: None,
                 upload_side_effect=timeout_upload,
@@ -8121,7 +8122,7 @@ MaSt = (
 
         self._install_identity.return_value = SimpleNamespace(telemetry_enabled=False)
         rc, _collector = self.run_confirmed_deploy_with_mast(
-            MaStDiscoveryResult((volume,), 1, ""),
+            disk_lists.list_with(volume),
             payload_home_selection=PayloadHomeSelection(PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"), ()),
             run_remote_actions_side_effect=lambda *args, **kwargs: None,
             upload_side_effect=capture_then_timeout,
@@ -8875,6 +8876,29 @@ MaSt = (
         self.assertEqual(error["message"], "Remove managed TimeCapsuleSMB files from the device?")
         resolve_connection.assert_called_once()
         uninstall.assert_not_called()
+
+    def test_uninstall_without_a_disk_list_warns_and_removes_what_is_mounted(self) -> None:
+        unread = DeviceError("no list", code=ErrorCode.DISKS_UNREADABLE)
+        collector = CollectingSink()
+        config = AppConfig.from_values({"TC_HOST": "root@10.0.0.2", "TC_PASSWORD": "pw"})
+        params: dict[str, object] = {"no_reboot": True}
+        params["confirmation_id"] = self.confirmation_id_for(
+            "uninstall", params,
+            {"host": "root@10.0.0.2", "requires_reboot": False, "no_reboot": True, "no_wait": False})
+        with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config), \
+                mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection",
+                           return_value=SshConnection("root@10.0.0.2", "pw", "")), \
+                mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", side_effect=unread), \
+                mock.patch("timecapsulesmb.device.storage.run_ssh", return_value=subprocess.CompletedProcess(
+                    [], 0, "/dev/dk2 on /Volumes/dk2 type hfs (local)\n", "")), \
+                mock.patch("timecapsulesmb.app.ops.maintenance.remote_uninstall_payload") as remove:
+            rc = service.run_api_request({"operation": "uninstall", "params": params}, collector.sink)
+        self.assertEqual(rc, 0, collector.events)
+        self.assertEqual(remove.call_args.args[1].payload_dirs, ["/Volumes/dk2/.samba4"])
+        payload = self.assert_single_terminal_event(collector, "result")["payload"]
+        self.assertEqual(payload["summary_key"], "uninstall_disks_unread")
+        self.assertIn(payload["summary"], [event["message"] for event in collector.events_of_type("log")])
+        self.assertIs(self._telemetry_client.emit.call_args_list[-1].kwargs["uninstall_disks_unread"], True)
 
     def test_uninstall_waits_for_a_running_disk_check_before_asking_or_removing_anything(self) -> None:
         # A repair's volume is unmounted: with or without the restart, the

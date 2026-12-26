@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import ipaddress
 import re
-import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TypeVar
-from xml.parsers.expat import ExpatError
 
 from timecapsulesmb.checks.bonjour import (
     AfpExpectation,
@@ -130,13 +128,10 @@ from timecapsulesmb.device.wipe import (
     read_in_memory_volumes_conn,
 )
 from timecapsulesmb.device.storage import (
-    MAST_ACP_COMMAND,
-    MAST_GET_FAILED_TEXT,
-    MAST_PROBE_TIMEOUT_SECONDS,
     MaStDiskSnapshot,
     diskd_rpc_status_conn,
     disk_size_misreported,
-    parse_mast_xml_inventory,
+    read_mast_conn,
     seagate_disk_failed,
 )
 from timecapsulesmb.device.migration_jobs import find_legacy_databases, probe_migration_activity
@@ -224,7 +219,7 @@ from timecapsulesmb.discovery.models import normalize_airport_mac
 from timecapsulesmb.integrations.acp import ACP_PORT
 from timecapsulesmb.transport.local import connect_answered, scoped_tcp_connect_errors
 from timecapsulesmb.transport.errors import TransportError, transport_error_code
-from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, run_ssh, ssh_local_forward
+from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, ssh_local_forward
 
 
 T = TypeVar("T")
@@ -3365,28 +3360,13 @@ def _disk_health_result(disk: MaStDiskSnapshot) -> CheckResult:
     )
 
 
-def _mast_read_failure(proc: subprocess.CompletedProcess[str]) -> str | None:
-    """Why acp gave no MaSt, or None when it did. acp prints a failed get on
-    stderr and exits 0, and run_ssh joins stderr into stdout behind any line
-    the SSH client printed, so the failed get's own line is the reason. A
-    device without disks prints an empty array."""
-    lines = [line.strip() for line in f"{proc.stdout or ''}\n{proc.stderr or ''}".splitlines() if line.strip()]
-    failed_get = next((line for line in lines if MAST_GET_FAILED_TEXT in line), None)
-    if failed_get is not None:
-        return failed_get
-    # acp names the property it printed ("MaSt=") in both its forms.
-    if proc.returncode == 0 and any(line.startswith("MaSt=") for line in lines):
-        return None
-    last = lines[-1] if lines else "no output"
-    return f"exit {proc.returncode}: {last}" if proc.returncode else last
-
-
 ACPD_SILENT_REASON = "Apple ACPd is not answering"
 
 
 def _acpd_silent(sink: DoctorSink) -> bool:
     """Whether the ACPd check found ACPd unable to answer acp on the device
-    itself: gone (it quit, or a restart tore it down), or silent to syUT."""
+    itself: gone (it quit, or a restart tore it down), or silent to syUT. A
+    check that asks acp says so instead: each would wait out its read."""
     return any(
         result.details.get("code") == acpd.APPLE_ACPD_BROKEN_CODE
         and (result.details.get("acpd_gone") is True or result.details.get("acpd_problem") == "syut_silent")
@@ -3403,28 +3383,23 @@ def _doctor_check_disk_health(
     wait out the read's timeout to say the same. Returns the disks it read."""
     if not remote.remote_checks_enabled:
         return ()
-    disks: tuple[MaStDiskSnapshot, ...] = ()
-    if _acpd_silent(sink):
-        reason: str | None = ACPD_SILENT_REASON
-    else:
+    listed: tuple[MaStDiskSnapshot, ...] | None = None
+    reason = ACPD_SILENT_REASON
+    if not _acpd_silent(sink):
         try:
-            # The XML form: the text form prints names unescaped, so a volume
-            # name with a line break could pass for another key.
-            proc = run_ssh(target.connection, MAST_ACP_COMMAND, check=False, timeout=MAST_PROBE_TIMEOUT_SECONDS)
-            reason = _mast_read_failure(proc)
-            if reason is None:
-                # Strictly: a lenient parse reads a bare "MaSt=" as no disks.
-                disks = parse_mast_xml_inventory(proc.stdout)
-        except (TransportError, ValueError, ExpatError) as e:
+            read = read_mast_conn(target.connection)
+            listed, reason = read.disks, read.failure
+        except TransportError as e:
             reason = str(e) or type(e).__name__
+    disks = listed or ()
     if sink.debug_fields is not None:
         # Every run's disks reach telemetry (services.doctor.doctor_finished_fields).
         # Never the serial number (`product`): doctor runs on every check.
         sink.debug_fields["disk_health"] = {
-            "error": reason,
+            "error": reason if listed is None else None,
             "disks": [{key: value for key, value in asdict(disk).items() if key != "product"} for disk in disks],
         }
-    if reason is not None:
+    if listed is None:
         sink.add(CheckResult(
             "INFO", f"Attempt to read Apple ACPd's MaSt to get disk information failed: {reason}",
             details={"code": DOCTOR_CODE_DISK_INFO_UNAVAILABLE},
@@ -3554,6 +3529,9 @@ def _doctor_check_disks_without_hfs(target: DoctorTarget, disks: tuple[MaStDiskS
 def _doctor_check_runtime_naming_identity(target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> RuntimeNamingState:
     if not remote.remote_checks_enabled:
         return RuntimeNamingState(identity=None)
+    if _acpd_silent(sink):
+        sink.add(CheckResult("WARN", f"runtime naming identity probe skipped: {ACPD_SILENT_REASON}"))
+        return RuntimeNamingState(identity=None)
 
     try:
         identity = probe_remote_runtime_naming_identity_conn(target.connection)
@@ -3575,6 +3553,9 @@ def _doctor_check_runtime_naming_identity(target: DoctorTarget, remote: RemoteAc
 def _doctor_check_device_compatibility(inputs: DoctorInputs, target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> str | None:
     """Report whether the device is supported; return the MAC the probe read."""
     if not remote.remote_checks_enabled:
+        return None
+    if _acpd_silent(sink):
+        sink.add(CheckResult("SKIP", f"device compatibility not checked: {ACPD_SILENT_REASON}"))
         return None
 
     try:
@@ -4068,7 +4049,10 @@ def _doctor_check_usb_printer(
 ) -> None:
     if not remote.remote_checks_enabled:
         return
-    printer = probe_usb_printer_conn(target.connection)
+    printer = (
+        UsbPrinterProbeResult(present=False, name=None, error=ACPD_SILENT_REASON) if _acpd_silent(sink)
+        else probe_usb_printer_conn(target.connection)
+    )
     snapshot = None
     discovery_error = None
     if printer.present and not printer.error:
@@ -4121,6 +4105,9 @@ def _doctor_check_diskd_rpc(target: DoctorTarget, remote: RemoteAccess, sink: Do
     are not activated until the device restarts.
     """
     if not remote.remote_checks_enabled:
+        return
+    if _acpd_silent(sink):
+        sink.add(CheckResult("INFO", f"diskd RPC check unavailable: {ACPD_SILENT_REASON}"))
         return
     try:
         status = diskd_rpc_status_conn(target.connection)

@@ -8,9 +8,10 @@ import re
 import shlex
 import subprocess
 import sys
+from uuid import UUID
 
+from timecapsulesmb.device.acp import DEVICE_ACP_PATH
 from timecapsulesmb.device.storage import MaStVolume
-from timecapsulesmb.integrations.acp import DEVICE_ACP_PATH
 
 
 class FakeDiskd:
@@ -87,9 +88,8 @@ if d["mounted"]:
 @dataclass(frozen=True)
 class MaStFixture:
     name: str
-    raw: str | bytes
+    raw: str
     expected: tuple[MaStVolume, ...]
-    shell_supported: bool = True
 
 
 INTERNAL_DATA = MaStVolume(
@@ -157,407 +157,70 @@ EXTERNAL_ADVERSARIAL = MaStVolume(
 )
 
 
+def mast_xml(*disks: dict[str, object]) -> str:
+    """`acp -q MaSt`, with the keys in the order given: Apple's order is a
+    CFDictionary's, so a disk's own keys can follow its partitions."""
+    return plistlib.dumps(list(disks), sort_keys=False).decode() + "\n"
+
+
+def partition(device: str, name: str, uuid: str, fmt: str = "hfs", **extra: object) -> dict[str, object]:
+    return {"deviceName": device, "name": name, "format": fmt, "uuid": UUID(uuid).bytes, **extra}
+
+
+NO_UUID = "00000000-0000-0000-0000-000000000000"
+DATA = partition("dk2", "Data", INTERNAL_DATA.adisk_uuid)
+APCONFIG = partition("dk1", "APconfig", NO_UUID, "msdos")
+
+# Read by the Python and the C reader alike.
 MAST_FIXTURES: tuple[MaStFixture, ...] = (
     MaStFixture(
-        name="xml_internal_external",
-        raw=plistlib.dumps(
-            [
-                {
-                    "deviceName": "wd0",
-                    "builtin": True,
-                    "partitions": [
-                        {
-                            "deviceName": "dk2",
-                            "name": "Data",
-                            "format": "hfs",
-                            "uuid": bytes.fromhex("f42bdb83c2655522a08725606a4d0abf"),
-                        },
-                        {
-                            "deviceName": "dk1",
-                            "name": "APconfig",
-                            "format": "msdos",
-                            "uuid": bytes.fromhex("00000000000000000000000000000000"),
-                        },
-                    ],
-                },
-                {
-                    "deviceName": "sd0",
-                    "builtin": False,
-                    "partitions": [
-                        {
-                            "deviceName": "dk3",
-                            "name": "Untitled",
-                            "format": "HFS",
-                            "uuid": "51f93e6f-dc69-524d-986d-cee4d7cb3573",
-                        }
-                    ],
-                },
-            ]
-        ),
-        expected=(INTERNAL_DATA, EXTERNAL_UNTITLED),
-        shell_supported=False,
-    ),
+        "internal_and_external",
+        mast_xml({"deviceName": "wd0", "builtin": True, "partitions": [DATA, APCONFIG]},
+                 {"deviceName": "sd0", "builtin": False, "partitions": [
+                     partition("dk3", "Untitled", EXTERNAL_UNTITLED.adisk_uuid, "HFS")]}),
+        (INTERNAL_DATA, EXTERNAL_UNTITLED)),
     MaStFixture(
-        name="xml_spaced_mast_assignment",
-        raw="MaSt = "
-        + plistlib.dumps(
-            [
-                {
-                    "deviceName": "wd0",
-                    "builtin": True,
-                    "partitions": [
-                        {
-                            "deviceName": "dk2",
-                            "name": "Data",
-                            "format": "hfs",
-                            "uuid": "f42bdb83-c265-5522-a087-25606a4d0abf",
-                        }
-                    ],
-                }
-            ]
-        ).decode("utf-8"),
-        expected=(INTERNAL_DATA,),
-        shell_supported=False,
-    ),
+        # A USB disk has no builtin key at all on the devices.
+        "disk_keys_after_its_partitions",
+        mast_xml({"builtin": True, "partitions": [DATA], "deviceName": "wd0"},
+                 {"partitions": [partition("dk3", "Untitled", EXTERNAL_UNTITLED.adisk_uuid)], "deviceName": "sd0"}),
+        (INTERNAL_DATA, EXTERNAL_UNTITLED)),
     MaStFixture(
-        name="openstep_internal_external",
-        raw="""\
-MaSt = (
-    {
-        deviceName = "wd0";
-        builtin = true;
-        partitions = (
-            {
-                deviceName = "dk2";
-                name = "Data";
-                format = "hfs";
-                uuid = <f42bdb83 c2655522 a0872560 6a4d0abf>;
-            },
-            {
-                deviceName = "dk1";
-                name = "APconfig";
-                format = "msdos";
-                uuid = <00000000 00000000 00000000 00000000>;
-            }
-        );
-    },
-    {
-        deviceName = "sd0";
-        builtin = false;
-        partitions = (
-            {
-                deviceName = "dk3";
-                name = "Untitled";
-                format = "hfs";
-                uuid = <51f93e6f dc69524d 986dcee4 d7cb3573>;
-            }
-        );
-    }
-);
-""",
-        expected=(INTERNAL_DATA, EXTERNAL_UNTITLED),
-    ),
+        "the_same_name_on_two_disks",
+        mast_xml({"deviceName": "wd0", "builtin": True, "partitions": [DATA]},
+                 {"deviceName": "sd0", "builtin": False, "partitions": [
+                     partition("dk3", "Data", EXTERNAL_DATA.adisk_uuid)]}),
+        (INTERNAL_DATA, EXTERNAL_DATA)),
     MaStFixture(
-        name="openstep_bare_partition_array_closer",
-        raw="""\
-MaSt = (
-    {
-        deviceName = "wd0";
-        builtin = true;
-        partitions = (
-            {
-                deviceName = "dk2";
-                name = "Data";
-                format = "hfs";
-                uuid = <f42bdb83 c2655522 a0872560 6a4d0abf>;
-            }
-        )
-    },
-    {
-        deviceName = "sd0";
-        builtin = false;
-        partitions = (
-            {
-                deviceName = "dk3";
-                name = "Untitled";
-                format = "hfs";
-                uuid = <51f93e6f dc69524d 986dcee4 d7cb3573>;
-            }
-        )
-    }
-);
-""",
-        expected=(INTERNAL_DATA, EXTERNAL_UNTITLED),
-    ),
+        "external_only",
+        mast_xml({"deviceName": "sd0", "builtin": False, "partitions": [
+            partition("dk5", "USB Backup", EXTERNAL_BACKUP.adisk_uuid)]}),
+        (EXTERNAL_BACKUP,)),
     MaStFixture(
-        name="openstep_unquoted_simple_strings",
-        raw="""\
-MaSt = (
-    {
-        deviceName = wd0;
-        builtin = true;
-        partitions = (
-            {
-                deviceName = dk2;
-                name = Data;
-                format = hfs;
-                uuid = <f42bdb83 c2655522 a0872560 6a4d0abf>;
-            }
-        );
-    },
-    {
-        deviceName = sd0;
-        builtin = false;
-        partitions = (
-            {
-                deviceName = dk3;
-                name = Untitled;
-                format = hfs;
-                uuid = <51f93e6f dc69524d 986dcee4 d7cb3573>;
-            }
-        );
-    }
-);
-""",
-        expected=(INTERNAL_DATA, EXTERNAL_UNTITLED),
-    ),
-    # `acp -A MaSt` as Apple's printer writes it: data as hex, " |", the same
-    # bytes as text (0x20-0x7e as themselves, anything else as "^"), then
-    # "| (N bytes)"; acp prints its "MaSt=" label after the value.
+        "internal_only",
+        mast_xml({"deviceName": "wd0", "builtin": True, "partitions": [DATA]}),
+        (INTERNAL_DATA,)),
     MaStFixture(
-        name="native_acp_array_internal_external",
-        raw="""\
-[
-    {
-        deviceName="wd0"
-        partitions=
-        [
-            {
-                deviceName="dk2"
-                name="Data"
-                format="hfs"
-                uuid=f42bdb83 c2655522 a0872560 6a4d0abf |^+^^^eU"^^%`jM^^| (16 bytes)
-            }
-        ]
-        builtin=true
-    }
-    {
-        deviceName="sd0"
-        partitions=
-        [
-            {
-                deviceName="dk3"
-                name="Untitled"
-                format="hfs"
-                uuid=51f93e6f dc69524d 986dcee4 d7cb3573 |Q^>o^iRM^m^^^^5s| (16 bytes)
-            }
-        ]
-    }
-]
-
-MaSt=
-""",
-        expected=(INTERNAL_DATA, EXTERNAL_UNTITLED),
-    ),
+        "names_and_keys_that_look_like_others",
+        mast_xml({"deviceName": "wd0", "builtin": True, "notbuiltin": False, "partitions": [
+                     partition("dk2", INTERNAL_ADVERSARIAL.name, INTERNAL_ADVERSARIAL.adisk_uuid,
+                               some_name="Not the real name", format_hint="msdos", uuid_hint=bytes(16))]},
+                 {"deviceName": "sd0", "builtin": False, "some_builtin": True, "partitions": [
+                     partition("dk3", EXTERNAL_ADVERSARIAL.name, EXTERNAL_ADVERSARIAL.adisk_uuid)]}),
+        (INTERNAL_ADVERSARIAL, EXTERNAL_ADVERSARIAL)),
     MaStFixture(
-        name="openstep_reordered_disk_keys",
-        raw="""\
-MaSt = (
-    {
-        builtin = true;
-        partitions = (
-            {
-                deviceName = "dk2";
-                name = "Data";
-                format = "hfs";
-                uuid = <f42bdb83 c2655522 a0872560 6a4d0abf>;
-            }
-        );
-        deviceName = "wd0";
-    },
-    {
-        partitions = (
-            {
-                deviceName = "dk3";
-                name = "Untitled";
-                format = "hfs";
-                uuid = <51f93e6f dc69524d 986dcee4 d7cb3573>;
-            }
-        );
-        builtin = false;
-        deviceName = "sd0";
-    }
-);
-""",
-        expected=(INTERNAL_DATA, EXTERNAL_UNTITLED),
-    ),
+        "partitions_samba_cannot_use",
+        mast_xml({"deviceName": "wd0", "builtin": True, "partitions": [
+            {"deviceName": "dk2", "name": "Missing UUID", "format": "hfs"}, APCONFIG,
+            partition("rd0", "Not a dk partition", "99999999-9999-9999-9999-999999999999"),
+            # Only sixteen bytes of data are a UUID, not the same in text.
+            *({"deviceName": f"dk{index}", "name": f"Bad UUID {index}", "format": "hfs", "uuid": uuid}
+              for index, uuid in enumerate((b"", bytes(range(15)), bytes(range(17)), INTERNAL_ARCHIVE.adisk_uuid,
+                                            "ABEiM0RVZneImaq7zN3u/w=="), start=5)),
+            partition("dk4", "Archive", INTERNAL_ARCHIVE.adisk_uuid)]}),
+        (INTERNAL_ARCHIVE,)),
     MaStFixture(
-        name="openstep_duplicate_internal_external_names",
-        raw="""\
-MaSt = (
-    {
-        deviceName = "wd0";
-        builtin = true;
-        partitions = (
-            {
-                deviceName = "dk2";
-                name = "Data";
-                format = "hfs";
-                uuid = <f42bdb83 c2655522 a0872560 6a4d0abf>;
-            }
-        );
-    },
-    {
-        deviceName = "sd0";
-        builtin = false;
-        partitions = (
-            {
-                deviceName = "dk3";
-                name = "Data";
-                format = "hfs";
-                uuid = <bbbbbbbb bbbbbbbb bbbbbbbb bbbbbbbb>;
-            }
-        );
-    }
-);
-""",
-        expected=(INTERNAL_DATA, EXTERNAL_DATA),
-    ),
-    MaStFixture(
-        name="openstep_external_only",
-        raw="""\
-MaSt = (
-    {
-        deviceName = "sd0";
-        builtin = false;
-        partitions = (
-            {
-                deviceName = "dk5";
-                name = "USB Backup";
-                format = "hfs";
-                uuid = <aaaaaaaabbbbccccddddeeeeeeeeeeee>;
-            }
-        );
-    }
-);
-""",
-        expected=(EXTERNAL_BACKUP,),
-    ),
-    MaStFixture(
-        name="openstep_internal_only",
-        raw="""\
-MaSt = (
-    {
-        deviceName = "wd0";
-        builtin = true;
-        partitions = (
-            {
-                deviceName = "dk2";
-                name = "Data";
-                format = "hfs";
-                uuid = <f42bdb83 c2655522 a0872560 6a4d0abf>;
-            }
-        );
-    }
-);
-""",
-        expected=(INTERNAL_DATA,),
-    ),
-    MaStFixture(
-        name="openstep_adversarial_names_and_keys",
-        raw="""\
-MaSt = (
-    {
-        deviceName = "wd0";
-        builtin = true;
-        notbuiltin = false;
-        partitions = (
-            {
-                deviceName = "dk2";
-                name = "builtin=true Data=Backup";
-                some_name = "Not the real name";
-                format = "hfs";
-                format_hint = "msdos";
-                uuid = <01234567 89abcdef 01234567 89abcdef>;
-                uuid_hint = <00000000 00000000 00000000 00000000>;
-            }
-        );
-    },
-    {
-        deviceName = "sd0";
-        builtin = false;
-        some_builtin = true;
-        partitions = (
-            {
-                deviceName = "dk3";
-                name = "uuid = fake";
-                format = "hfs";
-                uuid = <fedcba98 76543210 fedcba98 76543210>;
-            }
-        );
-    }
-);
-""",
-        expected=(INTERNAL_ADVERSARIAL, EXTERNAL_ADVERSARIAL),
-    ),
-    MaStFixture(
-        name="openstep_skips_unusable_partitions",
-        raw="""\
-MaSt = (
-    {
-        deviceName = "wd0";
-        builtin = true;
-        partitions = (
-            {
-                deviceName = "dk2";
-                name = "Missing UUID";
-                format = "hfs";
-            },
-            {
-                deviceName = "dk1";
-                name = "APconfig";
-                format = "msdos";
-                uuid = <00000000 00000000 00000000 00000000>;
-            },
-            {
-                deviceName = "rd0";
-                name = "Not a dk partition";
-                format = "hfs";
-                uuid = <99999999 99999999 99999999 99999999>;
-            },
-            {
-                deviceName = "dk4";
-                name = "Archive";
-                format = "hfs";
-                uuid = <11111111222233334444555555555555>;
-            }
-        );
-    }
-);
-""",
-        expected=(INTERNAL_ARCHIVE,),
-    ),
-    MaStFixture(
-        name="openstep_no_valid_hfs_partitions",
-        raw="""\
-MaSt = (
-    {
-        deviceName = "sd0";
-        builtin = false;
-        partitions = (
-            {
-                deviceName = "dk1";
-                name = "APconfig";
-                format = "msdos";
-                uuid = <00000000 00000000 00000000 00000000>;
-            }
-        );
-    }
-);
-""",
-        expected=(),
-    ),
+        "no_hfs_volume",
+        mast_xml({"deviceName": "sd0", "builtin": False, "partitions": [APCONFIG]}),
+        ()),
 )
-
-
-SHELL_MAST_FIXTURES = tuple(fixture for fixture in MAST_FIXTURES if fixture.shell_supported)

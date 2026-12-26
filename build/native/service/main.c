@@ -5,43 +5,6 @@
 #endif
 static void stop_acp(int signo) { (void)signo; acp_stop_requested = 1; }
 
-static int print_acp_mast(FILE *stream, long long timeout_ms) {
-    struct acp_request request;
-    char *output = malloc(65537);
-    size_t nonempty;
-    int rc = 1;
-    if (!output) return 1;
-    memset(&request, 0, sizeof(request));
-    request.key = "MaSt";
-    request.form = ACP_ARRAY;
-    request.multiline = 1;
-    request.output = output;
-    request.capacity = 65537;
-    (void)acp_collect_run(&request, 1, timeout_ms, timeout_ms, 0);
-    nonempty = request.length;
-    while (nonempty && output[nonempty - 1] == '\n') nonempty--;
-    if (request.status == ACP_OK && nonempty) {
-        rc = fwrite(output, 1, request.length, stream) == request.length && fflush(stream) == 0 ? 0 : 1;
-    } else if (request.status == ACP_UNAVAILABLE && request.exit_status > 0) {
-        rc = request.exit_status;
-    }
-    free(output);
-    return rc;
-}
-
-static int print_mast_command(int argc, char **argv) {
-    long long timeout_ms = (long long)TC_ACP_TIMEOUT_SECONDS * 1000;
-    if (argc == 4 && !strcmp(argv[2], "--timeout-seconds")) {
-        char *end;
-        unsigned long seconds;
-        errno = 0;
-        seconds = strtoul(argv[3], &end, 10);
-        if (errno || !*argv[3] || *end || argv[3][0] == '-' || !seconds || seconds > 3600) return EXIT_USAGE;
-        timeout_ms = (long long)seconds * 1000;
-    } else if (argc != 2) return EXIT_USAGE;
-    return print_acp_mast(stdout, timeout_ms);
-}
-
 /* Model discovery belongs with Samba's native naming projection, not a second
  * set of shell normalization/ACP routines. No network policy is queried here. */
 int tc_samba_identity_read(struct tc_samba_identity *out, const char *hostname) {
@@ -271,7 +234,7 @@ static int print_syscall_registers(int argc, char **argv) {
 }
 
 static void usage(void) {
-    fputs("Usage: service --print-nt-hash-from-stdin | --print-device-nt-hash | --print-samba-identity | --print-link-plan | --print-monotonic-ms | --print-mast [--timeout-seconds N] | --print-file-locks FILE... | --print-syscall-registers PID...\n", stderr);
+    fputs("Usage: service --print-nt-hash-from-stdin | --print-device-nt-hash | --print-samba-identity | --print-link-plan | --print-monotonic-ms | --print-file-locks FILE... | --print-syscall-registers PID...\n", stderr);
 }
 int tc_service_helper_main(int argc, char **argv) {
     const char *facts_file = NULL;
@@ -280,7 +243,6 @@ int tc_service_helper_main(int argc, char **argv) {
     int i;
 
     signal(SIGTERM, stop_acp); signal(SIGINT, stop_acp); signal(SIGPIPE, SIG_IGN);
-    if (argc >= 2 && !strcmp(argv[1], "--print-mast")) return print_mast_command(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "--print-file-locks")) return print_file_locks(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "--print-syscall-registers")) return print_syscall_registers(argc, argv);
     for (i = 1; i < argc; i++) {

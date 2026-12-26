@@ -296,12 +296,10 @@ int main(int argc, char **argv) {
         /* A request the collector cannot run is its own failure (LOCAL), for
          * every key of the batch, the valid ones too, and nothing is forked.
          * A zero budget is valid: the keys are not asked (BUDGET). */
-        static const struct { const char *key; int form; int no_output; long long timeout, budget; } bad[] = {
-            {"syA", ACP_QUERY, 0, 20000, 30000},   {"syAPx", ACP_QUERY, 0, 20000, 30000},
-            {"sy-P", ACP_QUERY, 0, 20000, 30000},  {NULL, ACP_QUERY, 0, 20000, 30000},
-            {"syAP", 2, 0, 20000, 30000},          {"syAP", ACP_QUERY, 1, 20000, 30000},
-            {"syAP", ACP_QUERY, 0, 0, 30000},      {"syAP", ACP_QUERY, 0, 20000, -1},
-            {"syAP", ACP_QUERY, 0, LLONG_MAX, 30000}, {"syAP", ACP_QUERY, 0, 20000, LLONG_MAX},
+        static const struct { const char *key; int no_output; long long timeout, budget; } bad[] = {
+            {"syA", 0, 20000, 30000},  {"syAPx", 0, 20000, 30000}, {"sy-P", 0, 20000, 30000},
+            {NULL, 0, 20000, 30000},   {"syAP", 1, 20000, 30000},  {"syAP", 0, 0, 30000},
+            {"syAP", 0, 20000, -1},    {"syAP", 0, LLONG_MAX, 30000}, {"syAP", 0, 20000, LLONG_MAX},
         };
         char values[2][256];
         struct acp_request requests[2];
@@ -311,7 +309,6 @@ int main(int argc, char **argv) {
             memset(requests, 0, sizeof(requests));
             requests[0].key = "syAM";
             requests[1].key = bad[i].key;
-            requests[1].form = (enum acp_read_form)bad[i].form;
             for (j = 0; j < 2; j++) {
                 strcpy(values[j], "stale");
                 requests[j].output = values[j];

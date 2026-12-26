@@ -47,15 +47,15 @@ from timecapsulesmb.device.disk_errors import (
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.device.processes import is_disk_check, preflight_stalls, stop_failure
 from timecapsulesmb.device.storage import (
-    MAST_ACP_COMMAND,
     MaStDiskSnapshot,
     MaStPartitionSnapshot,
     StorageDeviceError,
     diskd_rpc_conn,
-    parse_mast_inventory,
+    disks_unreadable_error,
     payload_on_disk,
     raise_if_acpd_silent,
-    read_mast_volumes_with_output_conn,
+    read_mast_conn,
+    read_mast_list_conn,
     wipe_refusal,
 )
 from timecapsulesmb.device.wipe import (
@@ -189,8 +189,14 @@ def volume_summaries(disk: MaStDiskSnapshot) -> list[str]:
 
 
 def read_disks_conn(connection: SshConnection) -> tuple[MaStDiskSnapshot, ...]:
-    """MaSt's disks. Nothing is mounted or claimed (no diskd.useVolume)."""
-    return parse_mast_inventory(read_mast_volumes_with_output_conn(connection).raw_output)
+    """MaSt's disks; raises disks_unreadable when it gave no list. Nothing is
+    mounted or claimed (no diskd.useVolume)."""
+    read = read_mast_list_conn(connection)
+    if read.disks is None:
+        raise disks_unreadable_error(
+            read, functools.partial(WipeDiskError, reason="disks_unreadable"),
+        )
+    return read.disks
 
 
 def internal_disk(disks: tuple[MaStDiskSnapshot, ...]) -> MaStDiskSnapshot:
@@ -421,8 +427,7 @@ def _read_text(connection: SshConnection, command: str, *, timeout: int) -> str 
 def prepare_wipe(connection: SshConnection, *, callbacks: OperationCallbacks) -> WipePlan:
     """Everything before the confirmation, for the internal disk. Reads only."""
     callbacks.stage("read_disks")
-    read = read_mast_volumes_with_output_conn(connection)
-    disks = parse_mast_inventory(read.raw_output)
+    disks = read_disks_conn(connection)
     disk = internal_disk(disks)
     callbacks.update(
         wipe_disk=disk.device,
@@ -622,9 +627,8 @@ def _wait_for_erase(
             last_job = clock()
         disks: tuple[MaStDiskSnapshot, ...] = ()
         try:
-            proc = run_ssh(connection, MAST_ACP_COMMAND, check=False, timeout=30)
-            disks = parse_mast_inventory(proc.stdout or "")
-        except (TransportError, ValueError):
+            disks = read_mast_conn(connection).disks or ()
+        except TransportError:
             disks = ()
         for disk in disks:
             if disk.uuid != plan.disk.uuid:
@@ -652,15 +656,16 @@ def _check_persisted(plan: WipePlan, new_uuid: str, sleep: Callable[[float], Non
         # verdict a read's fallback found in that run (a disk not responding,
         # ACPd broken). A usable answer ends the run, and the run's verdict
         # with it: ACPd answered since. remote_error names no cause, as in
-        # transport.errors.bare_timeout.
+        # transport.errors.bare_timeout, and disks_unreadable is that same
+        # missing answer, whose own card knows nothing of the wipe.
         unanswered = 0
         verdict: DeviceError | None = None
         for read in range(PERSIST_READS):
             try:
                 disks = read_disks_conn(connection)
-            except (DeviceError, TransportError, ValueError) as exc:
+            except (DeviceError, TransportError) as exc:
                 if (isinstance(exc, DeviceError) and exc.code is not None
-                        and exc.code != ErrorCode.REMOTE_ERROR):
+                        and exc.code not in (ErrorCode.REMOTE_ERROR, ErrorCode.DISKS_UNREADABLE)):
                     verdict = exc
                 unanswered += 1
                 if unanswered >= PERSIST_UNANSWERED_READS:

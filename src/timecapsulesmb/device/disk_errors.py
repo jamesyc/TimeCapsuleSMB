@@ -335,16 +335,11 @@ def read_disk_inventory_conn(connection: SshConnection) -> tuple[MaStDiskSnapsho
     unnamed. Nothing after a failure is read: no ACPd or process checks, as
     the warning only words what was seen and the operation reads MaSt again."""
     # storage imports this module.
-    from timecapsulesmb.device.storage import parse_mast_inventory, read_mast_volumes_with_output_conn
+    from timecapsulesmb.device.storage import read_mast_conn
     try:
-        read = read_mast_volumes_with_output_conn(
-            connection, check_acpd=False, timeout=DISK_INVENTORY_TIMEOUT_SECONDS, explain_failure=False,
-        )
+        return read_mast_conn(connection, timeout=DISK_INVENTORY_TIMEOUT_SECONDS).disks
     except TransportError:
         return None
-    if read.get_failed:
-        return None
-    return parse_mast_inventory(read.raw_output)
 
 
 def read_disk_failing_evidence_conn(

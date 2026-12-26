@@ -50,7 +50,12 @@ from timecapsulesmb.services.flash import (
     save_write_record,
 )
 from timecapsulesmb.device.dhcp6_release import STOPPED_STUCK_RELEASE, WAITING_FOR_AIRPORT_SERVICE
-from timecapsulesmb.services.maintenance import fsck_failure_message, fsck_plan_to_jsonable, FsckTarget
+from timecapsulesmb.services.maintenance import (
+    UNINSTALL_DISKS_UNREAD,
+    FsckTarget,
+    fsck_failure_message,
+    fsck_plan_to_jsonable,
+)
 from timecapsulesmb.services.reachability import ReachabilityCheck, ReachabilityResult, result_from_checks, run_reachability
 from timecapsulesmb.services.deploy import (
     MIGRATION_NOT_CONVERTED_MEMORY,
@@ -476,6 +481,8 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
             already_active=False, summary=netbsd4_activation_summary())),
         ("uninstall_completed", result, "uninstall", True, contracts.uninstall_result_payload(rebooted=True, verified=True)),
         ("uninstall_unverified", result, "uninstall", True, contracts.uninstall_result_payload(rebooted=True, verified=False)),
+        ("uninstall_disks_unread", result, "uninstall", True, contracts.uninstall_result_payload(
+            rebooted=True, verified=True, left=UNINSTALL_DISKS_UNREAD)),
         ("fsck_volumes", result, "fsck", True, contracts.fsck_volume_list_payload({"targets": [{"device": "/dev/dk2", "mountpoint": "/Volumes/dk2"}]})),
         ("fsck_plan", result, "fsck", True, contracts.fsck_plan_payload(fsck_plan_to_jsonable(FSCK_TARGET, reboot=True, wait=True))),
         ("fsck_completed", result, "fsck", True, contracts.fsck_result_payload(

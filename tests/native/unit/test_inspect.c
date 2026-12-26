@@ -107,7 +107,7 @@ int main(void) {
                      "23 2 23 S service service: role=job telemetry\n"
                      "24 2 24 S service /mnt/Flash/service telemetry --once role=discovery\n"
                      "25 2 25 S service /mnt/Flash/service --print-link-plan\n"
-                     "26 2 26 S service /mnt/Flash/service --print-mast\n"
+                     "26 2 26 S service /mnt/Flash/service --print-monotonic-ms\n"
                      "27 2 27 S service /mnt/Flash/service telemetry --print-payload\n"
                      "30 2 30 S smbd /mnt/Memory/samba4/sbin/smbd -F --no-process-group\n"
                      "31 2 31 Z smbd (smbd)\n"

@@ -516,7 +516,7 @@ class CliSetSshTests(CliTestCase):
         values = {"TC_HOST": "root@10.0.0.2", "TC_PASSWORD": "pw"}
         with mock.patch("timecapsulesmb.cli.set_ssh.load_env_config", return_value=self.make_app_config(values)), \
                 mock.patch("timecapsulesmb.services.set_ssh.tcp_connect_error", return_value=None), \
-                mock.patch("timecapsulesmb.services.set_ssh.run_ssh",
+                mock.patch("timecapsulesmb.device.command.run_ssh",
                            side_effect=SshCommandTimeout("Timed out waiting for ssh command to finish: remove")), \
                 redirect_stdout(output):
             rc = set_ssh.main(["--disable", "--yes"])

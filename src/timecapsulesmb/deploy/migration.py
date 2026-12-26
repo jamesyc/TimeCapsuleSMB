@@ -423,7 +423,7 @@ def inventory_metadata(connection: SshConnection, plan, *, claims: VolumeClaims)
     seen_uuids = set()
     for volume in volumes:
         if not ensure_volume_root_mounted_conn(
-            connection, volume.volume_root, volume.device_path, wait_seconds=plan.apple_mount_wait_seconds, claims=claims,
+            connection, volume.volume_root, wait_seconds=plan.apple_mount_wait_seconds, claims=claims,
         ):
             unavailable.append(volume.volume_root)
             continue
@@ -799,7 +799,7 @@ def migrate_phase(
             continue
         volume = available.get(key)
         if volume is None or not ensure_volume_root_mounted_conn(
-            connection, volume.volume_root, volume.device_path, wait_seconds=plan.apple_mount_wait_seconds, claims=claims,
+            connection, volume.volume_root, wait_seconds=plan.apple_mount_wait_seconds, claims=claims,
         ):
             inventory.output.append(f"phase={phase} uuid={key} unavailable")
             continue
