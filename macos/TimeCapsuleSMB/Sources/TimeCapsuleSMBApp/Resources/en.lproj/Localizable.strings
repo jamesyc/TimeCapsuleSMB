@@ -681,7 +681,8 @@
 "maintenance.completion.ssh_access" = "SSH Access Status";
 "maintenance.completion.uninstall" = "Uninstall Complete";
 "maintenance.completion.wipe_disk" = "Wipe Internal Disk Complete";
-"maintenance.fsck.no_volumes" = "Find mounted volumes before planning disk repair.";
+"maintenance.fsck.no_volumes" = "Find volumes before planning disk repair.";
+"maintenance.fsck.not_mounted" = "Not mounted";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT or NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -704,7 +705,7 @@
 "maintenance.state.failed" = "Maintenance failed.";
 "maintenance.state.fsck_list_ready" = "Choose a volume, then plan disk repair.";
 "maintenance.state.idle" = "Choose the next maintenance action.";
-"maintenance.state.loading" = "Finding mounted volumes.";
+"maintenance.state.loading" = "Finding volumes.";
 "maintenance.state.plan_ready" = "Review the plan before running this maintenance action.";
 "maintenance.state.plan_stale" = "Options changed after this plan was created.";
 "maintenance.state.planning" = "Creating a maintenance plan.";
@@ -734,7 +735,7 @@
 "workflow.error.flash_plan_stale" = "Plan the selected flash write again after changing Apple firmware options.";
 "workflow.error.fsck_plan_not_ready" = "The fsck plan is not ready.";
 "workflow.error.fsck_plan_stale" = "Review and regenerate the fsck plan before running it.";
-"workflow.error.fsck_target_required" = "Select a mounted HFS volume before planning fsck.";
+"workflow.error.fsck_target_required" = "Select an HFS volume before planning fsck.";
 "workflow.error.mount_wait_invalid" = "Mount wait time must be a non-negative integer.";
 "workflow.error.operation_already_running" = "Another operation is already running.";
 "workflow.error.unsupported_device" = "This AirPort is not a Time Capsule or AirPort Extreme. TimeCapsuleSMB supports only those models; AirPort Express is not supported.";
@@ -1345,7 +1346,7 @@
 "backend.recovery.fsck.confirmation_required.title" = "Disk repair confirmation required";
 "backend.recovery.fsck.confirmation_required.message" = "Disk repair runs fsck, stops file sharing, unmounts the selected HFS disk, and may reboot the device.";
 "backend.recovery.fsck.validation_failed.title" = "Volume selection failed";
-"backend.recovery.fsck.validation_failed.message" = "“Disk Repair” could not choose a mounted HFS volume.";
+"backend.recovery.fsck.validation_failed.message" = "“Disk Repair” could not choose an HFS volume.";
 "backend.recovery.fsck.fsck_already_running.title" = "Disk repair already running";
 "backend.recovery.fsck.fsck_already_running.message" = "A disk check, such as an earlier disk repair, is still running on the device. Restarting or unplugging the device now would interrupt it.";
 "backend.recovery.fsck.fsck_volume_not_unmounted.title" = "The disk could not be unmounted";

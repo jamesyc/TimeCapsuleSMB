@@ -751,6 +751,8 @@ def mounted_mast_volumes_conn(
     wait_seconds: int,
     claims: VolumeClaims,
 ) -> tuple[MaStVolume, ...]:
+    """Those that are mounted, one diskd refused to hold included: only an
+    install needs a volume that stays (VolumeMountResult)."""
     mounted: list[MaStVolume] = []
     for volume in volumes:
         if ensure_volume_root_mounted_conn(
@@ -758,7 +760,7 @@ def mounted_mast_volumes_conn(
             volume.volume_root,
             wait_seconds=wait_seconds,
             claims=claims,
-        ):
+        ).present:
             mounted.append(volume)
     return tuple(mounted)
 

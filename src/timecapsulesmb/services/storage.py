@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.errors import DeviceError
@@ -11,10 +12,10 @@ from timecapsulesmb.device.storage import (
     MaStDiskSnapshot,
     MaStVolume,
     VolumeClaims,
+    disks_unreadable_error,
     mast_volumes_debug_summary,
     mounted_mast_volumes_conn,
     read_mast_list_conn,
-    read_mast_volumes_conn,
     wait_for_mast_volumes_conn,
 )
 from timecapsulesmb.device.wipe import in_memory_volume_message, read_in_memory_volumes_conn
@@ -41,29 +42,15 @@ def _best_effort_mast_debug_summary(volumes: object) -> object | None:
         return None
 
 
-def _record_mast_read_diagnostics(
-    callbacks: OperationCallbacks,
-    volumes: tuple[MaStVolume, ...],
-) -> None:
-    callbacks.debug(
-        mast_volume_count=len(volumes),
-        mast_candidates=_best_effort_mast_debug_summary(volumes),
-    )
+@dataclass(frozen=True)
+class MountedVolumes:
+    """What Uninstall and Disk Repair can reach, and what they cannot."""
 
-
-def read_mast_volumes_with_diagnostics(
-    connection: SshConnection,
-    *,
-    callbacks: OperationCallbacks,
-    stage: str = "read_mast",
-    read_mast_volumes: Callable[[SshConnection], tuple[MaStVolume, ...]] | None = None,
-) -> tuple[MaStVolume, ...]:
-    callbacks.stage(stage)
-    if read_mast_volumes is None:
-        read_mast_volumes = read_mast_volumes_conn
-    volumes = read_mast_volumes(connection)
-    _record_mast_read_diagnostics(callbacks, volumes)
-    return volumes
+    volumes: tuple[MaStVolume, ...]
+    # Listed, but did not mount. Disk Repair offers these too: fsck_hfs needs
+    # the volume unmounted anyway. One the device failed to mount as it started
+    # is not listed at all (build/native/README.md, F17), so not offered.
+    unmounted: tuple[MaStVolume, ...] = ()
 
 
 def mount_mast_volumes_with_diagnostics(
@@ -72,34 +59,26 @@ def mount_mast_volumes_with_diagnostics(
     callbacks: OperationCallbacks,
     wait_seconds: int,
     claims: VolumeClaims,
-    read_stage: str = "read_mast",
     mount_stage: str = "mount_mast_volumes",
-    read_mast_volumes: Callable[[SshConnection], tuple[MaStVolume, ...]] | None = None,
-    mounted_mast_volumes: Callable[
-        [SshConnection, tuple[MaStVolume, ...]],
-        tuple[MaStVolume, ...],
-    ] | None = None,
-) -> tuple[MaStVolume, ...]:
-    mast_volumes = read_mast_volumes_with_diagnostics(
-        connection,
-        callbacks=callbacks,
-        stage=read_stage,
-        read_mast_volumes=read_mast_volumes,
+) -> MountedVolumes:
+    callbacks.stage("read_mast")
+    read = read_mast_list_conn(connection)
+    if read.disks is None:
+        raise disks_unreadable_error(read)
+    callbacks.debug(
+        mast_volume_count=len(read.volumes),
+        mast_candidates=_best_effort_mast_debug_summary(read.volumes),
     )
     callbacks.stage(mount_stage)
-    if mounted_mast_volumes is None:
-        mounted_mast_volumes = mounted_mast_volumes_conn
-    mounted_volumes = mounted_mast_volumes(
-        connection,
-        mast_volumes,
-        wait_seconds=wait_seconds,
-        claims=claims,
-    )
+    mounted_volumes = mounted_mast_volumes_conn(connection, read.volumes, wait_seconds=wait_seconds, claims=claims)
     callbacks.debug(
         mast_mounted_volume_count=len(mounted_volumes),
         mast_mounted_candidates=_best_effort_mast_debug_summary(mounted_volumes),
     )
-    return mounted_volumes
+    return MountedVolumes(
+        mounted_volumes,
+        unmounted=tuple(volume for volume in read.volumes if volume not in mounted_volumes),
+    )
 
 
 def wait_for_mast_volumes_with_diagnostics(

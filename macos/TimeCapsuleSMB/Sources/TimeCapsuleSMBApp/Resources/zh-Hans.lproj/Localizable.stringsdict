@@ -15,7 +15,7 @@
 	<key>backend.summary.hfs_volumes_found</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>
-		<string>找到 %lld 个已挂载的 HFS 卷。</string>
+		<string>找到 %lld 个 HFS 卷。</string>
 	</dict>
 	<key>backend.summary.migration.kept_folder_fork</key>
 	<dict>

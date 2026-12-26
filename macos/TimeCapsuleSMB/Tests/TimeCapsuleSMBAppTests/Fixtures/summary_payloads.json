@@ -794,15 +794,18 @@
           "targets": 1
         },
         "schema_version": 1,
-        "summary": "Found 1 mounted HFS volume.",
+        "summary": "Found 1 HFS volume.",
         "summary_args": [
           1
         ],
         "summary_key": "hfs_volumes_found",
         "targets": [
           {
+            "builtin": true,
             "device": "/dev/dk2",
-            "mountpoint": "/Volumes/dk2"
+            "mounted": true,
+            "mountpoint": "/Volumes/dk2",
+            "name": "Data"
           }
         ]
       },
@@ -827,6 +830,7 @@
         "target": {
           "builtin": true,
           "device": "/dev/dk2",
+          "mounted": true,
           "mountpoint": "/Volumes/dk2",
           "name": "Data"
         },

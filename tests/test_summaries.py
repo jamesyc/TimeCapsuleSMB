@@ -190,7 +190,7 @@ class SummaryProducerTests(unittest.TestCase):
         "activation_completed": ("activation_completed", [], "NetBSD 4 activation completed."),
         "activation_followup": ("activation_completed_followup", [], NETBSD4_ACTIVATION_COMPLETED),
         "uninstall_unverified": ("uninstall_unverified", [], "Uninstall completed without post-reboot verification."),
-        "fsck_volumes": ("hfs_volumes_found", [1], "Found 1 mounted HFS volume."),
+        "fsck_volumes": ("hfs_volumes_found", [1], "Found 1 HFS volume."),
         "fsck_plan": ("fsck_plan_generated", [], "Dry-run plan generated for fsck."),
         "fsck_completed": ("fsck_completed", [], "Disk repair completed with fsck."),
         "fsck_failed": ("fsck_failed", [8], "fsck_hfs exited with status 8; the disk may still need repair."),
@@ -295,9 +295,9 @@ class SummaryProducerTests(unittest.TestCase):
         self.assertEqual(discovered(0), "Discovered 0 devices.")
         self.assertEqual(discovered(1), "Discovered 1 device.")
         self.assertEqual(discovered(2), "Discovered 2 devices.")
-        self.assertEqual(volumes(0), "Found 0 mounted HFS volumes.")
-        self.assertEqual(volumes(1), "Found 1 mounted HFS volume.")
-        self.assertEqual(volumes(2), "Found 2 mounted HFS volumes.")
+        self.assertEqual(volumes(0), "Found 0 HFS volumes.")
+        self.assertEqual(volumes(1), "Found 1 HFS volume.")
+        self.assertEqual(volumes(2), "Found 2 HFS volumes.")
 
     def test_discover_summary_counts_what_nearby_devices_shows(self) -> None:
         from timecapsulesmb.app import contracts

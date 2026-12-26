@@ -626,7 +626,8 @@
 "maintenance.completion.ssh_access" = "SSH-Zugriffsstatus";
 "maintenance.completion.uninstall" = "Deinstallation abgeschlossen";
 "maintenance.completion.wipe_disk" = "Neuformatierung abgeschlossen";
-"maintenance.fsck.no_volumes" = "Suchen Sie vor der Planung einer Festplattenreparatur nach eingebundenen Volumes.";
+"maintenance.fsck.no_volumes" = "Suchen Sie vor der Planung einer Festplattenreparatur nach Volumes.";
+"maintenance.fsck.not_mounted" = "Nicht eingebunden";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT oder NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -649,7 +650,7 @@
 "maintenance.state.failed" = "Wartung fehlgeschlagen.";
 "maintenance.state.fsck_list_ready" = "Wählen Sie ein Volume und planen Sie dann die Festplattenreparatur.";
 "maintenance.state.idle" = "Wählen Sie die nächste Wartungsaktion.";
-"maintenance.state.loading" = "Eingebundene Volumes werden gesucht.";
+"maintenance.state.loading" = "Volumes werden gesucht.";
 "maintenance.state.plan_ready" = "Überprüfen Sie den Plan, bevor Sie diese Wartungsmaßnahme ausführen.";
 "maintenance.state.plan_stale" = "Optionen wurden nach der Erstellung dieses Plans geändert.";
 "maintenance.state.planning" = "Erstellung eines Wartungsplans.";
@@ -679,7 +680,7 @@
 "workflow.error.flash_plan_stale" = "Planen Sie den ausgewählten Flash-Schreibvorgang nach Änderungen an den Apple-Firmware-Optionen erneut.";
 "workflow.error.fsck_plan_not_ready" = "Der fsck-Plan ist noch nicht fertig.";
 "workflow.error.fsck_plan_stale" = "Prüfen und erstellen Sie den fsck-Plan vor der Ausführung erneut.";
-"workflow.error.fsck_target_required" = "Wählen Sie vor der Planung von fsck ein eingebundenes HFS-Volume aus.";
+"workflow.error.fsck_target_required" = "Wählen Sie vor der Planung von fsck ein HFS-Volume aus.";
 "workflow.error.mount_wait_invalid" = "Die Wartezeit beim Einbinden muss eine nicht negative ganze Zahl sein.";
 "workflow.error.operation_already_running" = "Ein anderer Vorgang wird bereits ausgeführt.";
 "workflow.error.unsupported_device" = "Dieses AirPort-Gerät ist weder eine Time Capsule noch eine AirPort Extreme. TimeCapsuleSMB unterstützt nur diese Modelle; AirPort Express wird nicht unterstützt.";
@@ -1248,7 +1249,7 @@
 "backend.recovery.fsck.confirmation_required.title" = "Bestätigung der Festplattenreparatur erforderlich";
 "backend.recovery.fsck.confirmation_required.message" = "Die Festplattenreparatur führt fsck aus, beendet die Dateifreigabe, hängt den ausgewählten HFS-Datenträger aus und startet das Gerät möglicherweise neu.";
 "backend.recovery.fsck.validation_failed.title" = "Volume-Auswahl fehlgeschlagen";
-"backend.recovery.fsck.validation_failed.message" = "Die „Festplattenreparatur“ konnte kein eingebundenes HFS-Volume auswählen.";
+"backend.recovery.fsck.validation_failed.message" = "Die „Festplattenreparatur“ konnte kein HFS-Volume auswählen.";
 "backend.recovery.fsck.fsck_already_running.title" = "Festplattenreparatur läuft bereits";
 "backend.recovery.fsck.fsck_already_running.message" = "Auf dem Gerät läuft noch eine Festplattenprüfung, etwa eine frühere Festplattenreparatur. Ein Neustart oder das Trennen vom Strom würde sie jetzt unterbrechen.";
 "backend.recovery.fsck.fsck_volume_not_unmounted.title" = "Die Festplatte konnte nicht ausgehängt werden";

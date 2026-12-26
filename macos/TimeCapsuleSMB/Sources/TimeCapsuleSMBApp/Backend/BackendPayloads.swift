@@ -549,6 +549,7 @@ struct FsckTargetPayload: Decodable, Equatable {
     let builtin: Bool?
     let device: String
     let mountpoint: String
+    let mounted: Bool
 }
 
 struct ActivationResultPayload: Decodable, Equatable {

@@ -224,13 +224,14 @@ final class BackendPayloadTests: XCTestCase {
         let fsckTargets = try jsonValue("""
         {
           "schema_version": 1,
-          "targets": [{"device": "/dev/dk2", "mountpoint": "/Volumes/dk2", "name": "Data", "builtin": true}],
+          "targets": [{"device": "/dev/dk2", "mountpoint": "/Volumes/dk2", "name": "Data", "builtin": true, "mounted": false}],
           "counts": {"targets": 1},
-          "summary": "Found 1 mounted HFS volume(s)."
+          "summary": "Found 1 HFS volume(s)."
         }
         """).decode(FsckVolumeListPayload.self)
 
         XCTAssertEqual(fsckTargets.targets[0].device, "/dev/dk2")
+        XCTAssertFalse(fsckTargets.targets[0].mounted)
 
         let maintenance = try jsonValue("""
         {

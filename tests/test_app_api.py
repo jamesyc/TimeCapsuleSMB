@@ -123,6 +123,7 @@ from timecapsulesmb.services.flash import (
 )
 from timecapsulesmb.services.maintenance import FSCK_NOT_UNMOUNTED_MESSAGE
 from timecapsulesmb.services.reboot import RebootFlowError, reboot_device
+from timecapsulesmb.services.storage import MountedVolumes
 from timecapsulesmb.services.locate import LocateResult
 from tests.reboot_support import FakeAcpDevice, FakeInstalledRuntime, acp_password_answer, acp_reading
 from timecapsulesmb.services.set_ssh import SetSshResult, SetSshStatusResult
@@ -8934,7 +8935,7 @@ class AppApiTests(unittest.TestCase):
                            return_value=SshConnection("root@10.0.0.2", "pw", "")), \
                 mock.patch("timecapsulesmb.app.ops.common.require_ready"), \
                 mock.patch("timecapsulesmb.app.ops.maintenance.read_disk_failing_evidence_conn", return_value=None), \
-                mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", side_effect=unread), \
+                mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", side_effect=unread), \
                 mock.patch("timecapsulesmb.device.storage.run_ssh", return_value=subprocess.CompletedProcess(
                     [], 0, "/dev/dk2 on /Volumes/dk2 type hfs (local)\n", "")), \
                 mock.patch("timecapsulesmb.app.ops.maintenance.remote_uninstall_payload") as remove:
@@ -8965,7 +8966,7 @@ class AppApiTests(unittest.TestCase):
                 mock.patch("timecapsulesmb.app.ops.common.require_ready"), \
                 mock.patch("timecapsulesmb.app.ops.maintenance.read_disk_failing_evidence_conn", return_value=None), \
                 mock.patch("timecapsulesmb.services.storage.mount_mast_volumes_with_diagnostics",
-                           return_value=tuple(volumes)), \
+                           return_value=MountedVolumes(tuple(volumes))), \
                 mock.patch("timecapsulesmb.deploy.executor.run_ssh", side_effect=run_ssh):
             rc = service.run_api_request({"operation": "uninstall", "params": params}, collector.sink)
         self.assertEqual(rc, 0, collector.events)
@@ -9516,7 +9517,7 @@ class AppApiTests(unittest.TestCase):
 
         with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config):
             with mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection", return_value=connection):
-                with mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", return_value=[]):
+                with mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", return_value=disk_lists.read_of()):
                     with mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn", return_value=mounted) as mounted_mock:
                         with mock.patch("timecapsulesmb.app.ops.maintenance.remote_uninstall_payload"):
                             with mock.patch("timecapsulesmb.services.maintenance.reboot_device", side_effect=self.fake_reboot_request) as reboot:
@@ -9558,7 +9559,7 @@ class AppApiTests(unittest.TestCase):
 
         with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config), \
                 mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection", return_value=connection), \
-                mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", return_value=[]), \
+                mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", return_value=disk_lists.read_of()), \
                 mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn",
                            return_value=[SimpleNamespace(volume_root="/Volumes/dk2", name="", builtin=True)]), \
                 mock.patch("timecapsulesmb.deploy.executor.run_ssh", side_effect=run_ssh):
@@ -9598,7 +9599,7 @@ class AppApiTests(unittest.TestCase):
                         mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection", return_value=connection), \
                         mock.patch("timecapsulesmb.device.probe.read_airport_acp", acp), \
                         mock.patch("timecapsulesmb.services.runtime.locate_airport", return_value=LocateResult("not_found")), \
-                        mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", return_value=[]), \
+                        mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", return_value=disk_lists.read_of()), \
                         mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn",
                                    return_value=[SimpleNamespace(volume_root="/Volumes/dk2", name="", builtin=True)]), \
                         mock.patch("timecapsulesmb.deploy.executor.run_ssh",
@@ -9694,7 +9695,7 @@ class AppApiTests(unittest.TestCase):
         broken = StorageDeviceError("Apple ACPd is broken: disks cannot be read.", code="acpd_broken")
         with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config), \
                 mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection", return_value=connection), \
-                mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", side_effect=broken):
+                mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", side_effect=broken):
             rc = service.run_api_request({"operation": "fsck", "params": {"list_volumes": True}}, collector.sink)
 
         self.assertEqual(rc, 1)
@@ -9768,7 +9769,7 @@ class AppApiTests(unittest.TestCase):
 
         with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config):
             with mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection", return_value=connection):
-                with mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", return_value=[]):
+                with mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", return_value=disk_lists.read_of()):
                     with mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn", return_value=mounted) as mounted_mock:
                         with mock.patch("timecapsulesmb.services.maintenance.run_ssh") as run_ssh:
                             rc = service.run_api_request(
@@ -9785,6 +9786,40 @@ class AppApiTests(unittest.TestCase):
         payload = collector.events_of_type("result")[0]["payload"]
         self.assertEqual(payload["counts"], {"targets": 1})
         self.assertEqual(payload["targets"][0]["device"], "/dev/dk2")
+
+    def test_fsck_list_volumes_tells_which_volumes_did_not_mount(self) -> None:
+        read = disk_lists.read_of(disk_lists.INTERNAL, disk_lists.USB)
+        mounted = tuple(volume for volume in read.volumes if not volume.builtin)
+        collector = CollectingSink()
+        config = AppConfig.from_values({"TC_HOST": "root@10.0.0.2", "TC_PASSWORD": "pw"})
+        with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config), \
+                mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection",
+                           return_value=SshConnection("root@10.0.0.2", "pw", "-o foo")), \
+                mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", return_value=read), \
+                mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn", return_value=mounted):
+            rc = service.run_api_request({"operation": "fsck", "params": {"list_volumes": True}}, collector.sink)
+
+        self.assertEqual(rc, 0)
+        targets = collector.events_of_type("result")[0]["payload"]["targets"]
+        self.assertEqual({target["device"]: target["mounted"] for target in targets},
+                         {volume.device_path: volume in mounted for volume in read.volumes})
+
+    def test_disk_repair_plans_the_repair_of_a_volume_that_does_not_mount(self) -> None:
+        collector = CollectingSink()
+        config = AppConfig.from_values({"TC_HOST": "root@10.0.0.2", "TC_PASSWORD": "pw"})
+        with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config), \
+                mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection",
+                           return_value=SshConnection("root@10.0.0.2", "pw", "-o foo")), \
+                mock.patch("timecapsulesmb.services.storage.read_mast_list_conn",
+                           return_value=disk_lists.read_of(disk_lists.INTERNAL, disk_lists.USB)), \
+                mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn", return_value=()):
+            rc = service.run_api_request({"operation": "fsck", "params": {"dry_run": True, "volume": "/dev/dk2"}}, collector.sink)
+
+        self.assertEqual(rc, 0, collector.events)
+        self.assertEqual(collector.events_of_type("result")[0]["payload"]["device"], "/dev/dk2")
+        [plan] = [event["message"] for event in collector.events_of_type("log") if "fsck plan" in str(event["message"])]
+        self.assertIn("  mountpoint: not mounted\n", plan)
+        self.assertNotIn("unmount:", plan)
 
     def test_fsck_and_uninstall_need_the_password_only_to_reboot(self) -> None:
         # Key-only SSH can list, plan or run without a reboot; the reboot goes
@@ -9824,7 +9859,7 @@ class AppApiTests(unittest.TestCase):
                 with ExitStack() as stack:
                     stack.enter_context(mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config))
                     stack.enter_context(mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config))
-                    stack.enter_context(mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", return_value=[]))
+                    stack.enter_context(mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", return_value=disk_lists.read_of()))
                     mounted_mock = stack.enter_context(mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn", return_value=mounted))
                     stack.enter_context(mock.patch(
                         "timecapsulesmb.services.maintenance.run_ssh",
@@ -9851,7 +9886,7 @@ class AppApiTests(unittest.TestCase):
 
         with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config):
             with mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection", return_value=connection):
-                with mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", return_value=[]):
+                with mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", return_value=disk_lists.read_of()):
                     with mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn", return_value=mounted):
                         with mock.patch("timecapsulesmb.services.maintenance.run_ssh") as run_ssh:
                             rc = service.run_api_request(
@@ -9889,7 +9924,7 @@ class AppApiTests(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config))
             stack.enter_context(mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection", return_value=connection))
-            stack.enter_context(mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", return_value=[]))
+            stack.enter_context(mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", return_value=disk_lists.read_of()))
             stack.enter_context(mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn", return_value=mounted))
             def remote(*_args, on_line, **_kwargs):
                 # The transport passes each line on as it arrives.

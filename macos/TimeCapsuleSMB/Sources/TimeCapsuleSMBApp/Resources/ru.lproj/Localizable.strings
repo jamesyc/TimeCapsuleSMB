@@ -626,7 +626,8 @@
 "maintenance.completion.ssh_access" = "Состояние доступа SSH";
 "maintenance.completion.uninstall" = "Удаление завершено";
 "maintenance.completion.wipe_disk" = "Переформатирование завершено";
-"maintenance.fsck.no_volumes" = "Найдите смонтированные тома перед планированием исправления диска.";
+"maintenance.fsck.no_volumes" = "Найдите тома перед планированием исправления диска.";
+"maintenance.fsck.not_mounted" = "Не смонтирован";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT или NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -649,7 +650,7 @@
 "maintenance.state.failed" = "Ошибка обслуживания.";
 "maintenance.state.fsck_list_ready" = "Выберите том и спланируйте исправление диска.";
 "maintenance.state.idle" = "Выберите следующее действие по техническому обслуживанию.";
-"maintenance.state.loading" = "Поиск смонтированных томов.";
+"maintenance.state.loading" = "Поиск томов.";
 "maintenance.state.plan_ready" = "Проверьте план перед выполнением этого действия по техническому обслуживанию.";
 "maintenance.state.plan_stale" = "Параметры изменились после создания этого плана.";
 "maintenance.state.planning" = "Создание плана обслуживания.";
@@ -679,7 +680,7 @@
 "workflow.error.flash_plan_stale" = "Заново спланируйте выбранную запись во флеш-память после изменения параметров прошивки Apple.";
 "workflow.error.fsck_plan_not_ready" = "План fsck не готов.";
 "workflow.error.fsck_plan_stale" = "Проверьте и заново создайте план fsck перед его запуском.";
-"workflow.error.fsck_target_required" = "Выберите смонтированный том HFS перед планированием fsck.";
+"workflow.error.fsck_target_required" = "Выберите том HFS перед планированием fsck.";
 "workflow.error.mount_wait_invalid" = "Ожидание монтирования должно быть неотрицательным целым числом.";
 "workflow.error.operation_already_running" = "Другая операция уже выполняется.";
 "workflow.error.unsupported_device" = "Это устройство AirPort не является ни Time Capsule, ни AirPort Extreme. TimeCapsuleSMB поддерживает только эти модели; AirPort Express не поддерживается.";
@@ -1248,7 +1249,7 @@
 "backend.recovery.fsck.confirmation_required.title" = "Требуется подтверждение исправления диска";
 "backend.recovery.fsck.confirmation_required.message" = "Исправление диска запускает fsck, останавливает общий доступ к файлам, размонтирует выбранный диск HFS и может перезагрузить устройство.";
 "backend.recovery.fsck.validation_failed.title" = "Ошибка выбора тома";
-"backend.recovery.fsck.validation_failed.message" = "Операции «Исправление диска» не удалось выбрать смонтированный том HFS.";
+"backend.recovery.fsck.validation_failed.message" = "Операции «Исправление диска» не удалось выбрать том HFS.";
 "backend.recovery.fsck.fsck_already_running.title" = "Исправление диска уже выполняется";
 "backend.recovery.fsck.fsck_already_running.message" = "На устройстве все еще выполняется проверка диска, например предыдущее исправление диска. Перезагрузка или отключение устройства от питания сейчас прервет ее.";
 "backend.recovery.fsck.fsck_volume_not_unmounted.title" = "Не удалось размонтировать диск";

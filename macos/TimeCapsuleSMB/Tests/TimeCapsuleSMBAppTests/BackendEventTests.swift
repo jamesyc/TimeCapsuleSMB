@@ -287,7 +287,7 @@ final class BackendEventTests: XCTestCase {
             operation: "fsck",
             ok: true,
             payload: testSummaryPayload(
-                "Found 2 mounted HFS volumes.",
+                "Found 2 HFS volumes.",
                 key: "hfs_volumes_found",
                 args: [.number(2)]
             )
@@ -295,11 +295,11 @@ final class BackendEventTests: XCTestCase {
 
         L10n.apply(language: .english)
         XCTAssertEqual(backup.localizedPayloadSummaryText, "Flash backup saved to /tmp/flash-backup.")
-        XCTAssertEqual(volumes.localizedPayloadSummaryText, "Found 2 mounted HFS volumes.")
+        XCTAssertEqual(volumes.localizedPayloadSummaryText, "Found 2 HFS volumes.")
 
         L10n.apply(language: .simplifiedChinese)
         XCTAssertEqual(backup.localizedPayloadSummaryText, "闪存备份已保存到 /tmp/flash-backup。")
-        XCTAssertEqual(volumes.localizedPayloadSummaryText, "找到 2 个已挂载的 HFS 卷。")
+        XCTAssertEqual(volumes.localizedPayloadSummaryText, "找到 2 个 HFS 卷。")
     }
 
     func testMalformedSummaryArgumentsFallBackToTheEnglishText() {
@@ -319,9 +319,9 @@ final class BackendEventTests: XCTestCase {
                 type: "result",
                 operation: "fsck",
                 ok: true,
-                payload: testSummaryPayload("Found 2 mounted HFS volumes.", key: "hfs_volumes_found", args: args)
+                payload: testSummaryPayload("Found 2 HFS volumes.", key: "hfs_volumes_found", args: args)
             )
-            XCTAssertEqual(event.localizedPayloadSummaryText, "Found 2 mounted HFS volumes.", name)
+            XCTAssertEqual(event.localizedPayloadSummaryText, "Found 2 HFS volumes.", name)
         }
         let unknownKey = BackendEvent(
             type: "result",

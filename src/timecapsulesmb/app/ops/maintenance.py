@@ -52,7 +52,7 @@ from timecapsulesmb.services.maintenance import (
     format_fsck_plan,
     format_fsck_targets,
     fsck_plan_to_jsonable,
-    fsck_target_from_volume,
+    fsck_targets,
     fsck_target_to_jsonable,
     prepare_uninstall,
     reboot_after_uninstall,
@@ -258,14 +258,14 @@ def fsck_operation(params: dict[str, object], context: AppOperationContext) -> O
                 **presentation,
             ),
         )
-    mounted_volumes = storage_service.mount_mast_volumes_with_diagnostics(
+    mounted = storage_service.mount_mast_volumes_with_diagnostics(
         connection,
         callbacks=context.to_operation_callbacks(),
         wait_seconds=mount_wait,
         claims=VolumeClaims(),
         mount_stage="mount_hfs_volumes",
     )
-    targets = tuple(fsck_target_from_volume(volume) for volume in mounted_volumes)
+    targets = fsck_targets(mounted)
     if list_volumes:
         context.stage("list_fsck_volumes")
         context.log(format_fsck_targets(targets))

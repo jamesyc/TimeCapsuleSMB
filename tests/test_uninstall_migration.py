@@ -17,6 +17,7 @@ from timecapsulesmb.deploy import commands, executor
 from timecapsulesmb.deploy.planner import build_uninstall_plan
 from timecapsulesmb.device.processes import render_stop_idle_jobs
 from timecapsulesmb.services import maintenance as maintenance_service
+from timecapsulesmb.services.storage import MountedVolumes
 from timecapsulesmb.services.callbacks import OperationCallbacks
 
 MIGRATOR = '41 S tc-xattr-hfs-mi /mnt/Memory/tc-xattr-hfs-migrate --log /Volumes/dk2/.samba4/logs/xattr-migration-copy.log multi copy'
@@ -78,7 +79,7 @@ def test_uninstall_stops_a_running_migration_before_removing_it(monkeypatch, tmp
     monkeypatch.setattr(maintenance, 'open_request_device', lambda *a, **kw: SimpleNamespace(host='fixture', password='pw', home=None))
     monkeypatch.setattr(maintenance, 'require_disk_failing_confirmation', lambda *a: None)
     monkeypatch.setattr(maintenance_service.storage_service, 'mount_mast_volumes_with_diagnostics',
-                        lambda *a, **kw: [SimpleNamespace(volume_root='/Volumes/dk2', name='')])
+                        lambda *a, **kw: MountedVolumes((SimpleNamespace(volume_root='/Volumes/dk2', name=''),)))
     monkeypatch.setattr(maintenance_service.storage_service, 'require_no_in_memory_volumes', lambda *a, **kw: None)
     reboot = []
     monkeypatch.setattr(maintenance_service, 'reboot_device', lambda *a, wait, **kw: reboot.append('wait' if wait else 'request'))

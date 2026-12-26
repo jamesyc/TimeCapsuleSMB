@@ -308,7 +308,7 @@ def fsck_volume_list_payload(raw: Mapping[str, object]) -> dict[str, object]:
     return _with_schema({
         **raw,
         "counts": {"targets": target_count},
-        **Summary("hfs_volumes_found", f"Found {english_count(target_count, 'mounted HFS volume', 'mounted HFS volumes')}.", (target_count,)).fields(),
+        **Summary("hfs_volumes_found", f"Found {english_count(target_count, 'HFS volume', 'HFS volumes')}.", (target_count,)).fields(),
     })
 
 

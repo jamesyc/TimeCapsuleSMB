@@ -626,7 +626,8 @@
 "maintenance.completion.ssh_access" = "Status SSH-toegang";
 "maintenance.completion.uninstall" = "Verwijderen voltooid";
 "maintenance.completion.wipe_disk" = "Opnieuw formatteren voltooid";
-"maintenance.fsck.no_volumes" = "Zoek gekoppelde volumes voordat u schijfreparatie plant.";
+"maintenance.fsck.no_volumes" = "Zoek volumes voordat u schijfreparatie plant.";
+"maintenance.fsck.not_mounted" = "Niet gekoppeld";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT of NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -649,7 +650,7 @@
 "maintenance.state.failed" = "Onderhoud mislukt.";
 "maintenance.state.fsck_list_ready" = "Kies een volume en plan vervolgens schijfreparatie.";
 "maintenance.state.idle" = "Kies de volgende onderhoudsactie.";
-"maintenance.state.loading" = "Gekoppelde volumes zoeken.";
+"maintenance.state.loading" = "Volumes zoeken.";
 "maintenance.state.plan_ready" = "Bekijk het plan voordat u deze onderhoudsactie uitvoert.";
 "maintenance.state.plan_stale" = "Opties gewijzigd nadat dit plan was gemaakt.";
 "maintenance.state.planning" = "Het maken van een onderhoudsplan.";
@@ -679,7 +680,7 @@
 "workflow.error.flash_plan_stale" = "Plan de geselecteerde flashschrijfbewerking opnieuw na wijzigingen in de Apple-firmwareopties.";
 "workflow.error.fsck_plan_not_ready" = "Het fsck-plan is niet gereed.";
 "workflow.error.fsck_plan_stale" = "Bekijk het fsck-plan en genereer het opnieuw voordat u het uitvoert.";
-"workflow.error.fsck_target_required" = "Selecteer een gekoppeld HFS-volume voordat u fsck plant.";
+"workflow.error.fsck_target_required" = "Selecteer een HFS-volume voordat u fsck plant.";
 "workflow.error.mount_wait_invalid" = "De wachttijd voor koppelen moet een niet-negatief geheel getal zijn.";
 "workflow.error.operation_already_running" = "Er is al een andere bewerking actief.";
 "workflow.error.unsupported_device" = "Dit AirPort-apparaat is geen Time Capsule of AirPort Extreme. TimeCapsuleSMB ondersteunt alleen die modellen; AirPort Express wordt niet ondersteund.";
@@ -1248,7 +1249,7 @@
 "backend.recovery.fsck.confirmation_required.title" = "Bevestiging voor schijfreparatie vereist";
 "backend.recovery.fsck.confirmation_required.message" = "Schijfreparatie voert fsck uit, stopt bestandsdeling, ontkoppelt de geselecteerde HFS-schijf en kan het apparaat herstarten.";
 "backend.recovery.fsck.validation_failed.title" = "Volumeselectie mislukt";
-"backend.recovery.fsck.validation_failed.message" = "‘Schijfreparatie’ kon geen gekoppeld HFS-volume kiezen.";
+"backend.recovery.fsck.validation_failed.message" = "‘Schijfreparatie’ kon geen HFS-volume kiezen.";
 "backend.recovery.fsck.fsck_already_running.title" = "Schijfreparatie al bezig";
 "backend.recovery.fsck.fsck_already_running.message" = "Het apparaat controleert de schijf nog, bijvoorbeeld met een eerdere schijfreparatie. Als u het apparaat nu opnieuw opstart of de stekker eruit haalt, wordt dit onderbroken.";
 "backend.recovery.fsck.fsck_volume_not_unmounted.title" = "De schijf kon niet worden ontkoppeld";

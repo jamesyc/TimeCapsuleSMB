@@ -31,6 +31,8 @@ from timecapsulesmb.deploy.commands import (
 from timecapsulesmb.deploy.planner import build_uninstall_plan
 from timecapsulesmb.deploy.verify import VerificationResult
 
+from tests import disk_lists
+
 from tests.cli_support import AUTH_FAILED_CLI_STEPS, CliTestCase, FakeCommandContext
 from tests.device_ps import stuck_stop_output
 from tests.reboot_support import FakeInstalledRuntime, acp_password_answer, ssh_off_connect
@@ -77,7 +79,8 @@ class CliMaintenanceTests(CliTestCase):
         mounted = mounted_volumes if mounted_volumes is not None else (self._mast_volume("dk2"),)
         read = read_volumes if read_volumes is not None else mounted
         return SimpleNamespace(
-            read_mast_volumes_conn=stack.enter_context(mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", return_value=read)),
+            read_mast_list_conn=stack.enter_context(mock.patch(
+                "timecapsulesmb.services.storage.read_mast_list_conn", return_value=disk_lists.list_with(*read))),
             mounted_mast_volumes_conn=stack.enter_context(mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn", return_value=mounted)),
         )
 
@@ -372,7 +375,7 @@ class CliMaintenanceTests(CliTestCase):
         self.assertEqual(finished["volume_roots"], ["resolved from MaSt at uninstall time"])
         self.assertEqual(finished["payload_dirs"], [f"resolved from MaSt at uninstall time/{MANAGED_PAYLOAD_DIR_NAME}"])
         self.assertEqual(finished["reboot_was_attempted"], False)
-        mast_mocks.read_mast_volumes_conn.assert_not_called()
+        mast_mocks.read_mast_list_conn.assert_not_called()
         mast_mocks.mounted_mast_volumes_conn.assert_not_called()
 
     def test_uninstall_dry_run_no_reboot_matches_no_reboot_execution_path(self) -> None:
@@ -1266,7 +1269,7 @@ class CliMaintenanceTests(CliTestCase):
         self.assertEqual(finished["result"], "cancelled")
         self.assertIn("Cancelled by user at fsck confirmation prompt.", finished["error"])
 
-    def test_fsck_no_mounted_hfs_volumes_exits_with_clear_message(self) -> None:
+    def test_fsck_no_hfs_volumes_exits_with_clear_message(self) -> None:
         output = io.StringIO()
         values = self.make_valid_env()
         with ExitStack() as stack:
@@ -1277,7 +1280,7 @@ class CliMaintenanceTests(CliTestCase):
                 with redirect_stdout(output):
                     fsck.main(["--yes"])
 
-        self.assertEqual(str(ctx.exception), "no mounted HFS volumes found")
+        self.assertEqual(str(ctx.exception), "no HFS volumes found")
         run_ssh_mock.assert_not_called()
         self.assertNotIn("MaSt", str(ctx.exception))
 
@@ -1318,6 +1321,43 @@ class CliMaintenanceTests(CliTestCase):
         self.assertIn("2. /dev/dk5 on /Volumes/dk5 (External, external)", text)
         self.assertIn("HFS volume: /dev/dk5 on /Volumes/dk5", text)
 
+    def test_fsck_repairs_a_volume_that_does_not_mount(self) -> None:
+        # Checkup sends the user here for one, and damage may be why it does not.
+        usb = self._mast_volume("dk5", builtin=False)
+        alone, beside = (disk_lists.INTERNAL,), (disk_lists.INTERNAL, disk_lists.USB)
+        for name, args, mounted, disks, answers, refused in (
+            ("the only volume", ["--yes"], (), alone, [], None),
+            ("asked about", [], (), alone, ["y"], None),
+            ("picked from the list", [], (usb,), beside, ["2", "y"], None),
+            ("named", ["--yes", "--volume", "dk2"], (usb,), beside, [], None),
+            # Never the one that works instead, without a word.
+            ("neither named nor asked", ["--yes"], (usb,), beside, [],
+             "multiple HFS volumes found; specify --volume to select one"),
+        ):
+            output = io.StringIO()
+            with self.subTest(name), ExitStack() as stack:
+                stack.enter_context(mock.patch("timecapsulesmb.cli.fsck.load_env_config",
+                                               return_value=self.make_app_config(self.make_valid_env())))
+                flow = self._patch_mast_volume_flow(stack, "fsck", mounted_volumes=mounted)
+                flow.read_mast_list_conn.return_value = disk_lists.read_of(*disks)
+                stack.enter_context(mock.patch("builtins.input", side_effect=answers))
+                repair = stack.enter_context(mock.patch(
+                    "timecapsulesmb.services.maintenance.run_ssh", side_effect=streamed_fsck(DK5_FSCK_OUTPUT)))
+                with redirect_stdout(output):
+                    if refused is None:
+                        self.assertEqual(fsck.main(["--no-reboot", *args]), 0)
+                    else:
+                        with self.assertRaises(SystemExit) as stopped:
+                            fsck.main(["--no-reboot", *args])
+                        self.assertEqual(str(stopped.exception), refused)
+                if refused is not None:
+                    repair.assert_not_called()
+                    continue
+                self.assertIn("fsck_hfs -fy /dev/dk2", repair.call_args.args[1])
+                self.assertIn("HFS volume: /dev/dk2, not mounted\n", output.getvalue())
+                listed = "  1. /dev/dk5 on /Volumes/dk5 (Data, external)\n  2. /dev/dk2, not mounted (Data, internal)\n"
+                self.assertEqual(listed in output.getvalue(), name == "picked from the list", output.getvalue())
+
     def test_fsck_volume_prompt_without_input_names_the_volume_option(self) -> None:
         values = self.make_valid_env()
         internal = self._mast_volume("dk2", name="Internal", builtin=True)
@@ -1355,10 +1395,10 @@ class CliMaintenanceTests(CliTestCase):
                 with redirect_stdout(output):
                     fsck.main(["--yes", "--no-reboot"])
 
-        self.assertEqual(str(ctx.exception), "multiple mounted HFS volumes found; specify --volume to select one")
+        self.assertEqual(str(ctx.exception), "multiple HFS volumes found; specify --volume to select one")
         input_mock.assert_not_called()
         run_ssh_mock.assert_not_called()
-        self.assertNotIn("Mounted HFS volumes:", output.getvalue())
+        self.assertNotIn("HFS volumes:", output.getvalue())
 
     def test_fsck_volume_selector_skips_multiple_volume_prompt(self) -> None:
         output = io.StringIO()

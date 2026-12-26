@@ -76,10 +76,10 @@ final class PluralLocalizationTests: XCTestCase {
             (.lithuanian, "backend.summary.discovered_devices", [.int(10)], "Rasta 10 įrenginių."),
             (.lithuanian, "backend.summary.discovered_devices", [.int(21)], "Rastas 21 įrenginys."),
             (.simplifiedChinese, "backend.summary.discovered_devices", [.int(1)], "发现 1 个设备。"),
-            (.english, "backend.summary.hfs_volumes_found", [.int(1)], "Found 1 mounted HFS volume."),
-            (.russian, "backend.summary.hfs_volumes_found", [.int(1)], "Найден 1 смонтированный том HFS."),
-            (.russian, "backend.summary.hfs_volumes_found", [.int(2)], "Найдено 2 смонтированных тома HFS."),
-            (.russian, "backend.summary.hfs_volumes_found", [.int(5)], "Найдено 5 смонтированных томов HFS."),
+            (.english, "backend.summary.hfs_volumes_found", [.int(1)], "Found 1 HFS volume."),
+            (.russian, "backend.summary.hfs_volumes_found", [.int(1)], "Найден 1 том HFS."),
+            (.russian, "backend.summary.hfs_volumes_found", [.int(2)], "Найдено 2 тома HFS."),
+            (.russian, "backend.summary.hfs_volumes_found", [.int(5)], "Найдено 5 томов HFS."),
         ]
 
         for (language, key, arguments, expected) in cases {

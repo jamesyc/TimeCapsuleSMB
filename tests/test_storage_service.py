@@ -12,12 +12,14 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from tests.disk_lists import list_of, mast_text
+from tests.disk_lists import INTERNAL, list_of, mast_text, read_of, read_text
+from timecapsulesmb.core.error_codes import ErrorCode
+from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.device.storage import MaStVolume, VolumeClaims
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.storage import (
+    MountedVolumes,
     mount_mast_volumes_with_diagnostics,
-    read_mast_volumes_with_diagnostics,
     wait_for_mast_volumes_with_diagnostics,
 )
 from timecapsulesmb.transport.ssh import SshConnection
@@ -56,48 +58,47 @@ class MaStStorageServiceTests(unittest.TestCase):
             "hfs",
         )
 
-    def test_read_mast_volumes_records_stage_and_candidates(self) -> None:
-        recorder = RecordingMaStCallbacks()
-        connection = self.make_connection()
-        volume = self.make_volume()
-
-        result = read_mast_volumes_with_diagnostics(
-            connection,
-            callbacks=recorder.callbacks(),
-            read_mast_volumes=mock.Mock(return_value=(volume,)),
-        )
-
-        self.assertEqual(result, (volume,))
-        self.assertEqual(recorder.stages, ["read_mast"])
-        self.assertEqual(recorder.debug_fields["mast_volume_count"], 1)
-        self.assertEqual(recorder.debug_fields["mast_candidates"][0]["part"], "dk2")
+    def patch_volumes(self, read: object, mounted: object):
+        """The device's one MaSt read, and what mounted of it."""
+        reads = mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", return_value=read)
+        mounts = mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn", return_value=mounted)
+        return reads, mounts
 
     def test_mount_mast_volumes_reads_mounts_and_records_mounted_candidates(self) -> None:
         recorder = RecordingMaStCallbacks()
         connection = self.make_connection()
-        read_volume = self.make_volume("dk2")
+        read = read_of(INTERNAL)
         mounted_volume = self.make_volume("dk3")
-        read_mock = mock.Mock(return_value=(read_volume,))
-        mount_mock = mock.Mock(return_value=(mounted_volume,))
         claims = VolumeClaims()
+        reads, mounts = self.patch_volumes(read, (mounted_volume,))
 
-        result = mount_mast_volumes_with_diagnostics(
-            connection,
-            callbacks=recorder.callbacks(),
-            wait_seconds=12,
-            claims=claims,
-            mount_stage="mount_hfs_volumes",
-            read_mast_volumes=read_mock,
-            mounted_mast_volumes=mount_mock,
-        )
+        with reads as read_mock, mounts as mount_mock:
+            result = mount_mast_volumes_with_diagnostics(
+                connection,
+                callbacks=recorder.callbacks(),
+                wait_seconds=12,
+                claims=claims,
+                mount_stage="mount_hfs_volumes",
+            )
 
-        self.assertEqual(result, (mounted_volume,))
+        self.assertEqual(result, MountedVolumes((mounted_volume,), unmounted=read.volumes))
         read_mock.assert_called_once_with(connection)
-        mount_mock.assert_called_once_with(connection, (read_volume,), wait_seconds=12, claims=claims)
+        mount_mock.assert_called_once_with(connection, read.volumes, wait_seconds=12, claims=claims)
         self.assertEqual(recorder.stages, ["read_mast", "mount_hfs_volumes"])
         self.assertEqual(recorder.debug_fields["mast_volume_count"], 1)
+        self.assertEqual(recorder.debug_fields["mast_candidates"][0]["part"], "dk2")
         self.assertEqual(recorder.debug_fields["mast_mounted_volume_count"], 1)
         self.assertEqual(recorder.debug_fields["mast_mounted_candidates"][0]["part"], "dk3")
+
+    def test_a_device_that_gives_no_list_mounts_nothing(self) -> None:
+        recorder = RecordingMaStCallbacks()
+        reads, mounts = self.patch_volumes(read_text("### get 'MaSt' failed: -6727"), ())
+        with reads, mounts as mount_mock, self.assertRaises(DeviceError) as refused:
+            mount_mast_volumes_with_diagnostics(
+                self.make_connection(), callbacks=recorder.callbacks(), wait_seconds=1, claims=VolumeClaims())
+        self.assertEqual(refused.exception.code, ErrorCode.DISKS_UNREADABLE)
+        mount_mock.assert_not_called()
+        self.assertEqual(recorder.stages, ["read_mast"])
 
     def test_wait_for_mast_volumes_records_raw_output_only_when_empty(self) -> None:
         recorder = RecordingMaStCallbacks()
@@ -123,20 +124,18 @@ class MaStStorageServiceTests(unittest.TestCase):
 
     def test_bad_mounted_candidate_shape_does_not_block_operation(self) -> None:
         recorder = RecordingMaStCallbacks()
-        connection = self.make_connection()
-        volume = self.make_volume()
-        mounted = (SimpleNamespace(volume_root="/Volumes/dk2"),)
+        mounted = (SimpleNamespace(volume_root="/Volumes/dk2", builtin=True),)
+        reads, mounts = self.patch_volumes(read_of(INTERNAL), mounted)
 
-        result = mount_mast_volumes_with_diagnostics(
-            connection,
-            callbacks=recorder.callbacks(),
-            wait_seconds=12,
-            claims=VolumeClaims(),
-            read_mast_volumes=mock.Mock(return_value=(volume,)),
-            mounted_mast_volumes=mock.Mock(return_value=mounted),
-        )
+        with reads, mounts:
+            result = mount_mast_volumes_with_diagnostics(
+                self.make_connection(),
+                callbacks=recorder.callbacks(),
+                wait_seconds=12,
+                claims=VolumeClaims(),
+            )
 
-        self.assertEqual(result, mounted)
+        self.assertEqual(result.volumes, mounted)
         self.assertEqual(recorder.debug_fields["mast_mounted_volume_count"], 1)
         self.assertIsNone(recorder.debug_fields["mast_mounted_candidates"])
 

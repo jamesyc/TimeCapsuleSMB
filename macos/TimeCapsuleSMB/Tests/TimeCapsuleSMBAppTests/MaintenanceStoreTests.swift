@@ -393,6 +393,30 @@ final class MaintenanceStoreTests: XCTestCase {
         XCTAssertEqual(runner.calls[4].params["confirmation_id"], .string("fsck-confirm"))
     }
 
+    func testDiskRepairShowsAVolumeThatDidNotMountAsNotMounted() async throws {
+        let unmounted = testFsckTargetPayload(name: "Data", mounted: false)
+        let mounted = testFsckTargetPayload(name: "Backups", device: "/dev/dk5", mountpoint: "/Volumes/dk5", builtin: false)
+        let store = MaintenanceStore(backend: BackendClient(runner: StoreTestRunner(responses: [
+            .init(events: [BackendEvent(type: "result", operation: "fsck", ok: true,
+                                        payload: testFsckListPayload(targets: [unmounted, mounted]))]),
+            .init(events: [BackendEvent(type: "result", operation: "fsck", ok: true,
+                                        payload: testFsckPlanPayload(target: unmounted))]),
+        ])))
+
+        store.refreshFsckTargets(password: "")
+        try await waitUntilStoreState { store.fsckState == .listReady && !store.isRunning }
+        XCTAssertEqual(store.fsckTargets.map(\.place), ["Not mounted", "/Volumes/dk5"])
+
+        // The plan names the same volume, with the path it would mount at.
+        store.selectedFsckTargetID = store.fsckTargets[0].id
+        store.planFsck(password: "")
+        try await waitUntilStoreState { store.fsckState == .planReady && !store.isRunning }
+        XCTAssertEqual(store.fsckPlan?.mountpoint, "/Volumes/dk2")
+        let plan = MaintenanceDashboardPresentation(store: store, profile: try testNetBSD4Profile())
+            .detail.plan
+        XCTAssertEqual(plan?.rows.first { $0.label == "Mountpoint" }?.value, "Not mounted")
+    }
+
     func testFsckEmptyListPlanValidationAndFalseResult() async throws {
         let runner = StoreTestRunner(responses: [
             .init(events: [

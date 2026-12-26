@@ -21,6 +21,7 @@ from timecapsulesmb.deploy.verify import VerificationResult
 from timecapsulesmb.device.errors import DeviceError, RsyncNotRunningError
 from timecapsulesmb.device.storage import UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER
 from timecapsulesmb.app.recovery import cli_steps
+from timecapsulesmb.services.storage import MountedVolumes
 from timecapsulesmb.core.release import CLI_VERSION_CODE, RELEASE_TAG, release_major
 from timecapsulesmb.device.probe import DISK_PAYLOAD_PROBLEMS, DeployedVersionProbeResult
 from timecapsulesmb.services.activation import (
@@ -961,7 +962,7 @@ class UninstallTests(unittest.TestCase):
         recorder = RecordingCallbacks()
         volumes = [SimpleNamespace(volume_root=root, name="") for root in volume_roots]
         calls = mock.Mock()
-        calls.mount.return_value = volumes
+        calls.mount.return_value = MountedVolumes(tuple(volumes))
         calls.guard.side_effect = guard
         self.calls = calls
         with mock.patch("timecapsulesmb.services.storage.mount_mast_volumes_with_diagnostics", calls.mount) as mount, \
@@ -1011,7 +1012,7 @@ class UninstallTests(unittest.TestCase):
         for mounts, payload_dirs in ((table, ["/Volumes/dk2/.samba4"]), ("", [])):
             recorder = RecordingCallbacks()
             with self.subTest(payload_dirs=payload_dirs), \
-                    mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", side_effect=unread), \
+                    mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", side_effect=unread), \
                     mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
                     mock.patch("timecapsulesmb.device.storage.run_ssh",
                                return_value=subprocess.CompletedProcess([], 0, mounts, "")) as run:
@@ -1033,7 +1034,7 @@ class UninstallTests(unittest.TestCase):
         table = subprocess.CompletedProcess([], 0, "/dev/dk2 on /Volumes/dk2 type hfs (local)\n", "")
         for name, answers in (("once", [lost, table]), ("twice", [lost, lost])):
             with self.subTest(name), \
-                    mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", side_effect=unread), \
+                    mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", side_effect=unread), \
                     mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
                     mock.patch("timecapsulesmb.device.storage.run_ssh", side_effect=answers):
                 def prepare():
@@ -1050,7 +1051,7 @@ class UninstallTests(unittest.TestCase):
         for code in (ErrorCode.ACPD_BROKEN, ErrorCode.DISK_NOT_RESPONDING):
             refused = DeviceError("refused", code=code)
             with self.subTest(code=code), \
-                    mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", side_effect=refused), \
+                    mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", side_effect=refused), \
                     mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
                     self.assertRaises(DeviceError) as raised:
                 prepare_uninstall(CONNECTION, dry_run=False, reboot=True, wait=True, mount_wait=13,

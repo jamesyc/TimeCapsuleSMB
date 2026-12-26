@@ -794,6 +794,7 @@ Run `doctor` after a deploy or a reboot. Its SMB checks create, change and remov
 
 `tcapsule fsck` runs `fsck_hfs` on the device against one HFS volume. It mounts and wakes Apple's volumes, picks a volume or asks for one, stops TimeCapsuleSMB and Apple's file sharing (and gives up if anything will not stop, with `manager_stop_timeout` when the manager is still running or a process left running has waited minutes on the disk), unmounts the disk, runs `fsck_hfs`, and reboots. Unless `--no-reboot` is given, it refuses to start while a volume exists only in memory, because the reboot would take it (see [Volumes that exist only in memory](#volumes-that-exist-only-in-memory)). With or without `--no-reboot`, it refuses before stopping anything when a process has waited minutes on the disk (`disk_not_responding`), because that process would not stop and file sharing would be left half off. It refuses the same way, with `kernel_memory_low`, when a process has waited minutes for kernel memory (see [A disk can stop responding behind ACPd](#a-disk-can-stop-responding-behind-acpd)). With `--no-reboot` there is no ACP step whose preflight looks at port 22, so fsck looks there first: an address on an interface this computer no longer has, SSH turned off, or a device that does not answer each gets its own error. A port that only times out while ACP answers may be a slow link, so fsck goes on.
 
+- `fsck` lists every HFS volume the device knows, including one that is not mounted now. A volume the device could not mount when it started or when the disk was connected is missing from that list, so `fsck` cannot repair it: connect the disk to a Mac and run First Aid in Disk Utility. When there is more than one, it asks, and with `--yes` it stops until you name the volume with `--volume`.
 - A repair can take an hour or more on a large disk, and then checks the volume again. Progress shows each `fsck_hfs` step as it starts.
 - If the SSH session drops, `fsck_hfs` keeps running on the device and file sharing stays off until it ends; the command reports `fsck_session_dropped`. A second repair is refused while one is running.
 - If `fsck_hfs` crashes (for example with SIGBUS, exit status 138), running it again on the device will stop at the same place. Connect the disk to a Mac (an internal disk through a SATA-to-USB adapter) and run First Aid in Disk Utility.
@@ -804,7 +805,7 @@ Arguments:
 - `--no-input`: fail instead of asking; a repair then needs `--yes`
 - `--no-reboot`: run `fsck_hfs` and do not reboot afterward
 - `--no-wait`: do not wait for the device and SSH to come back after the reboot
-- `--volume VOLUME`: the HFS volume, for example `dk2` or `/dev/dk2`; with several mounted volumes and no `--volume`, it asks
+- `--volume VOLUME`: the HFS volume, for example `dk2` or `/dev/dk2`; with several volumes and no `--volume`, it asks
 
 Run it when doctor or a failure points at the filesystem, or before a deploy to a damaged disk.
 

@@ -53,13 +53,13 @@
 			<key>NSStringFormatValueTypeKey</key>
 			<string>lld</string>
 			<key>few</key>
-			<string>Найдено %lld смонтированных тома HFS.</string>
+			<string>Найдено %lld тома HFS.</string>
 			<key>many</key>
-			<string>Найдено %lld смонтированных томов HFS.</string>
+			<string>Найдено %lld томов HFS.</string>
 			<key>one</key>
-			<string>Найден %lld смонтированный том HFS.</string>
+			<string>Найден %lld том HFS.</string>
 			<key>other</key>
-			<string>Найдено %lld смонтированного тома HFS.</string>
+			<string>Найдено %lld тома HFS.</string>
 		</dict>
 	</dict>
 	<key>backend.summary.migration.kept_folder_fork</key>

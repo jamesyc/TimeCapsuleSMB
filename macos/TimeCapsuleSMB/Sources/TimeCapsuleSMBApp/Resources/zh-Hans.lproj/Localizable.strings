@@ -626,7 +626,8 @@
 "maintenance.completion.ssh_access" = "SSH 访问状态";
 "maintenance.completion.uninstall" = "卸载完成";
 "maintenance.completion.wipe_disk" = "重新格式化完成";
-"maintenance.fsck.no_volumes" = "规划磁盘修复前请先查找已挂载卷。";
+"maintenance.fsck.no_volumes" = "规划磁盘修复前请先查找卷。";
+"maintenance.fsck.not_mounted" = "未挂载";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT 或 NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -649,7 +650,7 @@
 "maintenance.state.failed" = "维护失败。";
 "maintenance.state.fsck_list_ready" = "选择一个卷，然后规划磁盘修复。";
 "maintenance.state.idle" = "选择下一项维护操作。";
-"maintenance.state.loading" = "正在查找已挂载卷。";
+"maintenance.state.loading" = "正在查找卷。";
 "maintenance.state.plan_ready" = "执行此维护操作前请查看计划。";
 "maintenance.state.plan_stale" = "选项在此计划创建后发生了变化。";
 "maintenance.state.planning" = "正在创建维护计划。";
@@ -679,7 +680,7 @@
 "workflow.error.flash_plan_stale" = "苹果固件选项变更后，请重新规划所选闪存写入。";
 "workflow.error.fsck_plan_not_ready" = "该 fsck 计划尚未就绪。";
 "workflow.error.fsck_plan_stale" = "运行前请检查并重新生成 fsck 计划。";
-"workflow.error.fsck_target_required" = "规划 fsck 前请选择已挂载的 HFS 卷。";
+"workflow.error.fsck_target_required" = "规划 fsck 前请选择 HFS 卷。";
 "workflow.error.mount_wait_invalid" = "挂载等待时间必须是非负整数。";
 "workflow.error.operation_already_running" = "已有另一个操作正在运行。";
 "workflow.error.unsupported_device" = "此 AirPort 不是 Time Capsule 或 AirPort Extreme。TimeCapsuleSMB 仅支持这些型号；不支持 AirPort Express。";
@@ -1248,7 +1249,7 @@
 "backend.recovery.fsck.confirmation_required.title" = "磁盘修复需要确认";
 "backend.recovery.fsck.confirmation_required.message" = "“磁盘修复”会运行 fsck、停止文件共享、卸载选定的 HFS 磁盘，并可能重启设备。";
 "backend.recovery.fsck.validation_failed.title" = "卷选择失败";
-"backend.recovery.fsck.validation_failed.message" = "“磁盘修复”无法选择已挂载的 HFS 卷。";
+"backend.recovery.fsck.validation_failed.message" = "“磁盘修复”无法选择 HFS 卷。";
 "backend.recovery.fsck.fsck_already_running.title" = "磁盘修复已在运行";
 "backend.recovery.fsck.fsck_already_running.message" = "设备上仍在运行磁盘检测，例如之前的磁盘修复。现在重启设备或拔掉电源会中断它。";
 "backend.recovery.fsck.fsck_volume_not_unmounted.title" = "无法卸载磁盘";

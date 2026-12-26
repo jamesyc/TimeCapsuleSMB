@@ -1189,7 +1189,7 @@ func testFsckListPayload(targets: [JSONValue]) -> JSONValue {
         "schema_version": .number(1),
         "targets": .array(targets),
         "counts": .object(["targets": .number(Double(targets.count))]),
-        "summary": .string("Found \(targets.count) mounted HFS \(targets.count == 1 ? "volume" : "volumes")."),
+        "summary": .string("Found \(targets.count) HFS \(targets.count == 1 ? "volume" : "volumes")."),
         "summary_key": .string("hfs_volumes_found"),
         "summary_args": .array([.number(Double(targets.count))])
     ])
@@ -1198,12 +1198,15 @@ func testFsckListPayload(targets: [JSONValue]) -> JSONValue {
 func testFsckTargetPayload(
     name: String?,
     device: String = "/dev/dk2",
-    mountpoint: String = "/Volumes/dk2"
+    mountpoint: String = "/Volumes/dk2",
+    builtin: Bool = true,
+    mounted: Bool = true
 ) -> JSONValue {
     var payload: [String: JSONValue] = [
         "device": .string(device),
         "mountpoint": .string(mountpoint),
-        "builtin": .bool(true)
+        "builtin": .bool(builtin),
+        "mounted": .bool(mounted)
     ]
     if let name {
         payload["name"] = .string(name)

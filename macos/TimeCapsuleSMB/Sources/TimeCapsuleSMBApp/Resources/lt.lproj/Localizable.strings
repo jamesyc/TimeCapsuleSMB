@@ -626,7 +626,8 @@
 "maintenance.completion.ssh_access" = "SSH prieigos būsena";
 "maintenance.completion.uninstall" = "Pašalinimas baigtas";
 "maintenance.completion.wipe_disk" = "Performatavimas baigtas";
-"maintenance.fsck.no_volumes" = "Raskite prijungtus tomus prieš planuodami disko taisymą.";
+"maintenance.fsck.no_volumes" = "Raskite tomus prieš planuodami disko taisymą.";
+"maintenance.fsck.not_mounted" = "Neprijungtas";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT arba NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -649,7 +650,7 @@
 "maintenance.state.failed" = "Priežiūra nepavyko.";
 "maintenance.state.fsck_list_ready" = "Pasirinkite tomą, tada planuokite disko taisymą.";
 "maintenance.state.idle" = "Pasirinkite kitą priežiūros veiksmą.";
-"maintenance.state.loading" = "Ieškoma prijungtų tomų.";
+"maintenance.state.loading" = "Ieškoma tomų.";
 "maintenance.state.plan_ready" = "Peržiūrėkite planą prieš vykdydami priežiūros veiksmą.";
 "maintenance.state.plan_stale" = "Parinktys pasikeitė po šio plano sukūrimo.";
 "maintenance.state.planning" = "Kuriamas priežiūros planas.";
@@ -679,7 +680,7 @@
 "workflow.error.flash_plan_stale" = "Pakeitus Apple programinės įrangos parinktis iš naujo planuokite pasirinktą flash įrašymą.";
 "workflow.error.fsck_plan_not_ready" = "Fsck planas neparuoštas.";
 "workflow.error.fsck_plan_stale" = "Peržiūrėkite ir regeneruokite fsck planą prieš jį vykdant.";
-"workflow.error.fsck_target_required" = "Prieš planuodami fsck pasirinkite prijungtą HFS tomą.";
+"workflow.error.fsck_target_required" = "Prieš planuodami fsck pasirinkite HFS tomą.";
 "workflow.error.mount_wait_invalid" = "Prijungimo laukimo laikas turi būti neneigiamas sveikasis skaičius.";
 "workflow.error.operation_already_running" = "Kita operacija jau vykdoma.";
 "workflow.error.unsupported_device" = "Šis AirPort nėra Time Capsule ar AirPort Extreme. TimeCapsuleSMB palaiko tik šiuos modelius; AirPort Express nepalaikomas.";
@@ -1248,7 +1249,7 @@
 "backend.recovery.fsck.confirmation_required.title" = "Reikalingas disko taisymo patvirtinimas";
 "backend.recovery.fsck.confirmation_required.message" = "Disko taisymas vykdo fsck, sustabdo failų bendrinimą, atjungia pasirinktą HFS diską ir gali paleisti įrenginį iš naujo.";
 "backend.recovery.fsck.validation_failed.title" = "Nepavyko pasirinkti tomo";
-"backend.recovery.fsck.validation_failed.message" = "Operacija „Disko taisymas“ negalėjo parinkti prijungto HFS tomo.";
+"backend.recovery.fsck.validation_failed.message" = "Operacija „Disko taisymas“ negalėjo parinkti HFS tomo.";
 "backend.recovery.fsck.fsck_already_running.title" = "Disko taisymas jau vykdomas";
 "backend.recovery.fsck.fsck_already_running.message" = "Įrenginyje vis dar vykdomas disko tikrinimas, pavyzdžiui, ankstesnis disko taisymas. Paleidus įrenginį iš naujo ar atjungus nuo maitinimo dabar, jis būtų nutrauktas.";
 "backend.recovery.fsck.fsck_volume_not_unmounted.title" = "Nepavyko atjungti disko";

@@ -256,7 +256,7 @@ private struct FsckTargetListView: View {
                         HStack {
                             Image(systemName: store.selectedFsckTargetID == target.id ? "checkmark.circle.fill" : "circle")
                             Text(target.name ?? target.device)
-                            Text(target.mountpoint).foregroundStyle(.secondary)
+                            Text(target.place).foregroundStyle(.secondary)
                         }
                     }
                     .buttonStyle(.plain)

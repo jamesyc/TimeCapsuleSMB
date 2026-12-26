@@ -390,7 +390,8 @@ struct MaintenanceWorkflowDetailPresentation: Equatable {
                 title: L10n.string("maintenance.plan.fsck"),
                 rows: [
                     PresentationRow(label: L10n.string("maintenance.plan.row.device"), value: plan.device),
-                    PresentationRow(label: L10n.string("maintenance.plan.row.mountpoint"), value: plan.mountpoint),
+                    PresentationRow(label: L10n.string("maintenance.plan.row.mountpoint"),
+                                    value: plan.target.map(FsckTargetViewModel.init)?.place ?? plan.mountpoint),
                     PresentationRow(label: L10n.string("maintenance.plan.row.reboot"), value: plan.rebootRequired ? L10n.string("value.required") : L10n.string("value.not_required")),
                     PresentationRow(label: L10n.string("maintenance.plan.row.wait_after_reboot"), value: plan.waitAfterReboot ? L10n.string("value.yes") : L10n.string("value.no"))
                 ],

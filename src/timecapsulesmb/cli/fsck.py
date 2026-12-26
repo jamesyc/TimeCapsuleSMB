@@ -27,7 +27,7 @@ from timecapsulesmb.services.maintenance import (
     FSCK_STARTED_LINE_PREFIX,
     FSCK_STATUS_PREFIX,
     format_fsck_targets,
-    fsck_target_from_volume,
+    fsck_targets,
     FsckTarget,
     run_fsck,
     select_fsck_target,
@@ -114,7 +114,7 @@ def prompt_fsck_target(targets: tuple[FsckTarget, ...]) -> FsckTarget:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Run fsck_hfs on a mounted HFS volume and reboot by default.")
+    parser = argparse.ArgumentParser(description="Run fsck_hfs on an HFS volume and reboot by default.")
     add_config_argument(parser)
     parser.add_argument("--yes", action="store_true", help="Do not prompt before running fsck")
     add_no_input_argument(parser)
@@ -144,7 +144,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         # Disk Repair checks for a running checker itself.
         connection = command_context.open_device(restarts=not args.no_reboot, disk_check=False)
 
-        mounted_volumes = storage_service.mount_mast_volumes_with_diagnostics(
+        mounted = storage_service.mount_mast_volumes_with_diagnostics(
             connection,
             callbacks=command_context.to_operation_callbacks(),
             wait_seconds=DEFAULT_APPLE_MOUNT_WAIT_SECONDS,
@@ -152,7 +152,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             mount_stage="mount_hfs_volumes",
         )
         command_context.set_stage("select_fsck_volume")
-        targets = tuple(fsck_target_from_volume(volume) for volume in mounted_volumes)
+        targets = fsck_targets(mounted)
         try:
             if not args.volume and len(targets) > 1 and not args.yes and not no_input_enabled(args):
                 target = prompt_fsck_target(targets)
@@ -162,7 +162,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise SystemExit(str(exc)) from exc
         command_context.update_fields(fsck_device=target.device, fsck_mountpoint=target.mountpoint)
         print(f"Target host: {connection.host}")
-        print(f"Mounted HFS volume: {target.device} on {target.mountpoint}")
+        print(f"HFS volume: {target.place}")
         print(FSCK_DURATION_WARNING)
 
         # A failing disk's warning asks instead of the usual question.

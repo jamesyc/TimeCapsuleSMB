@@ -18,12 +18,7 @@ from timecapsulesmb.device.errors import AcpdQuitError, DeviceError, DiskPayload
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.held_up import DeviceHeldUpError
 from timecapsulesmb.device.processes import DISK_CHECK_UCOMM, render_process_present, stop_failure
-from timecapsulesmb.device.storage import (
-    UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER,
-    MaStVolume,
-    VolumeClaims,
-    read_mounted_hfs_volumes_conn,
-)
+from timecapsulesmb.device.storage import UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER, VolumeClaims, read_mounted_hfs_volumes_conn
 from timecapsulesmb.services import storage as storage_service
 from timecapsulesmb.services.activation import (
     MANUAL_START_AFTER_REBOOT_MESSAGE,
@@ -125,8 +120,8 @@ FSCK_PHASES = (
     (re.compile(r"Rechecking volume\.", re.IGNORECASE), "rechecking"),
 )
 
-NO_MOUNTED_HFS_VOLUMES_MESSAGE = "no mounted HFS volumes found"
-MULTIPLE_MOUNTED_HFS_VOLUMES_MESSAGE = "multiple mounted HFS volumes found; specify --volume to select one"
+NO_HFS_VOLUMES_MESSAGE = "no HFS volumes found"
+MULTIPLE_HFS_VOLUMES_MESSAGE = "multiple HFS volumes found; specify --volume to select one"
 
 
 @dataclass(frozen=True)
@@ -135,14 +130,19 @@ class FsckTarget:
     mountpoint: str
     name: str
     builtin: bool
+    mounted: bool = True
+
+    @property
+    def place(self) -> str:
+        return f"{self.device} on {self.mountpoint}" if self.mounted else f"{self.device}, not mounted"
 
 
-def fsck_target_from_volume(volume: MaStVolume) -> FsckTarget:
-    return FsckTarget(
-        device=volume.device_path,
-        mountpoint=volume.volume_root,
-        name=volume.name,
-        builtin=volume.builtin,
+def fsck_targets(found: storage_service.MountedVolumes) -> tuple[FsckTarget, ...]:
+    """Every HFS volume the device lists: one that does not mount may be the
+    one to repair, and is never passed over for one that does."""
+    return tuple(
+        FsckTarget(volume.device_path, volume.volume_root, volume.name, volume.builtin, mounted)
+        for volumes, mounted in ((found.volumes, True), (found.unmounted, False)) for volume in volumes
     )
 
 
@@ -155,7 +155,7 @@ def normalize_volume_selector(selector: str) -> str:
 
 def select_fsck_target(targets: tuple[FsckTarget, ...], selector: str | None) -> FsckTarget:
     if not targets:
-        raise RuntimeError(NO_MOUNTED_HFS_VOLUMES_MESSAGE)
+        raise RuntimeError(NO_HFS_VOLUMES_MESSAGE)
     if selector:
         selected_device = normalize_volume_selector(selector)
         for target in targets:
@@ -164,7 +164,7 @@ def select_fsck_target(targets: tuple[FsckTarget, ...], selector: str | None) ->
         raise RuntimeError(f"HFS volume not found: {selector}")
     if len(targets) == 1:
         return targets[0]
-    raise RuntimeError(MULTIPLE_MOUNTED_HFS_VOLUMES_MESSAGE)
+    raise RuntimeError(MULTIPLE_HFS_VOLUMES_MESSAGE)
 
 
 def fsck_target_to_jsonable(target: FsckTarget) -> dict[str, object]:
@@ -173,17 +173,18 @@ def fsck_target_to_jsonable(target: FsckTarget) -> dict[str, object]:
         "mountpoint": target.mountpoint,
         "name": target.name,
         "builtin": target.builtin,
+        "mounted": target.mounted,
     }
 
 
 def format_fsck_targets(targets: tuple[FsckTarget, ...]) -> str:
-    lines = ["Mounted HFS volumes:"]
+    lines = ["HFS volumes:"]
     if not targets:
         lines.append("  none")
         return "\n".join(lines)
     for index, target in enumerate(targets, start=1):
         kind = "internal" if target.builtin else "external"
-        lines.append(f"  {index}. {target.device} on {target.mountpoint} ({target.name}, {kind})")
+        lines.append(f"  {index}. {target.place} ({target.name}, {kind})")
     return "\n".join(lines)
 
 
@@ -203,13 +204,13 @@ def format_fsck_plan(target: FsckTarget, *, reboot: bool, wait: bool) -> str:
         "",
         "Target:",
         f"  device: {target.device}",
-        f"  mountpoint: {target.mountpoint}",
+        f"  mountpoint: {target.mountpoint if target.mounted else 'not mounted'}",
         f"  name: {target.name}",
         f"  type: {'internal' if target.builtin else 'external'}",
         "",
         "Actions:",
         "  stop managed file sharing processes",
-        f"  unmount: {target.mountpoint}",
+        *([f"  unmount: {target.mountpoint}"] if target.mounted else []),
         f"  run: /sbin/fsck_hfs -fy {target.device}",
         "",
         "Reboot:",
@@ -657,7 +658,7 @@ def prepare_uninstall(
                 callbacks=callbacks,
                 wait_seconds=mount_wait,
                 claims=VolumeClaims(),
-            )
+            ).volumes
         except DeviceError as exc:
             if exc.code != ErrorCode.DISKS_UNREADABLE:
                 raise

@@ -56,6 +56,7 @@ from timecapsulesmb.services.maintenance import (
     FsckTarget,
     fsck_failure_message,
     fsck_plan_to_jsonable,
+    fsck_target_to_jsonable,
 )
 from timecapsulesmb.services.reachability import ReachabilityCheck, ReachabilityResult, result_from_checks, run_reachability
 from timecapsulesmb.services.deploy import (
@@ -486,7 +487,7 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
             rebooted=True, verified=True, left=UNINSTALL_DISKS_UNREAD)),
         ("uninstall_files_left", result, "uninstall", True, contracts.uninstall_result_payload(
             rebooted=True, verified=True, left=uninstall_files_left(("Data",)))),
-        ("fsck_volumes", result, "fsck", True, contracts.fsck_volume_list_payload({"targets": [{"device": "/dev/dk2", "mountpoint": "/Volumes/dk2"}]})),
+        ("fsck_volumes", result, "fsck", True, contracts.fsck_volume_list_payload({"targets": [fsck_target_to_jsonable(FSCK_TARGET)]})),
         ("fsck_plan", result, "fsck", True, contracts.fsck_plan_payload(fsck_plan_to_jsonable(FSCK_TARGET, reboot=True, wait=True))),
         ("fsck_completed", result, "fsck", True, contracts.fsck_result_payload(
             device="/dev/dk2", mountpoint="/Volumes/dk2", returncode=0, reboot_requested=True, waited=True, verified=True)),

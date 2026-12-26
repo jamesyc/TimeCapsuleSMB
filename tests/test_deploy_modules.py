@@ -147,6 +147,7 @@ from timecapsulesmb.device.storage import (
     VolumeClaims,
     VolumeSpace,
     mounted_mast_volumes_conn,
+    VolumeMountResult,
     read_volume_space_conn,
 )
 from tests.storage_fixtures import FakeDiskd
@@ -542,17 +543,22 @@ class DeployModuleTests(unittest.TestCase):
         connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
         internal = self._mast_volume("dk2", name="Internal", builtin=True)
         external = self._mast_volume("dk5", disk_device="sd0", name="External", builtin=False)
+        refused = self._mast_volume("dk6", disk_device="sd1", name="Media", builtin=False)
 
         claims = VolumeClaims()
-        with mock.patch("timecapsulesmb.device.storage.ensure_volume_root_mounted_conn", side_effect=[True, False]) as mount_mock:
-            mounted = mounted_mast_volumes_conn(connection, (internal, external), wait_seconds=17, claims=claims)
+        with mock.patch("timecapsulesmb.device.storage.ensure_volume_root_mounted_conn", side_effect=[
+                VolumeMountResult(True), VolumeMountResult(False, "use_volume_rcs=22,22 mounted=no use_volume_errors=5,5"),
+                # diskd refused the claim and the volume is mounted all the same.
+                VolumeMountResult(False, "use_volume_rcs=22,22 mounted=yes use_volume_errors=5,5")]) as mount_mock:
+            mounted = mounted_mast_volumes_conn(connection, (internal, external, refused), wait_seconds=17, claims=claims)
 
-        self.assertEqual(mounted, (internal,))
+        self.assertEqual(mounted, (internal, refused))
         self.assertEqual(
             mount_mock.call_args_list,
             [
                 mock.call(connection, internal.volume_root, wait_seconds=17, claims=claims),
                 mock.call(connection, external.volume_root, wait_seconds=17, claims=claims),
+                mock.call(connection, refused.volume_root, wait_seconds=17, claims=claims),
             ],
         )
 
@@ -561,7 +567,8 @@ class DeployModuleTests(unittest.TestCase):
         internal = self._mast_volume("dk2", name="Internal", builtin=True)
         external = self._mast_volume("dk5", disk_device="sd0", name="External", builtin=False)
 
-        with mock.patch("timecapsulesmb.device.storage.ensure_volume_root_mounted_conn", return_value=False):
+        with mock.patch("timecapsulesmb.device.storage.ensure_volume_root_mounted_conn",
+                        return_value=VolumeMountResult(False)):
             mounted = mounted_mast_volumes_conn(connection, (internal, external), wait_seconds=30, claims=VolumeClaims())
 
         self.assertEqual(mounted, ())

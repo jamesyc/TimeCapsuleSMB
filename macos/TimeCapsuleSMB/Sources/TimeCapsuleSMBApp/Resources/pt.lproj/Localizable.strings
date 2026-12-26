@@ -626,7 +626,8 @@
 "maintenance.completion.ssh_access" = "Status do acesso SSH";
 "maintenance.completion.uninstall" = "Desinstalação concluída";
 "maintenance.completion.wipe_disk" = "Reformatação concluída";
-"maintenance.fsck.no_volumes" = "Encontre os volumes montados antes de planejar o reparo do disco.";
+"maintenance.fsck.no_volumes" = "Encontre os volumes antes de planejar o reparo do disco.";
+"maintenance.fsck.not_mounted" = "Não montado";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT ou NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -649,7 +650,7 @@
 "maintenance.state.failed" = "Falha na manutenção.";
 "maintenance.state.fsck_list_ready" = "Escolha um volume e planeje o reparo do disco.";
 "maintenance.state.idle" = "Escolha a próxima ação de manutenção.";
-"maintenance.state.loading" = "Localizando volumes montados.";
+"maintenance.state.loading" = "Localizando volumes.";
 "maintenance.state.plan_ready" = "Revise o plano antes de executar esta ação de manutenção.";
 "maintenance.state.plan_stale" = "Opções alteradas após a criação deste plano.";
 "maintenance.state.planning" = "Criando um plano de manutenção.";
@@ -679,7 +680,7 @@
 "workflow.error.flash_plan_stale" = "Planeje novamente a gravação flash selecionada após alterar as opções do firmware da Apple.";
 "workflow.error.fsck_plan_not_ready" = "O plano fsck não está pronto.";
 "workflow.error.fsck_plan_stale" = "Revise e gere novamente o plano fsck antes de executá-lo.";
-"workflow.error.fsck_target_required" = "Selecione um volume HFS montado antes de planejar fsck.";
+"workflow.error.fsck_target_required" = "Selecione um volume HFS antes de planejar fsck.";
 "workflow.error.mount_wait_invalid" = "A espera de montagem deve ser um número inteiro não negativo.";
 "workflow.error.operation_already_running" = "Outra operação já está em execução.";
 "workflow.error.unsupported_device" = "Este AirPort não é um Time Capsule nem um AirPort Extreme. O TimeCapsuleSMB suporta apenas esses modelos; o AirPort Express não é suportado.";
@@ -1248,7 +1249,7 @@
 "backend.recovery.fsck.confirmation_required.title" = "Confirmação do reparo de disco necessária";
 "backend.recovery.fsck.confirmation_required.message" = "O reparo de disco executa fsck, interrompe o compartilhamento de arquivos, desmonta o disco HFS selecionado e pode reiniciar o dispositivo.";
 "backend.recovery.fsck.validation_failed.title" = "Falha na seleção do volume";
-"backend.recovery.fsck.validation_failed.message" = "O “Reparo de disco” não conseguiu escolher um volume HFS montado.";
+"backend.recovery.fsck.validation_failed.message" = "O “Reparo de disco” não conseguiu escolher um volume HFS.";
 "backend.recovery.fsck.fsck_already_running.title" = "Reparo de disco já em execução";
 "backend.recovery.fsck.fsck_already_running.message" = "Uma análise do disco, por exemplo, um reparo de disco anterior, ainda está em andamento no dispositivo. Reiniciar ou desconectar o dispositivo da tomada agora a interromperia.";
 "backend.recovery.fsck.fsck_volume_not_unmounted.title" = "Não foi possível desmontar o disco";

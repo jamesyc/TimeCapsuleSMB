@@ -117,9 +117,9 @@ _POLICIES: dict[tuple[str, str], StagePolicy] = {
     ("uninstall", "verify_post_uninstall"): StagePolicy(REMOTE_READ, True, "Verify managed files are absent after reboot."),
     ("fsck", "load_config"): StagePolicy(LOCAL_READ, True, "Read fsck configuration."),
     ("fsck", "resolve_connection"): StagePolicy(REMOTE_READ, True, "Resolve the configured SSH connection."),
-    ("fsck", "read_mast"): StagePolicy(REMOTE_READ, True, "Read mounted HFS volume metadata from MaSt."),
+    ("fsck", "read_mast"): StagePolicy(REMOTE_READ, True, "Read the device's list of disks and HFS volumes."),
     ("fsck", "mount_hfs_volumes"): StagePolicy(REMOTE_WRITE, False, "Mount HFS volumes before fsck."),
-    ("fsck", "list_fsck_volumes"): StagePolicy(REMOTE_READ, True, "List mounted HFS volumes available for fsck."),
+    ("fsck", "list_fsck_volumes"): StagePolicy(REMOTE_READ, True, "List HFS volumes available for fsck."),
     ("fsck", "select_fsck_volume"): StagePolicy(REMOTE_READ, True, "Select the HFS volume to repair."),
     ("fsck", "run_fsck"): StagePolicy(
         DESTRUCTIVE, False,

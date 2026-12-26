@@ -94,6 +94,7 @@ struct FsckTargetViewModel: Identifiable, Equatable {
     let id: String
     let device: String
     let mountpoint: String
+    let mounted: Bool
     let name: String?
     let builtin: Bool?
 
@@ -101,11 +102,17 @@ struct FsckTargetViewModel: Identifiable, Equatable {
         self.id = "\(payload.device)|\(payload.mountpoint)"
         self.device = payload.device
         self.mountpoint = payload.mountpoint
+        self.mounted = payload.mounted
         self.name = payload.name
         self.builtin = payload.builtin
     }
 
     var volumeParam: String {
         device
+    }
+
+    /// Where the volume is on the device: its mountpoint, unless it did not mount.
+    var place: String {
+        mounted ? mountpoint : L10n.string("maintenance.fsck.not_mounted")
     }
 }

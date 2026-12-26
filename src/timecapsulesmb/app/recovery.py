@@ -2173,7 +2173,7 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
     ),
     ("fsck", ErrorCode.VALIDATION_FAILED): RecoveryInfo(
         "Volume selection failed",
-        "“Disk Repair” could not choose a mounted HFS volume.",
+        "“Disk Repair” could not choose an HFS volume.",
         (
             "Select a specific HFS volume.",
             "Refresh the volume list, then try again.",
