@@ -15,7 +15,7 @@ from timecapsulesmb.device.probe import (
     ProbedDeviceState,
     RuntimeNamingIdentityProbeResult,
 )
-from timecapsulesmb.device.processes import StuckProcess
+from timecapsulesmb.device.processes import StuckProcess, listing_complete
 from timecapsulesmb.transport.ssh import SshConnection
 
 
@@ -106,6 +106,10 @@ class DoctorSink:
         if self.on_result is not None:
             self.on_result(result)
 
+    def told(self, *codes: str) -> bool:
+        """Whether a result so far has one of these codes."""
+        return any(result.details.get("code") in codes for result in self.results)
+
     def fatal(self) -> bool:
         return any(is_fatal(result) for result in self.results)
 
@@ -141,8 +145,16 @@ class ProcessSnapshotState:
     timed_out: bool = False
     # The listing itself, when ps answered.
     snapshot: str | None = None
+    # The device could not start ps (held_up.HeldUp): no other check runs.
+    cannot_start_programs: bool = False
     # The stuck processes that wait for the disk (processes.disk_io_stalls).
     disk_stalls: tuple[StuckProcess, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        """Every process is in the listing: only then does one that is not
+        listed, such as a disk check, not run."""
+        return self.snapshot is not None and listing_complete(self.snapshot)
 
     @property
     def smbd_stuck(self) -> bool:

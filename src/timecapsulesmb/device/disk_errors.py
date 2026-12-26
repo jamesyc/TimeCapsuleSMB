@@ -24,11 +24,10 @@ from typing import TYPE_CHECKING, Literal
 
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.errors import DeviceError, DiskPayloadMissingError
-from timecapsulesmb.device.processes import Process, StuckProcess, is_disk_check, kernel_memory_waits
+from timecapsulesmb.device.processes import Process, is_disk_format
 from timecapsulesmb.device.probe import (
     DISK_EVIDENCE_COMMANDS,
     DISK_REPLACE,
-    DISK_STALL_REPLACE,
     DISK_UNREADABLE_PROBLEMS,
     DiskPayloadProblem,
     manager_payload_problems,
@@ -100,83 +99,6 @@ def disk_failing_message(errors: tuple[str, ...]) -> str:
     return DISK_FAILING_MESSAGE.replace("from,", f"from ({errors[-1]}),", 1)
 
 
-# A process stuck on the disk for minutes (processes.disk_io_stalls): the disk
-# has stopped answering. Apple's ACPd waits on diskd, which waits on the disk,
-# so ACPd stops answering MaSt and the network as well. A restart clears a
-# stall a passing fault caused; one that comes back may be a failing disk, but
-# a wait like this is not proof of one (a diskd and ACPd race, F19, looked
-# the same). The stuck processes do not say which disk, internal or USB, so
-# the words fit either.
-DISK_NOT_RESPONDING_MESSAGE = (
-    "A disk on the device has stopped responding: a disk operation has waited for minutes without finishing. "
-    "Apple's AirPort service waits for the disk too, so the device's disks cannot be read, and it cannot be "
-    "updated or restarted over the network."
-)
-# Checkup's result says the way out; an error's next steps come from its code.
-DISK_NOT_RESPONDING_WAY_OUT = (
-    "Unplug the device, wait 10 seconds, plug it back in and wait 2 minutes, then check again. If the disk "
-    f"stops responding again, it may be failing: {DISK_STALL_REPLACE}."
-)
-
-
-# A stuck disk checker's first step, before the unplug: a repair on a failing
-# disk can wait minutes on one read and still finish.
-DISK_CHECK_STALL_WAIT = "If a disk repair is running, give it a few more minutes first: unplugging the device stops it."
-
-# The stuck processes all wait for kernel memory
-# (processes.kernel_memory_waits), not on the disk: a disk process among them
-# holds up the disk and ACPd as any stall does, and any of them stops the stop
-# of Samba (processes.preflight_stalls), so the same refusals follow. The
-# words name what they wait for and leave the disk out. Whether ACPd's restart
-# goes through while they wait is not known, so the way out tries it first,
-# from AirPort Utility, with the unplug beside it.
-KERNEL_MEMORY_LOW_MESSAGE = (
-    "The device has run short of memory: a process on it has waited for minutes for kernel memory and cannot be "
-    "stopped while it waits. Until the device restarts, work on it may not finish."
-)
-KERNEL_MEMORY_LOW_WAY_OUT = (
-    "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in. Then wait "
-    "2 minutes and check again."
-)
-
-
-def disk_stalls_wait_for_memory(stalls: Iterable[StuckProcess]) -> bool:
-    """Whether every stuck process in `stalls` waits for kernel memory. One
-    that waits on the disk beside them makes it the disk's verdict."""
-    stalls = tuple(stalls)
-    return bool(stalls) and len(kernel_memory_waits(stalls)) == len(stalls)
-
-
-def disk_stall_message(stalls: Iterable[StuckProcess]) -> str:
-    """What stuck processes mean: kernel memory when they all wait for it
-    (disk_stalls_wait_for_memory), a disk that stopped responding otherwise."""
-    return KERNEL_MEMORY_LOW_MESSAGE if disk_stalls_wait_for_memory(stalls) else DISK_NOT_RESPONDING_MESSAGE
-
-
-def disk_stall_facts(stalls: Iterable[StuckProcess]) -> str:
-    """The stuck processes, as an error's detail."""
-    stalls = tuple(stalls)
-    what = "kernel memory" if disk_stalls_wait_for_memory(stalls) else "the disk"
-    return f"Waiting for {what}: {'; '.join(stall.describe() for stall in stalls)}."
-
-
-def disk_stall_code(stalls: Iterable[StuckProcess], *, disk_check: bool = True) -> ErrorCode:
-    """The code for stuck processes (processes.disk_io_stalls, or
-    preflight_stalls): kernel_memory_low when they all wait for kernel memory
-    (disk_stalls_wait_for_memory); with `disk_check`,
-    disk_check_not_responding when a disk checker (processes.is_disk_check)
-    is among them, as a repair on a failing disk can wait that long on one
-    read and still finish, and its way out gives it time before the unplug;
-    disk_not_responding otherwise. A preflight passes `disk_check`; the
-    errors raised after work began leave it out."""
-    stalls = tuple(stalls)
-    if disk_stalls_wait_for_memory(stalls):
-        return ErrorCode.KERNEL_MEMORY_LOW
-    if disk_check and any(is_disk_check(stall.name) for stall in stalls):
-        return ErrorCode.DISK_CHECK_NOT_RESPONDING
-    return ErrorCode.DISK_NOT_RESPONDING
-
-
 # A strict check (services.runtime.require_no_disk_check) refuses a process
 # list that did not finish: nothing in it shows a disk job, nor rules one out.
 PROCESS_LIST_UNREADABLE_MESSAGE = (
@@ -187,11 +109,21 @@ PROCESS_LIST_UNREADABLE_MESSAGE = (
 def disk_check_running_message(
     checks: Iterable[Process], *, unanswered: bool = False, interrupted_by: str = "Restarting or unplugging the device",
 ) -> str:
-    """The error for a disk checker still running (processes.disk_jobs_running).
-    A Disk Repair's fsck_hfs goes on after the connection that started it ends,
-    and its volume stays unmounted until it finishes. `unanswered`: the device
-    stopped answering after the checker was seen, so it was running then and
-    may be still. `interrupted_by`: what the refused work would do to it."""
+    """The error for a disk checker or formatter still running
+    (processes.disk_jobs_running); a format is named first, as a disk cut off
+    in one is left unusable. A Disk Repair's fsck_hfs goes on after the
+    connection that started it ends, and its volume stays unmounted until it
+    finishes. `unanswered`: the device stopped answering after the checker was
+    seen, so it was running then and may be still. `interrupted_by`: what the
+    refused work would do to it."""
+    checks = tuple(checks)
+    if any(is_disk_format(check.ucomm) for check in checks):
+        if unanswered:
+            return (
+                "The device was formatting a disk, and it stopped answering while TimeCapsuleSMB waited for that. "
+                f"{interrupted_by} now could interrupt it."
+            )
+        return f"The device is formatting a disk. {interrupted_by} now would interrupt it."
     programs = ", ".join(sorted({check.ucomm for check in checks}))
     if unanswered:
         return (
@@ -202,7 +134,7 @@ def disk_check_running_message(
 
 
 def disk_check_facts(checks: Iterable[Process]) -> str:
-    """The running disk checkers, as an error's detail."""
+    """The running disk checkers and formatters, as an error's detail."""
     return f"Running: {'; '.join(check.describe() for check in checks)}."
 
 
@@ -488,28 +420,6 @@ def disk_failing_fields(evidence: DiskFailingEvidence, operation: str) -> dict[s
         "disk_failing_disk": evidence.disk,
         "disk_failing_wipe_suggested": disk_failing_variant(evidence, operation) == "wipe",
     }
-
-
-class DiskNotRespondingError(DeviceError):
-    """Samba is off, and a process stuck on the disk or waiting for kernel
-    memory says why (processes.disk_io_stalls, preflight_stalls). `prefix`
-    and `suffix` frame the message for the command that stopped: what failed,
-    and what it left as it was. The words and code follow the stalls
-    (disk_stall_message, disk_stall_code): kernel_memory_low when they all
-    wait for kernel memory, disk_not_responding otherwise. A preflight passes
-    disk_stall_code's `code` with its `disk_check`, so a stuck disk checker
-    gets its own way out."""
-
-    code = ErrorCode.DISK_NOT_RESPONDING
-    samba_off = True
-
-    def __init__(
-        self, stalls: Iterable[StuckProcess], *, prefix: str = "", suffix: str = "", code: ErrorCode | None = None,
-    ) -> None:
-        self.stalls = tuple(stalls)
-        message = " ".join(part for part in (prefix, disk_stall_message(self.stalls), suffix) if part)
-        code = code or disk_stall_code(self.stalls, disk_check=False)
-        super().__init__(message, code=code, detail=disk_stall_facts(self.stalls))
 
 
 class DiskFailingError(DeviceError):

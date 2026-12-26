@@ -14,9 +14,6 @@ from tests.disk_lists import INTERNAL, mast_text
 from timecapsulesmb.cli.runtime import confirm_despite_failing_disk
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.disk_errors import (
-    DISK_NOT_RESPONDING_MESSAGE,
-    KERNEL_MEMORY_LOW_MESSAGE,
-    DiskNotRespondingError,
     DISK_FAILING_MESSAGE,
     KERNEL_DISK_MESSAGES_COMMAND,
     UNREADABLE_EVIDENCE,
@@ -26,9 +23,6 @@ from timecapsulesmb.device.disk_errors import (
     disk_failing_fields,
     disk_failing_message,
     disk_failing_warning,
-    disk_stall_code,
-    disk_stall_facts,
-    disk_stall_message,
     kernel_evidence,
     read_disk_errors_conn,
     read_disk_failing_evidence_conn,
@@ -43,7 +37,7 @@ from timecapsulesmb.device.errors import (
     RsyncUnreadableError,
 )
 from timecapsulesmb.device import probe
-from timecapsulesmb.device.processes import disk_io_stalls
+from timecapsulesmb.device.processes import PS_LISTING_END
 from timecapsulesmb.device.storage import MaStDiskSnapshot, MaStPartitionSnapshot
 from timecapsulesmb.device.probe import (
     DISK_PAYLOAD_PROBLEMS,
@@ -55,9 +49,23 @@ from timecapsulesmb.services.activation import activate_runtime
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.runtime import DiskCheckRunningError
 from timecapsulesmb.services.runtime_verification import runtime_failure_error, verify_managed_runtime_ready
-from timecapsulesmb.transport.errors import SshCommandTimeout, SshNetworkError
+from timecapsulesmb.transport.errors import (
+    CANNOT_START_PROGRAMS_MESSAGE,
+    SshCommandTimeout,
+    SshNetworkError,
+)
 from timecapsulesmb.transport.ssh import SshConnection
 from timecapsulesmb.device.acpd import RestartVerdict
+from timecapsulesmb.device.held_up import (
+    CANNOT_START_PROGRAMS_WAY_OUT,
+    DISK_CHECK_STALL_WAIT,
+    DISK_NOT_RESPONDING_MESSAGE,
+    DISK_NOT_RESPONDING_WAY_OUT,
+    KERNEL_MEMORY_LOW_MESSAGE,
+    KERNEL_MEMORY_LOW_WAY_OUT,
+    DeviceHeldUpError,
+    held_up,
+)
 
 
 NETBSD6_BANNER = "NetBSD 6.0 (build.kernel-target.conf) #0: Mon Apr 29 18:35:13 PDT 2019"
@@ -464,7 +472,7 @@ class DiskInventoryLookupTests(unittest.TestCase):
         disks = self.lookup(run_ssh)
         self.assertEqual([(disk.device, disk.builtin) for disk in disks], [("wd0", True)])
         run_ssh.assert_called_once_with(
-            self.CONNECTION, mock.ANY, check=False, name="/usr/bin/acp -q MaSt",
+            self.CONNECTION, mock.ANY, check=False, raise_no_answer=False, name="/usr/bin/acp -q MaSt",
             timeout=DISK_INVENTORY_TIMEOUT_SECONDS + SSH_MARGIN_SECONDS)
         self.assertEqual(acp_key(run_ssh.call_args.args[1]), "MaSt")
         # Short against the 60 s a read that matters waits.
@@ -663,7 +671,7 @@ class RuntimeFailureTests(unittest.TestCase):
     def test_a_process_stuck_on_the_disk_is_the_error_for_a_samba_that_did_not_start(self) -> None:
         for errors in (None, ()):
             with self.subTest(errors=errors):
-                with self.assertRaises(DiskNotRespondingError) as raised:
+                with self.assertRaises(DeviceHeldUpError) as raised:
                     self.verify(runtime(), mock.Mock(return_value=errors), listing=self.STALLED)
                 error = raised.exception
                 self.assertEqual(error.code, ErrorCode.DISK_NOT_RESPONDING)
@@ -672,7 +680,7 @@ class RuntimeFailureTests(unittest.TestCase):
                 self.assertEqual(error.detail, "Waiting for the disk: mount_hfs (pid 421) waiting on biolock for 127+ s.")
 
     def test_a_disk_process_waiting_for_kernel_memory_is_its_own_error_for_a_samba_that_did_not_start(self) -> None:
-        with self.assertRaises(DiskNotRespondingError) as raised:
+        with self.assertRaises(DeviceHeldUpError) as raised:
             self.verify(runtime(), mock.Mock(return_value=None), listing="  377 1 39 D 127 vmmapva 0:00.40 diskd")
         error = raised.exception
         self.assertEqual(error.code, ErrorCode.KERNEL_MEMORY_LOW)
@@ -681,17 +689,25 @@ class RuntimeFailureTests(unittest.TestCase):
         self.assertEqual(error.detail, "Waiting for kernel memory: diskd (pid 377) waiting on vmmapva for 127+ s.")
 
     def test_kernel_disk_errors_outrank_a_stuck_disk_and_a_serving_samba_ignores_it(self) -> None:
-        stalls = tuple(disk_io_stalls(self.STALLED))
-        self.assertIsInstance(runtime_failure_error(runtime(), "x", disk_errors=self.ERRORS, disk_stalls=stalls),
+        held = held_up(self.STALLED)
+        self.assertIsInstance(runtime_failure_error(runtime(), "x", disk_errors=self.ERRORS, held=held),
                               DiskFailingError)
-        self.assertIsInstance(runtime_failure_error(runtime(samba_ready=True), "x", disk_stalls=stalls),
+        self.assertIsInstance(runtime_failure_error(runtime(samba_ready=True), "x", held=held),
                               RsyncNotRunningError)
-        self.assertIs(type(runtime_failure_error(runtime(), "x", disk_stalls=())), DeviceError)
+        self.assertIs(type(runtime_failure_error(runtime(), "x", held=None)), DeviceError)
+
+    def test_a_device_that_cannot_start_a_process_is_the_error_for_a_samba_that_did_not_start(self) -> None:
+        # The manager starts Samba as a new process, so nothing else is to
+        # blame, and the disk least of all.
+        with self.assertRaises(DeviceHeldUpError) as raised:
+            self.verify(runtime(), mock.Mock(return_value=None), listing="sh: Cannot fork\n")
+        self.assertEqual(raised.exception.code, ErrorCode.DEVICE_CANNOT_START_PROGRAMS)
+        self.assertEqual(raised.exception.message, CANNOT_START_PROGRAMS_MESSAGE)
 
     def test_the_stuck_processes_reach_telemetry(self) -> None:
         debug: dict[str, object] = {}
         callbacks = OperationCallbacks(add_debug_fields=lambda **fields: debug.update(fields))
-        with self.assertRaises(DiskNotRespondingError):
+        with self.assertRaises(DeviceHeldUpError):
             verify_managed_runtime_ready(
                 SshConnection("host", "pw", ""), callbacks=callbacks, stage="verify_runtime_activation",
                 timeout_seconds=200, heading="Runtime verification:", failure_message="failed.",
@@ -819,7 +835,7 @@ class RuntimeFailureTests(unittest.TestCase):
     def test_activate_refuses_a_stuck_disk_before_it_reads_acpd(self) -> None:
         # ACPd waits behind the disk: its silence is the disk's, said as such.
         error, debug, syut, listing = self.activate([self.STALLED_ACPD_LISTING])
-        self.assertIsInstance(error, DiskNotRespondingError)
+        self.assertIsInstance(error, DeviceHeldUpError)
         self.assertEqual(error.code, ErrorCode.DISK_NOT_RESPONDING)
         self.assertEqual(error.message, f"NetBSD 4 activation failed. {DISK_NOT_RESPONDING_MESSAGE} Nothing was started.")
         self.assertNotIn("Apple ACPd is broken", str(error))
@@ -835,7 +851,7 @@ class RuntimeFailureTests(unittest.TestCase):
         # way out gives it time before the unplug.
         stuck = "107 1 15 S 0 select 0:00.32 sshd\n4211 4200 4200 D 127 biowait 1:12.04 fsck_hfs\ntcapsule-ps: end\n"
         error, _debug, syut, listing = self.activate([stuck])
-        self.assertIsInstance(error, DiskNotRespondingError)
+        self.assertIsInstance(error, DeviceHeldUpError)
         self.assertEqual(error.code, ErrorCode.DISK_CHECK_NOT_RESPONDING)
         self.assertEqual(error.message, f"NetBSD 4 activation failed. {DISK_NOT_RESPONDING_MESSAGE} Nothing was started.")
         syut.assert_not_called()
@@ -846,13 +862,22 @@ class RuntimeFailureTests(unittest.TestCase):
         # first, in words that leave the disk out.
         stuck = "107 1 15 S 0 select 0:00.32 sshd\n  377 1 39 D 127 vmmapva 0:00.40 diskd\ntcapsule-ps: end\n"
         error, debug, syut, listing = self.activate([stuck])
-        self.assertIsInstance(error, DiskNotRespondingError)
+        self.assertIsInstance(error, DeviceHeldUpError)
         self.assertEqual(error.code, ErrorCode.KERNEL_MEMORY_LOW)
         self.assertEqual(error.message, f"NetBSD 4 activation failed. {KERNEL_MEMORY_LOW_MESSAGE} Nothing was started.")
         self.assertEqual(error.detail, "Waiting for kernel memory: diskd (pid 377) waiting on vmmapva for 127+ s.")
         self.assertEqual(debug["disk_io_stalls"], ["diskd (pid 377) waiting on vmmapva for 127+ s"])
         syut.assert_not_called()
         listing.assert_called_once()
+
+    def test_activate_refuses_a_device_that_cannot_start_a_process(self) -> None:
+        # Its acp could not be started either, so ACPd is not asked or blamed.
+        error, debug, syut, _listing = self.activate(["sh: Cannot fork\n"])
+        self.assertEqual(error.code, ErrorCode.DEVICE_CANNOT_START_PROGRAMS)
+        self.assertEqual(
+            error.message, f"NetBSD 4 activation failed. {CANNOT_START_PROGRAMS_MESSAGE} Nothing was started.")
+        self.assertEqual(debug["cannot_start_programs"], "sh: Cannot fork")
+        syut.assert_not_called()
 
     def test_activate_refuses_while_a_disk_check_keeps_running(self) -> None:
         # Disk Repair stopped the managed processes: a manager started now
@@ -878,7 +903,7 @@ class RuntimeFailureTests(unittest.TestCase):
         # mount_hfs passed the stall threshold during ACPd's slow reads.
         young = self.STALLED_ACPD_LISTING.replace(" D 127 biolock", " D 100 biolock")
         error, _debug, syut, listing = self.activate([young, self.STALLED_ACPD_LISTING])
-        self.assertIsInstance(error, DiskNotRespondingError)
+        self.assertIsInstance(error, DeviceHeldUpError)
         syut.assert_called_once()
         self.assertEqual(listing.call_count, 2)
 
@@ -889,7 +914,7 @@ class RuntimeFailureTests(unittest.TestCase):
         young = self.STALLED_ACPD_LISTING.replace(" D 127 biolock", " D 100 biolock").replace("421 ", fork + "421 ")
         stalled = self.STALLED_ACPD_LISTING.replace("421 ", fork + "421 ")
         error, debug, syut, listing = self.activate([young, stalled])
-        self.assertIsInstance(error, DiskNotRespondingError)
+        self.assertIsInstance(error, DeviceHeldUpError)
         syut.assert_called_once()
         self.assertEqual(listing.call_count, 2)
         # The error names only the disk; what ACPd showed is still recorded.
@@ -910,58 +935,91 @@ class RuntimeFailureTests(unittest.TestCase):
         self.assertEqual(listing.call_count, 2)
 
 
-class DiskStallWordsTests(unittest.TestCase):
-    """The code, message and facts for stuck disk processes: kernel memory
-    when every one waits for it, the disk otherwise."""
+class HeldUpTests(unittest.TestCase):
+    """What one process list says holds the device up (device.held_up):
+    each state's code, words, evidence and debug fields."""
 
     MEMORY_DISKD = "  377 1 39 D 127 vmmapva 0:00.40 diskd"
     MEMORY_FSCK = "  4211 4200 4200 D 127 vmmapva 1:12.04 fsck_hfs"
+    MEMORY_SMBD = "  3166 457 457 D 127 vmmapva 0:00.00 smbd"
     DISK_MOUNT = "  421 379 39 D 127 biolock 0:00.00 mount_hfs"
     DISK_FSCK = "  4211 4200 4200 D 127 biowait 1:12.04 fsck_hfs"
+    IDLE = "  107 1 15 S 0 select 0:00.32 sshd"
+    # What a device with no free process prints in place of the listing.
+    REFUSED = "sh: Cannot fork"
 
-    def stalls(self, *rows: str):
-        stalls = tuple(disk_io_stalls("\n".join(rows)))
-        self.assertEqual(len(stalls), len(rows))
-        return stalls
+    def test_every_state_has_one_code_whoever_asks_apart_from_a_stuck_checker(self) -> None:
+        memory, disk = ErrorCode.KERNEL_MEMORY_LOW, ErrorCode.DISK_NOT_RESPONDING
+        cannot_start = ErrorCode.DEVICE_CANNOT_START_PROGRAMS
+        cases = {
+            # rows: (code before anything changed, code once work began)
+            (self.IDLE, PS_LISTING_END): (None, None),
+            (): (None, None),
+            # Cut short without a reason: nothing is known.
+            (self.IDLE,): (None, None),
+            (self.REFUSED,): (cannot_start, cannot_start),
+            (self.MEMORY_DISKD, PS_LISTING_END): (memory, memory),
+            (self.MEMORY_DISKD, self.MEMORY_FSCK, PS_LISTING_END): (memory, memory),
+            # It holds up no disk, but the stop of Samba would wait for it.
+            (self.MEMORY_SMBD, PS_LISTING_END): (memory, None),
+            (self.DISK_MOUNT, PS_LISTING_END): (disk, disk),
+            (self.MEMORY_DISKD, self.DISK_MOUNT, PS_LISTING_END): (disk, disk),
+            # Only a refusal gives a running repair its extra minutes.
+            (self.DISK_FSCK, PS_LISTING_END): (ErrorCode.DISK_CHECK_NOT_RESPONDING, disk),
+            (self.MEMORY_DISKD, self.DISK_FSCK, PS_LISTING_END): (ErrorCode.DISK_CHECK_NOT_RESPONDING, disk),
+        }
+        for rows, (before, after) in cases.items():
+            for preflight, code in ((True, before), (False, after)):
+                with self.subTest(rows=rows, preflight=preflight):
+                    held = held_up("\n".join(rows), preflight=preflight)
+                    self.assertEqual(held and held.code, code)
 
-    def test_disk_processes_that_all_wait_for_kernel_memory_name_memory(self) -> None:
-        for rows in ((self.MEMORY_DISKD,), (self.MEMORY_FSCK,), (self.MEMORY_DISKD, self.MEMORY_FSCK)):
-            with self.subTest(rows=rows):
-                stalls = self.stalls(*rows)
-                # A checker waiting for memory gets no repair's extra minutes:
-                # nothing it waits for is the disk.
-                self.assertEqual(disk_stall_code(stalls), ErrorCode.KERNEL_MEMORY_LOW)
-                self.assertEqual(disk_stall_code(stalls, disk_check=False), ErrorCode.KERNEL_MEMORY_LOW)
-                self.assertEqual(disk_stall_message(stalls), KERNEL_MEMORY_LOW_MESSAGE)
-                self.assertTrue(disk_stall_facts(stalls).startswith("Waiting for kernel memory: "))
-
-    def test_one_process_waiting_on_the_disk_makes_it_the_disks_verdict(self) -> None:
-        stalls = self.stalls(self.MEMORY_DISKD, self.DISK_MOUNT)
-        self.assertEqual(disk_stall_code(stalls), ErrorCode.DISK_NOT_RESPONDING)
-        self.assertEqual(disk_stall_message(stalls), DISK_NOT_RESPONDING_MESSAGE)
-        self.assertEqual(
-            disk_stall_facts(stalls),
-            "Waiting for the disk: diskd (pid 377) waiting on vmmapva for 127+ s; "
-            "mount_hfs (pid 421) waiting on biolock for 127+ s.",
+    def test_each_state_says_what_was_seen_and_leaves_the_disk_out_where_nothing_blames_it(self) -> None:
+        stuck = "diskd (pid 377) waiting on vmmapva for 127+ s"
+        mount = "mount_hfs (pid 421) waiting on biolock for 127+ s"
+        cases = (
+            ((self.MEMORY_DISKD,), KERNEL_MEMORY_LOW_MESSAGE, KERNEL_MEMORY_LOW_WAY_OUT,
+             f"Waiting for kernel memory: {stuck}.", {"disk_io_stalls": [stuck]}),
+            ((self.MEMORY_DISKD, self.DISK_MOUNT), DISK_NOT_RESPONDING_MESSAGE, DISK_NOT_RESPONDING_WAY_OUT,
+             f"Waiting for the disk: {stuck}; {mount}.", {"disk_io_stalls": [stuck, mount]}),
+            ((self.REFUSED,), CANNOT_START_PROGRAMS_MESSAGE, CANNOT_START_PROGRAMS_WAY_OUT,
+             "The device's answer to a listing of its processes: sh: Cannot fork",
+             {"cannot_start_programs": "sh: Cannot fork"}),
         )
-
-    def test_a_checker_on_the_disk_keeps_its_own_code_only_where_disk_check_is_asked(self) -> None:
-        for rows in ((self.DISK_FSCK,), (self.MEMORY_DISKD, self.DISK_FSCK)):
+        for rows, message, way_out, facts, fields in cases:
             with self.subTest(rows=rows):
-                stalls = self.stalls(*rows)
-                self.assertEqual(disk_stall_code(stalls), ErrorCode.DISK_CHECK_NOT_RESPONDING)
-                self.assertEqual(disk_stall_code(stalls, disk_check=False), ErrorCode.DISK_NOT_RESPONDING)
-                self.assertEqual(disk_stall_message(stalls), DISK_NOT_RESPONDING_MESSAGE)
+                held = held_up("\n".join(rows))
+                self.assertEqual((held.message, held.way_out, held.facts, held.fields), (message, way_out, facts, fields))
 
-    def test_the_error_takes_its_code_and_words_from_its_stalls_unless_given_a_code(self) -> None:
-        memory = DiskNotRespondingError(self.stalls(self.MEMORY_DISKD), prefix="Install failed.", suffix="Done.")
-        self.assertEqual(memory.code, ErrorCode.KERNEL_MEMORY_LOW)
-        self.assertEqual(memory.message, f"Install failed. {KERNEL_MEMORY_LOW_MESSAGE} Done.")
-        # Raised after work began: no repair's extra minutes.
-        checker = DiskNotRespondingError(self.stalls(self.DISK_FSCK))
-        self.assertEqual(checker.code, ErrorCode.DISK_NOT_RESPONDING)
-        given = DiskNotRespondingError(self.stalls(self.DISK_FSCK), code=ErrorCode.DISK_CHECK_NOT_RESPONDING)
-        self.assertEqual(given.code, ErrorCode.DISK_CHECK_NOT_RESPONDING)
+    def test_a_stuck_checker_is_given_time_before_the_unplug(self) -> None:
+        held = held_up(self.DISK_FSCK, preflight=True)
+        self.assertEqual(held.message, DISK_NOT_RESPONDING_MESSAGE)
+        self.assertEqual(held.way_out, f"{DISK_CHECK_STALL_WAIT} {DISK_NOT_RESPONDING_WAY_OUT}")
+
+    def test_only_a_listing_that_did_not_finish_says_the_device_cannot_start_a_process(self) -> None:
+        for text in ("sh: Cannot fork", "Cannot fork", "/mnt/Flash/dfree.sh: Cannot fork", "sh: Cannot vfork",
+                     "ksh: cannot fork", "Warning: something of ssh's\nsh: Cannot fork\n"):
+            with self.subTest(text=text):
+                self.assertEqual(held_up(text).code, ErrorCode.DEVICE_CANNOT_START_PROGRAMS)
+        for text in (
+            # The table was printed whole, whatever else was said.
+            f"sh: Cannot fork\n{self.IDLE}\n{PS_LISTING_END}",
+            # A process, a file or a message that only mentions it.
+            "  107 1 15 S 0 select 0:00.32 smbd  smbd: Cannot fork a child",
+            "sh: ps: not found", "Cannot fork the repository",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(held_up(text))
+
+    def test_the_error_takes_its_code_and_words_from_the_verdict(self) -> None:
+        for row, preflight in ((self.MEMORY_DISKD, False), (self.DISK_FSCK, False), (self.DISK_FSCK, True),
+                               (self.REFUSED, True)):
+            with self.subTest(row=row, preflight=preflight):
+                held = held_up(row, preflight=preflight)
+                error = DeviceHeldUpError(held, prefix="Install failed.", suffix="Done.")
+                self.assertEqual((error.code, error.detail), (held.code, held.facts))
+                self.assertEqual(error.message, f"Install failed. {held.message} Done.")
+                self.assertTrue(error.samba_off)
 
 
 class CommandLinePreflightTests(unittest.TestCase):

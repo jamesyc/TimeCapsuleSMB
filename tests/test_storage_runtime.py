@@ -618,7 +618,6 @@ class StorageRuntimeTests(unittest.TestCase):
         remote_command = run_ssh_mock.call_args.args[1]
         self.assertIn("[ -d /Volumes/dk2/.samba4 ]", remote_command)
         self.assertIn("[ -x /Volumes/dk2/.samba4/smbd ]", remote_command)
-        self.assertIn("[ -x /Volumes/dk2/.samba4/sbin/smbd ]", remote_command)
         self.assertIn("[ -d /Volumes/dk2/.samba4/private ]", remote_command)
 
     def test_verify_payload_home_conn_reports_mount_and_payload_failures(self) -> None:
@@ -1363,7 +1362,8 @@ class AcpdDiskReadTests(unittest.TestCase):
         hang = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp -q MaSt")
         for never_ran in (SshCannotForkError("sh: Cannot fork"), ProgramNotStarted("sh: /usr/bin/acp: permission denied")):
             for outcome in (hang, FAILED):
-                for listing, code in ((self.RUNNING_LISTING, None), (self.STALLED_LISTING, "disk_not_responding")):
+                for listing, code in ((self.RUNNING_LISTING, None), (self.STALLED_LISTING, "disk_not_responding"),
+                                      ("sh: Cannot fork\n", "device_cannot_start_programs")):
                     with self.subTest(never_ran=type(never_ran).__name__, outcome=str(outcome)[:12], code=code), \
                             mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing):
                         error, _answer = self.read(outcome, answers=never_ran)

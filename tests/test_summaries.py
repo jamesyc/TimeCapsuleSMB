@@ -113,13 +113,13 @@ def plan_warnings(event: dict[str, object]) -> list[dict[str, object]]:
 
 class SummaryTests(unittest.TestCase):
     def test_fields_carry_text_key_and_args(self) -> None:
-        summary = Summary("hfs_volumes_found", "Found 2 mounted HFS volumes.", (2,))
+        summary = Summary("hfs_volumes_found", "Found 2 HFS volumes.", (2,))
 
         self.assertEqual(summary.fields(), {
-            "summary": "Found 2 mounted HFS volumes.", "summary_key": "hfs_volumes_found", "summary_args": [2],
+            "summary": "Found 2 HFS volumes.", "summary_key": "hfs_volumes_found", "summary_args": [2],
         })
         self.assertEqual(summary.message_fields(), {
-            "message": "Found 2 mounted HFS volumes.", "message_key": "hfs_volumes_found", "message_args": [2],
+            "message": "Found 2 HFS volumes.", "message_key": "hfs_volumes_found", "message_args": [2],
         })
 
     def test_rejects_unregistered_keys_and_mismatched_arguments(self) -> None:

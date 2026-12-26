@@ -288,8 +288,11 @@ extension DoctorCheckPayload {
                 return L10n.string("doctor.check.disk_check_not_responding")
             }
             return L10n.string("doctor.check.disk_not_responding")
-        // Processes waiting for kernel memory: the device's memory, not the disk.
+        // A restart would cut off the work on a disk that runs beside it.
         case "kernel_memory_low":
+            if case .object(let values) = details, values["disk_work"] == .bool(true) {
+                return L10n.string("doctor.check.kernel_memory_low.disk_work")
+            }
             return L10n.string("doctor.check.kernel_memory_low")
         // A disk check still running, which explains a volume missing meanwhile.
         case "disk_check_running":

@@ -27,6 +27,7 @@ class StagePolicy:
 _POLICIES: dict[tuple[str, str], StagePolicy] = {
     ("capabilities", "resolve_paths"): StagePolicy(LOCAL_READ, True, "Resolve helper configuration and distribution paths."),
     ("capabilities", "summarize_capabilities"): StagePolicy(LOCAL_READ, True, "Summarize helper API capabilities."),
+    ("discover", "local_network_preflight"): StagePolicy(LOCAL_READ, True, "Check macOS Local Network permission before browsing."),
     ("discover", "bonjour_discovery"): StagePolicy(LOCAL_READ, True, "Browse for AirPort Bonjour services."),
     ("reachability", "load_config"): StagePolicy(LOCAL_READ, True, "Read selected device reachability configuration."),
     ("reachability", "build_candidates"): StagePolicy(LOCAL_READ, True, "Build selected device host candidates."),
@@ -101,6 +102,7 @@ _POLICIES: dict[tuple[str, str], StagePolicy] = {
     ("doctor", "wait_for_airport_service"): StagePolicy(REMOTE_READ, True, "Wait for Apple's AirPort service to answer over the network again."),
     ("doctor", "finish_checks"): StagePolicy(REMOTE_READ, True, "Run the remaining checks after waiting for device startup."),
     ("activate", "load_config"): StagePolicy(LOCAL_READ, True, "Read activation configuration."),
+    ("activate", "resolve_connection"): StagePolicy(REMOTE_READ, True, "Resolve the configured SSH connection."),
     ("activate", "resolve_managed_target"): StagePolicy(REMOTE_READ, True, "Resolve and probe the NetBSD 4 target."),
     ("activate", "build_activation_plan"): StagePolicy(LOCAL_READ, True, "Build the NetBSD 4 activation action plan."),
     ("activate", "probe_runtime"): StagePolicy(REMOTE_READ, True, "Checking whether TimeCapsuleSMB is already running before activating it."),
@@ -125,7 +127,7 @@ _POLICIES: dict[tuple[str, str], StagePolicy] = {
         "Keep the Time Capsule plugged in until it finishes.",
     ),
     ("flash", "load_config"): StagePolicy(LOCAL_READ, True, "Read flash configuration."),
-    ("flash", "resolve_connection"): StagePolicy(REMOTE_READ, True, "Resolve the configured SSH connection."),
+    ("flash", "resolve_managed_target"): StagePolicy(REMOTE_READ, True, "Resolve the configured SSH connection."),
     ("flash", "check_compatibility"): StagePolicy(REMOTE_READ, True, "Check NetBSD 4 flash compatibility."),
     ("flash", "read_flash"): StagePolicy(REMOTE_READ, True, "Read both firmware banks from the device."),
     ("flash", "save_raw_backup"): StagePolicy(LOCAL_WRITE, False, "Save raw firmware bank backups locally."),
@@ -164,6 +166,11 @@ _POLICIES.update({
 for _operation in ("fsck", "wipe-disk"):
     _POLICIES[(_operation, "post_reboot_activation")] = StagePolicy(REMOTE_WRITE, False, "Start the installed runtime after reboot.")
     _POLICIES[(_operation, "verify_runtime_activation")] = StagePolicy(REMOTE_READ, True, "Wait for the started runtime to become ready.")
+# Each of these ends with a restart, which takes the volumes an erase left only
+# in memory (storage.require_no_in_memory_volumes).
+for _operation in ("set-ssh", "uninstall", "fsck", "wipe-disk"):
+    _POLICIES[(_operation, "check_in_memory_volumes")] = StagePolicy(
+        REMOTE_READ, True, "Check that no disk has volumes the restart would take.")
 # Every reboot goes through services.reboot.reboot_device.
 for _operation in ("configure", "set-ssh", "deploy", "uninstall", "fsck", "flash", "wipe-disk"):
     _POLICIES[(_operation, "reboot")] = StagePolicy(REBOOT, False, "Ask AirPort ACP to reboot the device.")

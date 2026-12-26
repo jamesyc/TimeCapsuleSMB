@@ -350,7 +350,7 @@
 "doctor.check.rsync_damaged_on_disk" = "Het rsync-bestand op de schijf is beschadigd en komt niet meer overeen met wat er is geïnstalleerd, dus rsync staat uit. Bestandsdeling en Time Machine blijven werken. Voer ‘Samba installeren / bijwerken’ uit om opnieuw te installeren.";
 "doctor.check.rsync_unreadable_on_disk" = "De schijf van het apparaat kon het rsync-bestand niet of alleen te traag lezen, dus rsync staat uit en de schijf is waarschijnlijk defect. Bestandsdeling en Time Machine blijven voorlopig werken. Opnieuw installeren repareert de schijf niet: kopieer de bestanden die u nodig hebt, vervang de schijf, wis daarna de nieuwe schijf in het AirPort-configuratieprogramma en voer ‘Samba installeren / bijwerken’ uit.";
 "doctor.check.metadata_migration_in_progress" = "Op het apparaat loopt nog een metadatamigratie. ‘Samba installeren / bijwerken’ wacht tot die klaar is en installeert pas daarna.";
-"doctor.check.legacy_metadata_pending" = "Oudere Samba-metadata op een schijf zijn nog niet helemaal gemigreerd, dus sommige Mac-metadata zijn mogelijk niet zichtbaar via SMB. ‘Samba installeren / bijwerken’ migreert ze zodra elke schijf die ze bevatte is aangesloten en het apparaat genoeg vrij geheugen heeft.";
+"doctor.check.legacy_metadata_pending" = "Oudere Samba-metadata op een schijf zijn nog niet helemaal gemigreerd, dus sommige Mac-metadata zijn mogelijk niet zichtbaar via SMB. ‘Samba installeren / bijwerken’ migreert ze zodra elke schijf die ze bevatte is aangesloten.";
 "doctor.check.disk_not_mounting" = "Een schijf op het apparaat kan niet worden gekoppeld, waardoor bestandsdeling en Time Machine niet werken. Start het apparaat opnieuw op; als het niet terugkomt, haal dan 10 seconden de stekker eruit. Wordt de schijf daarna nog steeds niet gekoppeld, voer dan ‘Schijfreparatie’ uit; bij aanhoudende problemen moet de schijf mogelijk worden vervangen.";
 "doctor.check.disk_seagate_failed" = "De interne Seagate-schijf van het apparaat meldt een grootte van 3,86 GB. Dat doet een Seagate-schijf als hij zijn eigen firmware niet kan laden, dus de schijf is defect en er kan niets op worden geïnstalleerd. Opnieuw opstarten of opnieuw installeren lost dit niet op. Hebt u de bestanden erop nodig, wis de schijf dan niet: een dataherstelservice kan ze mogelijk terughalen. Vervang anders de schijf (handleiding voor het vervangen: https://github.com/jamesyc/TimeCapsuleSMB/blob/main/FAQ.md#a-seagate-disk-reports-386-gb).";
 "doctor.check.disk_size_misreported" = "Het apparaat meldt de interne schijf als veel kleiner dan hij is, dus er kan niets op worden geïnstalleerd. Herstart het apparaat; als de schijf een verkeerde grootte blijft melden, moet hij worden vervangen.";
@@ -360,6 +360,7 @@
 "doctor.check.wifi_client" = "Het apparaat is via Wi-Fi in plaats van een Ethernet-kabel met zijn netwerk verbonden. Is die verbinding zwak, dan worden bestandsdeling en deze controles traag of duren ze te lang.";
 "doctor.check.process_listing_timed_out" = "Het weergeven van de processen van het apparaat duurde te lang, hoewel inloggen via SSH werkte. Een vastgelopen proces, een apparaat dat geen processen meer kan starten of een trage verbinding kan de oorzaak zijn. SMB wordt niet opnieuw gecontroleerd en logboeken op de schijf van het apparaat worden niet gelezen.";
 "doctor.check.process_listing_timed_out_wifi" = "Het weergeven van de processen van het apparaat duurde te lang, hoewel inloggen via SSH werkte. Het apparaat is via Wi-Fi in plaats van een Ethernet-kabel met zijn netwerk verbonden, en een trage verbinding kan de oorzaak zijn. SMB wordt niet opnieuw gecontroleerd en logboeken op de schijf van het apparaat worden niet gelezen.";
+"doctor.check.process_list_unreadable" = "De proceslijst van het apparaat kon niet volledig worden gelezen, waardoor een schijfcontrole of een vastgelopen proces mogelijk is gemist. Voer opnieuw ‘Controle’ uit.";
 "doctor.check.disk_volumes_in_memory" = "Een volume van het apparaat bestaat alleen tot de volgende herstart: ‘Wis schijf’ in AirPort-configuratieprogramma kon de partitietabel van de schijf niet vervangen. Alles wat sinds dat wissen erop is bewaard, ook Time Machine-reservekopieën, gaat bij de volgende herstart verloren. Kopieer alles wat u nodig hebt voordat het apparaat opnieuw opstart. Gebruik daarna voor de interne schijf ‘Interne schijf opnieuw formatteren’; verwijder een USB-schijf van het apparaat en wis hem, voordat u hem weer aansluit, op een Mac in Schijfhulpprogramma als ‘Mac OS uitgebreid (journaled)’.";
 "doctor.check.acpd_gone" = "De AirPort-service van Apple (ACPd) op het apparaat is gestopt. Koppel het apparaat los, wacht 10 seconden en sluit het vervolgens weer aan.";
 "doctor.check.acpd_release_held" = "De AirPort-service van Apple wacht op een van zijn eigen programma's, dat is vastgelopen, en reageert niet op het netwerk (een fout in de firmware van Apple). Bestandsdeling werkt misschien nog. Voer ‘Samba installeren / bijwerken’ uit: dat stopt dit programma en installeert een versie die dat zelf doet.";
@@ -370,7 +371,10 @@
 "doctor.check.disk_not_responding" = "Een schijf van het apparaat reageert niet meer: een schijfbewerking wacht al minuten zonder klaar te zijn, en de AirPort-service van Apple wacht ook op de schijf. Koppel het apparaat los, wacht 10 seconden en sluit het vervolgens weer aan. Als de schijf opnieuw niet meer reageert, is die mogelijk defect: kopieer de bestanden die u nodig hebt, vervang de schijf, wis daarna de nieuwe schijf in het AirPort-configuratieprogramma en voer ‘Samba installeren / bijwerken’ uit.";
 "doctor.check.disk_check_not_responding" = "Een controle van de schijf op het apparaat, zoals een schijfreparatie, wacht al minuten op de schijf zonder klaar te zijn. De AirPort-service van Apple wacht ook op de schijf, dus het apparaat kan niet via het netwerk worden bijgewerkt of opnieuw worden opgestart. Op een defecte schijf kan een reparatie zo lang op één leesbewerking wachten en toch klaar komen. Als er een schijfreparatie bezig is, wacht dan eerst nog een paar minuten: als u de stekker eruit haalt, stopt deze. Koppel het apparaat los, wacht 10 seconden en sluit het vervolgens weer aan. Als de schijf opnieuw niet meer reageert, is die mogelijk defect: kopieer de bestanden die u nodig hebt, vervang de schijf, wis daarna de nieuwe schijf in het AirPort-configuratieprogramma en voer ‘Samba installeren / bijwerken’ uit.";
 "doctor.check.kernel_memory_low" = "Het apparaat heeft te weinig geheugen: een proces erop wacht al minuten op kernelgeheugen en kan niet worden gestopt zolang het wacht. Probeer het apparaat te herstarten in het AirPort-configuratieprogramma, of haal de stekker er 10 seconden uit en steek hem er weer in.";
-"doctor.check.disk_check_running" = "Het apparaat controleert de schijf (%@). De schijf kan pas worden gebruikt als dit klaar is. Als u het apparaat nu opnieuw opstart of de stekker eruit haalt, wordt het onderbroken.";
+"doctor.check.kernel_memory_low.disk_work" = "Het apparaat heeft te weinig geheugen: een proces erop wacht al minuten op kernelgeheugen en kan niet worden gestopt zolang het wacht. Het apparaat is ook een schijf aan het controleren of formatteren. Wacht tot dat klaar is. Probeer het apparaat dan te herstarten in het AirPort-configuratieprogramma, of haal de stekker er 10 seconden uit en steek hem er weer in.";
+"doctor.check.device_cannot_start_programs" = "Het apparaat kon geen nieuw programma starten: er draaien er al te veel, of het heeft te weinig geheugen. Dit zegt niets over de schijf. Voer over een minuut opnieuw ‘Controle’ uit. Als er een schijfreparatie bezig is, wacht dan eerst nog een paar minuten: als u de stekker eruit haalt, stopt deze. Als dit opnieuw gebeurt, probeer het apparaat dan te herstarten in het AirPort-configuratieprogramma, of haal de stekker er 10 seconden uit en steek hem er weer in.";
+"doctor.check.disk_check_running" = "Het apparaat controleert de schijf (%@). De schijf kan pas worden gebruikt als dit klaar is. Als u het apparaat nu opnieuw opstart of de stekker eruit haalt, wordt het onderbroken. Voer opnieuw ‘Controle’ uit zodra dat klaar is.";
+"doctor.check.disk_format_running" = "Het apparaat formatteert een schijf. Als u het nu opnieuw opstart of de stekker eruit haalt, kan de schijf onbruikbaar worden. Voer opnieuw ‘Controle’ uit zodra dat klaar is.";
 "doctor.check.client_on_unshared_network" = "Deze Mac zit op een netwerk waarop het apparaat zijn schijven niet deelt, zoals de internetkant (WAN) of het gastnetwerk van het apparaat. Verbind deze Mac via Wi-Fi of een van de LAN-poorten van het apparaat met het hoofdnetwerk van het apparaat en voer ‘Controle’ opnieuw uit.";
 "doctor.check.mac_smb3_disabled" = "%@ schakelt SMB 3 uit (protocol_vers_map), terwijl Time Machine SMB 3 nodig heeft. Verwijder die regel, verwijder daarna de schijf in de Time Machine-instellingen en voeg hem opnieuw toe.";
 "doctor.check.mac_smb3_disabled_for_server" = "%1$@ schakelt SMB 3 uit voor de server [%2$@]. Als dat dit apparaat is, verwijder dan die regel, verwijder daarna de schijf in de Time Machine-instellingen en voeg hem opnieuw toe.";
@@ -412,8 +416,8 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "Herstel naar flash geverifieerd; herstart aangevraagd.";
 "backend.summary.flash_restore_write_validated_rebooted" = "Herstel naar flash geverifieerd; apparaat herstart.";
 "backend.summary.flash_write_completed" = "Schrijven naar flash voltooid.";
-"backend.summary.migration.not_converted_memory" = "Het apparaat had niet genoeg vrij geheugen om de migratie van de oude Samba-database af te ronden. De database is ongewijzigd gebleven, dus sommige Mac-metadata zijn mogelijk niet zichtbaar via SMB, en elke volgende installatie probeert het opnieuw.";
-"backend.summary.migration.not_removed_memory" = "De Mac-metadata op de aangesloten schijven zijn gekopieerd, maar het apparaat had niet genoeg vrij geheugen om het verwijderen van de oude Samba-database af te ronden. De oude database blijft waar hij is, en elke volgende installatie probeert het opnieuw.";
+"backend.summary.migration.not_converted" = "De oude Samba-database kon niet worden gemigreerd, dus sommige Mac-metadata zijn mogelijk niet zichtbaar via SMB. De database is op de schijf bewaard als %@. Latere installaties gebruiken hem niet, dus metadata die hij bevat voor een schijf die nu niet is aangesloten, worden niet gekopieerd.";
+"backend.summary.migration.not_removed" = "De Mac-metadata op de aangesloten schijven zijn gekopieerd, maar het verwijderen van de oude Samba-database is mislukt. De database is op de schijf bewaard als %@. Latere installaties gebruiken hem niet, dus metadata die hij bevat voor een schijf die nu niet is aangesloten, worden niet gekopieerd.";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "Het apparaat kon deze map niet lezen: %@";
 "backend.summary.deploy.disk_space" = "‘%1$@’ heeft %2$@ MB vrij, en de installatie heeft ongeveer %3$@ MB nodig.";
@@ -434,6 +438,7 @@
 "backend.summary.uninstall_completed" = "Deïnstallatie voltooid.";
 "backend.summary.uninstall_unverified" = "Het verwijderen is voltooid zonder verificatie na het opnieuw opstarten.";
 "backend.summary.uninstall_disks_unread" = "Het apparaat heeft zijn lijst met schijven niet teruggegeven, dus op een schijf die niet gekoppeld was, staan mogelijk nog bestanden van TimeCapsuleSMB. Een latere deïnstallatie verwijdert ze.";
+"backend.summary.uninstall_files_left" = "Op ‘%@’ staan nog bestanden van TimeCapsuleSMB: de schijf weigerde ze te verwijderen. Het apparaat gebruikt ze niet meer.";
 "backend.summary.update_required" = "Update vereist.";
 "backend.summary.version_metadata_unavailable" = "Versiemetadata zijn niet beschikbaar.";
 "backend.summary.version_supported" = "Deze versie van TimeCapsuleSMB wordt ondersteund.";
@@ -815,11 +820,12 @@
 "backend.recovery.step.If a disk is connected, check its power and cable, then retry." = "Als er een schijf is aangesloten, controleer dan de voeding en de kabel en probeer het opnieuw.";
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "Als er een schijfreparatie bezig is, wacht dan eerst nog een paar minuten: als u de stekker eruit haalt, stopt deze.";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "Werkt bestandsdeling niet, voer dan eerst ‘Verwijderen’ uit. Dit verwijdert de bestanden van TimeCapsuleSMB van de schijf, ook Samba-metadata van een eerdere versie die nog niet zijn gemigreerd, zoals Finder-tags; uw bestanden blijven op de schijf staan.";
+"backend.recovery.step.If it does not show up, unplug the device, wait 10 seconds and plug it back in, then run “Checkup” again." = "Verschijnt de schijf niet, koppel het apparaat dan los, wacht 10 seconden, sluit het weer aan en voer daarna ‘Controle’ opnieuw uit.";
 "backend.recovery.step.If it fails again, the disk may be failing." = "Als het weer mislukt, is de schijf mogelijk defect.";
 "backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "Mislukt het op dezelfde manier, start het apparaat dan opnieuw op en voer daarna ‘Samba installeren / bijwerken’ opnieuw uit.";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "Mislukt het op dezelfde manier, voer dan ‘Schijfreparatie’ uit op de schijf en voer daarna ‘Samba installeren / bijwerken’ opnieuw uit.";
+"backend.recovery.step.If it happens again, try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in." = "Als dit opnieuw gebeurt, probeer het apparaat dan te herstarten in het AirPort-configuratieprogramma, of haal de stekker er 10 seconden uit en steek hem er weer in.";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Als dit opnieuw gebeurt, probeer dan de stekker 10 seconden uit het apparaat te halen, hem er weer in te steken en 2 minuten te wachten.";
-"backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "Ontbreekt de schijf, voer dan ‘Interne schijf opnieuw formatteren’ opnieuw uit.";
 "backend.recovery.step.If it is the internal disk and it holds nothing you need, use “Wipe Internal Disk”. It deletes everything on the internal disk and formats it for the device." = "Als het de interne schijf is en er niets op staat dat u nodig hebt, gebruik dan ‘Interne schijf opnieuw formatteren’. Daarmee wordt alles op de interne schijf gewist en wordt hij geformatteerd voor het apparaat.";
 "backend.recovery.step.If it keeps failing, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues." = "Mislukt het nog steeds, klik dan op ‘Diagnostische gegevens kopiëren’ en meld het probleem op https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.step.If it keeps failing, run “Checkup”." = "Mislukt het nog steeds, voer dan ‘Controle’ uit.";
@@ -843,6 +849,7 @@
 "backend.recovery.step.If the connection to the device may be slow, such as a weak Wi-Fi link, try again over Ethernet." = "Als de verbinding met het apparaat traag kan zijn, zoals een zwakke Wi-Fi-verbinding, probeer het dan opnieuw via Ethernet.";
 "backend.recovery.step.If the device is restarting, wait a few minutes, then try again." = "Als het apparaat opnieuw opstart, wacht dan een paar minuten en probeer het opnieuw.";
 "backend.recovery.step.If the device is still formatting the disk, wait until it finishes." = "Als het apparaat de schijf nog aan het formatteren is, wacht dan tot het klaar is.";
+"backend.recovery.step.If the disk is still not detected, check that it is connected and seated." = "Als de schijf nog steeds niet wordt gedetecteerd, controleer dan of deze is aangesloten en goed vastzit.";
 "backend.recovery.step.If the disk still does not mount, try restarting the device." = "Als de schijf nog steeds niet wordt gekoppeld, probeer het apparaat dan te herstarten.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter." = "Als de schijf opnieuw niet meer reageert, is die mogelijk defect: kopieer de bestanden die u nodig hebt. Sluit een USB-schijf aan op een Mac; als bestandsdeling uit staat, haal een interne schijf eruit en sluit die met een SATA-naar-USB-adapter aan op een Mac.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: replace the disk." = "Als de schijf opnieuw niet meer reageert, is die mogelijk defect: vervang de schijf.";
@@ -868,6 +875,7 @@
 "backend.recovery.step.Install the firmware again with AirPort Utility now." = "Installeer de firmware nu opnieuw met AirPort-configuratieprogramma.";
 "backend.recovery.step.Keep the Time Capsule plugged in and do not restart it; on a large disk the repair can take an hour or more." = "Laat de Time Capsule aangesloten op het stopcontact en start deze niet opnieuw op; op een grote schijf kan de reparatie een uur of langer duren.";
 "backend.recovery.step.Keep the Time Capsule plugged in and wait; on a large disk the repair can take an hour or more." = "Laat de Time Capsule aangesloten op het stopcontact en wacht; op een grote schijf kan de reparatie een uur of langer duren.";
+"backend.recovery.step.Keep the device plugged in and wait a few minutes." = "Laat de stekker van het apparaat in het stopcontact en wacht een paar minuten.";
 "backend.recovery.step.Keep the device plugged in and wait. On a large disk the check can take an hour or more." = "Laat de stekker van het apparaat erin en wacht. Op een grote schijf kan dit een uur of langer duren.";
 "backend.recovery.step.Later, run “Disk Repair” again. It will not start while the earlier repair runs, and it restarts the device when it finishes." = "Voer later ‘Schijfreparatie’ opnieuw uit. Die start niet zolang de eerdere reparatie bezig is, en start het apparaat opnieuw op wanneer deze klaar is.";
 "backend.recovery.step.Leave the device powered on and wait, then run “Checkup” again." = "Laat het apparaat aanstaan en wacht. Voer daarna ‘Controle’ opnieuw uit.";
@@ -927,6 +935,7 @@
 "backend.recovery.step.Run “Install / Update Samba” again. It checks the disk has room before it changes anything." = "Voer ‘Samba installeren / bijwerken’ opnieuw uit. De installatie controleert of de schijf ruimte heeft voordat er iets wordt gewijzigd.";
 "backend.recovery.step.Run “Install / Update Samba”." = "Voer ‘Samba installeren / bijwerken’ uit.";
 "backend.recovery.step.Run “Uninstall” again." = "Voer ‘Verwijderen’ opnieuw uit.";
+"backend.recovery.step.Run “Wipe Internal Disk” again only if the disk shows up without its new volume." = "Voer ‘Interne schijf opnieuw formatteren’ alleen opnieuw uit als de schijf zonder het nieuwe volume verschijnt.";
 "backend.recovery.step.Run “Wipe Internal Disk” again." = "Voer ‘Interne schijf opnieuw formatteren’ opnieuw uit.";
 "backend.recovery.step.Select a specific HFS volume." = "Selecteer een specifiek HFS-volume.";
 "backend.recovery.step.Select the volume to repair." = "Selecteer het volume dat u wilt repareren.";
@@ -946,7 +955,6 @@
 "backend.recovery.step.Then use “Wipe Internal Disk”. It deletes everything on the internal disk and formats it for the device." = "Gebruik daarna ‘Interne schijf opnieuw formatteren’. Daarmee wordt alles op de interne schijf gewist en wordt hij geformatteerd voor het apparaat.";
 "backend.recovery.step.TimeCapsuleSMB supports AirPort Time Capsule and AirPort Extreme. AirPort Express is not supported." = "TimeCapsuleSMB ondersteunt AirPort Time Capsule en AirPort Extreme. AirPort Express wordt niet ondersteund.";
 "backend.recovery.step.To install the firmware again, select the device in AirPort Utility, hold Option and click its version number, then choose the newest version." = "Om de firmware opnieuw te installeren, selecteert u het apparaat in AirPort-configuratieprogramma, klikt u met de Option-toets ingedrukt op het versienummer en kiest u daarna de nieuwste versie.";
-"backend.recovery.step.To use a USB disk, erase it on a Mac in Disk Utility as “Mac OS Extended (Journaled)”." = "Wis een USB-schijf die u wilt gebruiken op een Mac in Schijfhulpprogramma als ‘Mac OS uitgebreid (journaled)’.";
 "backend.recovery.step.Try again after the wipe." = "Probeer het na het formatteren opnieuw.";
 "backend.recovery.step.Try again in a few minutes." = "Probeer het over een paar minuten opnieuw.";
 "backend.recovery.step.Try again once the device is reachable." = "Probeer het opnieuw zodra het apparaat bereikbaar is.";
@@ -971,6 +979,7 @@
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Checkup”." = "Wacht 2 minuten tot het apparaat is opgestart en voer dan ‘Controle’ uit.";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Disk Repair” again." = "Wacht 2 minuten tot het apparaat is opgestart en voer daarna ‘Schijfreparatie’ opnieuw uit.";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Install / Update Samba” again." = "Wacht 2 minuten tot het apparaat is opgestart en voer daarna ‘Samba installeren / bijwerken’ opnieuw uit.";
+"backend.recovery.step.Wait 2 minutes for the device to start up, then run “Install / Update Samba”." = "Wacht 2 minuten tot het apparaat is opgestart en voer dan ‘Samba installeren / bijwerken’ uit.";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Uninstall” again." = "Wacht 2 minuten tot het apparaat is opgestart en voer daarna ‘Verwijderen’ opnieuw uit.";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again." = "Wacht 2 minuten tot het apparaat is opgestart en voer daarna ‘Interne schijf opnieuw formatteren’ opnieuw uit.";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then try again." = "Wacht 2 minuten tot het apparaat is opgestart en probeer het opnieuw.";
@@ -1112,6 +1121,8 @@
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "Het apparaat heeft geen interne schijf gemeld.";
 "backend.recovery.deploy.deploy_disks_unreadable.title" = "Kan de lijst met schijven niet lezen";
 "backend.recovery.deploy.deploy_disks_unreadable.message" = "De AirPort-service van Apple op het apparaat heeft tijdens de installatie geen lijst met schijven teruggegeven. Samba is voor de installatie gestopt en is nu niet actief.";
+"backend.recovery.deploy.deploy_cannot_start_programs.title" = "Het apparaat kan geen programma's starten";
+"backend.recovery.deploy.deploy_cannot_start_programs.message" = "Het apparaat kon geen nieuw programma starten: er draaien er al te veel, of het heeft te weinig geheugen. Dit zegt niets over de schijf. Samba is voor de installatie gestopt en is nu niet actief.";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "Geen USB-schijf gedetecteerd";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "Een AirPort Extreme heeft geen interne schijf en het apparaat heeft geen USB-schijf gemeld.";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "De schijf is niet klaar voor de installatie";
@@ -1122,6 +1133,8 @@
 "backend.recovery.disk_volumes_in_memory.message" = "‘Wis schijf’ in AirPort-configuratieprogramma kon de partitietabel van de interne schijf niet vervangen, dus de volumes ervan bestaan alleen tot de volgende herstart. Alles wat sinds dat wissen erop is bewaard, ook Time Machine-reservekopieën, gaat bij de volgende herstart verloren. Hierbij wordt het apparaat opnieuw opgestart, dus de bewerking is gestopt voordat er iets werd gewijzigd.";
 "backend.recovery.usb_disk_volumes_in_memory.title" = "De volumes van de schijf verdwijnen bij de volgende herstart";
 "backend.recovery.usb_disk_volumes_in_memory.message" = "‘Wis schijf’ in AirPort-configuratieprogramma kon de partitietabel van de USB-schijf niet vervangen, dus de volumes ervan bestaan alleen tot de volgende herstart. Alles wat sinds dat wissen erop is bewaard, ook Time Machine-reservekopieën, gaat bij de volgende herstart verloren. Hierbij wordt het apparaat opnieuw opgestart, dus de bewerking is gestopt voordat er iets werd gewijzigd.";
+"backend.recovery.disk_format_running.title" = "Het apparaat formatteert een schijf";
+"backend.recovery.disk_format_running.message" = "Het apparaat formatteert een schijf. Als u het nu opnieuw opstart of de stekker eruit haalt, kan de schijf onbruikbaar worden.";
 "backend.recovery.deploy.deploy_disk_not_writable.title" = "Geen schrijfbaar volume voor installatiebestanden";
 "backend.recovery.deploy.deploy_disk_not_writable.message" = "Het apparaat heeft HFS-volumes gevonden, maar geen daarvan accepteerde de installatiemap van TimeCapsuleSMB.";
 "backend.recovery.deploy.deploy_disk_full.title" = "De schijf is vol";
@@ -1150,8 +1163,6 @@
 "backend.recovery.deploy.xattr_migration_connection_lost.message" = "De migratie loopt mogelijk nog op het apparaat. Wanneer u de installatie opnieuw uitvoert, wordt gewacht tot deze klaar is.";
 "backend.recovery.deploy.xattr_migration_stopped.title" = "De metadatamigratie is gestopt";
 "backend.recovery.deploy.xattr_migration_stopped.message" = "Wat al naar de uitgebreide attributen van de bestanden is gemigreerd, blijft behouden; de rest wordt gemigreerd wanneer de installatie opnieuw wordt uitgevoerd.";
-"backend.recovery.deploy.xattr_migration_crashed.title" = "De metadatamigratie is gecrasht";
-"backend.recovery.deploy.xattr_migration_crashed.message" = "Wat al naar de uitgebreide attributen van de bestanden is gemigreerd, blijft behouden; de rest wordt gemigreerd wanneer de installatie opnieuw wordt uitgevoerd.";
 "backend.recovery.deploy.xattr_migration_stalled.title" = "De metadatamigratie kwam niet vooruit";
 "backend.recovery.deploy.xattr_migration_stalled.message" = "Tijdens de installatie worden de Samba-metadata van de eerdere versie gemigreerd naar de uitgebreide attributen van de bestanden. Wat al is gemigreerd, blijft behouden. Mogelijk wacht de migratie op de schijf.";
 "backend.recovery.deploy.xattr_migration_timeout.title" = "Een stap van de metadatamigratie duurde te lang";
@@ -1160,6 +1171,8 @@
 "backend.recovery.deploy.flash_capacity_probe_failed.message" = "Het apparaat meldde niet hoeveel ruimte het ingebouwde flashgeheugen heeft, dus de installatie is gestopt.";
 "backend.recovery.deploy.insufficient_flash_space.title" = "Niet genoeg ruimte in het flashgeheugen van het apparaat";
 "backend.recovery.deploy.insufficient_flash_space.message" = "Het ingebouwde flashgeheugen van het apparaat heeft geen ruimte voor de opstartbestanden van TimeCapsuleSMB, zelfs niet na het verwijderen van de oude.";
+"backend.recovery.deploy.flash_write_failed.title" = "Schrijven naar het flashgeheugen van het apparaat is mislukt";
+"backend.recovery.deploy.flash_write_failed.message" = "Het ingebouwde flashgeheugen van het apparaat meldde een fout tijdens het schrijven van de opstartbestanden. Het ligt niet aan de schijf, dus de schijf repareren of wissen helpt niet. Samba is voor de installatie gestopt en is nu niet actief.";
 "backend.recovery.deploy.previous_migration_stalled.title" = "Een eerdere metadatamigratie zit vast";
 "backend.recovery.deploy.previous_migration_stalled.message" = "Een Samba-metadatamigratie die een eerdere installatie liet draaien, komt niet meer vooruit. Mogelijk wacht deze op de schijf.";
 "backend.recovery.deploy.manager_stop_timeout.title" = "Een service op het apparaat zit vast";
@@ -1242,6 +1255,8 @@
 "backend.recovery.fsck.fsck_volume_not_unmounted.message" = "De reparatie is niet gestart, omdat niet kon worden bevestigd dat de schijf ontkoppeld is. Bestandsdeling blijft uit tot het apparaat opnieuw opstart.";
 "backend.recovery.fsck.fsck_session_dropped.title" = "Verbinding verbroken tijdens schijfreparatie";
 "backend.recovery.fsck.fsck_session_dropped.message" = "De verbinding met het apparaat is verbroken terwijl fsck_hfs de schijf repareerde. De reparatie gaat op het apparaat door en bestandsdeling blijft uit tot het apparaat opnieuw opstart.";
+"backend.recovery.fsck.device_cannot_start_programs.title" = "Het apparaat kan geen programma's starten";
+"backend.recovery.fsck.device_cannot_start_programs.message" = "Het apparaat kon geen nieuw programma starten: er draaien er al te veel, of het heeft te weinig geheugen. Dit zegt niets over de schijf. Bestandsdeling blijft mogelijk uit tot het apparaat opnieuw opstart.";
 "backend.recovery.configure.remote_error.acp_enable_ssh.title" = "SSH inschakelen via ACP mislukt";
 "backend.recovery.configure.remote_error.acp_enable_ssh.message" = "SSH kon niet worden ingeschakeld via AirPort ACP.";
 "backend.recovery.deploy.remote_error.read_mast.title" = "Geen HFS-volumes gevonden";
@@ -1306,6 +1321,8 @@
 "backend.recovery.disk_not_responding.message" = "Een schijfbewerking op het apparaat wacht al minuten zonder klaar te zijn. De AirPort-service van Apple wacht ook op de schijf, dus het apparaat kan niet via het netwerk worden bijgewerkt of opnieuw worden opgestart.";
 "backend.recovery.kernel_memory_low.title" = "Het apparaat heeft te weinig geheugen";
 "backend.recovery.kernel_memory_low.message" = "Een proces op het apparaat wacht al minuten op kernelgeheugen en kan niet worden gestopt zolang het wacht. Tot het apparaat opnieuw is opgestart, worden bewerkingen erop mogelijk niet voltooid.";
+"backend.recovery.device_cannot_start_programs.title" = "Het apparaat kan geen programma's starten";
+"backend.recovery.device_cannot_start_programs.message" = "Het apparaat kon geen nieuw programma starten: er draaien er al te veel, of het heeft te weinig geheugen. Dit zegt niets over de schijf.";
 "backend.recovery.disk_check_not_responding.title" = "De schijf wordt gecontroleerd, maar reageert niet";
 "backend.recovery.disk_check_not_responding.message" = "Een controle van de schijf op het apparaat, zoals een schijfreparatie, wacht al minuten op de schijf zonder klaar te zijn. De AirPort-service van Apple wacht ook op de schijf, dus het apparaat kan niet via het netwerk worden bijgewerkt of opnieuw worden opgestart. Op een defecte schijf kan een reparatie zo lang op één leesbewerking wachten en toch klaar komen.";
 "backend.recovery.fsck_already_running.title" = "Schijf wordt nog gecontroleerd";
@@ -1332,18 +1349,24 @@
 "backend.recovery.disks_unreadable.message" = "De AirPort-service van Apple op het apparaat heeft geen lijst met schijven teruggegeven, dus het is niet bekend welke schijven zijn aangesloten.";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "Dit apparaat heeft geen interne schijf";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "‘Interne schijf opnieuw formatteren’ formatteert de interne schijf van een Time Capsule, en dit apparaat heeft er geen.";
+"backend.recovery.wipe_disk_not_detected.title" = "Geen interne schijf gedetecteerd";
+"backend.recovery.wipe_disk_not_detected.message" = "‘Interne schijf opnieuw formatteren’ formatteert alleen de interne schijf van een Time Capsule, nooit een USB-schijf, en het apparaat heeft geen interne schijf gemeld.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "De schijf reageerde niet meer tijdens het formatteren";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.message" = "De schijf van het apparaat reageerde niet meer nadat de partitietabel was gewist. De AirPort-service van Apple wacht ook op de schijf, dus het apparaat kan niet zelf opnieuw opstarten.";
 "backend.recovery.wipe-disk.kernel_memory_low.erase_disk.title" = "Het apparaat kreeg te weinig geheugen tijdens het formatteren";
 "backend.recovery.wipe-disk.kernel_memory_low.erase_disk.message" = "Het apparaat kreeg te weinig geheugen nadat de partitietabel van de schijf was gewist: een proces op het apparaat wacht al minuten op kernelgeheugen. De AirPort-service van Apple wacht ook op dat proces, dus het apparaat kan niet zelf opnieuw opstarten.";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.title" = "De schijf is defect geraakt tijdens het wissen";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.message" = "Een schrijf- of leesbewerking op de schijf mislukte, of de schijf hield de nullen die erop werden geschreven niet vast, dus de schijf is waarschijnlijk defect. De partitietabel ervan is misschien al gewist, waardoor de volumes ervan mogelijk nergens meer verschijnen. Bestandsdeling blijft uit tot het apparaat opnieuw opstart.";
+"backend.recovery.wipe-disk.device_cannot_start_programs.during_wipe.title" = "Het apparaat kan geen programma's starten";
+"backend.recovery.wipe-disk.device_cannot_start_programs.during_wipe.message" = "Het apparaat kon geen nieuw programma starten: er draaien er al te veel, of het heeft te weinig geheugen. Dit zegt niets over de schijf. De partitietabel van de schijf is misschien al gewist, waardoor de volumes ervan mogelijk nergens meer verschijnen. Bestandsdeling blijft uit tot het apparaat opnieuw opstart.";
 "backend.recovery.wipe-disk.wipe_disk_no_response.check_wipe.title" = "Het teruglezen na het wissen is niet voltooid";
 "backend.recovery.wipe-disk.wipe_disk_no_response.check_wipe.message" = "De schijf is met nullen overschreven, maar het teruglezen werd niet op tijd voltooid. De verbinding met het apparaat is misschien blijven hangen, of de schijf is misschien traag of defect. De partitietabel ervan is gewist, dus de volumes ervan verschijnen nergens, en bestandsdeling blijft uit tot het apparaat opnieuw opstart.";
 "backend.recovery.wipe_disk_no_response.title" = "Het wissen is niet voltooid";
 "backend.recovery.wipe_disk_no_response.message" = "Het wissen van de schijf werd niet op tijd voltooid, dus de schijf is mogelijk defect. De partitietabel ervan is misschien al gewist, waardoor de volumes ervan mogelijk nergens meer verschijnen. Bestandsdeling blijft uit tot het apparaat opnieuw opstart.";
 "backend.recovery.wipe_disk_unconfirmed.title" = "Het nieuwe volume is niet bevestigd";
 "backend.recovery.wipe_disk_unconfirmed.message" = "Het apparaat is na het wissen opnieuw opgestart, maar gaf zijn schijven niet op tijd weer, dus het is niet bekend of het nieuwe volume er is. Het apparaat is misschien nog bezig met opstarten, de AirPort-service reageert misschien traag, of de verbinding is misschien blijven hangen.";
+"backend.recovery.wipe_disk_missing_after_restart.title" = "De schijf is na de herstart niet gedetecteerd";
+"backend.recovery.wipe_disk_missing_after_restart.message" = "De schijf is gewist en geformatteerd, maar het apparaat heeft zijn interne schijf bij het opnieuw opstarten niet gedetecteerd. De schijf hoeft niet nog een keer opnieuw te worden geformatteerd.";
 "backend.recovery.wipe_disk_check_unanswered.title" = "Andere schijven konden niet worden nagekeken";
 "backend.recovery.wipe_disk_check_unanswered.message" = "Het apparaat gaf zijn schijven niet op tijd weer, dus TimeCapsuleSMB kon niet nagaan of er nog een schijf is aangesloten. Er is niets op de schijf gewijzigd. Het apparaat of de verbinding is misschien traag.";
 "backend.recovery.wipe_disk_connection_lost.title" = "Verbinding verbroken tijdens het wissen";
@@ -1425,6 +1448,7 @@
 "timeline.stage.check_dns.title" = "Controleert DNS";
 "timeline.stage.read_disks.title" = "Schijven lezen";
 "timeline.stage.check_disk_jobs.title" = "Lopend wissen controleren";
+"timeline.stage.check_in_memory_volumes.title" = "Schijven controleren vóór herstart";
 "timeline.stage.check_other_disks.title" = "Andere schijven controleren";
 "timeline.stage.read_disk_geometry.title" = "Schijfgrootte lezen";
 "timeline.stage.read_partition_table.title" = "Partitietabel lezen";

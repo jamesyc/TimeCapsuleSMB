@@ -573,7 +573,7 @@ struct DeviceDashboardOverviewPresentation: Equatable {
             // Installing again would not help a failing disk: the Checkup
             // says what does.
             if let code = runtimeState.errorCode, replaceDiskCodes.contains(code) {
-                return replaceDiskRow(code: code, action: .runCheckup)
+                return checkupRow(code: code, action: .runCheckup)
             }
             // A deploy that ended on a damaged rsync: name it, with Install
             // (or, for one the disk could not read, a Checkup).
@@ -595,44 +595,13 @@ struct DeviceDashboardOverviewPresentation: Equatable {
                 status: .warning,
                 action: .startSMB
             )
-        case .unhealthy where replaceDiskCodes.contains(runtimeState.errorCode ?? ""):
-            return replaceDiskRow(code: runtimeState.errorCode ?? "", action: .viewCheckup)
-        // A stuck disk check gives a running repair a few more minutes first;
-        // processes waiting for kernel memory leave the disk out.
-        case .unhealthy where runtimeState.errorCode == DoctorSummary.diskNotRespondingResultCode
-            || runtimeState.errorCode == DoctorSummary.diskCheckNotRespondingResultCode
-            || runtimeState.errorCode == DoctorSummary.kernelMemoryLowResultCode:
-            return DashboardHealthRow(
-                id: "runtime-disk-not-responding",
-                title: DashboardHealthDomain.runtime.title,
-                detail: L10n.string(runtimeState.errorCode == DoctorSummary.diskCheckNotRespondingResultCode
-                    ? "doctor.check.disk_check_not_responding"
-                    : runtimeState.errorCode == DoctorSummary.kernelMemoryLowResultCode
-                    ? "doctor.check.kernel_memory_low" : "doctor.check.disk_not_responding"),
-                status: .failed,
-                action: .viewCheckup
-            )
+        case .unhealthy where checkupLineCodes.contains(runtimeState.errorCode ?? ""):
+            return checkupRow(code: runtimeState.errorCode ?? "", action: .viewCheckup)
         case .unhealthy where runtimeState.errorCode == DoctorSummary.acpdBrokenResultCode:
             return DashboardHealthRow(
                 id: "runtime-acpd-gone",
                 title: DashboardHealthDomain.runtime.title,
                 detail: L10n.string("doctor.check.acpd_gone"),
-                status: .failed,
-                action: .viewCheckup
-            )
-        case .unhealthy where runtimeState.errorCode == DoctorSummary.diskVolumesInMemoryResultCode:
-            return DashboardHealthRow(
-                id: "runtime-disk-volumes-in-memory",
-                title: DashboardHealthDomain.runtime.title,
-                detail: L10n.string("doctor.check.disk_volumes_in_memory"),
-                status: .failed,
-                action: .viewCheckup
-            )
-        case .unhealthy where runtimeState.errorCode == DoctorSummary.diskNotMountingResultCode:
-            return DashboardHealthRow(
-                id: "runtime-disk-not-mounting",
-                title: DashboardHealthDomain.runtime.title,
-                detail: L10n.string("doctor.check.disk_not_mounting"),
                 status: .failed,
                 action: .viewCheckup
             )
@@ -658,8 +627,18 @@ struct DeviceDashboardOverviewPresentation: Equatable {
         DoctorSummary.diskFailingResultCode, DoctorSummary.diskSeagateFailedResultCode,
     ]
 
-    /// A disk to replace, with the code's Checkup line: never Install.
-    private static func replaceDiskRow(code: String, action: DashboardSecondaryAction) -> DashboardHealthRow {
+    /// The causes whose Checkup line the row shows: a disk to replace, a volume
+    /// only in memory or one that will not mount, and what holds the device up
+    /// until it passes or the device restarts (a stuck disk or disk check, or
+    /// too little memory or room for programs).
+    private static let checkupLineCodes = replaceDiskCodes.union([
+        DoctorSummary.diskVolumesInMemoryResultCode, DoctorSummary.diskNotMountingResultCode,
+        DoctorSummary.diskNotRespondingResultCode, DoctorSummary.diskCheckNotRespondingResultCode,
+        DoctorSummary.kernelMemoryLowResultCode, DoctorSummary.deviceCannotStartProgramsResultCode,
+    ])
+
+    /// A cause Install does not fix, with the code's Checkup line.
+    private static func checkupRow(code: String, action: DashboardSecondaryAction) -> DashboardHealthRow {
         DashboardHealthRow(
             id: "runtime-" + code.replacingOccurrences(of: "_", with: "-"),
             title: DashboardHealthDomain.runtime.title,

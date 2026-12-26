@@ -13,9 +13,10 @@ from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.deploy.commands import managed_stop_actions, render_remote_actions
 from timecapsulesmb.deploy.planner import UninstallPlan, build_runtime_start_actions, build_uninstall_plan
 from timecapsulesmb.deploy.verify import render_post_uninstall_verification, verify_post_uninstall
-from timecapsulesmb.device.disk_errors import PROCESS_LIST_UNREADABLE_MESSAGE, DiskFailingError, DiskNotRespondingError
+from timecapsulesmb.device.disk_errors import PROCESS_LIST_UNREADABLE_MESSAGE, DiskFailingError
 from timecapsulesmb.device.errors import AcpdQuitError, DeviceError, DiskPayloadError, RsyncNotRunningError
 from timecapsulesmb.device import acpd
+from timecapsulesmb.device.held_up import DeviceHeldUpError
 from timecapsulesmb.device.processes import DISK_CHECK_UCOMM, render_process_present, stop_failure
 from timecapsulesmb.device.storage import (
     UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER,
@@ -32,8 +33,8 @@ from timecapsulesmb.services.activation import (
 )
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.reboot import RebootFlowError, followed, reboot_device
-from timecapsulesmb.services.runtime import require_no_disk_stall
-from timecapsulesmb.transport.errors import TransportError
+from timecapsulesmb.services.runtime import require_not_held_up
+from timecapsulesmb.transport.errors import CANNOT_START_PROGRAMS_MESSAGE, TransportError, ends_cannot_fork
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh
 
 
@@ -54,6 +55,8 @@ FSCK_DID_NOT_RUN_MESSAGE = (
     "fsck did not run: file sharing could not be stopped, or the connection "
     "ended before fsck_hfs finished. File sharing may be off until the device restarts."
 )
+# The device could not start one of the script's programs, before fsck_hfs.
+FSCK_CANNOT_START_MESSAGE = f"{CANNOT_START_PROGRAMS_MESSAGE} File sharing may be off until the device restarts."
 # The preamble's stop left a process waiting for the disk, or the manager
 # (processes.StopFailure.stuck), as deploy and uninstall report it.
 FSCK_STOP_TIMEOUT_MESSAGE = (
@@ -378,6 +381,8 @@ def fsck_failure_code(status: int | None, output: str = "", *, started: bool = F
         return ErrorCode.FSCK_SESSION_DROPPED
     if any(line.strip() == FSCK_NOT_UNMOUNTED_LINE for line in output.splitlines()):
         return ErrorCode.FSCK_VOLUME_NOT_UNMOUNTED
+    if ends_cannot_fork(output):
+        return ErrorCode.DEVICE_CANNOT_START_PROGRAMS
     # A stop that left other processes still exiting says only that fsck did not run.
     failure = stop_failure(output)
     if failure is not None and failure.stuck:
@@ -400,6 +405,8 @@ def fsck_failure_message(
             return FSCK_SESSION_DROPPED_MESSAGE
         if code == ErrorCode.FSCK_VOLUME_NOT_UNMOUNTED:
             return FSCK_NOT_UNMOUNTED_MESSAGE
+        if code == ErrorCode.DEVICE_CANNOT_START_PROGRAMS:
+            return FSCK_CANNOT_START_MESSAGE
         if code == ErrorCode.MANAGER_STOP_TIMEOUT:
             return FSCK_STOP_TIMEOUT_MESSAGE
         return FSCK_DID_NOT_RUN_MESSAGE
@@ -502,7 +509,7 @@ def reboot_and_restart_sharing(
             callbacks=callbacks,
             messages=RESTART_AFTER_REBOOT_MESSAGES,
         )
-    except (AcpdQuitError, DiskPayloadError, DiskFailingError, DiskNotRespondingError, RsyncNotRunningError) as exc:
+    except (AcpdQuitError, DiskPayloadError, DiskFailingError, DeviceHeldUpError, RsyncNotRunningError) as exc:
         error = str(exc)
         code = exc.code
         # File sharing did restart when only rsync is off.
@@ -547,7 +554,7 @@ def run_fsck(
     # The script stops file sharing first, and a process stuck on the disk
     # does not stop: refuse before anything is stopped. This look comes after
     # any confirmation, and a repair without a restart has no other.
-    require_no_disk_stall(acpd.read_processes(connection), callbacks)
+    require_not_held_up(acpd.read_processes(connection), callbacks)
     script = build_remote_fsck_script(target.device, target.mountpoint)
     log = FsckOutputLog(callbacks, now=now)
     status = None
@@ -558,6 +565,8 @@ def run_fsck(
         # each step arrives as it starts.
         proc = run_ssh(
             connection, f"/bin/sh -c {shlex.quote(script)}", check=False,
+            # The output says how far the repair got.
+            raise_no_answer=False,
             timeout=FSCK_REMOTE_COMMAND_TIMEOUT_SECONDS, tty=True, on_line=log.line,
         )
         output = proc.stdout or ""
@@ -637,6 +646,7 @@ def prepare_uninstall(
     unreached: tuple[Summary, ...] = ()
     if dry_run:
         volume_roots = [UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER]
+        disk_names = {}
     else:
         if reboot:
             callbacks.stage("check_in_memory_volumes")
@@ -656,8 +666,9 @@ def prepare_uninstall(
             callbacks.message(UNINSTALL_DISKS_UNREAD)
             # Nothing is claimed: that goes through ACPd too, and the removal
             # follows at once.
-            mounted_volumes = read_mounted_hfs_volumes_conn(connection)
+            mounted_volumes = acpd.ask_twice(lambda: read_mounted_hfs_volumes_conn(connection))
         volume_roots = [volume.volume_root for volume in mounted_volumes]
+        disk_names = {volume.volume_root: volume.name or volume.volume_root for volume in mounted_volumes}
     payload_dirs = [f"{volume_root}/{MANAGED_PAYLOAD_DIR_NAME}" for volume_root in volume_roots]
     callbacks.update(volume_roots=volume_roots, payload_dirs=payload_dirs)
     callbacks.stage("build_uninstall_plan")
@@ -668,7 +679,7 @@ def prepare_uninstall(
         reboot_after_uninstall=reboot,
         wait_after_reboot=wait,
     )
-    return replace(plan, unreached=unreached)
+    return replace(plan, unreached=unreached, disk_names=disk_names)
 
 
 def reboot_after_uninstall(connection: SshConnection, plan: UninstallPlan, *, callbacks: OperationCallbacks) -> bool:

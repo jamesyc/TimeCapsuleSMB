@@ -8,6 +8,7 @@ import re
 import shlex
 import time
 import tempfile
+from typing import NoReturn
 import zlib
 
 from timecapsulesmb.core.install import running_in_app
@@ -27,7 +28,6 @@ from timecapsulesmb.core.runtime_settings import (
 )
 from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.deploy.migration import (
-    CRASH_SIGNALS,
     MigrationExitError,
     MigrationInventory,
     MemoryFigures,
@@ -42,6 +42,10 @@ from timecapsulesmb.deploy.migration import (
     SkippedSummary,
     inspect_sources,
     inventory_metadata,
+    set_aside_reason,
+    set_databases_aside,
+    source_being_read,
+    source_rank,
     uninstall_removes_sources,
     unreadable_folder,
 )
@@ -93,7 +97,6 @@ from timecapsulesmb.device.compat import (
 )
 from timecapsulesmb.device.disk_errors import (
     DiskFailingError,
-    DiskNotRespondingError,
     disk_errors_of_volume,
     read_disk_errors_conn,
     read_disk_inventory_conn,
@@ -135,14 +138,15 @@ from timecapsulesmb.services import storage as storage_service
 from timecapsulesmb.services.activation import Netbsd4StartMessages, start_netbsd4_runtime_after_reboot
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.reboot import followed, reboot_device
-from timecapsulesmb.device.probe import AirportAcpReading
+from timecapsulesmb.device.probe import AirportAcpReading, read_flash_evidence_conn
 from timecapsulesmb.device import acpd
-from timecapsulesmb.device.processes import disk_io_stalls
-from timecapsulesmb.services.runtime import ManagedTargetState, disk_stall_error, probe_failure_error, require_acpd_ready
+from timecapsulesmb.device.held_up import DeviceHeldUpError, held_up
+from timecapsulesmb.services.runtime import ManagedTargetState, held_up_error, probe_failure_error, require_acpd_ready
 from timecapsulesmb.services.runtime_verification import (
     RUNTIME_REBOOT_WAIT_SECONDS,
     verify_managed_runtime_ready,
 )
+from timecapsulesmb.telemetry.execution import MAX_STRING_FIELD_CHARS
 from timecapsulesmb.transport.ssh import (
     SshConnection,
     run_ssh,
@@ -151,7 +155,8 @@ from timecapsulesmb.transport.ssh import (
     upload_timeout_seconds,
 )
 from timecapsulesmb.transport.errors import (
-    SshCommandTimeout, SshError, SshUploadTimeout, TransportError, bare_timeout, is_ssh_timeout_error,
+    SshCannotForkError, SshCommandTimeout, SshError, SshUploadTimeout, TransportError, bare_timeout,
+    is_ssh_timeout_error,
 )
 
 
@@ -205,13 +210,10 @@ XATTR_MIGRATION_STALLED_MESSAGE = (
     "Verified exports may already be committed; unexported metadata is retained."
 )
 # No cause is offered for a stopped migrator: a signal 9 can be the kernel out
-# of memory, uninstall stopping it, or someone killing it by hand.
+# of memory, uninstall stopping it, or someone killing it by hand. A signal
+# that means the migrator itself crashed never gets here (set_aside_reason).
 XATTR_MIGRATION_STOPPED_MESSAGE = (
     "The device stopped the Samba metadata migration (signal {signal}). "
-    "Verified exports may already be committed; unexported metadata is retained."
-)
-XATTR_MIGRATION_CRASHED_MESSAGE = (
-    "The Samba metadata migration crashed on the device (signal {signal}). "
     "Verified exports may already be committed; unexported metadata is retained."
 )
 # The migrator outlives a dropped ssh session, but the drop may also be the
@@ -248,22 +250,40 @@ WAITING_FOR_PREVIOUS_MIGRATION = Summary(
     "migration.waiting_for_previous",
     "Waiting for the metadata migration from an earlier installation to finish...",
 )
-# The migrator could not hold the legacy databases' records in the device's
-# free memory and changed nothing; the install went on without migrating.
-# Copy: what an earlier deploy or disk already copied is visible, the rest is
-# not, so "may". Cleanup: copy finished on every connected disk, so their
-# metadata is in place and only the old database and its ._ files remain; a
-# disk that was not connected keeps its rows until a later deploy.
-MIGRATION_NOT_CONVERTED_MEMORY = Summary(
-    "migration.not_converted_memory",
-    "The device did not have enough free memory to finish migrating the legacy Samba database. The database was "
-    "left as it was, so some Mac metadata may not be visible over SMB, and each later install tries again.",
-)
-MIGRATION_NOT_REMOVED_MEMORY = Summary(
-    "migration.not_removed_memory",
-    "The Mac metadata on the connected disks was copied, but the device did not have enough free memory to finish "
-    "removing the legacy Samba database. The old database stays where it is, and each later install tries again.",
-)
+
+
+# The migrator could not use some or all of the legacy databases
+# (migration.set_aside_reason), so those were renamed and the install went on
+# without them. `kept`: their new paths. Neither sentence says why: the reason is in the telemetry, and
+# nothing the user can do depends on it. A database also holds metadata for
+# disks other than its own, which waits for one that is not connected; a
+# renamed one never delivers it.
+def migration_not_converted_summary(kept: Sequence[str]) -> Summary:
+    """Before or during copy: what was already copied is visible, the rest is
+    not, so "may"."""
+    names = ", ".join(kept)
+    return Summary(
+        "migration.not_converted",
+        "The legacy Samba database could not be migrated, so some Mac metadata may not be visible over SMB. "
+        f"The database was kept on the disk as {names}. Later installs do not use it, so any metadata it holds for a "
+        "disk that is not connected now will not be copied.",
+        (names,),
+    )
+
+
+def migration_not_removed_summary(kept: Sequence[str]) -> Summary:
+    """During cleanup: copy finished on every connected disk, so their
+    metadata is in place, and only the old database and its ._ files remain."""
+    names = ", ".join(kept)
+    return Summary(
+        "migration.not_removed",
+        "The Mac metadata on the connected disks was copied, but removing the legacy Samba database failed. "
+        f"The database was kept on the disk as {names}. Later installs do not use it, so any metadata it holds for a "
+        "disk that is not connected now will not be copied.",
+        (names,),
+    )
+
+
 OVERSIZED_MESSAGE_EXAMPLES = 10
 OVERSIZED_TELEMETRY_NAMES = 10
 
@@ -292,8 +312,8 @@ def _oversized_summaries(oversized: OversizedSummary,
     """Shown after cleanup, when the kept values and their database's fate are
     final. Each line is one whole sentence the app translates by its key; the
     sentences that do not apply are left out, not rephrased. finished is False
-    when cleanup ran short of memory: "everything else was migrated" is then
-    not true, so that sentence is left out."""
+    when cleanup failed and the databases were set aside: "everything else was
+    migrated" is then not known, so that sentence is left out."""
     total = oversized.total
     too_large = total - oversized.folder_forks
     limit = f"{NATIVE_XATTR_LIMIT:,}"
@@ -587,6 +607,8 @@ def _probe_flash_capacity(
     result = run_ssh(connection, "/bin/df -k /mnt/Flash")
     try:
         fields = [line.split() for line in result.stdout.splitlines() if line.split()]
+        if fields[-1][-1] != "/mnt/Flash":
+            raise ValueError("another file system's row: the flash is not mounted")
         available = int(fields[-1][3]) * 1024
     except (IndexError, ValueError) as exc:
         raise DeployDeviceError(FLASH_CAPACITY_UNREADABLE_MESSAGE, code=ErrorCode.FLASH_CAPACITY_PROBE_FAILED) from exc
@@ -747,10 +769,10 @@ def mast_no_volume_error(
     card at this stage (read_mast) says to wait and restart first and only
     then offers Wipe Internal Disk; the same code later in the install (a
     volume that did not mount, or one diskd unmounted) offers no wipe.
-    Apple's diskd stuck on the disk
-    lists nothing, or a disk with no partitions; the process list shows it
-    (processes.disk_io_stalls), so it is read before any verdict whose card
-    could offer the wipe. A failed or misreported disk keeps its own verdict,
+    Apple's diskd stuck on the disk lists nothing, or a disk with no
+    partitions, and a device that cannot start a process answers no read of a
+    disk; the process list shows both (device.held_up), so it is read
+    before any verdict whose card could offer the wipe. A failed or misreported disk keeps its own verdict,
     which offers none. A read that gave no list at all says nothing about any
     disk (disks_unreadable)."""
     disks = mast_discovery.disks
@@ -770,11 +792,11 @@ def mast_no_volume_error(
                 detail=f"{misreported.device}: {misreported.model or 'unknown model'}, {misreported.size_mib} MiB",
             )
     if connection is not None:
-        stalls = disk_io_stalls(acpd.read_processes(connection))
-        if stalls:
+        held = held_up(acpd.read_processes(connection), preflight=True)
+        if held is not None:
             if callbacks is not None:
-                callbacks.debug(disk_io_stalls=[stall.describe() for stall in stalls])
-            return disk_stall_error(stalls)
+                callbacks.debug(**held.fields)
+            return held_up_error(held)
     if disks is None:
         return disks_unreadable_error(mast_discovery, DeployDeviceError)
     if disks:
@@ -834,8 +856,9 @@ def _install_window(connection: SshConnection, callbacks: OperationCallbacks) ->
     not answer a new login in time (transport.errors.SshConnectTimeout). A
     failure the device reported, or our own command killing its shell, leaves
     the shared connection up and keeps its own message too. An unread disk
-    list gets the window's own code: its usual card says to try again or
-    restart, and here Samba is stopped and the boot hook gone.
+    list and a device that starts no program get the window's own codes: their
+    usual cards say to try again or restart, and here Samba is stopped and the
+    boot hook gone.
     """
     try:
         yield
@@ -847,6 +870,9 @@ def _install_window(connection: SshConnection, callbacks: OperationCallbacks) ->
             raise DeployDeviceError(
                 INSTALL_DISKS_UNREADABLE_MESSAGE, code=ErrorCode.DEPLOY_DISKS_UNREADABLE, detail=exc.detail,
             ) from exc
+        if isinstance(exc, SshCannotForkError) or (
+                isinstance(exc, DeviceError) and exc.code == ErrorCode.DEVICE_CANNOT_START_PROGRAMS):
+            raise DeployDeviceError(str(exc), code=ErrorCode.DEPLOY_CANNOT_START_PROGRAMS) from exc
         if is_ssh_timeout_error(exc) or ssh_master_alive(connection):
             raise
         callbacks.debug(install_interrupted_by="connection_lost")
@@ -882,6 +908,12 @@ DISK_READ_ONLY_MESSAGE = "The disk's volume is mounted read-only, so the install
 # The capacity check before the upload passed, and the write still found the
 # flash full: the same advice as that check's (insufficient_flash_space).
 FLASH_FULL_MESSAGE = "Not enough free space on /mnt/Flash for the installation files. Installation is incomplete."
+# The flash itself answered with an error. Neither another try nor a restart
+# clears it, so nothing here writes the file again.
+FLASH_WRITE_FAILED_MESSAGE = (
+    "The device's built-in flash storage reported an error while the startup files were written. "
+    "It is not the disk, so repairing or wiping the disk will not help."
+)
 # A tool's error line about a path on an HFS disk or the flash; the same steps
 # write /mnt/Memory too, whose errors are neither's.
 _DEVICE_WRITE_ERROR_LINE = re.compile(
@@ -891,10 +923,10 @@ _DEVICE_WRITE_ERROR_LINE = re.compile(
 )
 
 
-def _written_disk_errors(connection: SshConnection, volumes: set[str]) -> tuple[str, ...] | None:
+def _volumes_disk_errors(connection: SshConnection, volumes: set[str]) -> tuple[str, ...] | None:
     """This boot's kernel disk errors of the disks holding `volumes` (the
-    `dkN` of each `/Volumes/dkN` an I/O error named): another disk's errors,
-    such as a failing USB disk's, do not make the disk written probably
+    `dkN` of each `/Volumes/dkN` that a failed step read or wrote): another
+    disk's errors, such as a failing USB disk's, do not make these probably
     failing. MaSt says which disk holds each volume, read only when there
     are lines; when it does not answer, or does not list a volume, every
     line counts. None when the kernel log could not be read."""
@@ -906,16 +938,22 @@ def _written_disk_errors(connection: SshConnection, volumes: set[str]) -> tuple[
     return tuple(line for line in errors if line in own)
 
 
-def _device_write_error(exc: BaseException, connection: SshConnection) -> DeviceError | None:
+def _device_write_error(
+    exc: BaseException, connection: SshConnection, callbacks: OperationCallbacks,
+) -> DeviceError | None:
     """The device's own answer behind a failed write of the install, or None
     for any other failure. Only an error line that names a path on the flash
     or an HFS disk counts.
 
     - the flash full: insufficient_flash_space
+    - an I/O error or a read-only file system on the flash: flash_write_failed,
+      with what the device says about its flash in the telemetry
+      (probe.read_flash_evidence_conn). Before the disk's rules: the flash
+      starts Samba, and the disk's advice would not make it writable.
     - an HFS disk full: deploy_disk_filled_up (check_disk_space refuses a
       volume without room before anything is stopped, when it can tell)
     - an I/O error: disk_failing with this boot's kernel disk errors of the
-      disk written (_written_disk_errors), else deploy_disk_io_error
+      disk written (_volumes_disk_errors), else deploy_disk_io_error
     - a read-only volume, or a folder mkdir could not create:
       deploy_disk_refused_folder. Both are a mounted volume that refused the
       files, which Disk Repair may fix, so they share its card; each keeps
@@ -925,6 +963,10 @@ def _device_write_error(exc: BaseException, connection: SshConnection) -> Device
     lines = [match.groups() for match in _DEVICE_WRITE_ERROR_LINE.finditer(text)]
     if any(root == "/mnt/Flash/" and error == "No space left on device" for _tool, root, _path, error in lines):
         return DeployDeviceError(FLASH_FULL_MESSAGE, code=ErrorCode.INSUFFICIENT_FLASH_SPACE, detail=text)
+    if any(root == "/mnt/Flash/" and error in ("Input/output error", "Read-only file system")
+           for _tool, root, _path, error in lines):
+        callbacks.debug(**read_flash_evidence_conn(connection))
+        return DeployDeviceError(FLASH_WRITE_FAILED_MESSAGE, code=ErrorCode.FLASH_WRITE_FAILED, detail=text)
     found = {(tool, error) for tool, root, _path, error in lines if root == "/Volumes/"}
     errors_seen = {error for _tool, error in found}
     if "No space left on device" in errors_seen:
@@ -932,7 +974,7 @@ def _device_write_error(exc: BaseException, connection: SshConnection) -> Device
     if "Input/output error" in errors_seen:
         volumes = {path.split("/", 1)[0] for _tool, root, path, error in lines
                    if root == "/Volumes/" and error == "Input/output error"}
-        kernel_errors = _written_disk_errors(connection, volumes)
+        kernel_errors = _volumes_disk_errors(connection, volumes)
         if kernel_errors:
             return DiskFailingError(kernel_errors)
         return DeployDeviceError(DISK_IO_ERROR_MESSAGE, code=ErrorCode.DEPLOY_DISK_IO_ERROR, detail=text)
@@ -944,13 +986,13 @@ def _device_write_error(exc: BaseException, connection: SshConnection) -> Device
 
 
 @contextmanager
-def _naming_device_write_errors(connection: SshConnection) -> Iterator[None]:
+def _naming_device_write_errors(connection: SshConnection, callbacks: OperationCallbacks) -> Iterator[None]:
     """Raise the device's own answer (_device_write_error) for a failed write
     of the install inside the block; any other failure passes unchanged."""
     try:
         yield
     except Exception as exc:
-        if (write_error := _device_write_error(exc, connection)) is not None:
+        if (write_error := _device_write_error(exc, connection, callbacks)) is not None:
             raise write_error from exc
         raise
 
@@ -963,21 +1005,21 @@ SYNC_BEFORE_INSTALL_STUCK_DISK_PREFIX = "Writing out the disk before the install
 SYNC_STUCK_DISK_PREFIX = "The installation files could not be written out to the disk."
 
 
-def _flush_naming_a_stuck_disk(
+def _flush_naming_what_holds_it_up(
     flush: Callable[[SshConnection], None], prefix: str,
 ) -> Callable[[SshConnection], None]:
-    """`flush`, whose timeout names the disk when the process list shows a
-    process stuck on it (processes.disk_io_stalls), as MaSt's does
-    (storage.raise_if_acpd_silent), after `prefix`, what timed out; any other
-    timeout is left as it is."""
+    """`flush`, whose timeout names what the process list says holds the
+    device up (device.held_up), such as a process stuck on the disk, as
+    MaSt's does (storage.raise_if_acpd_silent), after `prefix`, what timed out;
+    any other timeout is left as it is."""
 
     def flushed(connection: SshConnection) -> None:
         try:
             flush(connection)
         except SshCommandTimeout as exc:
-            stalls = disk_io_stalls(acpd.read_processes(connection))
-            if stalls:
-                raise DiskNotRespondingError(stalls, prefix=prefix) from exc
+            held = held_up(acpd.read_processes(connection))
+            if held is not None:
+                raise DeviceHeldUpError(held, prefix=prefix) from exc
             raise
 
     return flushed
@@ -1445,10 +1487,10 @@ def upload_and_verify_deployment_payload(
         run_remote_actions_func = run_remote_actions
     if upload_payload_func is None:
         upload_payload_func = upload_deployment_payload
-    flush_before_install = _flush_naming_a_stuck_disk(
+    flush_before_install = _flush_naming_what_holds_it_up(
         flush_remote_writes or flush_remote_filesystem_writes, SYNC_BEFORE_INSTALL_STUCK_DISK_PREFIX,
     )
-    flush_remote_writes = _flush_naming_a_stuck_disk(
+    flush_remote_writes = _flush_naming_what_holds_it_up(
         flush_remote_writes or flush_remote_filesystem_writes, SYNC_STUCK_DISK_PREFIX,
     )
     if migrate_xattrs_func is None:
@@ -1472,7 +1514,11 @@ def upload_and_verify_deployment_payload(
     def share_path(path: str) -> str:
         return _share_path(path, inventory.volumes, internal_root)
 
-    def raise_migration_failure(phase: str, started: float, log: str | None, exc: BaseException) -> None:
+    def raise_migration_failure(
+        phase: str, started: float, log: str | None, exc: BaseException, *, verdict: DeviceError | None = None,
+    ) -> NoReturn:
+        """Record and raise a phase's failure. `verdict`: its cause, when the
+        caller already knows it."""
         elapsed = round(time.monotonic() - started, 3)
         stalled = isinstance(exc, MigrationStalledError)
         timed_out = is_ssh_timeout_error(exc)
@@ -1514,12 +1560,15 @@ def upload_and_verify_deployment_payload(
             # Ctrl-C: recorded like any failure, then left for the install
             # window, which reports an interrupted install.
             raise exc
-        verdict = coded_error_in(exc)
-        if verdict is not None and verdict.code != ErrorCode.REMOTE_ERROR:
+        if isinstance(exc, SshCannotForkError):
+            # Says nothing about the migration, which the window words too.
+            raise exc
+        found = verdict or coded_error_in(exc)
+        if found is not None and found.code != ErrorCode.REMOTE_ERROR:
             # A cause one of the migration's reads found (a disk not
             # responding, ACPd broken), even while handling a timeout: its
             # guidance, not the migration's.
-            raise verdict
+            raise found
         detail = f"{diagnostic}\n{exc}"
         if stalled:
             raise DeployDeviceError(
@@ -1534,11 +1583,8 @@ def upload_and_verify_deployment_payload(
                 XATTR_MIGRATION_CONNECTION_LOST_MESSAGE, code=ErrorCode.XATTR_MIGRATION_CONNECTION_LOST, detail=detail,
             ) from exc
         if exit_signal is not None:
-            crashed = exit_signal in CRASH_SIGNALS
-            message = XATTR_MIGRATION_CRASHED_MESSAGE if crashed else XATTR_MIGRATION_STOPPED_MESSAGE
             raise DeployDeviceError(
-                message.format(signal=exit_signal),
-                code=ErrorCode.XATTR_MIGRATION_CRASHED if crashed else ErrorCode.XATTR_MIGRATION_STOPPED,
+                XATTR_MIGRATION_STOPPED_MESSAGE.format(signal=exit_signal), code=ErrorCode.XATTR_MIGRATION_STOPPED,
                 detail=detail,
             ) from exc
         folder = unreadable_folder(connection, log) if isinstance(exc, MigrationExitError) and log else None
@@ -1555,16 +1601,48 @@ def upload_and_verify_deployment_payload(
             f"Native HFS metadata migration ({phase}) failed.", code=ErrorCode.XATTR_MIGRATION_FAILED, detail=detail,
         ) from exc
 
-    # Set when a phase's migrator found too little free memory: the install
-    # finishes without the later phases, and the next deploy tries again.
-    migration_skipped = False
-
-    def skip_migration(phase: str, started: float, log: str, exc: MigrationMemoryError) -> None:
-        nonlocal migration_skipped
-        migration_skipped = True
-        # The volumes this phase finished before memory ran short.
+    def settle_migration_failure(phase: str, started: float, log: str | None, exc: BaseException) -> None:
+        """What a failed phase does to the install. A migrator that cannot use
+        the databases (set_aside_reason) has them set aside, and the install
+        goes on: they leave the inventory, so neither a later phase nor the
+        next install migrates them. A copy that failed while it read one
+        database keeps the newer ones, and runs again with them. One whose
+        records did not fit in memory together does without the oldest, whose
+        values count least, and so on until they fit. Every other phase sets
+        all of them aside, which loses nothing during cleanup, as copy
+        finished with their values. Every other failure ends the install
+        (raise_migration_failure), and so does a crash or a damaged database
+        on a disk the kernel reported errors for, which says the disk is
+        failing; memory running short says nothing about a disk."""
+        reason = set_aside_reason(exc)
+        if reason is None:
+            raise_migration_failure(phase, started, log, exc)
+        assert isinstance(exc, MigrationExitError)
+        failed = None
+        if phase == "copy":
+            failed = (min(inventory.sources, key=source_rank) if reason == "insufficient_memory"
+                      else source_being_read(inventory, exc))
+        if reason != "insufficient_memory":
+            # A walk reads every volume the inventory found, a damaged
+            # database only its own.
+            damaged = [item["path"] for item in (inventory.candidates if failed is None else [failed])]
+            read = {
+                volume.volume_root.rsplit("/", 1)[-1] for volume in inventory.volumes
+                if volume.volume_root not in inventory.unavailable and (reason == "crashed" or any(
+                    path.startswith(volume.volume_root + "/") for path in damaged))
+            }
+            if kernel_errors := _volumes_disk_errors(connection, read):
+                raise_migration_failure(phase, started, log, exc, verdict=DiskFailingError(kernel_errors))
+        callbacks.debug(**{f"xattr_migration_{phase}_skipped": str(exc)})
+        try:
+            kept = set_databases_aside(connection, plan, inventory, claims=claims, failed=failed)
+        except BaseException as failure:
+            raise_migration_failure(phase, started, log, failure)
+        # The volumes this phase finished before it failed.
         skipped = inventory.skipped.get(phase)
         oversized = inventory.oversized.get(phase)
+        if phase == "cleanup" and oversized is not None and oversized.tdb:
+            oversized.database_outcome = "quarantined"
         callbacks.measurement(
             "xattr_migration",
             phase=phase,
@@ -1573,30 +1651,34 @@ def upload_and_verify_deployment_payload(
             timeout_sec=NATIVE_TIMEOUT_SECONDS,
             log_path=log,
             result="skipped",
-            reason="insufficient_memory",
-            records=exc.records,
-            need_kib=exc.need_kib,
-            available_kib=exc.available_kib,
+            reason=reason,
+            exit_status=exc.status,
+            exit_signal=exc.signal,
+            # The log's last lines: a measurement cuts a longer text at its end.
+            log_tail=exc.detail[-MAX_STRING_FIELD_CHARS:],
+            databases_kept=len(kept),
+            databases_left=len(inventory.candidates),
+            **({"records": exc.records, "need_kib": exc.need_kib, "available_kib": exc.available_kib}
+               if isinstance(exc, MigrationMemoryError) else {}),
             **_oversized_measurement(oversized),
             **_skipped_measurement(skipped),
         )
-        # As for a failure: a volume whose cleanup finished is saved as
-        # complete and never walked again, so its kept values and skipped
-        # entries show now. Its database stays in place until a later deploy
-        # finishes, whatever retirement would have decided.
+        # No later deploy walks these volumes for this database again, so the
+        # kept values and skipped entries of the finished ones show now.
         if phase == "cleanup":
             if oversized is not None and oversized.total:
-                if oversized.tdb:
-                    oversized.database_outcome = "in_place"
                 for line in _oversized_summaries(oversized, share_path, finished=False):
                     callbacks.message(line)
             if skipped is not None:
                 for line in _skipped_summaries(skipped, share_path):
                     callbacks.message(line)
-        callbacks.debug(**{f"xattr_migration_{phase}_skipped": str(exc)})
-        callbacks.message(MIGRATION_NOT_CONVERTED_MEMORY if phase == "copy" else MIGRATION_NOT_REMOVED_MEMORY)
+        if kept:
+            # None: the migrator had already retired them when it failed.
+            callbacks.message(
+                migration_not_removed_summary(kept) if phase == "cleanup" else migration_not_converted_summary(kept))
 
-    def run_xattr_migration_phase(phase: str) -> None:
+    def run_xattr_migration_phase(phase: str) -> bool:
+        """Whether the phase finished; False when it set databases aside."""
         callbacks.stage(f"migrate_xattrs_{phase}")
         callbacks.message(
             "Copying legacy Samba metadata into native HFS storage..."
@@ -1617,11 +1699,9 @@ def upload_and_verify_deployment_payload(
                     inventory=inventory,
                     claims=claims,
                 )
-        except MigrationMemoryError as exc:
-            skip_migration(phase, migration_started, migration_log, exc)
-            return
         except BaseException as exc:
-            raise_migration_failure(phase, migration_started, migration_log, exc)
+            settle_migration_failure(phase, migration_started, migration_log, exc)
+            return False
         oversized = migration_result.oversized
         # Only cleanup's retirement drops verified rows from a lone database.
         dropped: dict[str, object] = (
@@ -1656,6 +1736,7 @@ def upload_and_verify_deployment_payload(
                 f"xattr_migration_{phase}_unavailable_roots": list(migration_result.unavailable_roots),
             }
         )
+        return True
 
     callbacks.stage("prepare_deployment_files")
     callbacks.update(upload_transport="ssh_pipe")
@@ -1708,7 +1789,7 @@ def upload_and_verify_deployment_payload(
         install_window = boot_assets.enter_context(ExitStack())
         install_window.enter_context(_install_window(connection, callbacks))
         callbacks.stage("pre_upload_actions")
-        with _naming_device_write_errors(connection), \
+        with _naming_device_write_errors(connection, callbacks), \
                 stuck_stop_as(MANAGER_STOP_TIMEOUT_MESSAGE, callbacks=callbacks, error=DeployDeviceError):
             run_remote_actions_func(connection, plan.pre_upload_actions, on_action_done=on_pre_upload_action_done)
         # rc.local is gone before any metadata conversion or removal of the
@@ -1791,13 +1872,18 @@ def upload_and_verify_deployment_payload(
                     callbacks.debug(migration_helper_cleanup_error=str(exc))
             boot_assets.callback(remove_migration_helper)
             run_remote_actions_func(connection, [InstallPermissionsAction((RemotePermission(RAM_HELPER, "755"),))])
-            callbacks.stage("inspect_migration_sources")
-            inspection_started = time.monotonic()
-            try:
-                inspect_sources(connection, inventory)
-            except BaseException as exc:
-                raise_migration_failure("inspect", inspection_started, None, exc)
-            run_xattr_migration_phase("copy")
+            # A turn either finishes the copy, ends the install, or sets at
+            # least one database aside and copies again from the ones left.
+            while inventory.candidates:
+                callbacks.stage("inspect_migration_sources")
+                inspection_started = time.monotonic()
+                try:
+                    inspect_sources(connection, inventory)
+                except BaseException as exc:
+                    settle_migration_failure("inspect", inspection_started, None, exc)
+                    continue
+                if run_xattr_migration_phase("copy"):
+                    break
         else:
             callbacks.debug(xattr_migration="skipped reason=no_legacy_tdb")
 
@@ -1816,7 +1902,7 @@ def upload_and_verify_deployment_payload(
             ],
         )
         config_uploads = [] if plan.config_upload.destination in kept else [plan.config_upload]
-        with _naming_device_write_errors(connection):
+        with _naming_device_write_errors(connection, callbacks):
             run_remote_actions_func(connection, plan.replace_software_actions)
         # Apply the same explicit ownership list to other detected payloads
         # (DeploymentPlan.payload_removals), Samba's logs included. Their metadata,
@@ -1838,7 +1924,7 @@ def upload_and_verify_deployment_payload(
             available_flash_bytes, required_flash_bytes = probe_flash_capacity_func(
                 connection, [*plan.uploads, *config_uploads, plan.boot_upload], upload_sources
             )
-        except DeployDeviceError:
+        except (DeployDeviceError, SshCannotForkError):
             raise
         except Exception as exc:
             raise DeployDeviceError(FLASH_CAPACITY_UNREADABLE_MESSAGE, code=ErrorCode.FLASH_CAPACITY_PROBE_FAILED) from exc
@@ -1883,7 +1969,7 @@ def upload_and_verify_deployment_payload(
                 )
             if _payload_upload_timed_out(exc, active_upload, plan):
                 raise DeployDeviceError(PAYLOAD_UPLOAD_TIMEOUT_MESSAGE, code=ErrorCode.PAYLOAD_UPLOAD_TIMEOUT) from exc
-            if (write_error := _device_write_error(exc, connection)) is not None:
+            if (write_error := _device_write_error(exc, connection, callbacks)) is not None:
                 raise write_error from exc
             raise
         finally:
@@ -1899,7 +1985,7 @@ def upload_and_verify_deployment_payload(
         callbacks.stage("post_upload_actions")
         if on_before_post_upload_actions is not None:
             on_before_post_upload_actions()
-        with _naming_device_write_errors(connection):
+        with _naming_device_write_errors(connection, callbacks):
             run_remote_actions_func(connection, plan.post_upload_actions)
         if on_before_verify is not None:
             on_before_verify()
@@ -1919,13 +2005,13 @@ def upload_and_verify_deployment_payload(
         if on_before_flush is not None:
             on_before_flush()
         flush_remote_writes(connection)
-        if inventory.candidates and not migration_skipped:
+        if inventory.candidates:
             run_xattr_migration_phase("cleanup")
 
         # The capacity check counted these files, but it estimates from df
         # with a small margin: a write here can still find the flash full.
         callbacks.stage("install_runtime_config")
-        with _naming_device_write_errors(connection):
+        with _naming_device_write_errors(connection, callbacks):
             if config_uploads:
                 upload_payload_func(
                     replace(plan, uploads=config_uploads),
@@ -1936,7 +2022,7 @@ def upload_and_verify_deployment_payload(
                 InstallPermissionsAction((RemotePermission(plan.config_upload.destination, "600"),)),
             ])
         callbacks.stage("enable_boot")
-        with _naming_device_write_errors(connection):
+        with _naming_device_write_errors(connection, callbacks):
             upload_payload_func(
                 replace(plan, uploads=[plan.boot_upload]),
                 **upload_kwargs,

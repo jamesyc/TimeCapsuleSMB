@@ -40,12 +40,10 @@ from timecapsulesmb.device.disk_errors import (
     PROCESS_LIST_UNREADABLE_MESSAGE,
     disk_check_facts,
     disk_check_running_message,
-    disk_stall_code,
-    disk_stall_facts,
-    disk_stall_message,
 )
+from timecapsulesmb.device.held_up import HeldUp, held_up
 from timecapsulesmb.device.processes import (
-    Process, StuckProcess, disk_io_stalls, disk_jobs_running, is_disk_check, listing_complete, preflight_stalls,
+    Process, cannot_fork_line, disk_io_stalls, disk_jobs_running, is_disk_check, is_disk_format, listing_complete,
     wifi_client,
 )
 from timecapsulesmb.device.storage import StorageDeviceError, raise_if_acpd_silent
@@ -69,6 +67,7 @@ PROBE_STATUS_ERROR_CODES: dict[SshAccessStatus, ErrorCode] = {
     SshAccessStatus.TRANSPORT_FAILED: ErrorCode.SSH_TRANSPORT_FAILED,
     SshAccessStatus.LOCAL_NETWORK_FILTERED: ErrorCode.LOCAL_NETWORK_FILTERED,
     SshAccessStatus.DEVICE_PROBE_FAILED: ErrorCode.DEVICE_PROBE_FAILED,
+    SshAccessStatus.CANNOT_START_PROGRAMS: ErrorCode.DEVICE_CANNOT_START_PROGRAMS,
 }
 # How long a probe of an already set up device keeps trying a closed SSH port.
 # The probe tries port 22 once, for 2 s; in v3.1.2 telemetry several deploys
@@ -158,18 +157,18 @@ def report_airport_identity(
         callbacks.update(**fields)
 
 
-def acpd_problems_and_disk_stalls(
+def acpd_problems_or_held_up(
     connection: SshConnection,
     callbacks: OperationCallbacks,
     *,
     network_reading: device_probe.AirportAcpReading | None = None,
     disk_check: bool = True,
-) -> tuple[list[acpd.AcpdProblem], list[StuckProcess]]:
-    """acpd.acpd_problems, with the processes stuck on the disk or waiting
-    for kernel memory (processes.preflight_stalls), which callers report
-    instead of the problems: ACPd waits behind a stuck disk process, so the
-    stall is what to report, and work would hang on it anyway. A stall in the
-    first listing returns before
+) -> tuple[list[acpd.AcpdProblem], HeldUp | None]:
+    """acpd.acpd_problems, with what holds the device up
+    (device.held_up), which callers report instead of the problems: ACPd
+    waits behind a process stuck on the disk, a device that cannot start a
+    process cannot be asked about ACPd either, and work would fail or hang on
+    both anyway. One in the first listing returns before
     ACPd is read; the list is read again when a problem is one a stuck disk
     causes (acpd.disk_stall_could_explain), as ACPd's slow reads can let a
     disk process pass the stall threshold. With `disk_check`, a disk checker
@@ -179,38 +178,39 @@ def acpd_problems_and_disk_stalls(
     the disk leaves it out. A restart under way raises
     DeviceRestartingError, with the marker's fields recorded."""
 
-    def stalls_in(ps_output: str) -> list[StuckProcess]:
-        stalls = preflight_stalls(ps_output)
-        if stalls:
-            callbacks.debug(disk_io_stalls=[stall.describe() for stall in stalls])
-        return stalls
+    def held_up_in(ps_output: str) -> HeldUp | None:
+        held = held_up(ps_output, preflight=True)
+        if held is not None:
+            callbacks.debug(**held.fields)
+        return held
 
     listing = require_no_disk_check(connection, callbacks) if disk_check else acpd.read_processes(connection)
     record_wifi_client(callbacks, listing)
-    stalls = stalls_in(listing)
-    if stalls:
-        return [], stalls
+    held = held_up_in(listing)
+    if held is not None:
+        return [], held
     try:
         problems = acpd.acpd_problems(connection, listing, network_reading=network_reading)
     except DeviceRestartingError as exc:
         callbacks.debug(**exc.details)
         raise
     if acpd.disk_stall_could_explain(problems):
-        stalls = stalls_in(acpd.read_processes(connection))
-        if stalls:
-            # Callers report only the disk; what ACPd showed is still recorded.
+        held = held_up_in(acpd.read_processes(connection))
+        if held is not None:
+            # Callers report only what holds the device up; what ACPd showed is still recorded.
             callbacks.debug(acpd_problems=[problem.code for problem in problems],
                             **{key: value for problem in problems for key, value in problem.details.items()})
-    return problems, stalls
+    return problems, held
 
 
 class DiskCheckRunningError(DeviceAccessError):
     """A disk job kept running (require_no_disk_check): `checks`, disk
-    checkers and, for a strict check, diskd's steps; or, `unreadable`, a strict
-    check got no process list. `prefix` and `suffix` frame the message for the
-    command that stopped, as disk_errors.DiskNotRespondingError's do. It is a
-    DeviceAccessError, not that error's sibling in device.disk_errors, because
-    the app and CLI preflights catch DeviceAccessError for every refusal."""
+    checkers, a format (disk_format_running, a code of its own) and, for a
+    strict check, diskd's other steps; or, `unreadable`, a strict check got no
+    process list. `prefix` and `suffix` frame the message for the
+    command that stopped, as held_up.DeviceHeldUpError's do. It is a
+    DeviceAccessError, which that one is not, because the app and CLI
+    preflights catch DeviceAccessError for every refusal."""
 
     code = ErrorCode.FSCK_ALREADY_RUNNING
 
@@ -231,7 +231,8 @@ class DiskCheckRunningError(DeviceAccessError):
         else:
             running, detail = disk_check_running_message(self.checks, unanswered=unanswered), disk_check_facts(self.checks)
         message = " ".join(part for part in (prefix, running, suffix) if part)
-        super().__init__(message, detail=detail)
+        code = ErrorCode.DISK_FORMAT_RUNNING if any(is_disk_format(check.ucomm) for check in self.checks) else None
+        super().__init__(message, code=code, detail=detail)
 
 
 # Apple's diskd checks a volume with fsck_hfs for a few seconds before it
@@ -246,12 +247,14 @@ DISK_CHECK_RECHECKS = 3
 
 def require_no_disk_check(connection: SshConnection, callbacks: OperationCallbacks, *, strict: bool = False) -> str:
     """The process listing (acpd.read_processes), once no disk checker
-    (processes.disk_jobs_running) runs in it; raises DiskCheckRunningError
-    for one that keeps running: its volume is unmounted until it ends, and a
-    restart or an unplug would interrupt it. `strict`, for work that writes the
-    disk itself (Wipe Internal Disk), counts diskd's erase, format and mount
-    steps too, and refuses a first listing that cannot be read: going on
-    there could write a disk that another job is changing.
+    or formatter (processes.disk_jobs_running) runs in it; raises
+    DiskCheckRunningError for one that keeps running: its volume is unmounted
+    until it ends, and a restart or an unplug would interrupt it. `strict`, for
+    work that writes the disk itself (Wipe Internal Disk), counts diskd's other
+    erase and mount steps too, and refuses a first listing that cannot be read: going on
+    there could write a disk that another job is changing. A listing that says
+    why it did not finish (processes.cannot_fork_line) is returned instead: the
+    caller refuses with that (device.held_up).
 
     A checker stuck on the disk itself does not count: the caller reports it
     as the disk (processes.disk_io_stalls). Another process stuck on the disk
@@ -271,7 +274,7 @@ def require_no_disk_check(connection: SshConnection, callbacks: OperationCallbac
         return [check for check in disk_jobs_running(ps_output, diskd_jobs=strict) if check.pid not in stuck]
 
     listing = acpd.read_processes(connection)
-    if strict and not listing_complete(listing):
+    if strict and not listing_complete(listing) and not cannot_fork_line(listing):
         callbacks.measurement("disk_check_wait", result="unreadable", looks=["unreadable"], duration_sec=0.0, strict=True)
         raise DiskCheckRunningError((), unreadable=True)
     checks = live_checks(listing)
@@ -456,27 +459,19 @@ def require_ssh_port(
     raise connection_error(found)
 
 
-def disk_stall_error(stalls: Iterable[StuckProcess]) -> DeviceAccessError:
-    """The refusal of work that would wait on a disk that stopped responding,
-    or on a process waiting for kernel memory (processes.preflight_stalls),
-    before anything changed."""
-    stalls = tuple(stalls)
-    return DeviceAccessError(
-        f"{disk_stall_message(stalls)} Nothing was changed.",
-        code=disk_stall_code(stalls),
-        detail=disk_stall_facts(stalls),
-    )
+def held_up_error(held: HeldUp) -> DeviceAccessError:
+    """The refusal, before anything changed, of work that what holds the
+    device up would fail or hang (device.held_up)."""
+    return DeviceAccessError(f"{held.message} Nothing was changed.", code=held.code, detail=held.facts)
 
 
-def require_no_disk_stall(listing: str, callbacks: OperationCallbacks) -> None:
-    """Refuse, before anything changes, work that would wait on a disk that
-    stopped responding, or on a process waiting for kernel memory
-    (processes.preflight_stalls in this process listing): disk_stall_error,
-    a stuck disk checker with its own code."""
-    stalls = preflight_stalls(listing)
-    if stalls:
-        callbacks.debug(disk_io_stalls=[stall.describe() for stall in stalls])
-        raise disk_stall_error(stalls)
+def require_not_held_up(listing: str, callbacks: OperationCallbacks) -> None:
+    """Refuse, before anything changes, work on a device that this process
+    listing shows held up (device.held_up): held_up_error."""
+    held = held_up(listing, preflight=True)
+    if held is not None:
+        callbacks.debug(**held.fields)
+        raise held_up_error(held)
 
 
 def require_ready_without_restart(
@@ -489,26 +484,45 @@ def require_ready_without_restart(
     step whose preflight (require_acpd_ready) would look: port 22 lets this
     computer in (require_ssh_port), no disk checker runs (require_no_disk_check,
     left out with `disk_check` False for Disk Repair, which checks for its
-    own), and no process is stuck on the disk (require_no_disk_stall), which
-    that check leaves for its caller to report.
-
-    Which preflight each command runs:
-
-    | Work                        | With a restart       | Without one                      |
-    |-----------------------------|----------------------|----------------------------------|
-    | Install / Update Samba      | require_acpd_ready   | (always restarts)                |
-    | Uninstall                   | require_acpd_ready   | this, disk_check=True            |
-    | Disk Repair                 | require_acpd_ready   | this, disk_check=False, and its  |
-    |                             |                      | own stall look after the         |
-    |                             |                      | confirmation (services.maintenance.run_fsck) |
-    | Wipe Internal Disk          | require_acpd_ready   | (always restarts)                |
-
-    require_acpd_ready covers the same three (and ACPd): a command added
-    without a restart takes this one."""
+    own), and nothing holds the device up (require_not_held_up), which that
+    check leaves for its caller to report. require_acpd_ready covers the same
+    three, and ACPd."""
     require_ssh_port(connection, say=callbacks.message)
     listing = require_no_disk_check(connection, callbacks) if disk_check else acpd.read_processes(connection)
     home_of(connection).confirm(connection.host)
-    require_no_disk_stall(listing, callbacks)
+    require_not_held_up(listing, callbacks)
+
+
+def require_ready(
+    connection: SshConnection,
+    callbacks: OperationCallbacks,
+    *,
+    restarts: bool,
+    disk_check: bool = True,
+    reading: device_probe.AirportAcpReading | None = None,
+) -> None:
+    """The preflight of a command that opens the device to work on its disks,
+    before it reads or changes anything, in each of its modes: one that only
+    looks (a list, a dry run) would meet the same closed port or stuck disk
+    later, with no words for it. An uninstall's dry run reads nothing from the
+    device, so it does not come here.
+
+    | Command                | Restarts the device | No restart         | Only looks             |
+    |------------------------|---------------------|--------------------|------------------------|
+    | Install / Update Samba | require_acpd_ready  | (always restarts)  | (reads no disk)        |
+    | Uninstall              | require_acpd_ready  | disk_check=True    | (reads nothing)        |
+    | Disk Repair            | require_acpd_ready  | disk_check=False   | volume list, dry run:  |
+    |                        |                     |                    | the same               |
+    | Wipe Internal Disk     | require_acpd_ready  | (always restarts)  | dry run:               |
+    |                        |                     |                    | disk_check=True        |
+
+    `disk_check` False leaves a running disk checker to the command: Disk
+    Repair looks for one itself (services.maintenance.run_fsck). Work that
+    restarts the device always looks, as the restart would cut a check off."""
+    if restarts:
+        require_acpd_ready(connection, callbacks, reading=reading)
+    else:
+        require_ready_without_restart(connection, callbacks, disk_check=disk_check)
 
 
 def require_acpd_ready(
@@ -523,12 +537,11 @@ def require_acpd_ready(
     Every reboot and every flash command goes through Apple's ACPd: the
     password must be the one ACP takes, ACPd must answer the device's own acp
     and the network, the last restart requested must have happened, and no
-    stuck fork of ACPd may be waiting to hang the next reboot. A process stuck
-    on the disk or waiting for kernel memory (processes.preflight_stalls)
-    refuses the work too, before ACPd is read: ACPd waits behind a stuck disk
-    process, so the stall is what to report, and the work would hang on it
-    anyway. A stuck disk checker gets its own code, and processes that all
-    wait for kernel memory theirs (disk_errors.disk_stall_code). A disk checker that keeps running, such
+    stuck fork of ACPd may be waiting to hang the next reboot. What holds the
+    device up (device.held_up, which has the codes) refuses the work too,
+    before ACPd is read: ACPd waits behind a stuck disk process, so the stall
+    is what to report, and the work would hang on it anyway; and a device that
+    cannot start a process cannot run the work, nor its own acp. A disk checker that keeps running, such
     as a Disk Repair whose connection ended, refuses it before either
     (require_no_disk_check), unless `restarts` is False: a flash backup,
     plan or patch neither restarts the device nor uses its disk, so it
@@ -575,13 +588,13 @@ def require_acpd_ready(
     if reading.unanswered:
         reading = _settled_reading(connection, callbacks, reading)
     try:
-        problems, stalls = acpd_problems_and_disk_stalls(
+        problems, held = acpd_problems_or_held_up(
             connection, callbacks, network_reading=reading, disk_check=restarts,
         )
     except DeviceRestartingError as exc:
         raise DeviceAccessError(f"{exc.message} Nothing was changed.", code=exc.code) from None
-    if stalls:
-        raise disk_stall_error(stalls)
+    if held is not None:
+        raise held_up_error(held)
     if problems:
         details = {key: value for problem in problems for key, value in problem.details.items()}
         callbacks.debug(acpd_problems=[problem.code for problem in problems], **details)
@@ -804,9 +817,9 @@ def acpd_silence(probe_result: ProbeResult, connection: SshConnection) -> Storag
     """Why Apple's AirPort service left the probe's model read waiting
     (storage.raise_if_acpd_silent): None when it answers by now, or when the
     probe ended otherwise."""
-    if isinstance(probe_result.timeout, AcpNoAnswer):
+    if isinstance(probe_result.failure, AcpNoAnswer):
         try:
-            raise_if_acpd_silent(connection, after=probe_result.timeout)
+            raise_if_acpd_silent(connection, after=probe_result.failure)
         except StorageDeviceError as exc:
             return exc
     return None
@@ -830,11 +843,11 @@ def probe_failure_error(
     silence = acpd_silence(probe_result, connection)
     if silence is not None:
         return silence
-    if probe_result.timeout is not None:
+    if isinstance(probe_result.failure, SshCommandTimeout):
         # The device did not answer in time; nothing closed the connection.
         # The timeout stays the cause, so the error gets its guidance.
-        timed_out = DeviceAccessError(probe_result.error or str(probe_result.timeout), code=ErrorCode.REMOTE_ERROR)
-        timed_out.__cause__ = probe_result.timeout
+        timed_out = DeviceAccessError(probe_result.error or str(probe_result.failure), code=ErrorCode.REMOTE_ERROR)
+        timed_out.__cause__ = probe_result.failure
         return timed_out
     return DeviceAccessError(
         probe_result.error or "Failed to probe device compatibility.",

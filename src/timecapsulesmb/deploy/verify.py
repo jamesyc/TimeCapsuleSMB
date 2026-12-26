@@ -40,7 +40,8 @@ def render_managed_runtime_verification(
 
 
 def verify_post_uninstall(connection: SshConnection, plan: UninstallPlan) -> VerificationResult:
-    proc = probe_paths_absent_conn(connection, plan.verify_absent_targets)
+    proc = probe_paths_absent_conn(
+        connection, [target for target in plan.verify_absent_targets if target not in plan.refused_dirs])
 
     ok = proc.returncode == 0
     return VerificationResult(ok=ok, lines=tuple(proc.stdout.strip().splitlines()))

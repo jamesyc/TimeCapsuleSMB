@@ -47,15 +47,13 @@ from timecapsulesmb.checks.doctor_debug import _data_disk_unresponsive_result
 from timecapsulesmb.checks.doctor_state import DoctorSink
 from timecapsulesmb.checks import doctor_steps as doctor_steps_module
 from timecapsulesmb.checks.doctor_steps import (
+    DOCTOR_CODE_DISK_ERRORS_LOGGED_INTERNAL,
     _add_admin_password_result,
     DEVICE_SMB_PASSED,
     DOCTOR_CODE_HOSTNAME_UNMAPPED,
     DOCTOR_STARTUP_WINDOW_SECONDS,
     DISK_NOT_MOUNTING_MESSAGE,
     DOCTOR_CODE_DEBUG_LOGGING_ON,
-    DOCTOR_CODE_DISK_ERRORS_LOGGED,
-    DOCTOR_CODE_DISK_ERRORS_LOGGED_INTERNAL,
-    DOCTOR_CODE_DISK_ERRORS_LOGGED_USB,
     DOCTOR_CODE_DISK_INFO,
     DOCTOR_CODE_DISK_INFO_UNAVAILABLE,
     DOCTOR_CODE_DISK_NOT_MOUNTING,
@@ -108,7 +106,11 @@ from timecapsulesmb.core.config import AppConfig
 from timecapsulesmb.core.runtime_settings import COMPARED_FLASH_KEYS, ManagedSettings, SettingsSource, managed_flash_values
 from timecapsulesmb.core.install import APP_CLIENT
 from timecapsulesmb.core.release import CLI_VERSION_CODE, RELEASE_TAG
-from timecapsulesmb.device.compat import DeviceCompatibility, compatibility_from_probe_result
+from timecapsulesmb.device.compat import (
+    DeviceCompatibility,
+    classify_device_compatibility,
+    compatibility_from_probe_result,
+)
 from timecapsulesmb.device.migration_jobs import MigrationActivity, MigrationProgress, RunningMigration
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.disk_errors import DISK_FAILING_WAY_OUT, disk_failing_message
@@ -167,9 +169,11 @@ from timecapsulesmb.discovery.bonjour import (
 from timecapsulesmb.transport.errors import (
     SshAlgorithmNegotiationError,
     SshAuthenticationError,
+    SshCannotForkError,
     SshClientConfigError,
     SshClientCrashedError,
     SshClientError,
+    SshConnectionLostError,
     SshLocalNetworkFilteredError,
     SshNetworkError,
 )
@@ -521,8 +525,11 @@ class CheckTests(unittest.TestCase):
                 "timecapsulesmb.checks.doctor_steps.BonjourQuery.recheck_cached_txt",
                 recheck_cached_txt or mock.Mock(return_value=None),
             ))
+            if "timecapsulesmb.checks.doctor_steps.read_process_snapshot_conn" not in (extra_patches or {}):
+                stack.enter_context(mock.patch(
+                    "timecapsulesmb.checks.doctor_steps.read_process_snapshot_conn", return_value=disk_lists.IDLE_PS))
             for index, (target, replacement) in enumerate((extra_patches or {}).items()):
-                setattr(mocks, f"extra_{index}", stack.enter_context(mock.patch(target, replacement, create=True)))
+                setattr(mocks, f"extra_{index}", stack.enter_context(mock.patch(target, replacement)))
 
             results, fatal = run_doctor_checks(
                 self.doctor_config(resolved_values, exists=exists),
@@ -3528,8 +3535,15 @@ class CheckTests(unittest.TestCase):
         process_table: tuple[str, str] = ("", ""),
         device_reading=None,
         on_stage=None,
+        finished: bool = True,
+        smbd_probe: object | None = None,
+        log_tails: dict[str, object] | None = None,
     ):
+        """`snapshot`: the listing's rows, or what the read raises or does.
+        `finished`: the listing came back whole (processes.listing_complete)."""
         debug_fields: dict[str, object] = {}
+        if finished and isinstance(snapshot, str) and not snapshot.endswith(self.LISTING_END):
+            snapshot = f"{snapshot}\n{self.LISTING_END}"
         raises_or_calls = isinstance(snapshot, Exception) or callable(snapshot)
         snapshot_mock = mock.Mock(side_effect=snapshot) if raises_or_calls else mock.Mock(return_value=snapshot)
         order: list[str] = []
@@ -3549,7 +3563,7 @@ class CheckTests(unittest.TestCase):
         locks_mock = mock.Mock(side_effect=read_locks)
         waiters_mock = mock.Mock(side_effect=read_waiters)
         kern_mock = mock.Mock(side_effect=kern_limits) if isinstance(kern_limits, Exception) else mock.Mock(return_value=kern_limits)
-        log_tail_mock = mock.Mock(return_value={})
+        log_tail_mock = mock.Mock(return_value=log_tails or {})
         with mock.patch("timecapsulesmb.checks.doctor_steps.time.sleep") as sleep_mock:
             run = self.run_doctor_with_mocks(
                 on_stage=on_stage,
@@ -3561,7 +3575,7 @@ class CheckTests(unittest.TestCase):
                 smb_instance=[],
                 smb_listing=smb_listing or self.smb_listing_result(),
                 smb_file_ops=[],
-                smbd_probe=mock.Mock(ready=True, detail="managed smbd is ready"),
+                smbd_probe=smbd_probe or mock.Mock(ready=True, detail="managed smbd is ready"),
                 mdns_probe=mock.Mock(ready=True, detail="managed mDNS registrant active"),
                 device_reading=device_reading,
                 debug_fields=debug_fields,
@@ -3872,7 +3886,7 @@ class CheckTests(unittest.TestCase):
         # its wait, which every command's preflight refuses: Checkup names it
         # with the same code and way out, beside any other stuck process too,
         # and never as a disk.
-        from timecapsulesmb.device.disk_errors import KERNEL_MEMORY_LOW_MESSAGE, KERNEL_MEMORY_LOW_WAY_OUT
+        from timecapsulesmb.device.held_up import KERNEL_MEMORY_LOW_MESSAGE, KERNEL_MEMORY_LOW_WAY_OUT
         stuck_smbd = "  3166 457 457 D 127 vmmapva 0:00.00 smbd"
         stuck_mdns = "  359 119 2 D 125 tstile 0:00.00 mDNSResponder"
         cases = {
@@ -3992,14 +4006,13 @@ class CheckTests(unittest.TestCase):
         self.assertIs(doctor_finished_fields(run.results, False, run.debug_fields)["wifi_client"], True)
 
     def test_doctor_says_nothing_about_wifi_for_a_cabled_device(self) -> None:
-        from timecapsulesmb.device.processes import PS_LISTING_END
-        run = self.run_doctor_with_process_snapshot(self.HEALTHY_SMBD_ROW)
+        run = self.run_doctor_with_process_snapshot(self.HEALTHY_SMBD_ROW, finished=False)
         self.assertFalse(any("Wi-Fi" in result.message for result in run.results))
         # A listing that did not finish cannot say no.
         self.assertNotIn("wifi_client", run.debug_fields)
         # A finished one without wpa_supplicant says no, for telemetry.
         sshd = "  107 1 15 S 0 select 0:00.32 sshd"
-        run = self.run_doctor_with_process_snapshot("\n".join([sshd, self.HEALTHY_SMBD_ROW, PS_LISTING_END]))
+        run = self.run_doctor_with_process_snapshot("\n".join([sshd, self.HEALTHY_SMBD_ROW]))
         self.assertFalse(any("Wi-Fi" in result.message for result in run.results))
         self.assertIs(run.debug_fields["wifi_client"], False)
 
@@ -4304,7 +4317,7 @@ class CheckTests(unittest.TestCase):
         serving = f"  107 1 15 S 0 select 0:00.32 sshd\n{self.HEALTHY_SMBD_ROW}\ntcapsule-ps: end"
         for name, listing in (("smbd running", serving), ("listing cut short", "  107 1 15 S 0 select 0:00.32 sshd")):
             with self.subTest(name), mock.patch("timecapsulesmb.device.acpd.restart_verdict", return_value=RestartVerdict("hung")):
-                run = self.run_doctor_with_process_snapshot(listing)
+                run = self.run_doctor_with_process_snapshot(listing, finished=False)
 
                 failures = self.apple_acpd_failures(run)
                 self.assertEqual([result.details["acpd_problem"] for result in failures], ["restart_never_happened"])
@@ -4511,6 +4524,120 @@ class CheckTests(unittest.TestCase):
                 # What the manager logged still reaches the diagnostics.
                 run.log_tails.assert_called_once()
 
+    def test_a_device_that_cannot_start_a_process_is_one_failure_that_ends_the_checkup(self) -> None:
+        # Every later check starts more processes, and would call what it
+        # cannot read missing: no disk, no settings, no Samba.
+        with mock.patch("timecapsulesmb.device.acpd.pause") as pause:
+            run = self.run_doctor_with_process_snapshot("sh: Cannot fork\n", finished=False)
+        self.assertTrue(run.fatal)
+        failures = [result for result in run.results if result.status == "FAIL"]
+        self.assertEqual([result.details["code"] for result in failures], ["device_cannot_start_programs"])
+        self.assertIn("This says nothing about its disk.", failures[0].message)
+        self.assertEqual(run.snapshot.call_count, 2)
+        pause.assert_called_once()
+        self.assertEqual(run.debug_fields["remote_process_snapshot"], "sh: Cannot fork")
+        run.mocks.probe_managed_smbd_conn.assert_not_called()
+        run.log_tails.assert_not_called()
+
+    def test_a_burst_that_refused_one_listing_does_not_end_the_checkup(self) -> None:
+        listings = iter(("sh: Cannot fork\n", self.finished_listing(self.HEALTHY_SMBD_ROW)))
+        with mock.patch("timecapsulesmb.device.acpd.pause"):
+            run = self.run_doctor_with_process_snapshot(lambda _connection: next(listings))
+        self.assertFalse([r for r in run.results if r.details.get("code") == "device_cannot_start_programs"])
+        run.mocks.probe_managed_smbd_conn.assert_called()
+
+    # Each of these read a refusal or a lost session as its own bad answer: no
+    # install, an old one, Samba off, no settings, no hostname.
+    READS_THAT_NEED_AN_ANSWER = (
+        "flash_runtime_config_present_conn", "read_deployed_version_conn", "runtime_ram_root_present_conn",
+        "read_active_smb_conf_conn", "probe_managed_smbd_conn", "probe_device_hostname_conn",
+        "probe_remote_runtime_naming_identity_conn", "probe_connection_state")
+
+    def test_a_checkup_refused_partway_names_the_device_not_what_it_could_not_read(self) -> None:
+        refusal = SshCannotForkError("sh: Cannot fork")
+        for name in self.READS_THAT_NEED_AN_ANSWER:
+            for lasting in (False, True):
+                with self.subTest(name, lasting=lasting):
+                    run = self.checkup_with_a_read_that_answers(name, refusal, lasting=lasting)
+                    named = [r for r in run.results if r.details.get("code") == "device_cannot_start_programs"]
+                    self.assertEqual([r.status for r in named], ["FAIL"] if lasting else [])
+                    # A burst costs one more look, and changes no verdict.
+                    self.assertEqual([r for r in run.results if r.status == "FAIL"], named)
+                    self.assertFalse(any("Cannot fork" in r.message for r in run.results))
+                    self.assertEqual(run.fatal, lasting)
+                    if lasting:
+                        self.assertIs(run.results[-1], named[0])
+
+    def test_a_checkup_that_loses_its_session_ends_with_what_the_login_says(self) -> None:
+        lost = SshConnectionLostError("Connection to 10.0.0.2 closed by remote host.")
+        works = CheckResult("PASS", "SSH command works for root@10.0.0.2")
+        off = CheckResult("FAIL", "The device does not answer.", {"code": "device_unreachable"})
+        for name in self.READS_THAT_NEED_AN_ANSWER:
+            for lasting, login, code in ((False, works, None), (True, works, "ssh_unreachable"), (True, off, "device_unreachable")):
+                with self.subTest(name, lasting=lasting, code=code):
+                    again = mock.Mock(return_value=login)
+                    run = self.checkup_with_a_read_that_answers(name, lost, lasting=lasting, login_again=again)
+                    failures = [r for r in run.results if r.status == "FAIL"]
+                    self.assertEqual([(r.details["code"], r.domain) for r in failures], [(code, "computer")] if code else [])
+                    self.assertEqual(run.fatal, lasting)
+                    self.assertEqual(again.called, lasting)
+                    # What was found before stays.
+                    self.assertIn("ssh ok", [r.message for r in run.results])
+                    if lasting:
+                        self.assertIs(run.results[-1], failures[0])
+                        self.assertEqual("closed by remote host" in failures[0].message, login is works)
+
+    @staticmethod
+    def probed_device(*, ssh_authenticated: bool, failure: Exception | None = None):
+        return mock.Mock(
+            probe_result=mock.Mock(ssh_authenticated=ssh_authenticated, error=str(failure or ""), failure=failure,
+                                   airport_mac=None),
+            compatibility=classify_device_compatibility("NetBSD", "6.0", "earmv4", "little") if ssh_authenticated else None,
+        )
+
+    def checkup_with_a_read_that_answers(self, name: str, refusal: Exception, *, lasting: bool, login_again=None):
+        """A checkup of a healthy device on which one read is refused, once or
+        every time."""
+        ready = ReadinessProbeResult(True, "ready", (ProbeStepResult("ready", "pass", "ready"),))
+        answer = {
+            "flash_runtime_config_present_conn": True, "runtime_ram_root_present_conn": True,
+            "read_deployed_version_conn": DeployedVersionProbeResult(RELEASE_TAG, CLI_VERSION_CODE, "ok"),
+            "read_active_smb_conf_conn": DEFAULT_ACTIVE_SMB_CONF, "probe_managed_smbd_conn": ready,
+            "probe_device_hostname_conn": DeviceHostnameProbeResult(
+                hostname="timecapsulesamba4", hosts_lines=("127.0.0.1 localhost timecapsulesamba4",)),
+            "probe_remote_runtime_naming_identity_conn": self.runtime_identity_from_values(self.valid_doctor_values()),
+            "probe_connection_state": self.probed_device(ssh_authenticated=True),
+        }[name]
+        if name == "probe_connection_state":
+            # This one holds the error in its answer.
+            refused = self.probed_device(ssh_authenticated=False, failure=refusal)
+            read = mock.Mock(side_effect=lambda *_a, **_k: refused if lasting or read.call_count == 1 else answer)
+        else:
+            read = mock.Mock(side_effect=refusal if lasting else [refusal, *[answer] * 20])
+        with mock.patch("timecapsulesmb.device.acpd.pause"):
+            run = self.run_doctor_with_mocks(
+                ssh_login=mock.Mock(status="PASS", message="ssh ok"), smb_instance=[],
+                smb_listing=self.smb_listing_result(), smb_file_ops=[], smbd_probe=ready, mdns_probe=ready,
+                extra_patches={
+                    "timecapsulesmb.checks.doctor_steps.read_process_snapshot_conn": mock.Mock(
+                        return_value=self.finished_listing(self.HEALTHY_SMBD_ROW)),
+                    f"timecapsulesmb.checks.doctor_steps.{name}": read,
+                    "timecapsulesmb.checks.doctor.check_ssh_login": login_again or mock.Mock(),
+                },
+            )
+        self.assertGreaterEqual(read.call_count, 2)
+        return run
+
+    def test_a_device_that_stops_starting_processes_during_acpds_reads_is_not_acpds_fault(self) -> None:
+        # Its acp printed nothing because it never ran.
+        with mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=False), \
+                mock.patch("timecapsulesmb.device.acpd.read_processes", return_value="sh: Cannot fork\n"):
+            run = self.run_doctor_with_process_snapshot(self.finished_listing(self.HEALTHY_SMBD_ROW))
+        failures = [result for result in run.results if result.status == "FAIL"]
+        self.assertEqual([result.details["code"] for result in failures], ["device_cannot_start_programs"])
+        self.assertEqual(self.apple_acpd_failures(run), [])
+        run.mocks.probe_managed_smbd_conn.assert_not_called()
+
     def test_run_doctor_checks_goes_on_past_a_stuck_disk_while_smbd_serves(self) -> None:
         # A USB disk stuck while the internal disk's Samba serves: the checks
         # after the verdict still say how sharing is.
@@ -4526,7 +4653,7 @@ class CheckTests(unittest.TestCase):
         # ACPd failure beside it, that names kernel memory and leaves out the
         # failing-disk steps, under its own code, so nothing counts it as a
         # disk.
-        from timecapsulesmb.device.disk_errors import KERNEL_MEMORY_LOW_MESSAGE, KERNEL_MEMORY_LOW_WAY_OUT
+        from timecapsulesmb.device.held_up import KERNEL_MEMORY_LOW_MESSAGE, KERNEL_MEMORY_LOW_WAY_OUT
         evidence = {"remote_kern_limits": "kern.maxfiles = 4096", "remote_kernel_table_full": []}
         with mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=False), \
                 mock.patch("timecapsulesmb.device.acpd.network_silent_details", return_value=evidence):
@@ -4554,7 +4681,7 @@ class CheckTests(unittest.TestCase):
         # As the disk_check_not_responding card does: a repair on a failing
         # disk can wait that long on one read and still finish. The code stays,
         # for the dashboard and the disk-not-mounting step.
-        from timecapsulesmb.device.disk_errors import DISK_CHECK_STALL_WAIT
+        from timecapsulesmb.device.held_up import DISK_CHECK_STALL_WAIT
         run = self.run_doctor_with_process_snapshot(self.finished_listing(self.STUCK_REPAIR_ROW, self.HEALTHY_SMBD_ROW))
 
         disk = [result for result in run.results if result.details.get("code") == "disk_not_responding"]
@@ -5027,7 +5154,7 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(run.fatal)
         self.assertIn("diskd RPC names are missing", self.fail_codes(run))
         self.assertNotIn("disk_failing", self.fail_codes(run))
-        self.assertEqual(self.warn_codes(run), [DOCTOR_CODE_DISK_ERRORS_LOGGED])
+        self.assertEqual(self.warn_codes(run), ["disk_errors_logged"])
         read.assert_called_once()
 
     def test_disk_errors_fail_nothing_on_a_run_that_passed_or_could_not_read_them(self) -> None:
@@ -5093,7 +5220,7 @@ class CheckTests(unittest.TestCase):
         )
 
         [warning] = [result for result in run.results if result.status == "WARN"]
-        self.assertEqual(warning.details["code"], DOCTOR_CODE_DISK_ERRORS_LOGGED_USB)
+        self.assertEqual(warning.details["code"], "disk_errors_logged_usb")
         self.assertTrue(warning.message.startswith(
             f"A USB disk on the device reported errors it could not recover from this boot ({self.SD1_ERROR}), "
         ))
@@ -5106,7 +5233,7 @@ class CheckTests(unittest.TestCase):
         )
 
         [warning] = [result for result in run.results if result.status == "WARN"]
-        self.assertEqual(warning.details["code"], DOCTOR_CODE_DISK_ERRORS_LOGGED)
+        self.assertEqual(warning.details["code"], "disk_errors_logged")
         self.assertTrue(warning.message.startswith(
             f"The device's disk reported errors it could not recover from this boot ({self.WD0_ERROR}), "
         ))
@@ -5134,7 +5261,7 @@ class CheckTests(unittest.TestCase):
         )
 
         [warning] = [result for result in run.results if result.status == "WARN"]
-        self.assertEqual(warning.details["code"], DOCTOR_CODE_DISK_ERRORS_LOGGED_INTERNAL)
+        self.assertEqual(warning.details["code"], "disk_errors_logged_internal")
         self.assertIn(f"({self.WD0_ERROR})", warning.message)
         read.assert_not_called()
 
@@ -5528,8 +5655,8 @@ class CheckTests(unittest.TestCase):
             smb_file_ops=[],
             mdns_probe=mock.Mock(ready=False, detail="managed mDNS registrant not active"),
             run_ssh_stdout="[global]\n xattr_tdb:file = /Volumes/dk2/samba4/private/xattr.tdb\n[Data]\n",
-            precomputed_probe_state=unsupported_state,
             extra_patches={
+                "timecapsulesmb.checks.doctor_steps.probe_connection_state": mock.Mock(return_value=unsupported_state),
                 "timecapsulesmb.checks.doctor_steps.probe_manager_startup_age_conn": mock.Mock(
                     return_value=ManagerStartupAgeProbeResult(41.0, "manager started 41s ago")
                 ),
@@ -7519,6 +7646,28 @@ class CheckTests(unittest.TestCase):
         sections = doctor_report(run.results)["sections"]
         self.assertEqual(sections["device"]["status"], "fail")
         self.assertNotIn("smb_listing_failed", sections["computer"]["fail_codes"])
+
+    def test_a_samba_check_without_an_answer_says_nothing_of_samba(self) -> None:
+        # Its own line stays, and the manager's says nothing of Samba either. What this computer finds is then not excused by a
+        # Samba that is off, nor the kernel's disk errors by one that serves.
+        for failures, serving in (
+            ((), True),
+            (("managed smbd parent process is not running",), False),
+            (("managed smbd readiness probe timed out",), None),
+            (("the device's process list could not be read",), None),
+            ((device_probe.MANAGER_UNREADABLE,), True),
+            ((device_probe.MANAGER_UNREADABLE, "managed smbd parent process is not running"), False),
+        ):
+            with self.subTest(failures=failures):
+                sink = DoctorSink(on_result=None, debug_fields=None)
+                probe = ReadinessProbeResult(
+                    not failures, "; ".join(failures) or "ready",
+                    tuple(ProbeStepResult("smbd", "fail", failure) for failure in failures) or
+                    (ProbeStepResult("smbd", "pass", "ready"),))
+                answer = doctor_steps_module._doctor_check_managed_smbd(
+                    mock.Mock(), mock.Mock(remote_checks_enabled=True), sink, probe, None)
+                self.assertIs(answer, serving)
+                self.assertEqual([r.message for r in sink.results if r.status == "FAIL"], [*failures])
 
     def test_doctor_device_blocks_name_only_services_the_device_reported_down(self) -> None:
         self.assertEqual(_doctor_device_blocks(None, None, None), {})
@@ -10484,7 +10633,6 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
                 "timecapsulesmb.checks.doctor_steps.check_smb_port": mock.Mock(
                     return_value=CheckResult("PASS", "SMB reachable at fd00::2:445"),
                 ),
-                "timecapsulesmb.checks.smb.command_exists": mock.Mock(return_value=True),
                 "timecapsulesmb.checks.smb.run_local_capture": mock.Mock(side_effect=fake_smbclient),
             },
         )

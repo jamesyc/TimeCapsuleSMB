@@ -484,6 +484,23 @@ class CliDoctorTests(CliTestCase):
         self.assertIn("Doctor failures:", telemetry_error)
         self.assertNotIn("preflight_error=doctor pre-inspection failed", telemetry_error)
 
+    def test_doctor_passes_its_connection_to_checks(self) -> None:
+        output = io.StringIO()
+        values = self.make_valid_env()
+        command_context = FakeCommandContext()
+
+        with tempfile.NamedTemporaryFile() as env_file:
+            env_path = Path(env_file.name)
+            with mock.patch("timecapsulesmb.cli.doctor.load_env_config", return_value=self.make_app_config(values, path=env_path)):
+                with mock.patch("timecapsulesmb.cli.doctor.CommandContext", side_effect=command_context.opened_as):
+                    with mock.patch("timecapsulesmb.cli.doctor.run_doctor_checks", return_value=([], False)) as checks_mock:
+                        with redirect_stdout(output):
+                            rc = doctor.main([])
+
+        self.assertEqual(rc, 0)
+        checks_kwargs = checks_mock.call_args.kwargs
+        self.assertIs(checks_kwargs["connection"], command_context.connection)
+
     def test_doctor_passes_its_connection_and_probe_state_to_checks(self) -> None:
         output = io.StringIO()
         values = self.make_valid_env()

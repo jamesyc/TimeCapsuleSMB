@@ -807,19 +807,24 @@ class CliMaintenanceTests(CliTestCase):
         self.assertIn("No mounted HFS volumes found; removing flash hooks and runtime state only.", output.getvalue())
 
     def test_uninstall_ends_by_saying_what_it_removed_and_what_may_remain(self) -> None:
-        # The warning before the removal has scrolled by; the last line must
-        # not claim more than what is gone.
+        # The warnings before and during the removal have scrolled by; the
+        # last line must not claim more than what is gone.
         remains = " Files may remain on a disk the device could not use."
         everything = "Removed managed payload, flash hooks, and runtime state."
         no_disk = "Removed the flash hooks and runtime state."
         mounted = "Removed the managed payload from the mounted disks, the flash hooks, and runtime state."
-        usb = "/Volumes/dk5/.samba4"
+        others = "Removed the managed payload from the other disks, the flash hooks, and runtime state."
+        internal, usb = "/Volumes/dk2/.samba4", "/Volumes/dk5/.samba4"
         unread = maintenance_service.UNINSTALL_DISKS_UNREAD
-        for name, payload_dirs, unreached, expected in (
-            ("every disk", [usb], (), everything),
-            ("no list of disks", [usb], (unread,), mounted + remains),
-            ("no list of disks and none mounted", [], (unread,), no_disk + remains),
-            ("no disk at all", [], (), no_disk),
+        for name, payload_dirs, unreached, refused, expected in (
+            ("every disk", [usb], (), [], everything),
+            ("no list of disks", [usb], (unread,), [], mounted + remains),
+            ("no list of disks and none mounted", [], (unread,), [], no_disk + remains),
+            ("no disk at all", [], (), [], no_disk),
+            ("one of two disks refused", [internal, usb], (), [internal], others),
+            ("the only disk refused", [usb], (), [usb], no_disk),
+            ("both disks refused", [internal, usb], (), [internal, usb], no_disk),
+            ("one refused, others out of reach", [usb], (unread,), [usb], no_disk + remains),
         ):
             output = io.StringIO()
             plan = replace(
@@ -827,12 +832,15 @@ class CliMaintenanceTests(CliTestCase):
                                      payload_dirs, reboot_after_uninstall=False),
                 unreached=unreached)
 
+            def remove(_connection, plan, *, callbacks, refused=refused) -> None:
+                plan.refused_dirs.extend(refused)
+
             with self.subTest(name), ExitStack() as stack:
                 stack.enter_context(mock.patch("timecapsulesmb.cli.uninstall.load_env_config",
                                                return_value=self.make_app_config(self.make_valid_env())))
                 self._patch_mast_volume_flow(stack, "uninstall", mounted_volumes=(), read_volumes=())
                 stack.enter_context(mock.patch("timecapsulesmb.cli.uninstall.prepare_uninstall", return_value=plan))
-                stack.enter_context(mock.patch("timecapsulesmb.cli.uninstall.remote_uninstall_payload"))
+                stack.enter_context(mock.patch("timecapsulesmb.cli.uninstall.remote_uninstall_payload", remove))
                 with redirect_stdout(output):
                     self.assertEqual(uninstall.main(["--no-reboot"]), 0)
                 said = [line for line in output.getvalue().splitlines() if line.startswith("Removed ")]
@@ -944,7 +952,7 @@ class CliMaintenanceTests(CliTestCase):
         self.assertNotIn("up_timeout_seconds", reboot_spy.call_args.kwargs)  # the 600 s default
         self.assertEqual(self.device.calls.count("request"), 1)
         text = output.getvalue()
-        self.assertIn("Mounted HFS volume: /dev/dk2 on /Volumes/dk2", text)
+        self.assertIn("HFS volume: /dev/dk2 on /Volumes/dk2", text)
         # The warning comes before the repair starts.
         self.assertLess(text.index(maintenance_service.FSCK_DURATION_WARNING), text.index("--- fsck_hfs /dev/dk2 ---"))
         self.assertIn("Device is back online.", text)
@@ -1306,9 +1314,9 @@ class CliMaintenanceTests(CliTestCase):
         self.assertIn("umount -f /Volumes/dk5", remote_cmd)
         self.assertIn("fsck_hfs -fy /dev/dk5", remote_cmd)
         text = output.getvalue()
-        self.assertIn("Mounted HFS volumes:", text)
+        self.assertIn("HFS volumes:", text)
         self.assertIn("2. /dev/dk5 on /Volumes/dk5 (External, external)", text)
-        self.assertIn("Mounted HFS volume: /dev/dk5 on /Volumes/dk5", text)
+        self.assertIn("HFS volume: /dev/dk5 on /Volumes/dk5", text)
 
     def test_fsck_volume_prompt_without_input_names_the_volume_option(self) -> None:
         values = self.make_valid_env()
@@ -1367,7 +1375,7 @@ class CliMaintenanceTests(CliTestCase):
 
         self.assertEqual(rc, 0)
         self.assertIn("fsck_hfs -fy /dev/dk5", run_ssh_mock.call_args.args[1])
-        self.assertNotIn("Mounted HFS volumes:", output.getvalue())
+        self.assertNotIn("HFS volumes:", output.getvalue())
 
     def test_fsck_reboot_no_down_emits_failure_stage(self) -> None:
         output = io.StringIO()

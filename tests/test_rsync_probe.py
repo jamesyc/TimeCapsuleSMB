@@ -18,6 +18,7 @@ from timecapsulesmb.device.probe import (
     probe_managed_rsync_conn,
     probe_managed_runtime_once_conn,
 )
+from timecapsulesmb.transport.errors import SshCommandTimeout
 from timecapsulesmb.transport.ssh import SshConnection
 
 DAEMON = '40 S rsync /mnt/Memory/samba4/sbin/rsync --daemon --no-detach --config=/mnt/Memory/samba4/etc/rsyncd.conf'
@@ -201,3 +202,12 @@ def test_disabled_rsync_ignores_an_unreadable_rsync(device):
     run = device
     result, _ = run([process(CLIENT, argv='unreadable')], enabled=False)
     assert result.ready, result.lines
+
+
+def test_a_probe_that_times_out_says_nothing_else_of_rsync():
+    # Whether the script does, or the smb.conf read ahead of it.
+    slow, conf = SshCommandTimeout("slow"), subprocess.CompletedProcess([], 0, "", "")
+    for answers in ([slow], [conf, slow]):
+        with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=answers):
+            result = probe_managed_rsync_conn(SshConnection("root@10.0.0.2", "pw", ""))
+        assert (result.ready, result.lines) == (False, ("FAIL:managed rsync readiness probe timed out",))

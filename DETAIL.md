@@ -200,10 +200,13 @@ Releases before native storage kept Mac metadata in `.samba4/private/xattr.tdb` 
 - A disk that is not attached keeps its rows in the database. Attach it and deploy again to migrate them.
 - Doctor lists a legacy database that is still there, as information: some of its metadata is not migrated yet.
 - `xattr.tdb.migration-progress.json`, beside the database, lists the finished volumes so later deploys skip them. If it is lost, the next deploy scans those volumes again.
-- The migration keeps 21 bytes per database row in the device's memory. If the device cannot spare that much (its free memory, less an eighth of its RAM), deploy stops migrating, finishes the install and says so. The database stays as it was, and the next deploy tries again. If memory runs short while copying, metadata not copied yet is not visible over SMB. If it runs short during cleanup, everything was copied and only the old database is left.
 - Rows for files that are gone from a fully scanned disk are kept: the database is renamed `xattr.tdb.orphaned.N`. Only Uninstall and Wipe Internal Disk delete these files.
+- The migration keeps 21 bytes per database row in the device's memory. If the device cannot spare that much for all databases together (its free memory, less an eighth of its RAM), deploy sets the oldest one aside and tries again with the rest. Setting aside renames a database to `xattr.tdb.orphaned.N`, so later deploys do not read it.
+- If the migration crashes while it reads a database, or finds a damaged record in one, deploy sets that one and all older ones aside and goes on with the newer ones. It sets all of them aside when it cannot tell which one failed, cannot open one, or fails during cleanup. Deploy finishes the install either way and names the databases it set aside. Metadata that only they held and that was not copied yet is not visible over SMB. During cleanup that is only metadata for disks that are not attached.
+- After a crash or a damaged database, deploy first looks for disk errors in the kernel log. If the disk has any, the install stops and says the disk is probably failing.
+- To try a renamed database again, rename it back to `xattr.tdb` and deploy. The migration takes the database's values as the right ones, so tags and other metadata changed over SMB since then go back to the old values.
 - A value too large for HFS stays where it was, in a set-aside database or in its `._` file, which Samba hides. macOS sandbox containers carry such values (8-41 KB `com.apple.data-container-personality`). Deploy lists them when it finishes.
-- The logs are `.samba4/logs/xattr-migration-copy.log` and `xattr-migration-cleanup.log`. A damaged `._` file or database stops the deploy before anything is changed.
+- The logs are `.samba4/logs/xattr-migration-copy.log` and `xattr-migration-cleanup.log`. A damaged `._` file stays as it is, and deploy lists it.
 
 ## How we use Apple's mDNSResponder
 
@@ -812,9 +815,10 @@ Run it when doctor or a failure points at the filesystem, or before a deploy to 
 Steps:
 - It reads the disk list and partition tables without mounting or changing anything.
 - It refuses a failed Seagate internal disk, which reports exactly 3950 MiB (FAQ.md, "A Seagate disk reports 3.86 GB"), any other internal disk that reports under 15 GB with no partitions (a drive misreporting its size; Apple's erase would format it at that size), a disk the firmware has lost, and any disk while Apple's disk service is busy. It also refuses while another disk has Apple's APconfig, APswap or APdata partitions, because Apple's erase would format that disk instead. Unplug such a USB disk first. It never wipes a USB disk.
+- If the device lists no internal disk, it stops. On a Time Capsule, unplug the device for 10 seconds and plug it back in, because the kernel looks for the internal disk only while it starts.
 - It asks, with No as the default, naming the disk and what is on it, and warns when the disk shows signs of failing.
 - It stops file sharing, zeroes both ends of the disk, checks the writes, and asks for the Quick erase. The new disk gets APconfig, APswap and APdata partitions, and the volume keeps its old name when it can, else "Data".
-- It waits up to 30 minutes for the format, reboots, checks the new volume, and starts file sharing again. If the wiped disk held the Samba files, run `tcapsule deploy` next.
+- It waits up to 30 minutes for the format, reboots, checks the new volume, and starts file sharing again. If the device restarts without finding the disk at all, the disk is already formatted: power-cycle the device and do not wipe again. If the wiped disk held the Samba files, run `tcapsule deploy` next.
 
 Arguments:
 - `--config PATH`: use another config
@@ -838,10 +842,10 @@ Arguments:
 - `--config PATH`: use another config
 - `--mount-wait SECONDS`: how long each volume mount may take, `30` by default
 - `--no-wait`: request the reboot and return without checking the result
-- `--yes`: do not ask before rebooting
+- `--yes`: do not ask before rebooting, or when a disk may be failing
 - `--no-input`: fail instead of asking; an uninstall that reboots then needs `--yes`
 - `--no-reboot`: remove the files without rebooting
-- `--dry-run`: print the plan without changing the device
+- `--dry-run`: print the plan without connecting to the device
 - `--json`: print the dry-run plan as JSON; requires `--dry-run`
 
 `uninstall` does not turn Apple's AFP or SMB settings back on.
@@ -967,6 +971,8 @@ Where to start:
 - the manager's verdicts (`payload=missing`, `damaged`, `unreadable`, `unmounted=`; see [Native manager](#native-manager)); any of them is doctor's whole result
 - this boot's kernel disk errors, reported as the cause (`disk_failing`) when Samba is off
 - each disk's SMART status and volume sizes as AirPort Utility shows them; a failing SMART status is a warning
+- a disk being checked (`disk_check_running`) or formatted (`disk_format_running`), as information: a restart would interrupt it
+- a process list that came back incomplete twice (`process_list_unreadable`), as a warning. A disk check or a stuck process could then be missed
 - debug logging: a warning while it is on, because it slows the device down
 - processes stuck in the kernel, a disk that has stopped responding (`disk_not_responding`), and processes stuck waiting for kernel memory (`kernel_memory_low`)
 - Apple ACPd's health (see [Firmware problems](#firmware-problems))
@@ -1017,8 +1023,8 @@ Run it after setup, after a deploy, and after a reboot.
 - checks the free space on flash, with a small margin
 - uploads `smbd`, `rsync` and `rsyncd.conf` to the payload, and the `service` image, `boot.sh` and `dfree.sh` to flash
 - checks the uploaded sizes and sets file and directory permissions, then runs `sync`
-- names a write the device refuses by the device's own answer, in every step that writes the payload, the flash files, `tcapsulesmb.conf` or `rc.local`. An HFS volume that fills up during the upload gives `deploy_disk_filled_up`. An input/output error gives `disk_failing` when the kernel logged disk errors this boot, and `deploy_disk_io_error` otherwise. A read-only volume, or a folder `mkdir` could not create there, gives `deploy_disk_refused_folder`. Both of those cards offer Disk Repair after running the install again. A full flash gives `insufficient_flash_space`. Any other error, such as one on `/mnt/Memory`, is shown as the device printed it
-- uses a code of its own when Apple's AirPort service does not return the disk list once Samba is stopped, `deploy_disks_unreadable`, because its card says that Samba is not running now
+- names a write the device refuses by the device's own answer, in every step that writes the payload, the flash files, `tcapsulesmb.conf` or `rc.local`. An HFS volume that fills up during the upload gives `deploy_disk_filled_up`. An input/output error gives `disk_failing` when the kernel logged disk errors this boot, and `deploy_disk_io_error` otherwise. A read-only volume, or a folder `mkdir` could not create there, gives `deploy_disk_refused_folder`. Both of those cards offer Disk Repair after running the install again. A full flash gives `insufficient_flash_space`. An input/output error on the flash, or a flash that has become read-only, gives `flash_write_failed`, and repairing the disk does not help with it. Any other error, such as one on `/mnt/Memory`, is shown as the device printed it
+- uses two codes of its own once Samba is stopped, because their cards say that Samba is not running now: `deploy_disks_unreadable` when Apple's AirPort service does not return the disk list, and `deploy_cannot_start_programs` when the device cannot start another program
 - uploads no password files; the device writes them to RAM at boot from the AirPort password (`syPW`). So when SSH rejects a password the AirPort service accepts, the device may not have applied its current password yet. Deploy, Activate, flash, configure, uninstall, Wipe Internal Disk, Disk Repair, `set-ssh` and Checkup all say so (`ssh_password_not_applied`), and a restart applies it
 - writes the new `/mnt/Flash/tcapsulesmb.conf` and `rc.local` last, then runs `sync` again
 - reboots
@@ -1073,6 +1079,7 @@ Sending:
 Uninstall:
 - stops the manager first, so it cannot restart `smbd` during removal
 - mounts the current `MaSt` HFS volumes and removes `.samba4` from each
+- if the device does not return its disk list, warns and removes `.samba4` from the volumes that are already mounted. Files may remain on a disk that was not mounted, and running uninstall again later removes them. If ACPd does not answer at all or a disk has stopped responding, uninstall still refuses
 - with no HFS volume mounted, still removes the loader files and runtime state, and reports that only flash and RAM were cleaned
 - removes the loader files under `/mnt/Flash`, the RAM runtime, and compatibility symlinks, but not a firmware bank changed by `flash --patch`
 - asks before rebooting

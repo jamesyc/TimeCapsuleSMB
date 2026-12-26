@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -124,6 +124,17 @@ class UninstallPlan:
     # What the removal could not reach, for the app's result
     # (services.maintenance.prepare_uninstall).
     unreached: tuple[Summary, ...] = ()
+    # Each volume's name, by its root; the root itself for one without a name.
+    disk_names: dict[str, str] = field(default_factory=dict)
+    # Set by the removal: the payload folders a disk refused to delete, such
+    # as a failing one. They hold nothing that starts, so the uninstall goes on
+    # and the check after the restart does not look for them.
+    refused_dirs: list[str] = field(default_factory=list)
+
+    @property
+    def refused_disks(self) -> tuple[str, ...]:
+        return tuple(self.disk_names.get(root, root) for root, payload_dir in zip(self.volume_roots, self.payload_dirs)
+                     if payload_dir in self.refused_dirs)
 
 
 RUNTIME_ACTIVATION_CHECKS = [
@@ -428,7 +439,6 @@ def build_uninstall_plan(
             # removes everything, so it stops the migrator instead of waiting.
             StopIdleJobsAction(),
             RemovePathsAction((
-                *payload_dirs,
                 *flash_targets.values(),
                 "/mnt/Flash/mdns-advertiser",
                 "/mnt/Flash/mdns",
@@ -438,6 +448,9 @@ def build_uninstall_plan(
                 "/root/tc-netbsd4le",
                 "/root/tc-netbsd4be",
             )),
+            # After the boot hook, and each disk apart: one that refuses keeps
+            # neither the hook nor another disk's files.
+            *(RemovePathsAction((payload_dir,), best_effort=True) for payload_dir in payload_dirs),
         ],
         reboot_required=reboot_after_uninstall,
         wait_after_reboot=wait_after_reboot,

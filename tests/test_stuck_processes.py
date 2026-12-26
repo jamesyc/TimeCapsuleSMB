@@ -345,8 +345,10 @@ class DiskJobsRunningTests(unittest.TestCase):
     command line for them."""
 
     def test_every_fsck_program_is_a_disk_check_whatever_its_state(self) -> None:
-        # A repair is busy on the disk: in D for moments, running, or asleep between reads.
-        for name, stat in (("fsck_hfs", "D"), ("fsck_hfs", "R"), ("fsck_msdos", "S"), ("fsck_exfat", "S"), ("fsck", "I")):
+        # A repair is busy on the disk: in D for moments, running, or asleep
+        # between reads. So is a format, which a restart would cut off too.
+        for name, stat in (("fsck_hfs", "D"), ("fsck_hfs", "R"), ("fsck_msdos", "S"), ("fsck_exfat", "S"), ("fsck", "I"),
+                           ("newfs_hfs", "D"), ("newfs_hfs", "S")):
             with self.subTest(name=name, stat=stat):
                 listing = ps_row(4211, name, ppid=4200, stat=stat, sl=2, wchan="biowait" if stat == "D" else "-")
                 self.assertEqual([(p.pid, p.ucomm) for p in disk_jobs_running(listing)], [(4211, name)])
@@ -363,7 +365,7 @@ class DiskJobsRunningTests(unittest.TestCase):
     def test_a_reaped_checker_or_another_program_is_not_a_disk_check(self) -> None:
         for listing in (
             ps_row(4211, "fsck_hfs", ppid=379, stat="Z"),
-            ps_row(4212, "newfs_hfs", ppid=379, stat="D", wchan="biowait"),
+            ps_row(4212, "newfs_hfs", ppid=379, stat="Z"),
             ps_row(4213, "mount_hfs", ppid=379, stat="S"),
             ps_row(4214, "xfsck", stat="S"),
             "",
@@ -371,8 +373,8 @@ class DiskJobsRunningTests(unittest.TestCase):
             with self.subTest(listing=listing):
                 self.assertEqual(disk_jobs_running(listing), [])
 
-    def test_diskds_erase_format_and_mount_steps_count_when_asked(self) -> None:
-        # Wipe Internal Disk asks: it would cut them off. Only diskd's own
+    def test_diskds_other_erase_and_mount_steps_count_when_asked(self) -> None:
+        # Wipe Internal Disk asks: it writes the disk itself. Only diskd's own
         # count, through its sh too, so our own gpt never looks like an erase.
         listing = "\n".join([
             ps_row(379, "diskd", "/usr/libexec/diskd -i lo0 -d local.", stat="S"),
@@ -386,7 +388,7 @@ class DiskJobsRunningTests(unittest.TestCase):
         ])
         self.assertEqual([p.describe() for p in disk_jobs_running(listing, diskd_jobs=True)],
                          ["newfs_hfs (pid 501)", "mount_hfs (pid 502)", "fsck_hfs (pid 602)"])
-        self.assertEqual([p.describe() for p in disk_jobs_running(listing)], ["fsck_hfs (pid 602)"])
+        self.assertEqual([p.describe() for p in disk_jobs_running(listing)], ["newfs_hfs (pid 501)", "fsck_hfs (pid 602)"])
 
 
 class ListedWithoutCommandLinesTests(unittest.TestCase):

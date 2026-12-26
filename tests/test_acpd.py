@@ -146,7 +146,7 @@ class AcpdAnswersTests(unittest.TestCase):
         for call in run.call_args_list:
             self.assertEqual(acp_key(call.args[1]), "syUT")
             self.assertEqual(call.kwargs, {
-                "check": False, "name": "/usr/bin/acp -q syUT", "timeout": acpd.ACPD_SSH_TIMEOUT_SECONDS})
+                "check": False, "raise_no_answer": False, "name": "/usr/bin/acp -q syUT", "timeout": acpd.ACPD_SSH_TIMEOUT_SECONDS})
         return result, run
 
     def test_one_hex_line_is_an_answer_whatever_the_exit_status(self) -> None:
@@ -427,11 +427,11 @@ class RestartVerdictTests(unittest.TestCase):
 
 class ReadProcessesTests(unittest.TestCase):
     def test_one_listing_is_read(self) -> None:
-        with mock.patch("timecapsulesmb.device.acpd.run_ssh", return_value=completed(STUCK_BEFORE_REBOOT)):
+        with mock.patch("timecapsulesmb.device.probe.run_ssh", return_value=completed(STUCK_BEFORE_REBOOT)):
             self.assertEqual(REAL_READ_PROCESSES(CONNECTION), STUCK_BEFORE_REBOOT)
 
     def test_a_listing_that_does_not_answer_is_empty(self) -> None:
-        with mock.patch("timecapsulesmb.device.acpd.run_ssh", side_effect=SshCommandTimeout("timed out")):
+        with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=SshCommandTimeout("timed out")):
             self.assertEqual(REAL_READ_PROCESSES(CONNECTION), "")
 
 

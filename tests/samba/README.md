@@ -202,7 +202,7 @@ bytes per row, it stops after counting with `ENOMEM` and the database
 unchanged; with exactly enough it reads every row, re-arms the stall guard
 once per 1,024 records in each pass, and reports the memory it had to deploy.
 Through the program's own entry, too little memory exits 5 (`TC_MEMORY_EXIT`,
-which deploy takes as "install without migrating") and a malformed key still
+which makes deploy set the database aside) and a malformed key still
 exits 4. On NetBSD 4 a process of its own lowers its data limit below the
 keys' size: phkmalloc refuses the array, and the status is still 5. Only the
 little-endian device runs this; the big-endian lane builds the driver, but no

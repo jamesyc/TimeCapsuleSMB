@@ -7,6 +7,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from contextlib import contextmanager
@@ -380,6 +381,15 @@ class SSHTransportTests(unittest.TestCase):
             str(exc.exception),
             "Timed out waiting for ssh command to finish: /bin/sh -c 'echo one echo two'",
         )
+
+    def test_run_ssh_timeout_error_uses_the_name_the_caller_gave(self) -> None:
+        # Instead of the shell around the program.
+        connection = ssh_transport.SshConnection("root@10.0.0.2", "", "")
+        with mock.patch("timecapsulesmb.transport.ssh._ssh_option_supported", return_value=True), \
+                mock.patch("timecapsulesmb.transport.ssh.run_process", side_effect=subprocess.TimeoutExpired("ssh", 3)):
+            with self.assertRaises(ssh_transport.SshCommandTimeout) as raised:
+                ssh_transport.run_ssh(connection, "/bin/sh -c 'echo start; acp -q MaSt; echo end'", timeout=3, name="acp -q MaSt")
+        self.assertEqual(str(raised.exception), "Timed out waiting for ssh command to finish: acp -q MaSt")
 
     def test_summarize_remote_command_truncates_long_commands(self) -> None:
         summary = ssh_transport._summarize_remote_command("x" * (ssh_transport.REMOTE_COMMAND_SUMMARY_LIMIT + 20))
@@ -1316,22 +1326,63 @@ class SharedConnectionTests(unittest.TestCase):
         self.assertFalse(diagnostics.authenticated)
         self.assertIsInstance(diagnostics.error, ssh_transport.SshAuthenticationError)
 
-    def test_remote_exit_255_over_a_shared_session_is_the_commands_status(self) -> None:
-        run = SSHTransportTests.ssh_runs((255, "remote said no\n", MUX_SESSION_LOG))
-        with mock.patch("timecapsulesmb.transport.ssh.run_process", side_effect=run) as ran:
-            proc = ssh_transport.run_ssh(
-                ssh_transport.SshConnection("root@device", "pw", ""), "exit 255", check=False,
-            )
-        self.assertEqual(proc.returncode, 255)
-        self.assertEqual(proc.stdout, "remote said no\n")
-        self.assertEqual(ran.call_count, 1)
+    def test_status_255_over_a_shared_session_is_no_answer(self) -> None:
+        # ssh's own status for a dropped session, and what it gives for a
+        # killed remote shell. The command may have run, so it is not sent again.
+        connection = ssh_transport.SshConnection("root@device", "pw", "")
+        for wanted in (True, False):
+            run = SSHTransportTests.ssh_runs((255, "half an answer\n", MUX_SESSION_LOG))
+            with self.subTest(raise_no_answer=wanted), \
+                    mock.patch("timecapsulesmb.transport.ssh.run_process", side_effect=run) as ran:
+                if wanted:
+                    with self.assertRaises(ssh_transport.SshConnectionLostError) as raised:
+                        ssh_transport.run_ssh(connection, "x", check=False)
+                    # Half an answer would read as what went wrong.
+                    self.assertEqual(str(raised.exception),
+                                     "The SSH connection to the device ended before the command finished.")
+                else:
+                    proc = ssh_transport.run_ssh(connection, "x", check=False, raise_no_answer=False)
+                    self.assertEqual((proc.returncode, proc.stdout), (255, "half an answer\n"))
+                self.assertEqual(ran.call_count, 1)
+
+    def test_every_runner_says_the_same_of_a_lost_connection(self) -> None:
+        # What a command had printed by then can be a password.
+        connection = ssh_transport.SshConnection("root@device", "pw", "")
+        ended = subprocess.CompletedProcess(["ssh"], 255, b"secret half", b"secret words\n")
+        with tempfile.NamedTemporaryFile() as source:
+            source.write(b"payload")
+            source.flush()
+            for name, run in (
+                ("run_ssh", lambda: ssh_transport.run_ssh(connection, "x")),
+                ("run_ssh_input", lambda: ssh_transport.run_ssh_input(connection, "x", input_bytes=b"y")),
+                ("run_ssh_capture_bytes", lambda: ssh_transport.run_ssh_capture_bytes(connection, "x")),
+                ("upload_file", lambda: ssh_transport.upload_file(connection, Path(source.name), "/mnt/Flash/service")),
+            ):
+                with self.subTest(name), \
+                        mock.patch("timecapsulesmb.transport.ssh.run_process",
+                                   side_effect=SSHTransportTests.completed_run(ended)), \
+                        self.assertRaises(ssh_transport.SshConnectionLostError) as raised:
+                    run()
+                self.assertEqual(str(raised.exception),
+                                 "The SSH connection to the device ended before the command finished.")
+        # A caller that judges the status itself still gets it.
+        with mock.patch("timecapsulesmb.transport.ssh.run_process", side_effect=SSHTransportTests.completed_run(ended)):
+            self.assertEqual(ssh_transport.run_ssh_input(connection, "x", raw_remote_status=True).returncode, 255)
+
+    def test_a_failed_command_tells_a_lost_connection_from_the_devices_refusal(self) -> None:
+        for status, lost in ((255, True), (1, False)):
+            run = SSHTransportTests.ssh_runs((status, "Connection to 10.0.0.2 closed by remote host.\n", MUX_SESSION_LOG))
+            with self.subTest(status=status), mock.patch("timecapsulesmb.transport.ssh.run_process", side_effect=run), \
+                    self.assertRaises(ssh_transport.SshError) as raised:
+                ssh_transport.run_ssh(ssh_transport.SshConnection("root@device", "pw", ""), "rm x")
+            self.assertEqual(isinstance(raised.exception, ssh_transport.SshConnectionLostError), lost)
 
     def test_rc_255_with_neither_login_nor_shared_session_is_a_client_failure(self) -> None:
         run = SSHTransportTests.ssh_runs(
             (255, "", "debug1: auto-mux: Trying existing master\nConnection closed by 10.0.0.2 port 22\n"),
         )
         with mock.patch("timecapsulesmb.transport.ssh.run_process", side_effect=run):
-            with self.assertRaises(ssh_transport.SshError):
+            with self.assertRaises(ssh_transport.SshConnectionLostError):
                 ssh_transport.run_ssh(ssh_transport.SshConnection("root@device", "pw", ""), "true", check=False)
 
     def test_piped_commands_use_the_shared_connection(self) -> None:
@@ -1743,6 +1794,16 @@ class ClientHostsLineTests(unittest.TestCase):
         proc = self.run_prefixed("192.168.1.170 50065 22", "echo out; exit 5", hosts=self.dir / "missing-dir" / "hosts")
 
         self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (5, b"out\n", b""))
+
+    def test_a_failing_cat_is_silent_and_the_command_still_runs(self) -> None:
+        # Only cat's own fork was refused, or it was killed: no line is known
+        # to be there, so one more is written, and nothing else shows.
+        self.hosts.chmod(0o200)
+        proc = self.run_prefixed("192.168.1.170 50065 22")
+        self.hosts.chmod(0o600)
+
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (3, b"out\n", b""))
+        self.assertTrue(self.hosts.read_text().startswith(self.APPLE_HOSTS))
 
     def test_callers_stdin_and_binary_stdout_pass_through(self) -> None:
         payload = b"\x00binary\xff\npayload"

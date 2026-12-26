@@ -1,14 +1,22 @@
 """The fsck, uninstall and activation steps the CLI and the app share."""
 from __future__ import annotations
 
+import re
+
 import subprocess
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
 from timecapsulesmb.services.reboot import unplug_if_on_network_note
 from timecapsulesmb.core.error_codes import ErrorCode
-from timecapsulesmb.deploy.executor import FLUSH_REMOTE_FILESYSTEMS_COMMAND, remote_uninstall_payload
+from timecapsulesmb.deploy.commands import REMOVAL_REFUSED_LINE
+from timecapsulesmb.deploy.executor import (
+    FLUSH_REMOTE_FILESYSTEMS_COMMAND,
+    remote_uninstall_payload,
+    uninstall_files_left,
+)
 from timecapsulesmb.deploy.verify import VerificationResult
 from timecapsulesmb.device.errors import DeviceError, RsyncNotRunningError
 from timecapsulesmb.device.storage import UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER
@@ -33,15 +41,16 @@ from timecapsulesmb.services.maintenance import (
     FsckOutcome,
     FSCK_PHASES,
     FSCK_NOT_UNMOUNTED_LINE,
+    FSCK_CANNOT_START_MESSAGE,
     FSCK_NOT_UNMOUNTED_MESSAGE,
     FSCK_OUTPUT_TAIL_LINE_CHARS,
     FSCK_OUTPUT_TAIL_LINES,
     FSCK_REMOTE_COMMAND_TIMEOUT_SECONDS,
     FSCK_SESSION_DROPPED_MESSAGE,
-    UNINSTALL_DISKS_UNREAD,
     UNINSTALL_FILES_REMAIN_MESSAGE,
     UNINSTALL_REBOOT_NO_DOWN_MESSAGE,
     FsckTarget,
+    UNINSTALL_DISKS_UNREAD,
     prepare_uninstall,
     reboot_after_uninstall,
     build_remote_fsck_script,
@@ -182,14 +191,18 @@ class RunFsckTests(FsckHarness, unittest.TestCase):
                     self.assertNotIn("request", self.last_device.calls)
 
     def test_a_stuck_disk_check_keeps_its_own_code(self) -> None:
-        from timecapsulesmb.device.disk_errors import disk_stall_code
-        from timecapsulesmb.device.processes import disk_io_stalls
-
         row = "  4211 4200 4200 D 127 biowait 1:12.04 fsck_hfs"
         with self.stalled(row), self.assertRaises(DeviceError) as raised:
             self.run_fsck("tcapsule-fsck: fsck_hfs exit status 0\n", reboot=False)
-        self.assertEqual(raised.exception.code, disk_stall_code(disk_io_stalls(row)))
-        self.assertNotEqual(raised.exception.code, ErrorCode.DISK_NOT_RESPONDING)
+        self.assertEqual(raised.exception.code, ErrorCode.DISK_CHECK_NOT_RESPONDING)
+
+    def test_a_device_that_cannot_start_a_process_is_refused_before_anything_stops(self) -> None:
+        with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value="sh: Cannot fork\n"), \
+                self.assertRaises(DeviceError) as raised:
+            self.run_fsck("tcapsule-fsck: fsck_hfs exit status 0\n", reboot=False)
+        self.assertEqual(raised.exception.code, ErrorCode.DEVICE_CANNOT_START_PROGRAMS)
+        self.assertIn("Nothing was changed.", str(raised.exception))
+        self.assertNotIn("run_ssh", self.last_device.calls)
 
     def test_a_busy_disk_or_an_unread_process_list_goes_on_to_the_script(self) -> None:
         # A process waiting briefly on the disk is not stuck; a list that did
@@ -219,7 +232,7 @@ class RunFsckTests(FsckHarness, unittest.TestCase):
         kwargs = dict(run_ssh.call_args.kwargs)
         self.assertTrue(callable(kwargs.pop("on_line")))
         # On a terminal, so that fsck_hfs writes each step as it starts.
-        self.assertEqual(kwargs, {"check": False, "timeout": FSCK_REMOTE_COMMAND_TIMEOUT_SECONDS, "tty": True})
+        self.assertEqual(kwargs, {"check": False, "raise_no_answer": False, "timeout": FSCK_REMOTE_COMMAND_TIMEOUT_SECONDS, "tty": True})
         # The reboot is one ACP request from the host, after fsck has reported.
         self.assertEqual(device.calls[:4], ["run_ssh", "read", "sleep 1", "request"])
         self.assertEqual(device.calls.count("request"), 1)
@@ -425,6 +438,9 @@ class RunFsckTests(FsckHarness, unittest.TestCase):
             (f"{unreadable}\n{stop_stuck_line(41, 'service', sl=3)}\n", None, FSCK_DID_NOT_RUN_MESSAGE, "stop_busy"),
             (stuck_stop_output("service", 33, stat="S", sl=4, wchan="wait"), None, FSCK_DID_NOT_RUN_MESSAGE, "stop_busy"),
             ("process smbd did not stop\n", None, FSCK_DID_NOT_RUN_MESSAGE, None),
+            # sh ends there, so nothing after it ran; earlier it is only a log line.
+            ("sh: Cannot fork\n", ErrorCode.DEVICE_CANNOT_START_PROGRAMS, FSCK_CANNOT_START_MESSAGE, None),
+            ("sh: Cannot fork\nprocess smbd did not stop\n", None, FSCK_DID_NOT_RUN_MESSAGE, None),
         )
         for stdout, code, message, telemetry in cases:
             with self.subTest(stdout=stdout):
@@ -749,7 +765,7 @@ class RunFsckOnNetbsd4Tests(FsckHarness, unittest.TestCase):
     def test_runtime_kept_off_by_a_stuck_disk_keeps_its_code(self) -> None:
         # The repair finished, but a process stuck on the disk keeps the manager
         # from staging anything: that is why file sharing did not come back.
-        from timecapsulesmb.device.disk_errors import DISK_NOT_RESPONDING_MESSAGE
+        from timecapsulesmb.device.held_up import DISK_NOT_RESPONDING_MESSAGE
 
         stalled = "  421 379 39 D 127 biolock 0:00.00 mount_hfs"
         outcome, recorder, _device, _runtime = self.netbsd4(runtime=FakeInstalledRuntime(disk_stall_listing=stalled))
@@ -943,7 +959,7 @@ class UninstallTests(unittest.TestCase):
     def prepare(self, *, dry_run: bool = False, reboot: bool = True, wait: bool = True, volume_roots=("/Volumes/dk2",),
                 guard: BaseException | None = None):
         recorder = RecordingCallbacks()
-        volumes = [SimpleNamespace(volume_root=root) for root in volume_roots]
+        volumes = [SimpleNamespace(volume_root=root, name="") for root in volume_roots]
         calls = mock.Mock()
         calls.mount.return_value = volumes
         calls.guard.side_effect = guard
@@ -1009,18 +1025,26 @@ class UninstallTests(unittest.TestCase):
                 self.assertEqual([str(line) for line in recorder.messages], [UNINSTALL_DISKS_UNREAD.text])
                 self.assertIs(recorder.fields["uninstall_disks_unread"], True)
 
-    def test_a_session_lost_reading_the_mounted_volumes_stops_the_uninstall(self) -> None:
+    def test_a_session_lost_reading_the_mounted_volumes_costs_one_more_read(self) -> None:
         # Taken for a device with nothing mounted, it left the files on the
-        # disks without a word. Without a plan nothing is removed, so it can
-        # run again.
+        # disks without a word.
         unread = DeviceError("no list", code=ErrorCode.DISKS_UNREADABLE)
-        lost = subprocess.CompletedProcess([], 255, b"Connection to 10.0.0.2 closed by remote host.", b"")
-        with mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", side_effect=unread), \
-                mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
-                mock.patch("timecapsulesmb.transport.ssh._run_ssh", return_value=lost), \
-                self.assertRaises(SshConnectionLostError):
-            prepare_uninstall(CONNECTION, dry_run=False, reboot=True, wait=True, mount_wait=13,
-                              callbacks=RecordingCallbacks().callbacks)
+        lost = SshConnectionLostError("closed")
+        table = subprocess.CompletedProcess([], 0, "/dev/dk2 on /Volumes/dk2 type hfs (local)\n", "")
+        for name, answers in (("once", [lost, table]), ("twice", [lost, lost])):
+            with self.subTest(name), \
+                    mock.patch("timecapsulesmb.services.storage.read_mast_volumes_conn", side_effect=unread), \
+                    mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
+                    mock.patch("timecapsulesmb.device.storage.run_ssh", side_effect=answers):
+                def prepare():
+                    return prepare_uninstall(CONNECTION, dry_run=False, reboot=True, wait=True, mount_wait=13,
+                                             callbacks=RecordingCallbacks().callbacks)
+                if name == "once":
+                    self.assertEqual(prepare().payload_dirs, ["/Volumes/dk2/.samba4"])
+                else:
+                    # Without a plan nothing is removed, so it can run again.
+                    with self.assertRaises(SshConnectionLostError):
+                        prepare()
 
     def test_a_silent_acpd_or_a_stuck_disk_still_refuses_the_uninstall(self) -> None:
         for code in (ErrorCode.ACPD_BROKEN, ErrorCode.DISK_NOT_RESPONDING):
@@ -1065,6 +1089,7 @@ class UninstallTests(unittest.TestCase):
             events.append(("ssh", command))
             if command == FLUSH_REMOTE_FILESYSTEMS_COMMAND and sync_error is not None:
                 raise sync_error
+            return subprocess.CompletedProcess([], 0, "", "")
 
         with mock.patch("timecapsulesmb.deploy.executor.run_ssh", side_effect=run_ssh), \
                 mock.patch("timecapsulesmb.services.maintenance.reboot_device",
@@ -1126,6 +1151,62 @@ class UninstallTests(unittest.TestCase):
                         self.assertIs(raised.exception, error)
                     self.assertEqual(list(recorder.debug), ["stop_stuck" if stuck else "stop_busy"])
                     self.assertFalse(any("/Volumes/dk2/.samba4" in command and "rm" in command for command in commands))
+
+    def _uninstall_with_a_failing_disk(self, *, refuses="/Volumes/dk3/.samba4", left=("/Volumes/dk3/.samba4",)):
+        """Uninstall from two disks, one of which refuses to delete its files,
+        and the check after the restart, which finds `left`."""
+        plan, _recorder, _mount = self.prepare(volume_roots=("/Volumes/dk2", "/Volumes/dk3"))
+        plan = replace(plan, disk_names={"/Volumes/dk2": "Data", "/Volumes/dk3": "Backup"})
+        recorder = RecordingCallbacks()
+        commands: list[str] = []
+
+        def run_ssh(_connection, command, **_kwargs):
+            commands.append(command)
+            stdout = f"rm: {refuses}/smbd: Input/output error\n{REMOVAL_REFUSED_LINE}\n" if command.startswith(f"rm -rf {refuses}") else ""
+            return subprocess.CompletedProcess([], 0, stdout, "")
+
+        def probe(_connection, command, **_kwargs):
+            asked = re.findall(r"echo PRESENT:([^;]+);", command)
+            lines = [f"{'PRESENT' if target in left else 'ABSENT'}:{target}" for target in asked]
+            return subprocess.CompletedProcess([], int(any(target in left for target in asked)), "\n".join(lines), "")
+
+        with mock.patch("timecapsulesmb.deploy.executor.run_ssh", side_effect=run_ssh):
+            remote_uninstall_payload(CONNECTION, plan, callbacks=recorder.callbacks)
+        with mock.patch("timecapsulesmb.services.maintenance.reboot_device", return_value=None), \
+                mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=probe):
+            try:
+                outcome = reboot_after_uninstall(CONNECTION, plan, callbacks=RecordingCallbacks().callbacks)
+            except DeviceError as exc:
+                outcome = exc
+        return plan, recorder, commands, outcome
+
+    def test_a_disk_that_refuses_keeps_neither_the_boot_hook_nor_the_other_disks_files(self) -> None:
+        plan, recorder, commands, outcome = self._uninstall_with_a_failing_disk()
+        removals = [command for command in commands if command.startswith("rm -rf ")]
+        # The boot hook first: whatever a disk does after it, nothing starts.
+        self.assertIn("/mnt/Flash/rc.local", removals[0])
+        self.assertNotIn("/Volumes/", removals[0])
+        self.assertEqual([command.split()[2] for command in removals[1:]], ["/Volumes/dk2/.samba4", "/Volumes/dk3/.samba4"])
+        self.assertEqual(commands[-1], FLUSH_REMOTE_FILESYSTEMS_COMMAND)
+        self.assertEqual(plan.refused_dirs, ["/Volumes/dk3/.samba4"])
+        self.assertEqual(plan.refused_disks, ("Backup",))
+        self.assertEqual([str(line) for line in recorder.messages], [uninstall_files_left(("Backup",)).text])
+        self.assertEqual(recorder.fields["uninstall_refused_dirs"], ["/Volumes/dk3/.samba4"])
+        self.assertIn("Input/output error", recorder.debug["uninstall_refused_error"])
+        self.assertIs(outcome, True)
+
+    def test_files_left_where_no_disk_refused_still_fail_the_uninstall(self) -> None:
+        for left in ("/mnt/Flash/rc.local", "/Volumes/dk2/.samba4"):
+            with self.subTest(left=left):
+                *_rest, outcome = self._uninstall_with_a_failing_disk(left=("/Volumes/dk3/.samba4", left))
+                self.assertIsInstance(outcome, DeviceError)
+                self.assertIn(UNINSTALL_FILES_REMAIN_MESSAGE, str(outcome))
+
+    def test_a_removal_no_disk_refused_warns_of_nothing(self) -> None:
+        plan, recorder, _commands, outcome = self._uninstall_with_a_failing_disk(refuses="/Volumes/dk9/.samba4", left=())
+        self.assertEqual((plan.refused_dirs, plan.refused_disks, recorder.messages), ([], (), []))
+        self.assertNotIn("uninstall_refused_dirs", recorder.fields)
+        self.assertIs(outcome, True)
 
     def test_another_failure_of_the_removal_keeps_its_own_error(self) -> None:
         from timecapsulesmb.transport.errors import SshError

@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.test_xattr_migration import INSTALL_VOLUME, fake_inventory
+
 from timecapsulesmb.device.migration_jobs import MigrationActivity
 from timecapsulesmb.core.config import AppConfig
 from timecapsulesmb.deploy import executor
@@ -18,6 +20,7 @@ from timecapsulesmb.deploy.commands import (
 )
 from timecapsulesmb.deploy.planner import build_deployment_plan
 from timecapsulesmb.device.storage import PayloadHome, PayloadVerificationResult, VolumeClaims
+from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.deploy import (
     FLASH_CAPACITY_MARGIN_BYTES, DeployDeviceError, DeployRuntimeConfig,
@@ -50,7 +53,9 @@ class Device:
                                             startup_mode="reboot_then_verify"),
         )
         self.failure = None
+        self.messages, self.telemetry, self.debug = [], {}, {}
         self.flash_free_kb = 4096
+        self.flash_row = '/mnt/Flash'
         self.uploading = None
         self.unmount_after = None
         self.parked = root / "unmounted"
@@ -132,7 +137,7 @@ class Device:
             self.events.append('capacity')
             assert not self.path('/mnt/Flash/rc.local').exists()
             free = 0 if self.failure == 'capacity' else self.flash_free_kb
-            return SimpleNamespace(stdout=f'Filesystem 1K-blocks Used Avail Capacity Mounted on\n/dev/flash 5000 100 {free} 2% /mnt/Flash\n')
+            return SimpleNamespace(stdout=f'Filesystem 1K-blocks Used Avail Capacity Mounted on\n/dev/flash 5000 100 {free} 2% {self.flash_row}\n')
         command = self.local(command)
         if self.failure == 'logs' and 'log.smbd' in command:
             command = command.replace('rm -rf', 'false')
@@ -180,7 +185,10 @@ class Device:
         upload_and_verify_deployment_payload(
             AppConfig.from_values({}), self.connection, self.prepared,
             DeployRuntimeConfig(),
-            callbacks=OperationCallbacks(set_stage=self.stage),
+            callbacks=OperationCallbacks(
+                set_stage=self.stage, log_summary=self.messages.append,
+                update_fields=lambda **fields: self.telemetry.update(fields),
+                add_debug_fields=lambda **fields: self.debug.update(fields)),
             run_remote_actions_func=self.actions, migrate_xattrs_func=self.migrate,
             verify_payload_home=lambda *a, **k: PayloadVerificationResult(True, 'present'),
             flush_remote_writes=self.flush,
@@ -304,7 +312,7 @@ def test_no_legacy_tdb_skips_migrator_upload_and_both_phases(tmp_path, monkeypat
     device = Device(tmp_path, monkeypatch)
     tdb = '/Volumes/dk2/.samba4/private/xattr.tdb'
     device.path(tdb).unlink(); device.protected.pop(tdb)
-    monkeypatch.setattr('timecapsulesmb.services.deploy.inventory_metadata', lambda *_a, **_k: MigrationInventory((), [], [], [], ''))
+    monkeypatch.setattr('timecapsulesmb.services.deploy.inventory_metadata', lambda *_a, **_k: MigrationInventory((INSTALL_VOLUME,), [], [], [], ''))
     device.install()
     assert '/mnt/Memory/tc-xattr-hfs-migrate' not in device.transfers
     assert 'copy' not in device.events and 'cleanup' not in device.events
@@ -342,7 +350,6 @@ def test_failed_copy_keeps_old_software_and_defers_ram_helper_removal(tmp_path, 
 
 
 def test_known_software_removed_from_every_detected_payload_only(tmp_path, monkeypatch):
-    from tests.test_xattr_migration import fake_inventory
     device = Device(tmp_path, monkeypatch)
     secondary = '/Volumes/dk3/.samba4'
     for name in ('sbin/telemetry', 'sbin/service', 'manager.sh', 'mdns-advertiser', *SAMBA_LOGS):
@@ -350,7 +357,7 @@ def test_known_software_removed_from_every_detected_payload_only(tmp_path, monke
     for name in ('private/xattr.tdb', 'private/xattr.tdb.orphaned.1', 'logs/old.log'):
         device.write(secondary + '/' + name, b'preserve')
     inv = fake_inventory()
-    inv.volumes = (SimpleNamespace(volume_root='/Volumes/dk3', device_path='/dev/dk3'),)
+    inv.volumes = (INSTALL_VOLUME, SimpleNamespace(volume_root='/Volumes/dk3', device_path='/dev/dk3', name='Old disk', builtin=False),)
     inv.payload_dirs = [secondary]
     monkeypatch.setattr('timecapsulesmb.services.deploy.inventory_metadata', lambda *_a, **_k: inv)
     device.install()
@@ -363,13 +370,12 @@ def test_known_software_removed_from_every_detected_payload_only(tmp_path, monke
 def test_logs_that_cannot_be_deleted_do_not_stop_the_install(tmp_path, monkeypatch):
     # A debug log can sit on a bad block. On every payload, the software still
     # goes and the install finishes.
-    from tests.test_xattr_migration import fake_inventory
     device = Device(tmp_path, monkeypatch)
     secondary = '/Volumes/dk3/.samba4'
     for name in ('manager.sh', *SAMBA_LOGS):
         device.write(secondary + '/' + name, b'old')
     inv = fake_inventory()
-    inv.volumes = (SimpleNamespace(volume_root='/Volumes/dk3', device_path='/dev/dk3'),)
+    inv.volumes = (INSTALL_VOLUME, SimpleNamespace(volume_root='/Volumes/dk3', device_path='/dev/dk3', name='Old disk', builtin=False),)
     inv.payload_dirs = [secondary]
     monkeypatch.setattr('timecapsulesmb.services.deploy.inventory_metadata', lambda *_a, **_k: inv)
     device.failure = 'logs'
@@ -408,15 +414,14 @@ def test_other_payloads_lose_their_software_right_after_the_mount_check(tmp_path
 
 @pytest.mark.parametrize('claimed', [True, False])
 def test_other_payload_guard_reuses_only_a_claim_the_inventory_made(tmp_path, monkeypatch, claimed):
-    from tests.test_xattr_migration import fake_inventory
     device = Device(tmp_path, monkeypatch)
     secondary = '/Volumes/dk3/.samba4'
     device.write(secondary + '/manager.sh', b'old program')
     inv = fake_inventory()
-    inv.volumes = (SimpleNamespace(volume_root='/Volumes/dk3', device_path='/dev/dk3'),)
+    inv.volumes = (INSTALL_VOLUME, SimpleNamespace(volume_root='/Volumes/dk3', device_path='/dev/dk3', name='Old disk', builtin=False),)
     inv.payload_dirs = [secondary]
 
-    def inventory(_connection, _plan, *, claims):
+    def inventory(_connection, _plan, *, claims, **_kwargs):
         # The real inventory claims each volume it mounts; diskd may refuse.
         if claimed:
             claims.record('/Volumes/dk3')
@@ -426,10 +431,10 @@ def test_other_payload_guard_reuses_only_a_claim_the_inventory_made(tmp_path, mo
     guards = []
     run_actions = device.actions
 
-    def record(connection, actions, on_action_done=None):
+    def record(connection, actions, **kwargs):
         guards.extend(action for action in actions
                       if isinstance(action, EnsureVolumeMountedAction) and action.volume_root == '/Volumes/dk3')
-        return run_actions(connection, actions, on_action_done)
+        return run_actions(connection, actions, **kwargs)
 
     device.actions = record
     device.install()
@@ -486,6 +491,17 @@ def test_flash_symlink_to_the_same_bytes_is_replaced_by_a_flash_file(tmp_path, m
     assert '/mnt/Flash/boot.sh' not in device.transfers
     assert on_disk.exists()  # the target was never written through
     device.assert_installed()
+
+
+def test_an_unmounted_flash_is_not_written_to(tmp_path, monkeypatch):
+    # df then answers for the RAM root, and the install would go there, gone at
+    # the next restart.
+    device = Device(tmp_path, monkeypatch)
+    device.flash_row = '/'
+    with pytest.raises(DeployDeviceError) as raised:
+        device.install()
+    assert raised.value.code == ErrorCode.FLASH_CAPACITY_PROBE_FAILED
+    assert not [path for path in device.transfers if path.startswith('/mnt/Flash')]
 
 
 def test_flash_space_is_needed_only_for_files_written(tmp_path, monkeypatch):

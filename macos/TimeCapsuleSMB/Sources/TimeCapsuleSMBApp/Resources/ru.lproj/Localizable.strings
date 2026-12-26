@@ -350,7 +350,7 @@
 "doctor.check.rsync_damaged_on_disk" = "Файл rsync на диске поврежден и больше не совпадает с установленным, поэтому rsync выключен. Общий доступ к файлам и Time Machine продолжают работать. Запустите «Установить/обновить Samba», чтобы установить заново.";
 "doctor.check.rsync_unreadable_on_disk" = "Диск устройства не смог прочитать файл rsync или читал его слишком медленно, поэтому rsync выключен, а диск, вероятно, неисправен. Общий доступ к файлам и Time Machine пока продолжают работать. Переустановка не исправит диск: скопируйте нужные файлы, замените диск, затем сотрите новый диск в Утилите AirPort и запустите «Установить/обновить Samba».";
 "doctor.check.metadata_migration_in_progress" = "На устройстве все еще выполняется перенос метаданных. «Установить/обновить Samba» дождется его завершения перед установкой.";
-"doctor.check.legacy_metadata_pending" = "Старые метаданные Samba на диске еще не полностью перенесены, поэтому часть метаданных Mac может быть не видна по SMB. «Установить/обновить Samba» перенесет их, когда будут подключены все диски, на которых они были, и у устройства будет достаточно свободной памяти.";
+"doctor.check.legacy_metadata_pending" = "Старые метаданные Samba на диске еще не полностью перенесены, поэтому часть метаданных Mac может быть не видна по SMB. «Установить/обновить Samba» перенесет их, когда будут подключены все диски, на которых они были.";
 "doctor.check.disk_not_mounting" = "Диск на устройстве не монтируется, поэтому общий доступ к файлам и Time Machine не работают. Перезагрузите устройство; если оно не появится, отключите его от питания на 10 секунд. Если диск все еще не монтируется, запустите «Исправление диска»; если проблема сохраняется, может потребоваться замена.";
 "doctor.check.disk_seagate_failed" = "Внутренний диск Seagate устройства сообщает, что его размер 3,86 ГБ. Так диск Seagate ведет себя, когда не может загрузить собственную прошивку, поэтому он вышел из строя и на него ничего нельзя установить. Перезагрузка или переустановка этого не исправят. Если вам нужны файлы с этого диска, не стирайте его: служба восстановления данных, возможно, сможет их вернуть. Иначе замените диск (руководство по замене: https://github.com/jamesyc/TimeCapsuleSMB/blob/main/FAQ.md#a-seagate-disk-reports-386-gb).";
 "doctor.check.disk_size_misreported" = "Устройство сообщает, что его внутренний диск намного меньше, чем на самом деле, поэтому на него ничего нельзя установить. Перезагрузите устройство; если диск по-прежнему сообщает неверный размер, его нужно заменить.";
@@ -360,6 +360,7 @@
 "doctor.check.wifi_client" = "Устройство подключено к своей сети по Wi-Fi, а не кабелем Ethernet. Когда это подключение слабое, общий доступ к файлам и эти проверки замедляются или не успевают завершиться.";
 "doctor.check.process_listing_timed_out" = "Получение списка процессов устройства не завершилось вовремя, хотя вход по SSH работает. Причиной может быть зависший процесс, нехватка процессов на устройстве или медленное подключение. SMB повторно не проверяется, а журналы на диске устройства не читаются.";
 "doctor.check.process_listing_timed_out_wifi" = "Получение списка процессов устройства не завершилось вовремя, хотя вход по SSH работает. Устройство подключено к своей сети по Wi-Fi, а не кабелем Ethernet, и причиной может быть медленное подключение. SMB повторно не проверяется, а журналы на диске устройства не читаются.";
+"doctor.check.process_list_unreadable" = "Список процессов устройства не удалось прочитать полностью, поэтому проверка диска или зависший процесс могли остаться незамеченными. Еще раз запустите операцию «Проверка».";
 "doctor.check.disk_volumes_in_memory" = "Один из томов устройства существует только до следующей перезагрузки: команда «Стереть диск» в Утилите AirPort не смогла заменить таблицу разделов его диска. Все, что сохранено на нем после этого стирания, включая резервные копии Time Machine, будет потеряно при следующей перезагрузке. Скопируйте все нужное до перезагрузки устройства. Затем для внутреннего диска используйте «Переформатировать внутренний диск»; USB-диск отключите от устройства и, прежде чем снова подключать его, сотрите на Mac в Дисковой утилите в формате «Mac OS Extended (журналируемый)».";
 "doctor.check.acpd_gone" = "Служба AirPort от Apple (ACPd) на устройстве остановилась. Отключите устройство, подождите 10 секунд, затем снова подключите его.";
 "doctor.check.acpd_release_held" = "Служба AirPort Apple ждет одну из своих программ, которая зависла, и не отвечает в сети (ошибка в прошивке Apple). Общий доступ к файлам, возможно, еще работает. Запустите «Установить/обновить Samba»: это остановит зависшую программу и установит версию, которая делает это сама.";
@@ -370,7 +371,10 @@
 "doctor.check.disk_not_responding" = "Один из дисков устройства перестал отвечать: операция с диском уже несколько минут ждет и не завершается, а служба AirPort от Apple тоже ждет диск. Отключите устройство, подождите 10 секунд, затем снова подключите его. Если диск снова перестанет отвечать, он, возможно, неисправен: скопируйте нужные файлы, замените диск, затем сотрите новый диск в Утилите AirPort и запустите «Установить/обновить Samba».";
 "doctor.check.disk_check_not_responding" = "Проверка диска на устройстве, например исправление диска, уже несколько минут ждет диск и не завершается. Служба AirPort от Apple тоже ждет диск, поэтому устройство нельзя обновить или перезагрузить по сети. На неисправном диске исправление может так долго ждать одно чтение и все равно завершиться. Если выполняется исправление диска, сначала подождите еще несколько минут: отключение устройства от питания прервет его. Отключите устройство, подождите 10 секунд, затем снова подключите его. Если диск снова перестанет отвечать, он, возможно, неисправен: скопируйте нужные файлы, замените диск, затем сотрите новый диск в Утилите AirPort и запустите «Установить/обновить Samba».";
 "doctor.check.kernel_memory_low" = "На устройстве не хватает памяти: процесс на нем уже несколько минут ждет выделения памяти ядра, и, пока он ждет, его нельзя остановить. Попробуйте перезагрузить устройство в Утилите AirPort или отключите его от питания на 10 секунд и снова подключите.";
-"doctor.check.disk_check_running" = "На устройстве выполняется проверка диска (%@). Пока она не завершится, диск нельзя использовать, а перезагрузка или отключение устройства от питания сейчас прервет ее.";
+"doctor.check.kernel_memory_low.disk_work" = "На устройстве не хватает памяти: процесс на нем уже несколько минут ждет выделения памяти ядра, и, пока он ждет, его нельзя остановить. Кроме того, устройство проверяет или форматирует диск. Когда это завершится, попробуйте перезагрузить устройство в Утилите AirPort или отключите его от питания на 10 секунд и снова подключите.";
+"doctor.check.device_cannot_start_programs" = "Устройству не удалось запустить новую программу: их уже работает слишком много или не хватает памяти. О состоянии диска это ничего не говорит. Через минуту еще раз запустите операцию «Проверка». Если выполняется исправление диска, сначала подождите еще несколько минут: отключение устройства от питания прервет его. Если это повторится, попробуйте перезагрузить устройство в Утилите AirPort или отключите его от питания на 10 секунд и снова подключите.";
+"doctor.check.disk_check_running" = "На устройстве выполняется проверка диска (%@). Пока она не завершится, диск нельзя использовать, а перезагрузка или отключение устройства от питания сейчас прервет ее. Когда это завершится, еще раз запустите операцию «Проверка».";
+"doctor.check.disk_format_running" = "Устройство форматирует диск. Если сейчас перезагрузить устройство или отключить его от питания, диск может стать непригодным для использования. Когда это завершится, еще раз запустите операцию «Проверка».";
 "doctor.check.client_on_unshared_network" = "Этот Mac находится в сети, в которой устройство не открывает общий доступ к своим дискам, например на стороне интернета (WAN) или в гостевой сети устройства. Подключите этот Mac к основной сети устройства по Wi-Fi или через один из его портов LAN и снова запустите операцию «Проверка».";
 "doctor.check.mac_smb3_disabled" = "%@ отключает SMB 3 (protocol_vers_map), а Time Machine нужен SMB 3. Удалите эту строку, затем удалите диск в настройках Time Machine и добавьте его снова.";
 "doctor.check.mac_smb3_disabled_for_server" = "%1$@ отключает SMB 3 для сервера [%2$@]. Если это и есть данное устройство, удалите эту строку, затем удалите диск в настройках Time Machine и добавьте его снова.";
@@ -412,8 +416,8 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "Восстановление флеш-памяти проверено; перезагрузка запрошена.";
 "backend.summary.flash_restore_write_validated_rebooted" = "Восстановление флеш-памяти проверено; устройство перезагружено.";
 "backend.summary.flash_write_completed" = "Запись во флеш-память завершена.";
-"backend.summary.migration.not_converted_memory" = "Устройству не хватило свободной памяти, чтобы завершить перенос старой базы данных Samba. База данных осталась без изменений, поэтому часть метаданных Mac может быть не видна по SMB, а каждая следующая установка повторит попытку.";
-"backend.summary.migration.not_removed_memory" = "Метаданные Mac на подключенных дисках скопированы, но устройству не хватило свободной памяти, чтобы завершить удаление старой базы данных Samba. Старая база данных остается на месте, а каждая следующая установка повторит попытку.";
+"backend.summary.migration.not_converted" = "Не удалось перенести старую базу данных Samba, поэтому часть метаданных Mac может быть не видна по SMB. База данных сохранена на диске как %@. Следующие установки ее не используют, поэтому метаданные, которые она хранит для диска, который сейчас не подключен, скопированы не будут.";
+"backend.summary.migration.not_removed" = "Метаданные Mac на подключенных дисках скопированы, но удалить старую базу данных Samba не удалось. База данных сохранена на диске как %@. Следующие установки ее не используют, поэтому метаданные, которые она хранит для диска, который сейчас не подключен, скопированы не будут.";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "Устройство не смогло прочитать эту папку: %@";
 "backend.summary.deploy.disk_space" = "На «%1$@» свободно %2$@ МБ, а установке нужно около %3$@ МБ.";
@@ -434,6 +438,7 @@
 "backend.summary.uninstall_completed" = "Удаление завершено.";
 "backend.summary.uninstall_unverified" = "Удаление завершено без проверки после перезагрузки.";
 "backend.summary.uninstall_disks_unread" = "Устройство не вернуло список дисков, поэтому на диске, который не был смонтирован, могли остаться файлы TimeCapsuleSMB. Их удалит последующее удаление.";
+"backend.summary.uninstall_files_left" = "На «%@» остались файлы TimeCapsuleSMB: диск отказался их удалить. Устройство больше их не использует.";
 "backend.summary.update_required" = "Требуется обновление.";
 "backend.summary.version_metadata_unavailable" = "Метаданные версии недоступны.";
 "backend.summary.version_supported" = "Эта версия TimeCapsuleSMB поддерживается.";
@@ -815,11 +820,12 @@
 "backend.recovery.step.If a disk is connected, check its power and cable, then retry." = "Если диск подключен, проверьте его питание и кабель, затем повторите попытку.";
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "Если выполняется исправление диска, сначала подождите еще несколько минут: отключение устройства от питания прервет его.";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "Если общий доступ к файлам не работает, сначала запустите «Удалить». Эта операция удаляет файлы TimeCapsuleSMB с диска, включая еще не перенесенные метаданные Samba предыдущей версии, например теги Finder; ваши файлы остаются на диске.";
+"backend.recovery.step.If it does not show up, unplug the device, wait 10 seconds and plug it back in, then run “Checkup” again." = "Если диск не появился, отключите устройство, подождите 10 секунд, снова подключите его, затем еще раз запустите операцию «Проверка».";
 "backend.recovery.step.If it fails again, the disk may be failing." = "Если снова не удастся, диск, возможно, неисправен.";
 "backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "Если та же ошибка повторится, перезагрузите устройство, затем снова запустите «Установить/обновить Samba».";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "Если та же ошибка повторится, запустите «Исправление диска» для этого диска, затем снова запустите «Установить/обновить Samba».";
+"backend.recovery.step.If it happens again, try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in." = "Если это повторится, попробуйте перезагрузить устройство в Утилите AirPort или отключите его от питания на 10 секунд и снова подключите.";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Если это повторится, попробуйте отключить устройство от питания на 10 секунд, снова подключить и подождать 2 минуты.";
-"backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "Если диска нет, снова запустите «Переформатировать внутренний диск».";
 "backend.recovery.step.If it is the internal disk and it holds nothing you need, use “Wipe Internal Disk”. It deletes everything on the internal disk and formats it for the device." = "Если это внутренний диск и на нем нет ничего нужного, используйте «Переформатировать внутренний диск». Эта операция стирает все на внутреннем диске и форматирует его для устройства.";
 "backend.recovery.step.If it keeps failing, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues." = "Если ошибка повторяется, нажмите «Скопировать диагностику» и сообщите о проблеме на https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.step.If it keeps failing, run “Checkup”." = "Если ошибка повторяется, запустите операцию «Проверка».";
@@ -843,6 +849,7 @@
 "backend.recovery.step.If the connection to the device may be slow, such as a weak Wi-Fi link, try again over Ethernet." = "Если подключение к устройству может быть медленным, например при слабом Wi-Fi, повторите попытку по Ethernet.";
 "backend.recovery.step.If the device is restarting, wait a few minutes, then try again." = "Если устройство перезагружается, подождите несколько минут и повторите попытку.";
 "backend.recovery.step.If the device is still formatting the disk, wait until it finishes." = "Если устройство еще форматирует диск, подождите, пока оно закончит.";
+"backend.recovery.step.If the disk is still not detected, check that it is connected and seated." = "Если диск по-прежнему не обнаружен, проверьте, что он подключен и установлен правильно.";
 "backend.recovery.step.If the disk still does not mount, try restarting the device." = "Если диск по-прежнему не монтируется, попробуйте перезагрузить устройство.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter." = "Если диск снова перестанет отвечать, он, возможно, неисправен: скопируйте нужные файлы. Подключите USB-диск к Mac; если общий доступ к файлам остановлен, извлеките внутренний диск и подключите его к Mac через переходник SATA–USB.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: replace the disk." = "Если диск снова перестанет отвечать, он, возможно, неисправен: замените диск.";
@@ -868,6 +875,7 @@
 "backend.recovery.step.Install the firmware again with AirPort Utility now." = "Сейчас же переустановите прошивку в Утилите AirPort.";
 "backend.recovery.step.Keep the Time Capsule plugged in and do not restart it; on a large disk the repair can take an hour or more." = "Не отключайте Time Capsule от питания и не перезагружайте его; на большом диске исправление может занять час или больше.";
 "backend.recovery.step.Keep the Time Capsule plugged in and wait; on a large disk the repair can take an hour or more." = "Не отключайте Time Capsule от питания и подождите; на большом диске исправление может занять час или больше.";
+"backend.recovery.step.Keep the device plugged in and wait a few minutes." = "Не отключайте устройство от питания и подождите несколько минут.";
 "backend.recovery.step.Keep the device plugged in and wait. On a large disk the check can take an hour or more." = "Не отключайте устройство от питания и подождите. На большом диске проверка может занять час или больше.";
 "backend.recovery.step.Later, run “Disk Repair” again. It will not start while the earlier repair runs, and it restarts the device when it finishes." = "Позже снова запустите «Исправление диска». Оно не начнется, пока выполняется предыдущее исправление, и перезагрузит устройство после завершения.";
 "backend.recovery.step.Leave the device powered on and wait, then run “Checkup” again." = "Оставьте устройство включенным и подождите, затем снова запустите операцию «Проверка».";
@@ -927,6 +935,7 @@
 "backend.recovery.step.Run “Install / Update Samba” again. It checks the disk has room before it changes anything." = "Снова запустите «Установить/обновить Samba». Установка проверяет, хватает ли места на диске, прежде чем что-либо изменить.";
 "backend.recovery.step.Run “Install / Update Samba”." = "Запустите «Установить/обновить Samba».";
 "backend.recovery.step.Run “Uninstall” again." = "Повторите удаление.";
+"backend.recovery.step.Run “Wipe Internal Disk” again only if the disk shows up without its new volume." = "Снова запускайте «Переформатировать внутренний диск», только если диск появился без нового тома.";
 "backend.recovery.step.Run “Wipe Internal Disk” again." = "Снова запустите «Переформатировать внутренний диск».";
 "backend.recovery.step.Select a specific HFS volume." = "Выберите конкретный том HFS.";
 "backend.recovery.step.Select the volume to repair." = "Выберите том для исправления.";
@@ -946,7 +955,6 @@
 "backend.recovery.step.Then use “Wipe Internal Disk”. It deletes everything on the internal disk and formats it for the device." = "Затем используйте «Переформатировать внутренний диск». Эта операция стирает все на внутреннем диске и форматирует его для устройства.";
 "backend.recovery.step.TimeCapsuleSMB supports AirPort Time Capsule and AirPort Extreme. AirPort Express is not supported." = "TimeCapsuleSMB поддерживает AirPort Time Capsule и AirPort Extreme. AirPort Express не поддерживается.";
 "backend.recovery.step.To install the firmware again, select the device in AirPort Utility, hold Option and click its version number, then choose the newest version." = "Чтобы переустановить прошивку, выберите устройство в Утилите AirPort, удерживая клавишу Option, нажмите номер его версии и выберите самую новую версию.";
-"backend.recovery.step.To use a USB disk, erase it on a Mac in Disk Utility as “Mac OS Extended (Journaled)”." = "Чтобы использовать USB-диск, сотрите его на Mac в Дисковой утилите в формате «Mac OS Extended (журналируемый)».";
 "backend.recovery.step.Try again after the wipe." = "После переформатирования повторите попытку.";
 "backend.recovery.step.Try again in a few minutes." = "Повторите попытку через несколько минут.";
 "backend.recovery.step.Try again once the device is reachable." = "Повторите попытку, когда устройство станет доступным.";
@@ -971,6 +979,7 @@
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Checkup”." = "Подождите 2 минуты, пока устройство запустится, затем запустите операцию «Проверка».";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Disk Repair” again." = "Подождите 2 минуты, пока устройство запустится, затем снова запустите «Исправление диска».";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Install / Update Samba” again." = "Подождите 2 минуты, пока устройство запустится, затем снова запустите «Установить/обновить Samba».";
+"backend.recovery.step.Wait 2 minutes for the device to start up, then run “Install / Update Samba”." = "Подождите 2 минуты, пока устройство запустится, затем запустите «Установить/обновить Samba».";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Uninstall” again." = "Подождите 2 минуты, пока устройство запустится, затем повторите удаление.";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again." = "Подождите 2 минуты, пока устройство запустится, затем снова запустите «Переформатировать внутренний диск».";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then try again." = "Подождите 2 минуты, пока устройство запустится, затем повторите попытку.";
@@ -1112,6 +1121,8 @@
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "Устройство не сообщило ни об одном внутреннем диске.";
 "backend.recovery.deploy.deploy_disks_unreadable.title" = "Не удалось прочитать список дисков";
 "backend.recovery.deploy.deploy_disks_unreadable.message" = "Служба AirPort от Apple на устройстве не вернула список дисков во время установки. Samba остановлен на время установки и сейчас не работает.";
+"backend.recovery.deploy.deploy_cannot_start_programs.title" = "Устройство не может запускать программы";
+"backend.recovery.deploy.deploy_cannot_start_programs.message" = "Устройству не удалось запустить новую программу: их уже работает слишком много или не хватает памяти. О состоянии диска это ничего не говорит. Samba остановлен на время установки и сейчас не работает.";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "USB-диск не обнаружен";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "У AirPort Extreme нет внутреннего диска, а устройство не сообщило ни об одном USB-диске.";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "Диск не готов к установке";
@@ -1122,6 +1133,8 @@
 "backend.recovery.disk_volumes_in_memory.message" = "Команда «Стереть диск» в Утилите AirPort не смогла заменить таблицу разделов внутреннего диска, поэтому его тома существуют только до следующей перезагрузки. Все, что сохранено на них после этого стирания, включая резервные копии Time Machine, будет потеряно при следующей перезагрузке. Эта операция перезагружает устройство, поэтому она остановлена до каких-либо изменений.";
 "backend.recovery.usb_disk_volumes_in_memory.title" = "Тома диска исчезнут при следующей перезагрузке";
 "backend.recovery.usb_disk_volumes_in_memory.message" = "Команда «Стереть диск» в Утилите AirPort не смогла заменить таблицу разделов USB-диска, поэтому его тома существуют только до следующей перезагрузки. Все, что сохранено на них после этого стирания, включая резервные копии Time Machine, будет потеряно при следующей перезагрузке. Эта операция перезагружает устройство, поэтому она остановлена до каких-либо изменений.";
+"backend.recovery.disk_format_running.title" = "Устройство форматирует диск";
+"backend.recovery.disk_format_running.message" = "Устройство форматирует диск. Если сейчас перезагрузить устройство или отключить его от питания, диск может стать непригодным для использования.";
 "backend.recovery.deploy.deploy_disk_not_writable.title" = "Нет тома для записи файлов установки";
 "backend.recovery.deploy.deploy_disk_not_writable.message" = "Устройство нашло тома HFS, но ни на одном из них не удалось разместить папку установки TimeCapsuleSMB.";
 "backend.recovery.deploy.deploy_disk_full.title" = "Диск заполнен";
@@ -1150,8 +1163,6 @@
 "backend.recovery.deploy.xattr_migration_connection_lost.message" = "Возможно, перенос еще выполняется на устройстве. Повторная установка дождется его завершения.";
 "backend.recovery.deploy.xattr_migration_stopped.title" = "Перенос метаданных был остановлен";
 "backend.recovery.deploy.xattr_migration_stopped.message" = "Уже перенесенное в расширенные атрибуты файлов сохраняется; остальное перенесется при следующем запуске установки.";
-"backend.recovery.deploy.xattr_migration_crashed.title" = "Перенос метаданных аварийно завершился";
-"backend.recovery.deploy.xattr_migration_crashed.message" = "Уже перенесенное в расширенные атрибуты файлов сохраняется; остальное перенесется при следующем запуске установки.";
 "backend.recovery.deploy.xattr_migration_stalled.title" = "Перенос метаданных не продвигался";
 "backend.recovery.deploy.xattr_migration_stalled.message" = "Во время установки метаданные Samba из предыдущей версии переносятся в расширенные атрибуты файлов. Уже перенесенное сохраняется. Возможно, перенос ждет диск.";
 "backend.recovery.deploy.xattr_migration_timeout.title" = "Один из шагов переноса метаданных занял слишком много времени";
@@ -1160,6 +1171,8 @@
 "backend.recovery.deploy.flash_capacity_probe_failed.message" = "Устройство не сообщило, сколько места во встроенной флеш-памяти, поэтому установка остановлена.";
 "backend.recovery.deploy.insufficient_flash_space.title" = "Во флеш-памяти устройства недостаточно места";
 "backend.recovery.deploy.insufficient_flash_space.message" = "Во встроенной флеш-памяти устройства нет места для файлов запуска TimeCapsuleSMB, даже после удаления старых.";
+"backend.recovery.deploy.flash_write_failed.title" = "Не удалось записать данные во флеш-память устройства";
+"backend.recovery.deploy.flash_write_failed.message" = "Встроенная флеш-память устройства сообщила об ошибке при записи файлов запуска. Дело не в диске, поэтому его исправление или стирание не помогут. Samba остановлен на время установки и сейчас не работает.";
 "backend.recovery.deploy.previous_migration_stalled.title" = "Предыдущий перенос метаданных завис";
 "backend.recovery.deploy.previous_migration_stalled.message" = "Перенос метаданных Samba, оставленный работать предыдущей установкой, перестал продвигаться. Возможно, он ждет диск.";
 "backend.recovery.deploy.manager_stop_timeout.title" = "Служба на устройстве зависла";
@@ -1242,6 +1255,8 @@
 "backend.recovery.fsck.fsck_volume_not_unmounted.message" = "Исправление не началось, потому что не удалось подтвердить, что диск размонтирован. Общий доступ к файлам останется выключенным до перезагрузки устройства.";
 "backend.recovery.fsck.fsck_session_dropped.title" = "Соединение потеряно во время исправления диска";
 "backend.recovery.fsck.fsck_session_dropped.message" = "Соединение с устройством прервалось, пока fsck_hfs исправлял диск. Исправление продолжается на устройстве, а общий доступ к файлам остается выключенным до перезагрузки устройства.";
+"backend.recovery.fsck.device_cannot_start_programs.title" = "Устройство не может запускать программы";
+"backend.recovery.fsck.device_cannot_start_programs.message" = "Устройству не удалось запустить новую программу: их уже работает слишком много или не хватает памяти. О состоянии диска это ничего не говорит. Общий доступ к файлам может оставаться выключенным до перезагрузки устройства.";
 "backend.recovery.configure.remote_error.acp_enable_ssh.title" = "Ошибка включения SSH через ACP";
 "backend.recovery.configure.remote_error.acp_enable_ssh.message" = "Не удалось включить SSH через AirPort ACP.";
 "backend.recovery.deploy.remote_error.read_mast.title" = "Тома HFS не найдены";
@@ -1306,6 +1321,8 @@
 "backend.recovery.disk_not_responding.message" = "Операция с диском на устройстве уже несколько минут ждет и не завершается. Служба AirPort от Apple тоже ждет диск, поэтому устройство нельзя обновить или перезагрузить по сети.";
 "backend.recovery.kernel_memory_low.title" = "На устройстве не хватает памяти";
 "backend.recovery.kernel_memory_low.message" = "Процесс на устройстве уже несколько минут ждет выделения памяти ядра, и, пока он ждет, его нельзя остановить. Пока устройство не перезагрузится, операции на нем могут не завершиться.";
+"backend.recovery.device_cannot_start_programs.title" = "Устройство не может запускать программы";
+"backend.recovery.device_cannot_start_programs.message" = "Устройству не удалось запустить новую программу: их уже работает слишком много или не хватает памяти. О состоянии диска это ничего не говорит.";
 "backend.recovery.disk_check_not_responding.title" = "Проверка диска не отвечает";
 "backend.recovery.disk_check_not_responding.message" = "Проверка диска на устройстве, например исправление диска, уже несколько минут ждет диск и не завершается. Служба AirPort от Apple тоже ждет диск, поэтому устройство нельзя обновить или перезагрузить по сети. На неисправном диске исправление может так долго ждать одно чтение и все равно завершиться.";
 "backend.recovery.fsck_already_running.title" = "Диск все еще проверяется";
@@ -1332,18 +1349,24 @@
 "backend.recovery.disks_unreadable.message" = "Служба AirPort от Apple на устройстве не вернула список дисков, поэтому неизвестно, какие диски подключены.";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "У этого устройства нет внутреннего диска";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "«Переформатировать внутренний диск» форматирует внутренний диск Time Capsule, а у этого устройства его нет.";
+"backend.recovery.wipe_disk_not_detected.title" = "Внутренний диск не обнаружен";
+"backend.recovery.wipe_disk_not_detected.message" = "«Переформатировать внутренний диск» форматирует только внутренний диск Time Capsule и никогда не форматирует USB-диск, а устройство не сообщило ни об одном внутреннем диске.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "Диск перестал отвечать во время переформатирования";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.message" = "Диск устройства перестал отвечать после очистки таблицы разделов. Служба AirPort от Apple тоже ждет диск, поэтому устройство не может перезагрузиться само.";
 "backend.recovery.wipe-disk.kernel_memory_low.erase_disk.title" = "Во время переформатирования на устройстве не хватило памяти";
 "backend.recovery.wipe-disk.kernel_memory_low.erase_disk.message" = "После очистки таблицы разделов диска на устройстве не хватило памяти: процесс на нем уже несколько минут ждет выделения памяти ядра. Служба AirPort от Apple тоже ждет этот процесс, поэтому устройство не может перезагрузиться само.";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.title" = "Диск отказал во время стирания";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.message" = "Запись на диск или чтение с него не удались, или он не сохранил записанные на него нули, поэтому он, вероятно, неисправен. Его таблица разделов, возможно, уже стерта, поэтому его тома могут нигде не отображаться. Общий доступ к файлам останется выключенным до перезагрузки устройства.";
+"backend.recovery.wipe-disk.device_cannot_start_programs.during_wipe.title" = "Устройство не может запускать программы";
+"backend.recovery.wipe-disk.device_cannot_start_programs.during_wipe.message" = "Устройству не удалось запустить новую программу: их уже работает слишком много или не хватает памяти. О состоянии диска это ничего не говорит. Таблица разделов диска, возможно, уже стерта, поэтому его тома могут нигде не отображаться. Общий доступ к файлам останется выключенным до перезагрузки устройства.";
 "backend.recovery.wipe-disk.wipe_disk_no_response.check_wipe.title" = "Повторное чтение после стирания не завершилось";
 "backend.recovery.wipe-disk.wipe_disk_no_response.check_wipe.message" = "Диск заполнен нулями, но повторное чтение не завершилось вовремя. Возможно, подключение к устройству зависло, или диск работает медленно либо, возможно, неисправен. Его таблица разделов стерта, поэтому его тома нигде не отображаются, а общий доступ к файлам останется выключенным до перезагрузки устройства.";
 "backend.recovery.wipe_disk_no_response.title" = "Стирание не завершилось";
 "backend.recovery.wipe_disk_no_response.message" = "Стирание диска не завершилось вовремя, поэтому он, возможно, неисправен. Его таблица разделов, возможно, уже стерта, поэтому его тома могут нигде не отображаться. Общий доступ к файлам останется выключенным до перезагрузки устройства.";
 "backend.recovery.wipe_disk_unconfirmed.title" = "Новый том не подтвержден";
 "backend.recovery.wipe_disk_unconfirmed.message" = "Устройство перезагрузилось после стирания, но не перечислило свои диски вовремя, поэтому неизвестно, есть ли новый том. Возможно, устройство еще запускается, его служба AirPort отвечает медленно или подключение зависло.";
+"backend.recovery.wipe_disk_missing_after_restart.title" = "Диск не обнаружен после перезагрузки";
+"backend.recovery.wipe_disk_missing_after_restart.message" = "Диск был стерт и отформатирован, но при перезагрузке устройство не обнаружило свой внутренний диск. Еще раз переформатировать диск не нужно.";
 "backend.recovery.wipe_disk_check_unanswered.title" = "Не удалось проверить наличие других дисков";
 "backend.recovery.wipe_disk_check_unanswered.message" = "Устройство не перечислило свои диски вовремя, поэтому TimeCapsuleSMB не смог проверить, подключен ли другой диск. На диске ничего не изменено. Возможно, устройство или подключение работают медленно.";
 "backend.recovery.wipe_disk_connection_lost.title" = "Подключение потеряно во время стирания";
@@ -1425,6 +1448,7 @@
 "timeline.stage.check_dns.title" = "Проверка DNS";
 "timeline.stage.read_disks.title" = "Чтение дисков";
 "timeline.stage.check_disk_jobs.title" = "Проверка текущего стирания";
+"timeline.stage.check_in_memory_volumes.title" = "Проверка дисков перед перезагрузкой";
 "timeline.stage.check_other_disks.title" = "Проверка других дисков";
 "timeline.stage.read_disk_geometry.title" = "Чтение размера диска";
 "timeline.stage.read_partition_table.title" = "Чтение таблицы разделов";

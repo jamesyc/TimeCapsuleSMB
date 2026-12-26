@@ -48,8 +48,8 @@
 #define TC_RESOURCE_MARKER_MAGIC "TCV4RSRC"
 #define TC_STALL_EXIT 75
 /* multi: the source databases' records need more memory than the device can
- * spare (tc_reserve_tdb_keys). Nothing was written; deploy installs without
- * converting them and tries again at the next deploy. */
+ * spare (tc_reserve_tdb_keys). Nothing was written; deploy renames the oldest
+ * database to a quarantine name and runs this again with the others. */
 #define TC_MEMORY_EXIT 5
 #define TC_QUARANTINE_SUFFIX ".orphaned."
 #define TC_QUARANTINE_MAX_SLOTS 99

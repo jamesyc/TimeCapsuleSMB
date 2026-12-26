@@ -7,14 +7,9 @@ from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.release import CLI_VERSION_CODE, RELEASE_TAG, release_major
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.compat import is_netbsd4_payload_family
-from timecapsulesmb.device.disk_errors import (
-    DiskFailingError,
-    DiskNotRespondingError,
-    disk_errors_explain,
-    disk_stall_code,
-    read_disk_errors_conn,
-)
+from timecapsulesmb.device.disk_errors import DiskFailingError, disk_errors_explain, read_disk_errors_conn
 from timecapsulesmb.device.errors import AcpdQuitError, DeviceError, DeviceRestartingError
+from timecapsulesmb.device.held_up import DeviceHeldUpError
 from timecapsulesmb.device.probe import (
     ACPD_QUIT_STEP,
     ManagedRuntimeProbeResult,
@@ -27,7 +22,7 @@ from timecapsulesmb.device.probe import (
 from timecapsulesmb.deploy.commands import RemoteAction
 from timecapsulesmb.deploy.executor import run_remote_actions, stuck_stop_as
 from timecapsulesmb.services.callbacks import OperationCallbacks
-from timecapsulesmb.services.runtime import DeviceAccessError, DiskCheckRunningError, acpd_problems_and_disk_stalls
+from timecapsulesmb.services.runtime import DeviceAccessError, DiskCheckRunningError, acpd_problems_or_held_up
 from timecapsulesmb.services.runtime_verification import (
     RUNTIME_ACTIVATION_WAIT_SECONDS,
     runtime_failure_error,
@@ -307,11 +302,12 @@ def require_acpd_for_start(
     verification. `runtime` is the decision's probe, whose wait already ends
     once two listings show ACPd gone (ACPD_QUIT_STEP): ACPd is not read again
     then. The marker and syUT reads raise TransportError; a process listing
-    that fails says nothing. A process stuck on the disk refuses the start
+    that fails says nothing. What holds the device up refuses the start
     first, as it refuses require_acpd_ready's work
-    (services.runtime.acpd_problems_and_disk_stalls): the manager could
-    stage nothing from that disk. So does one waiting for kernel memory: the
-    start stops the runtime first, which waits for it. So does a disk checker that keeps running,
+    (services.runtime.acpd_problems_or_held_up): the manager could stage
+    nothing from a disk that a process is stuck on, the start stops the
+    runtime first, which waits for one waiting for kernel memory, and a
+    device that cannot start a process cannot start Samba. So does a disk checker that keeps running,
     such as a Disk Repair, before that: Disk Repair stops the managed
     processes so that nothing uses its disk until it ends, and a start would
     run them again. A restart under way refuses it too (code
@@ -320,17 +316,15 @@ def require_acpd_for_start(
         callbacks.debug(acpd_problems=["quit"])
         raise AcpdQuitError(ACPD_QUIT_START_MESSAGE)
     try:
-        problems, stalls = acpd_problems_and_disk_stalls(connection, callbacks)
+        problems, held = acpd_problems_or_held_up(connection, callbacks)
     except DiskCheckRunningError as exc:
         raise DiskCheckRunningError(
             exc.checks, unanswered=exc.unanswered, prefix="NetBSD 4 activation failed.", suffix="Nothing was started.",
         ) from None
     except DeviceRestartingError as exc:
         raise DeviceAccessError(f"NetBSD 4 activation failed. {exc.message} Nothing was started.", code=exc.code) from None
-    if stalls:
-        raise DiskNotRespondingError(
-            stalls, prefix="NetBSD 4 activation failed.", suffix="Nothing was started.", code=disk_stall_code(stalls),
-        )
+    if held is not None:
+        raise DeviceHeldUpError(held, prefix="NetBSD 4 activation failed.", suffix="Nothing was started.")
     problems = [problem for problem in problems if problem.code in ACPD_START_BLOCKERS]
     if not problems:
         return
@@ -368,6 +362,10 @@ def activate_runtime(
         # Its error comes before the manager's verdicts: without ACPd they say nothing.
         try:
             require_acpd_for_start(connection, callbacks, runtime=decision.runtime)
+        except DeviceAccessError:
+            # A disk check or a restart is under way. It ends by itself, and no
+            # disk error explains it.
+            raise
         except DeviceError:
             # ACPd cannot invalidate the kernel's failed disk transfers.
             # Ignore stale payload verdicts, as the runtime wait does on quit.

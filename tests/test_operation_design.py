@@ -739,7 +739,7 @@ def preflight(reads, *, offsets=(), places=(AT_HOME,), home=None):
     with patch("timecapsulesmb.checks.home.sleep_offset", side_effect=lambda: step(offsets, 0.0)), \
             patch("timecapsulesmb.checks.home.read_network_place", side_effect=lambda: step(places, AT_HOME)), \
             patch.object(runtime, "read_admin_password", side_effect=read), patch.object(runtime, "ssh_port_error", return_value=None), \
-            patch.object(runtime, "acpd_problems_and_disk_stalls", return_value=([], [])):
+            patch.object(runtime, "acpd_problems_or_held_up", return_value=([], None)):
         try:
             runtime.require_acpd_ready(connection, OperationCallbacks())
         except DeviceError as exc:

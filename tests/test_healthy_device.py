@@ -68,7 +68,7 @@ def restart(target: SshConnection, network) -> None:
 def preflight(target: SshConnection, _network) -> None:
     with mock.patch.object(runtime, "read_admin_password", return_value=acp_reading(True)), \
             mock.patch.object(runtime, "ssh_port_error", return_value=None), \
-            mock.patch.object(runtime, "acpd_problems_and_disk_stalls", return_value=([], [])):
+            mock.patch.object(runtime, "acpd_problems_or_held_up", return_value=([], None)):
         runtime.require_acpd_ready(target, OperationCallbacks())
 
 

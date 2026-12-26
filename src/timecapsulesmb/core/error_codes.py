@@ -145,10 +145,17 @@ class ErrorCode(str, Enum):
     DISKD_STUCK = "diskd_stuck"
     DISK_CHECK_NOT_RESPONDING = "disk_check_not_responding"
     # Every process holding up the disk waits for kernel memory, not on the
-    # disk (device.disk_errors.disk_stall_code).
+    # disk (device.held_up.HeldUp).
     KERNEL_MEMORY_LOW = "kernel_memory_low"
+    # sh on the device could not start a process, as when its process table is
+    # full: from its process list (HeldUp), or from the command that failed
+    # (transport.errors.SshCannotForkError).
+    DEVICE_CANNOT_START_PROGRAMS = "device_cannot_start_programs"
     DISK_WRITE_TEST_UNRESPONSIVE = "disk_write_test_unresponsive"
     FSCK_ALREADY_RUNNING = "fsck_already_running"
+    # Apple's diskd is formatting a disk (processes.is_disk_format), at the
+    # preflight every command that restarts the device shares.
+    DISK_FORMAT_RUNNING = "disk_format_running"
     FSCK_SESSION_DROPPED = "fsck_session_dropped"
     FSCK_VOLUME_NOT_UNMOUNTED = "fsck_volume_not_unmounted"
     # A Seagate internal disk running from its ROM (storage.seagate_disk_failed).
@@ -163,8 +170,11 @@ class ErrorCode(str, Enum):
     # nothing is known about them, which is not the same as listing none.
     DISKS_UNREADABLE = "disks_unreadable"
     # The device has no internal disk to wipe, as an AirPort Extreme
-    # (services.wipe_disk.internal_disk): a USB disk is erased on a Mac.
+    # (services.wipe_disk.no_internal_disk_error): a USB disk is erased on a Mac.
     WIPE_DISK_NO_INTERNAL_DISK = "wipe_disk_no_internal_disk"
+    # A Time Capsule, or a device whose model could not be read, that lists no
+    # internal disk: the kernel looks for it only while it starts.
+    WIPE_DISK_NOT_DETECTED = "wipe_disk_not_detected"
     WIPE_DISK_BUSY = "wipe_disk_busy"
     WIPE_DISK_CHANGED = "wipe_disk_changed"
     WIPE_DISK_ERASE_FAILED = "wipe_disk_erase_failed"
@@ -179,12 +189,17 @@ class ErrorCode(str, Enum):
     # After the restart, MaSt did not answer, so the new volume is
     # unconfirmed, not gone.
     WIPE_DISK_UNCONFIRMED = "wipe_disk_unconfirmed"
+    # After the restart, MaSt answered without the internal disk at all, which
+    # says nothing of the new volume.
+    WIPE_DISK_MISSING_AFTER_RESTART = "wipe_disk_missing_after_restart"
 
     # Installing.
     DEPLOY_NO_DISK_DETECTED = "deploy_no_disk_detected"
     # disks_unreadable after the install stopped Samba and removed the boot
     # hook (services.deploy._install_window).
     DEPLOY_DISKS_UNREADABLE = "deploy_disks_unreadable"
+    # device_cannot_start_programs at the same point.
+    DEPLOY_CANNOT_START_PROGRAMS = "deploy_cannot_start_programs"
     DEPLOY_NO_USB_DISK_DETECTED = "deploy_no_usb_disk_detected"
     DEPLOY_NO_HFS_PARTITION = "deploy_no_hfs_partition"
     # A volume exists only until the next restart (AirPort Utility's erase
@@ -209,6 +224,10 @@ class ErrorCode(str, Enum):
     DEPLOY_DISK_NOT_MOUNTED = "deploy_disk_not_mounted"
     FLASH_CAPACITY_PROBE_FAILED = "flash_capacity_probe_failed"
     INSUFFICIENT_FLASH_SPACE = "insufficient_flash_space"
+    # The device's own flash answered a write of the startup files with an
+    # error, after Samba was stopped (services.deploy._device_write_error).
+    # The FLASH_ codes further down are about its firmware banks instead.
+    FLASH_WRITE_FAILED = "flash_write_failed"
     MANAGER_STOP_TIMEOUT = "manager_stop_timeout"
     PAYLOAD_UPLOAD_TIMEOUT = "payload_upload_timeout"
     # The device reaches its network over Wi-Fi (processes.wifi_client) and
@@ -218,7 +237,6 @@ class ErrorCode(str, Enum):
     PREVIOUS_MIGRATION_STALLED = "previous_migration_stalled"
     XATTR_MIGRATION_TIMEOUT = "xattr_migration_timeout"
     XATTR_MIGRATION_STALLED = "xattr_migration_stalled"
-    XATTR_MIGRATION_CRASHED = "xattr_migration_crashed"
     XATTR_MIGRATION_STOPPED = "xattr_migration_stopped"
     XATTR_MIGRATION_CONNECTION_LOST = "xattr_migration_connection_lost"
     XATTR_MIGRATION_UNREADABLE_FOLDER = "xattr_migration_unreadable_folder"

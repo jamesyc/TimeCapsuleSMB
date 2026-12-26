@@ -15,7 +15,7 @@ from timecapsulesmb.device.wipe import gpt_verdict_description
 from timecapsulesmb.identity import ensure_install_id
 from timecapsulesmb.services.activation import installed_netbsd4_autostart
 from timecapsulesmb.services.reboot import RebootFlowError
-from timecapsulesmb.services.runtime import load_env_config, require_acpd_ready
+from timecapsulesmb.services.runtime import load_env_config
 from timecapsulesmb.services.wipe_disk import (
     WipeDiskError,
     WipePlan,
@@ -68,14 +68,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(message)
             command_context.fail_with_error(message)
             return 1
-        command_context.set_stage("resolve_connection")
-        # The reboot goes through AirPort ACP, which needs the password.
-        connection = command_context.resolve_env_connection(allow_empty_password=args.dry_run)
-        if connection.password:
-            command_context.start_optional_airport_identity_probe(connection)
-        if not args.dry_run:
-            require_acpd_ready(connection, command_context.to_operation_callbacks(),
-                               reading=command_context.reading_at(connection))
+        connection = command_context.open_device(restarts=not args.dry_run)
 
         callbacks = command_context.to_operation_callbacks()
         try:

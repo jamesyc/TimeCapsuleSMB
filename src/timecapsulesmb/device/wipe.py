@@ -15,11 +15,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import re
 import shlex
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 import unicodedata
 
+from timecapsulesmb.device.command import SIGNAL_STATUS, run_program_conn
 from timecapsulesmb.device.processes import diskd_job_pids
-from timecapsulesmb.transport.errors import TransportError
+from timecapsulesmb.transport.errors import SshCannotForkError, TransportError, ends_cannot_fork
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh
 
 if TYPE_CHECKING:
@@ -36,9 +37,8 @@ WIPE_GEOMETRY_CHANGED_LINE = f"{WIPE_LINE_PREFIX}the disk changed"
 WIPE_DONE_LINE = f"{WIPE_LINE_PREFIX}done"
 # ps without a command-line column, so it never waits on a process's map lock.
 PS_DISK_JOBS_COMMAND = "/bin/ps ax -o pid= -o ppid= -o stat= -o ucomm="
-# A gpt show that hangs on a failing disk is killed after this long, so it
-# cannot outlive the SSH call (the device has no `timeout`).
-GPT_SHOW_KILL_SECONDS = 60
+# A gpt show can hang on a failing disk.
+GPT_SHOW_TIMEOUT_SECONDS = 60
 DEFAULT_VOLUME_NAME = "Data"
 VOLUME_NAME_MAX_CHARACTERS = 255
 # diskd builds `newfs_hfs -J -v "<name>"`, so these would break its quoting;
@@ -130,11 +130,13 @@ def render_wipe_script(disk: str, raw_partition: int, geometry: DiskGeometry, of
     a disk that now reports another size (or none) would be written in the
     wrong place. Each dd's own report
     is printed: NetBSD 6's dd reads or writes past the end as 0 records with
-    exit 0, so the caller checks the record counts, not just the status."""
+    exit 0, so the caller checks the record counts, not just the status. What
+    sh says of a program it could not start is printed too, in its place."""
     raw = shlex.quote(raw_disk_path(disk, raw_partition))
     extract = "sed -n '/<key>{key}<\\/key>/{{n;s/.*<integer>[[:space:]]*\\([^<[:space:]]*\\).*/\\1/p;}}'"
     lines = [
-        f"geometry=$({drvctl_command(disk)} 2>/dev/null)",
+        "exec 2>&1",
+        f"geometry=$({drvctl_command(disk)})",
         f"""sector_size=$(printf '%s\\n' "$geometry" | {extract.format(key="sector-size")})""",
         f"""sectors=$(printf '%s\\n' "$geometry" | {extract.format(key="sectors-per-unit")})""",
         f'if [ "$sector_size" != {shlex.quote(geometry.sector_size_text)} ] || '
@@ -145,13 +147,22 @@ def render_wipe_script(disk: str, raw_partition: int, geometry: DiskGeometry, of
         seek = f" seek={skip}" if skip is not None else ""
         count = offsets.head_count if end == "head" else offsets.tail_count
         lines += [
-            f"dd_out=$(/bin/dd if=/dev/zero of={raw} bs={offsets.block_size}{seek} count={count} 2>&1); dd_rc=$?",
-            f"""printf '%s\\n' "$dd_out" | sed 's/^/{WIPE_LINE_PREFIX}{end}: /'""",
+            f"echo '{WIPE_LINE_PREFIX}{end}'",
+            f"/bin/dd if=/dev/zero of={raw} bs={offsets.block_size}{seek} count={count}; dd_rc=$?",
             f'echo "{WIPE_LINE_PREFIX}{end} exit $dd_rc"',
             '[ "$dd_rc" -eq 0 ] || exit 1',
         ]
     lines += ["sync", f"echo '{WIPE_DONE_LINE}'"]
     return "\n".join(lines)
+
+
+def dd_failure(status: int | None, printed: str) -> Literal["cannot_start", "failed", "unfinished"]:
+    """Why a dd on the raw disk did not exit with 0; only "failed" is about the
+    disk. The kernel can also kill a dd it has no memory for ("unfinished"), and
+    `status` is None for one that did not end."""
+    if ends_cannot_fork(printed):
+        return "cannot_start"
+    return "failed" if status == 1 else "unfinished"
 
 
 @dataclass(frozen=True)
@@ -162,27 +173,34 @@ class WipeReport:
 
 def check_wipe_output(output: str, offsets: WipeOffsets) -> WipeReport:
     """Whether the wipe script wrote both ends in full and synced."""
-    if WIPE_GEOMETRY_CHANGED_LINE in output:
-        return WipeReport(False, "disk_changed")
+    reasons = {"cannot_start": "cannot_start", "failed": "write_failed", "unfinished": "no_response"}
+    checked, changed, _ = output.partition(WIPE_GEOMETRY_CHANGED_LINE)
+    if changed:
+        return WipeReport(False, "cannot_start" if ends_cannot_fork(checked) else "disk_changed")
     for end, count in (("head", offsets.head_count), ("tail", offsets.tail_count)):
-        if f"{WIPE_LINE_PREFIX}{end} exit 0" not in output:
-            return WipeReport(False, "no_response" if f"{WIPE_LINE_PREFIX}{end} exit" not in output else "write_failed")
-        if f"{WIPE_LINE_PREFIX}{end}: {count}+0 records out" not in output:
+        run = output.partition(f"{WIPE_LINE_PREFIX}{end}\n")[2]
+        ended = re.search(rf"^{WIPE_LINE_PREFIX}{end} exit (\d+)$", run, re.MULTILINE)
+        printed = run[:ended.start()] if ended else run
+        status = int(ended.group(1)) if ended else None
+        if status != 0:
+            return WipeReport(False, reasons[dd_failure(status, printed)])
+        if f"{count}+0 records out" not in printed.splitlines():
             return WipeReport(False, "short_write")
     if WIPE_DONE_LINE not in output:
-        return WipeReport(False, "no_response")
+        return WipeReport(False, reasons[dd_failure(None, output)])
     return WipeReport(True)
 
 
 def readback_command(disk: str, raw_partition: int, geometry: DiskGeometry) -> str:
     """Sectors 0 and 1 (the MBR and the GPT header) and the last sector (the
     backup GPT header), raw, to check on the Mac (the device has no od, cmp or
-    tr). The exit status is a failed read's, from either dd."""
+    tr). The exit status is a failed read's, from either dd, and stderr says
+    why (dd_failure)."""
     raw = shlex.quote(raw_disk_path(disk, raw_partition))
     size = geometry.sector_size
     return (
-        f"/bin/dd if={raw} bs={size} count=2 2>/dev/null && "
-        f"/bin/dd if={raw} bs={size} skip={geometry.sectors - 1} count=1 2>/dev/null"
+        f"/bin/dd if={raw} bs={size} count=2 && "
+        f"/bin/dd if={raw} bs={size} skip={geometry.sectors - 1} count=1"
     )
 
 
@@ -261,18 +279,6 @@ def disk_jobs_in(ps_output: str) -> tuple[str, ...]:
     return tuple(commands[pid] for pid in diskd_job_pids(rows))
 
 
-def gpt_show_command(disk: str) -> str:
-    """`gpt show`, killed after GPT_SHOW_KILL_SECONDS if it hangs."""
-    quoted = shlex.quote(disk)
-    return (
-        f"/sbin/gpt show {quoted} 2>&1 & gpt_pid=$!; "
-        # The killer's own output goes nowhere: its sleep would otherwise hold
-        # the SSH session's output open for the whole minute.
-        f"( sleep {GPT_SHOW_KILL_SECONDS}; kill $gpt_pid 2>/dev/null ) >/dev/null 2>&1 & killer=$!; "
-        "wait $gpt_pid; gpt_rc=$?; kill $killer 2>/dev/null; exit $gpt_rc"
-    )
-
-
 # GPT partition types Apple's gpt prints by uuid (it has no name for them).
 _GPT_TYPE_FORMATS = {
     "48465300-0000-11aa-aa11-00306543ecac": "apple_hfs",
@@ -306,13 +312,16 @@ class GptVerdict:
 
 
 def read_gpt_verdict_conn(connection: SshConnection, disk: str) -> GptVerdict:
-    """What `gpt show` finds on the disk; "unreadable" when it could not run."""
+    """What `gpt show` finds on the disk; "unreadable" when it gave no answer,
+    or a signal ended it, such as its deadline's: its listing can lack rows.
+    Raises SshCannotForkError, which is no word on the disk."""
     try:
-        proc = run_ssh(connection, f"/bin/sh -c {shlex.quote(gpt_show_command(disk))}", check=False,
-                       timeout=GPT_SHOW_KILL_SECONDS + 30)
+        end = run_program_conn(connection, "/sbin/gpt", "show", disk, timeout=GPT_SHOW_TIMEOUT_SECONDS)
+    except SshCannotForkError:
+        raise
     except TransportError:
         return GptVerdict("unreadable")
-    return classify_gpt_show(proc.stdout or "")
+    return GptVerdict("unreadable") if end.status > SIGNAL_STATUS else classify_gpt_show(end.text)
 
 
 def classify_gpt_show(output: str) -> GptVerdict:
@@ -569,18 +578,16 @@ class EraseLog:
 
 def read_erase_log_conn(connection: SshConnection) -> EraseLog:
     """diskd's erases from the manager's log; no log (no runtime yet) reads as
-    none."""
+    none. Raises SshCannotForkError: a restart may take the volumes that the
+    log would have named."""
     try:
         proc = run_ssh(connection, f"/bin/cat {RUNTIME_LOG_PATH} 2>/dev/null; true", check=False,
                        timeout=ERASE_LOG_TIMEOUT_SECONDS)
+    except SshCannotForkError:
+        raise
     except TransportError as e:
         return EraseLog(error=str(e) or type(e).__name__)
     log = proc.stdout or ""
-    if proc.returncode != 0:
-        # The read itself failed (`; true` covers a missing log): the SSH
-        # session, whose message is the output.
-        last = log.strip().splitlines()[-1:] or ["no output"]
-        return EraseLog(error=f"exit {proc.returncode}: {last[0]}")
     return EraseLog(wedge_formats(log), len(log.encode("utf-8", "replace")))
 
 

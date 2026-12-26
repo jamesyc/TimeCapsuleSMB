@@ -273,7 +273,7 @@ total 9
 2 drwxr-xr-x  12 root wheel 400 Nov 29 18:00 ..
 11 -rwxr-xr-x  1 root wheel 10318512 Nov 29 06:42 smbd
 12 drwxr-xr-x  3 root wheel 102 Nov 29 18:01 logs
-13 -rw-r--r--  2 root wheel 60 Nov 29 06:42 checksums
+13 -rw-r--r--  2 root wheel 60 Nov 29 06:42 rsyncd.conf
 
 /Volumes/dk2/.samba4/private:
 total 1
@@ -283,7 +283,7 @@ total 1
 """
     assert rd.parse_payload_listing(text).splitlines() == [
         "/Volumes/dk2/.samba4:", "10 9 .", "11 1 smbd 10318512 Nov 29 06:42", "12 3 logs",
-        "13 2 checksums 60 Nov 29 06:42",
+        "13 2 rsyncd.conf 60 Nov 29 06:42",
         "/Volumes/dk2/.samba4/private:", "14 2 .", "15 1 xattr.tdb"]
 
 

@@ -21,8 +21,7 @@ from timecapsulesmb.app.confirmations import (
 )
 from timecapsulesmb.app.ops.common import (
     load_request_config,
-    require_request_acpd_ready,
-    require_request_ready_without_restart,
+    open_request_device,
     resolve_request_connection,
     resolve_request_target,
 )
@@ -30,7 +29,7 @@ from timecapsulesmb.app.ops.deploy import device_operation_error
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.messages import netbsd4_activation_summary
 from timecapsulesmb.deploy.dry_run import activation_plan_to_jsonable, uninstall_plan_to_jsonable
-from timecapsulesmb.deploy.executor import remote_uninstall_payload
+from timecapsulesmb.deploy.executor import remote_uninstall_payload, uninstall_files_left
 from timecapsulesmb.deploy.planner import (
     DEFAULT_APPLE_MOUNT_WAIT_SECONDS,
     build_runtime_activation_plan,
@@ -69,11 +68,9 @@ from timecapsulesmb.services.wipe_disk import (
     wipe_failing_evidence,
 )
 from timecapsulesmb.services import storage as storage_service
-from timecapsulesmb.transport.ssh import SshConnection
 from timecapsulesmb.services.runtime import (
     probe_failure_error,
     probe_managed_connection_state,
-    resolve_env_connection,
 )
 
 
@@ -138,17 +135,14 @@ def uninstall_operation(params: dict[str, object], context: AppOperationContext)
     no_reboot = bool_param(params, "no_reboot")
     no_wait = bool_param(params, "no_wait")
     mount_wait = int_param(params, "mount_wait", DEFAULT_APPLE_MOUNT_WAIT_SECONDS)
-    config = load_request_config(params, context)
-    # The reboot goes through AirPort ACP, which needs the password.
-    connection = resolve_request_connection(config, context, allow_empty_password=no_reboot or dry_run)
-    if not dry_run and not no_reboot:
-        require_request_acpd_ready(context, connection)
-    elif not dry_run:
-        # No restart, so no ACP step looks at port 22 first; then a repair's
-        # volume is unmounted, and the uninstall would report success with its
-        # files still there.
-        require_request_ready_without_restart(context, connection)
-    if not dry_run:
+    if dry_run:
+        # The plan is the same for every device: this one need not answer.
+        connection = resolve_request_connection(load_request_config(params, context), context)
+    else:
+        # A running disk check refuses it with or without the restart: a
+        # repair's volume is unmounted, so the uninstall would report success
+        # with its files still there.
+        connection = open_request_device(params, context, restarts=not no_reboot)
         disk_failing = read_disk_failing_evidence_conn(connection, update_fields=context.update_fields)
         presentation = {
             "title": "Confirm uninstall",
@@ -209,17 +203,8 @@ def uninstall_operation(params: dict[str, object], context: AppOperationContext)
         verified=verified,
         reboot_requested=plan.reboot_required,
         waited=verified,
-        left=next(iter(plan.unreached), None),
+        left=uninstall_files_left(plan.refused_disks) if plan.refused_disks else next(iter(plan.unreached), None),
     ))
-
-
-def _fsck_connection(params: dict[str, object], context: AppOperationContext, *, rebooting: bool) -> SshConnection:
-    config = load_request_config(params, context)
-    context.stage("resolve_connection")
-    # The reboot goes through AirPort ACP, which needs the password.
-    connection = resolve_env_connection(config, allow_empty_password=not rebooting)
-    context.connection = connection
-    return connection
 
 
 def fsck_operation(params: dict[str, object], context: AppOperationContext) -> OperationResult:
@@ -231,20 +216,13 @@ def fsck_operation(params: dict[str, object], context: AppOperationContext) -> O
     mount_wait = int_param(params, "mount_wait", DEFAULT_APPLE_MOUNT_WAIT_SECONDS)
     if dry_run and list_volumes:
         raise AppOperationError("dry_run and list_volumes are mutually exclusive.", code=ErrorCode.VALIDATION_FAILED)
-    rebooting = not (no_reboot or dry_run or list_volumes)
-    connection = None
-    if rebooting:
-        # The reboot goes through ACP: check ACPd and the password before the
-        # confirmation and before the disk is touched.
-        connection = _fsck_connection(params, context, rebooting=True)
-        require_request_acpd_ready(context, connection)
+    # Before the confirmation and before the disk is touched. Disk Repair
+    # checks for a running checker itself.
+    connection = open_request_device(
+        params, context, restarts=not (no_reboot or dry_run or list_volumes), disk_check=False,
+    )
     if not dry_run and not list_volumes:
         volume = string_param(params, "volume")
-        # The preflight reads the device before the confirmation.
-        if connection is None:
-            connection = _fsck_connection(params, context, rebooting=rebooting)
-            # Disk Repair checks for a running checker itself.
-            require_request_ready_without_restart(context, connection, disk_check=False)
         # Only the errors of the disk being repaired count.
         disk_failing = read_disk_failing_evidence_conn(connection, volume=volume, update_fields=context.update_fields)
         presentation = {
@@ -280,8 +258,6 @@ def fsck_operation(params: dict[str, object], context: AppOperationContext) -> O
                 **presentation,
             ),
         )
-    if connection is None:
-        connection = _fsck_connection(params, context, rebooting=rebooting)
     mounted_volumes = storage_service.mount_mast_volumes_with_diagnostics(
         connection,
         callbacks=context.to_operation_callbacks(),
@@ -384,16 +360,9 @@ def wipe_disk_operation(params: dict[str, object], context: AppOperationContext)
     The app has no Plan step (the CLI's --dry-run prints one). Nothing here
     mounts or claims a volume (unlike fsck_operation)."""
     operation = "wipe-disk"
-    config = load_request_config(params, context)
-    context.stage("resolve_connection")
-    # The reboot goes through ACP, which needs the password.
-    connection = resolve_env_connection(config)
-    context.connection = connection
+    connection = open_request_device(params, context, restarts=True)
     callbacks = context.to_operation_callbacks()
     try:
-        # The reboot goes through ACP: check ACPd and the password before the
-        # confirmation and before the disk is touched.
-        require_request_acpd_ready(context, connection)
         plan = prepare_wipe(connection, callbacks=callbacks)
         disk_failing = wipe_failing_evidence(connection, plan, update_fields=context.update_fields)
         message = (

@@ -64,8 +64,9 @@ def run_program_conn(
     program = shlex.join(words)
     command = _with_watchdog(program, timeout) if end_on_device else program
     script = f"exec 2>&1; echo {_START}; {command}; status=$?; echo; echo {_END} $status"
+    # What was printed before the refusal is told apart below.
     proc = run_ssh(
-        connection, f"/bin/sh -c {shlex.quote(script)}", check=False, name=program,
+        connection, f"/bin/sh -c {shlex.quote(script)}", check=False, raise_no_answer=False, name=program,
         timeout=timeout + SSH_MARGIN_SECONDS if end_on_device else timeout,
     )
     output = proc.stdout or ""

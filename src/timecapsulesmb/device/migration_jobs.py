@@ -15,6 +15,7 @@ import threading
 
 from timecapsulesmb.core.config import MANAGED_PAYLOAD_DIR_NAME
 from timecapsulesmb.device.processes import parse_ps_rows, ps_rows_command
+from timecapsulesmb.transport.errors import TransportError
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh
 
 
@@ -55,8 +56,8 @@ def find_legacy_databases(connection: SshConnection, volume_roots: Iterable[str]
     """The legacy xattr.tdb files on the given volumes. A deploy deletes or
     sets aside each one once it is migrated, so one still there holds metadata
     that is not migrated yet: a disk that held its rows was not connected, or
-    the device ran short of memory. Only volumes already mounted are looked
-    at; this never mounts one."""
+    a release that kept it in place when the device ran short of memory left
+    it. Only volumes already mounted are looked at; this never mounts one."""
     roots = sorted(set(volume_roots))
     if not roots:
         return ()
@@ -211,7 +212,11 @@ def probe_migration_activity(connection: SshConnection) -> MigrationActivity:
     log = next((migration.log_path for migration in migrations if migration.log_path), None)
     if log is None:
         return MigrationActivity(migrations)
-    size, mtime, progress = read_migration_log(connection, log)
+    try:
+        size, mtime, progress = read_migration_log(connection, log)
+    except TransportError:
+        # The list says that one runs, whatever became of its log.
+        return MigrationActivity(migrations)
     return MigrationActivity(migrations, size, mtime, progress)
 
 

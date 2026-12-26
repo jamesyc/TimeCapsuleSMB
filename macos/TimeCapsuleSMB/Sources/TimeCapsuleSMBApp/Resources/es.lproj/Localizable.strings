@@ -350,7 +350,7 @@
 "doctor.check.rsync_damaged_on_disk" = "El archivo de rsync del disco está dañado y ya no coincide con lo que se instaló, por lo que rsync está desactivado. El uso compartido de archivos y Time Machine siguen funcionando. Ejecute «Instalar / actualizar Samba» para reinstalar.";
 "doctor.check.rsync_unreadable_on_disk" = "El disco del dispositivo no pudo leer el archivo de rsync, o solo con demasiada lentitud, por lo que rsync está desactivado y probablemente el disco esté fallando. El uso compartido de archivos y Time Machine siguen funcionando por ahora. Reinstalar no reparará el disco: copie los archivos que necesite, sustituya el disco y, después, borre el disco nuevo en Utilidad AirPort y ejecute «Instalar / actualizar Samba».";
 "doctor.check.metadata_migration_in_progress" = "Una migración de metadatos sigue en curso en el dispositivo. «Instalar / actualizar Samba» espera a que termine antes de instalar.";
-"doctor.check.legacy_metadata_pending" = "Hay metadatos antiguos de Samba en un disco que aún no se han migrado del todo, por lo que es posible que algunos metadatos de Mac no sean visibles a través de SMB. «Instalar / actualizar Samba» los migra cuando todos los discos que los contenían están conectados y el dispositivo tiene suficiente memoria libre.";
+"doctor.check.legacy_metadata_pending" = "Hay metadatos antiguos de Samba en un disco que aún no se han migrado del todo, por lo que es posible que algunos metadatos de Mac no sean visibles a través de SMB. «Instalar / actualizar Samba» los migra cuando todos los discos que los contenían están conectados.";
 "doctor.check.disk_not_mounting" = "No se puede montar un disco del dispositivo, por lo que el uso compartido de archivos y Time Machine no funcionan. Reinicie el dispositivo; si no vuelve a aparecer, desenchúfelo durante 10 segundos. Si el disco sigue sin montarse, ejecute «Reparación de disco»; si el problema persiste, puede ser necesario sustituirlo.";
 "doctor.check.disk_seagate_failed" = "El disco Seagate interno del dispositivo indica que tiene 3,86 GB, lo que hace un disco Seagate cuando no puede cargar su propio firmware, así que ha fallado y no se puede instalar nada en él. Reiniciar o reinstalar no lo solucionará. Si necesita sus archivos, no borre el disco: un servicio de recuperación de datos podría recuperarlos. Si no, sustituya el disco (guía de sustitución: https://github.com/jamesyc/TimeCapsuleSMB/blob/main/FAQ.md#a-seagate-disk-reports-386-gb).";
 "doctor.check.disk_size_misreported" = "El dispositivo indica que su disco interno es mucho más pequeño de lo que es, así que no se puede instalar nada en él. Reinicie el dispositivo; si sigue indicando un tamaño incorrecto, hay que sustituir el disco.";
@@ -360,6 +360,7 @@
 "doctor.check.wifi_client" = "El dispositivo se conecta a su red por Wi-Fi en lugar de con un cable Ethernet. Cuando ese enlace es débil, el uso compartido de archivos y estas comprobaciones se vuelven lentos o superan el tiempo de espera.";
 "doctor.check.process_listing_timed_out" = "La lista de procesos del dispositivo superó el tiempo de espera, aunque el inicio de sesión SSH funcionó. Puede deberse a un proceso bloqueado, a un dispositivo que se queda sin procesos o a una conexión lenta. No se vuelve a comprobar SMB y no se leen los registros del disco del dispositivo.";
 "doctor.check.process_listing_timed_out_wifi" = "La lista de procesos del dispositivo superó el tiempo de espera, aunque el inicio de sesión SSH funcionó. El dispositivo se conecta a su red por Wi-Fi en lugar de con un cable Ethernet, y puede deberse a un enlace lento. No se vuelve a comprobar SMB y no se leen los registros del disco del dispositivo.";
+"doctor.check.process_list_unreadable" = "No se pudo leer completa la lista de procesos del dispositivo, por lo que puede haberse pasado por alto una revisión del disco o un proceso bloqueado. Ejecute «Comprobación» de nuevo.";
 "doctor.check.disk_volumes_in_memory" = "Un volumen del dispositivo solo existe hasta el próximo reinicio: la opción «Borrar disco» de Utilidad AirPort no pudo reemplazar la tabla de particiones de su disco. Todo lo guardado en él desde ese borrado, incluidas las copias de seguridad de Time Machine, se perderá en el próximo reinicio. Copie todo lo que necesite antes de que el dispositivo se reinicie. Después, para el disco interno, use «Reformatear disco interno»; desconecte un disco USB del dispositivo y, antes de volver a conectarlo, bórrelo en un Mac con Utilidad de Discos como «Mac OS Plus (con registro)».";
 "doctor.check.acpd_gone" = "El servicio AirPort de Apple (ACPd) se ha detenido en el dispositivo. Desenchufe el dispositivo, espere 10 segundos y luego vuelva a enchufarlo.";
 "doctor.check.acpd_release_held" = "El servicio AirPort de Apple está esperando a uno de sus propios programas, que se ha bloqueado, y no responde a la red (un error del firmware de Apple). Puede que el uso compartido de archivos siga funcionando. Ejecute «Instalar / actualizar Samba»: detiene ese programa e instala una versión que lo hace por sí sola.";
@@ -370,7 +371,10 @@
 "doctor.check.disk_not_responding" = "Un disco del dispositivo ha dejado de responder: una operación de disco lleva minutos esperando sin terminar, y el servicio AirPort de Apple también espera al disco. Desenchufe el dispositivo, espere 10 segundos y luego vuelva a enchufarlo. Si el disco vuelve a dejar de responder, puede estar fallando: copie los archivos que necesite, sustituya el disco y, después, borre el disco nuevo en Utilidad AirPort y ejecute «Instalar / actualizar Samba».";
 "doctor.check.disk_check_not_responding" = "Una revisión del disco en el dispositivo, por ejemplo una reparación de disco, lleva minutos esperando al disco sin terminar. El servicio AirPort de Apple también espera al disco, por lo que el dispositivo no se puede actualizar ni reiniciar por la red. En un disco que está fallando, una reparación puede esperar tanto tiempo una sola lectura y aun así terminar. Si hay una reparación de disco en curso, espere primero unos minutos más: desenchufar el dispositivo la detiene. Desenchufe el dispositivo, espere 10 segundos y luego vuelva a enchufarlo. Si el disco vuelve a dejar de responder, puede estar fallando: copie los archivos que necesite, sustituya el disco y, después, borre el disco nuevo en Utilidad AirPort y ejecute «Instalar / actualizar Samba».";
 "doctor.check.kernel_memory_low" = "Al dispositivo le falta memoria: un proceso del dispositivo lleva minutos esperando memoria del kernel y no se puede detener mientras espera. Intente reiniciar el dispositivo en Utilidad AirPort, o desenchúfelo durante 10 segundos y vuelva a enchufarlo.";
-"doctor.check.disk_check_running" = "Hay una revisión del disco en curso en el dispositivo (%@). El disco no se puede usar hasta que termine, y reiniciar o desenchufar el dispositivo ahora la interrumpiría.";
+"doctor.check.kernel_memory_low.disk_work" = "Al dispositivo le falta memoria: un proceso del dispositivo lleva minutos esperando memoria del kernel y no se puede detener mientras espera. El dispositivo también está revisando o formateando un disco. Cuando termine, intente reiniciar el dispositivo en Utilidad AirPort, o desenchúfelo durante 10 segundos y vuelva a enchufarlo.";
+"doctor.check.device_cannot_start_programs" = "El dispositivo no pudo iniciar un programa nuevo: ya ejecuta demasiados o le falta memoria. Esto no dice nada sobre su disco. Ejecute «Comprobación» de nuevo en un minuto. Si hay una reparación de disco en curso, espere primero unos minutos más: desenchufar el dispositivo la detiene. Si vuelve a ocurrir, intente reiniciar el dispositivo en Utilidad AirPort, o desenchúfelo durante 10 segundos y vuelva a enchufarlo.";
+"doctor.check.disk_check_running" = "Hay una revisión del disco en curso en el dispositivo (%@). El disco no se puede usar hasta que termine, y reiniciar o desenchufar el dispositivo ahora la interrumpiría. Ejecute «Comprobación» de nuevo cuando termine.";
+"doctor.check.disk_format_running" = "El dispositivo está formateando un disco. Reiniciar o desenchufar el dispositivo ahora podría dejar el disco inutilizable. Ejecute «Comprobación» de nuevo cuando termine.";
 "doctor.check.client_on_unshared_network" = "Este Mac está en una red en la que el dispositivo no comparte sus discos, como su lado de Internet (WAN) o su red de invitados. Conecte este Mac a la red principal del dispositivo por Wi-Fi o mediante uno de sus puertos LAN y vuelva a ejecutar «Comprobación».";
 "doctor.check.mac_smb3_disabled" = "%@ desactiva SMB 3 (protocol_vers_map), y Time Machine necesita SMB 3. Elimine esa línea y, después, quite el disco en los ajustes de Time Machine y vuelva a añadirlo.";
 "doctor.check.mac_smb3_disabled_for_server" = "%1$@ desactiva SMB 3 para el servidor [%2$@]. Si es este dispositivo, elimine esa línea y, después, quite el disco en los ajustes de Time Machine y vuelva a añadirlo.";
@@ -412,8 +416,8 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "Restauración de la memoria flash verificada; reinicio solicitado.";
 "backend.summary.flash_restore_write_validated_rebooted" = "Restauración de la memoria flash verificada; dispositivo reiniciado.";
 "backend.summary.flash_write_completed" = "Escritura en memoria flash completada.";
-"backend.summary.migration.not_converted_memory" = "El dispositivo no tenía suficiente memoria libre para terminar de migrar la base de datos antigua de Samba. La base de datos se dejó como estaba, por lo que es posible que algunos metadatos de Mac no sean visibles a través de SMB, y cada instalación posterior lo vuelve a intentar.";
-"backend.summary.migration.not_removed_memory" = "Los metadatos de Mac de los discos conectados se copiaron, pero el dispositivo no tenía suficiente memoria libre para terminar de eliminar la base de datos antigua de Samba. La base de datos antigua se queda donde está, y cada instalación posterior lo vuelve a intentar.";
+"backend.summary.migration.not_converted" = "No se pudo migrar la base de datos antigua de Samba, por lo que es posible que algunos metadatos de Mac no sean visibles a través de SMB. La base de datos se conservó en el disco como %@. Las instalaciones posteriores no la usan, así que no se copiarán los metadatos que contenga de un disco que no esté conectado ahora.";
+"backend.summary.migration.not_removed" = "Los metadatos de Mac de los discos conectados se copiaron, pero no se pudo eliminar la base de datos antigua de Samba. La base de datos se conservó en el disco como %@. Las instalaciones posteriores no la usan, así que no se copiarán los metadatos que contenga de un disco que no esté conectado ahora.";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "El dispositivo no pudo leer esta carpeta: %@";
 "backend.summary.deploy.disk_space" = "«%1$@» tiene %2$@ MB libres y la instalación necesita unos %3$@ MB.";
@@ -434,6 +438,7 @@
 "backend.summary.uninstall_completed" = "Desinstalación completada.";
 "backend.summary.uninstall_unverified" = "Desinstalación completada sin verificación posterior al reinicio.";
 "backend.summary.uninstall_disks_unread" = "El dispositivo no devolvió su lista de discos, así que puede que queden archivos de TimeCapsuleSMB en un disco que no estaba montado. Una desinstalación posterior los elimina.";
+"backend.summary.uninstall_files_left" = "Quedan archivos de TimeCapsuleSMB en «%@»: el disco se negó a eliminarlos. El dispositivo ya no los usa.";
 "backend.summary.update_required" = "Actualización requerida.";
 "backend.summary.version_metadata_unavailable" = "Los metadatos de versión no están disponibles.";
 "backend.summary.version_supported" = "Esta versión de TimeCapsuleSMB sigue siendo compatible.";
@@ -815,11 +820,12 @@
 "backend.recovery.step.If a disk is connected, check its power and cable, then retry." = "Si hay un disco conectado, compruebe su alimentación y su cable, y vuelva a intentarlo.";
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "Si hay una reparación de disco en curso, espere primero unos minutos más: desenchufar el dispositivo la detiene.";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "Si el uso compartido de archivos no funciona, ejecute antes «Desinstalar». Elimina los archivos de TimeCapsuleSMB del disco, incluidos los metadatos de Samba de una versión anterior que aún no se han migrado, como las etiquetas de Finder; sus archivos permanecen en el disco.";
+"backend.recovery.step.If it does not show up, unplug the device, wait 10 seconds and plug it back in, then run “Checkup” again." = "Si no aparece, desenchufe el dispositivo, espere 10 segundos, vuelva a enchufarlo y ejecute «Comprobación» de nuevo.";
 "backend.recovery.step.If it fails again, the disk may be failing." = "Si vuelve a fallar, el disco puede estar fallando.";
 "backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "Si vuelve a fallar del mismo modo, reinicie el dispositivo y vuelva a ejecutar «Instalar / actualizar Samba».";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "Si vuelve a fallar del mismo modo, ejecute «Reparación de disco» en el disco y después vuelva a ejecutar «Instalar / actualizar Samba».";
+"backend.recovery.step.If it happens again, try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in." = "Si vuelve a ocurrir, intente reiniciar el dispositivo en Utilidad AirPort, o desenchúfelo durante 10 segundos y vuelva a enchufarlo.";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Si vuelve a ocurrir, intente desenchufar el dispositivo durante 10 segundos, volver a enchufarlo y esperar 2 minutos.";
-"backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "Si no aparece, vuelva a ejecutar «Reformatear disco interno».";
 "backend.recovery.step.If it is the internal disk and it holds nothing you need, use “Wipe Internal Disk”. It deletes everything on the internal disk and formats it for the device." = "Si es el disco interno y no contiene nada que necesite, use «Reformatear disco interno». Esta operación borra todo lo que hay en el disco interno y lo formatea para el dispositivo.";
 "backend.recovery.step.If it keeps failing, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues." = "Si sigue fallando, haga clic en «Copiar diagnóstico» e informe del problema en https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.step.If it keeps failing, run “Checkup”." = "Si sigue fallando, ejecute «Comprobación».";
@@ -843,6 +849,7 @@
 "backend.recovery.step.If the connection to the device may be slow, such as a weak Wi-Fi link, try again over Ethernet." = "Si la conexión con el dispositivo puede ser lenta, como un enlace Wi-Fi débil, vuelva a intentarlo por Ethernet.";
 "backend.recovery.step.If the device is restarting, wait a few minutes, then try again." = "Si el dispositivo se está reiniciando, espere unos minutos y vuelva a intentarlo.";
 "backend.recovery.step.If the device is still formatting the disk, wait until it finishes." = "Si el dispositivo todavía está formateando el disco, espere a que termine.";
+"backend.recovery.step.If the disk is still not detected, check that it is connected and seated." = "Si el disco sigue sin detectarse, compruebe que esté conectado y bien colocado.";
 "backend.recovery.step.If the disk still does not mount, try restarting the device." = "Si el disco sigue sin montarse, intente reiniciar el dispositivo.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter." = "Si el disco vuelve a dejar de responder, puede estar fallando: copie los archivos que necesite. Conecte un disco USB a un Mac; si el uso compartido de archivos está detenido, extraiga un disco interno y conéctelo a un Mac con un adaptador de SATA a USB.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: replace the disk." = "Si el disco vuelve a dejar de responder, puede estar fallando: sustituya el disco.";
@@ -868,6 +875,7 @@
 "backend.recovery.step.Install the firmware again with AirPort Utility now." = "Vuelva a instalar el firmware ahora con Utilidad AirPort.";
 "backend.recovery.step.Keep the Time Capsule plugged in and do not restart it; on a large disk the repair can take an hour or more." = "Mantenga enchufado el dispositivo Time Capsule y no lo reinicie; en un disco grande, la reparación puede tardar una hora o más.";
 "backend.recovery.step.Keep the Time Capsule plugged in and wait; on a large disk the repair can take an hour or more." = "Mantenga enchufado el dispositivo Time Capsule y espere; en un disco grande, la reparación puede tardar una hora o más.";
+"backend.recovery.step.Keep the device plugged in and wait a few minutes." = "Deje el dispositivo enchufado y espere unos minutos.";
 "backend.recovery.step.Keep the device plugged in and wait. On a large disk the check can take an hour or more." = "Mantenga enchufado el dispositivo y espere. En un disco grande, la revisión puede tardar una hora o más.";
 "backend.recovery.step.Later, run “Disk Repair” again. It will not start while the earlier repair runs, and it restarts the device when it finishes." = "Más tarde, vuelva a ejecutar «Reparación de disco». La reparación no se inicia mientras la anterior siga en curso y reinicia el dispositivo cuando termina.";
 "backend.recovery.step.Leave the device powered on and wait, then run “Checkup” again." = "Deje el dispositivo encendido y espere; después, vuelva a ejecutar «Comprobación».";
@@ -927,6 +935,7 @@
 "backend.recovery.step.Run “Install / Update Samba” again. It checks the disk has room before it changes anything." = "Vuelva a ejecutar «Instalar / actualizar Samba». La instalación comprueba que el disco tiene espacio antes de cambiar nada.";
 "backend.recovery.step.Run “Install / Update Samba”." = "Ejecute «Instalar / actualizar Samba».";
 "backend.recovery.step.Run “Uninstall” again." = "Vuelva a ejecutar «Desinstalar».";
+"backend.recovery.step.Run “Wipe Internal Disk” again only if the disk shows up without its new volume." = "Vuelva a ejecutar «Reformatear disco interno» solo si el disco aparece sin su nuevo volumen.";
 "backend.recovery.step.Run “Wipe Internal Disk” again." = "Vuelva a ejecutar «Reformatear disco interno».";
 "backend.recovery.step.Select a specific HFS volume." = "Seleccione un volumen HFS concreto.";
 "backend.recovery.step.Select the volume to repair." = "Seleccione el volumen que desea reparar.";
@@ -946,7 +955,6 @@
 "backend.recovery.step.Then use “Wipe Internal Disk”. It deletes everything on the internal disk and formats it for the device." = "Después use «Reformatear disco interno». Esta operación borra todo lo que hay en el disco interno y lo formatea para el dispositivo.";
 "backend.recovery.step.TimeCapsuleSMB supports AirPort Time Capsule and AirPort Extreme. AirPort Express is not supported." = "TimeCapsuleSMB es compatible con AirPort Time Capsule y AirPort Extreme. AirPort Express no es compatible.";
 "backend.recovery.step.To install the firmware again, select the device in AirPort Utility, hold Option and click its version number, then choose the newest version." = "Para volver a instalar el firmware, seleccione el dispositivo en Utilidad AirPort, mantenga pulsada la tecla Opción, haga clic en su número de versión y elija la versión más reciente.";
-"backend.recovery.step.To use a USB disk, erase it on a Mac in Disk Utility as “Mac OS Extended (Journaled)”." = "Para usar un disco USB, bórrelo en un Mac con Utilidad de Discos como «Mac OS Plus (con registro)».";
 "backend.recovery.step.Try again after the wipe." = "Vuelva a intentarlo después del reformateo.";
 "backend.recovery.step.Try again in a few minutes." = "Vuelva a intentarlo en unos minutos.";
 "backend.recovery.step.Try again once the device is reachable." = "Vuelva a intentarlo cuando el dispositivo esté accesible.";
@@ -971,6 +979,7 @@
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Checkup”." = "Espere 2 minutos a que el dispositivo se inicie y luego ejecute «Comprobación».";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Disk Repair” again." = "Espere 2 minutos a que el dispositivo se inicie y vuelva a ejecutar «Reparación de disco».";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Install / Update Samba” again." = "Espere 2 minutos a que el dispositivo se inicie y vuelva a ejecutar «Instalar / actualizar Samba».";
+"backend.recovery.step.Wait 2 minutes for the device to start up, then run “Install / Update Samba”." = "Espere 2 minutos a que el dispositivo se inicie y luego ejecute «Instalar / actualizar Samba».";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Uninstall” again." = "Espere 2 minutos a que el dispositivo se inicie y vuelva a ejecutar «Desinstalar».";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again." = "Espere 2 minutos a que el dispositivo se inicie y vuelva a ejecutar «Reformatear disco interno».";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then try again." = "Espere 2 minutos a que el dispositivo se inicie y vuelva a intentarlo.";
@@ -1112,6 +1121,8 @@
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "El dispositivo no informó de ningún disco interno.";
 "backend.recovery.deploy.deploy_disks_unreadable.title" = "No se pudo leer la lista de discos";
 "backend.recovery.deploy.deploy_disks_unreadable.message" = "El servicio AirPort de Apple en el dispositivo no devolvió su lista de discos durante la instalación. Samba se detuvo para la instalación y ahora no está en ejecución.";
+"backend.recovery.deploy.deploy_cannot_start_programs.title" = "El dispositivo no puede iniciar programas";
+"backend.recovery.deploy.deploy_cannot_start_programs.message" = "El dispositivo no pudo iniciar un programa nuevo: ya ejecuta demasiados o le falta memoria. Esto no dice nada sobre su disco. Samba se detuvo para la instalación y ahora no está en ejecución.";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "No se detectó ningún disco USB";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "AirPort Extreme no tiene disco interno y el dispositivo no informó de ningún disco USB.";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "El disco no está listo para la instalación";
@@ -1122,6 +1133,8 @@
 "backend.recovery.disk_volumes_in_memory.message" = "La opción «Borrar disco» de Utilidad AirPort no pudo reemplazar la tabla de particiones del disco interno, así que sus volúmenes solo existen hasta el próximo reinicio. Todo lo guardado en ellos desde ese borrado, incluidas las copias de seguridad de Time Machine, se perderá en el próximo reinicio. Esta operación reinicia el dispositivo, así que se detuvo antes de cambiar nada.";
 "backend.recovery.usb_disk_volumes_in_memory.title" = "Los volúmenes del disco desaparecerán en el próximo reinicio";
 "backend.recovery.usb_disk_volumes_in_memory.message" = "La opción «Borrar disco» de Utilidad AirPort no pudo reemplazar la tabla de particiones del disco USB, así que sus volúmenes solo existen hasta el próximo reinicio. Todo lo guardado en ellos desde ese borrado, incluidas las copias de seguridad de Time Machine, se perderá en el próximo reinicio. Esta operación reinicia el dispositivo, así que se detuvo antes de cambiar nada.";
+"backend.recovery.disk_format_running.title" = "El dispositivo está formateando un disco";
+"backend.recovery.disk_format_running.message" = "El dispositivo está formateando un disco. Reiniciar o desenchufar el dispositivo ahora podría dejar el disco inutilizable.";
 "backend.recovery.deploy.deploy_disk_not_writable.title" = "No hay ningún volumen de instalación con permiso de escritura";
 "backend.recovery.deploy.deploy_disk_not_writable.message" = "El dispositivo encontró volúmenes HFS, pero ninguno admitió la carpeta de instalación de TimeCapsuleSMB.";
 "backend.recovery.deploy.deploy_disk_full.title" = "El disco está lleno";
@@ -1150,8 +1163,6 @@
 "backend.recovery.deploy.xattr_migration_connection_lost.message" = "Es posible que la migración siga en curso en el dispositivo. Al volver a ejecutar la instalación, se espera a que termine.";
 "backend.recovery.deploy.xattr_migration_stopped.title" = "Se detuvo la migración de metadatos";
 "backend.recovery.deploy.xattr_migration_stopped.message" = "Lo que ya se migró a los atributos extendidos de los archivos se conserva; el resto se migra cuando la instalación se vuelve a ejecutar.";
-"backend.recovery.deploy.xattr_migration_crashed.title" = "La migración de metadatos se cerró inesperadamente";
-"backend.recovery.deploy.xattr_migration_crashed.message" = "Lo que ya se migró a los atributos extendidos de los archivos se conserva; el resto se migra cuando la instalación se vuelve a ejecutar.";
 "backend.recovery.deploy.xattr_migration_stalled.title" = "La migración de metadatos no avanzó";
 "backend.recovery.deploy.xattr_migration_stalled.message" = "Durante la instalación, los metadatos de Samba de la versión anterior se migran a los atributos extendidos de los archivos. Lo que ya se migró se conserva. Puede que la migración esté esperando al disco.";
 "backend.recovery.deploy.xattr_migration_timeout.title" = "Un paso de la migración de metadatos tardó demasiado";
@@ -1160,6 +1171,8 @@
 "backend.recovery.deploy.flash_capacity_probe_failed.message" = "El dispositivo no informó de cuánto espacio tiene su memoria flash integrada, así que la instalación se detuvo.";
 "backend.recovery.deploy.insufficient_flash_space.title" = "No hay espacio suficiente en la memoria flash del dispositivo";
 "backend.recovery.deploy.insufficient_flash_space.message" = "La memoria flash integrada del dispositivo no tiene espacio para los archivos de inicio de TimeCapsuleSMB, ni siquiera después de eliminar los anteriores.";
+"backend.recovery.deploy.flash_write_failed.title" = "No se pudo escribir en la memoria flash del dispositivo";
+"backend.recovery.deploy.flash_write_failed.message" = "La memoria flash integrada del dispositivo notificó un error al escribir los archivos de inicio. No es el disco, así que repararlo o borrarlo no servirá de nada. Samba se detuvo para la instalación y ahora no está en ejecución.";
 "backend.recovery.deploy.previous_migration_stalled.title" = "Una migración de metadatos anterior está bloqueada";
 "backend.recovery.deploy.previous_migration_stalled.message" = "Una migración de metadatos de Samba que dejó en marcha una instalación anterior dejó de avanzar. Puede que esté esperando al disco.";
 "backend.recovery.deploy.manager_stop_timeout.title" = "Un servicio del dispositivo está bloqueado";
@@ -1242,6 +1255,8 @@
 "backend.recovery.fsck.fsck_volume_not_unmounted.message" = "La reparación no empezó porque no se pudo confirmar que el disco estuviera desmontado. El uso compartido de archivos sigue desactivado hasta que el dispositivo se reinicie.";
 "backend.recovery.fsck.fsck_session_dropped.title" = "Conexión perdida durante la reparación del disco";
 "backend.recovery.fsck.fsck_session_dropped.message" = "La conexión con el dispositivo se cortó mientras fsck_hfs reparaba el disco. La reparación continúa en el dispositivo y el uso compartido de archivos sigue desactivado hasta que el dispositivo se reinicie.";
+"backend.recovery.fsck.device_cannot_start_programs.title" = "El dispositivo no puede iniciar programas";
+"backend.recovery.fsck.device_cannot_start_programs.message" = "El dispositivo no pudo iniciar un programa nuevo: ya ejecuta demasiados o le falta memoria. Esto no dice nada sobre su disco. El uso compartido de archivos puede seguir desactivado hasta que el dispositivo se reinicie.";
 "backend.recovery.configure.remote_error.acp_enable_ssh.title" = "No se pudo habilitar SSH mediante ACP";
 "backend.recovery.configure.remote_error.acp_enable_ssh.message" = "No se pudo habilitar SSH mediante AirPort ACP.";
 "backend.recovery.deploy.remote_error.read_mast.title" = "No se encontraron volúmenes HFS";
@@ -1306,6 +1321,8 @@
 "backend.recovery.disk_not_responding.message" = "Una operación de disco en el dispositivo lleva minutos esperando sin terminar. El servicio AirPort de Apple también espera al disco, por lo que el dispositivo no se puede actualizar ni reiniciar por la red.";
 "backend.recovery.kernel_memory_low.title" = "Al dispositivo le falta memoria";
 "backend.recovery.kernel_memory_low.message" = "Un proceso del dispositivo lleva minutos esperando memoria del kernel y no se puede detener mientras espera. Hasta que el dispositivo se reinicie, es posible que las operaciones en él no terminen.";
+"backend.recovery.device_cannot_start_programs.title" = "El dispositivo no puede iniciar programas";
+"backend.recovery.device_cannot_start_programs.message" = "El dispositivo no pudo iniciar un programa nuevo: ya ejecuta demasiados o le falta memoria. Esto no dice nada sobre su disco.";
 "backend.recovery.disk_check_not_responding.title" = "Una revisión del disco no responde";
 "backend.recovery.disk_check_not_responding.message" = "Una revisión del disco en el dispositivo, por ejemplo una reparación de disco, lleva minutos esperando al disco sin terminar. El servicio AirPort de Apple también espera al disco, por lo que el dispositivo no se puede actualizar ni reiniciar por la red. En un disco que está fallando, una reparación puede esperar tanto tiempo una sola lectura y aun así terminar.";
 "backend.recovery.fsck_already_running.title" = "Revisión del disco aún en curso";
@@ -1332,18 +1349,24 @@
 "backend.recovery.disks_unreadable.message" = "El servicio AirPort de Apple en el dispositivo no devolvió su lista de discos, así que no se sabe qué discos están conectados.";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "Este dispositivo no tiene disco interno";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "«Reformatear disco interno» formatea el disco interno de una Time Capsule, y este dispositivo no tiene ninguno.";
+"backend.recovery.wipe_disk_not_detected.title" = "No se detectó ningún disco interno";
+"backend.recovery.wipe_disk_not_detected.message" = "«Reformatear disco interno» solo formatea el disco interno de una Time Capsule, nunca un disco USB, y el dispositivo no informó de ningún disco interno.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "El disco dejó de responder durante el reformateo";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.message" = "El disco del dispositivo dejó de responder después de borrarse su tabla de particiones. El servicio AirPort de Apple también espera al disco, así que el dispositivo no puede reiniciarse por sí solo.";
 "backend.recovery.wipe-disk.kernel_memory_low.erase_disk.title" = "Al dispositivo le faltó memoria durante el reformateo";
 "backend.recovery.wipe-disk.kernel_memory_low.erase_disk.message" = "Al dispositivo le faltó memoria después de borrarse la tabla de particiones del disco: un proceso del dispositivo lleva minutos esperando memoria del kernel. El servicio AirPort de Apple también espera a ese proceso, así que el dispositivo no puede reiniciarse por sí solo.";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.title" = "El disco falló mientras se borraba";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.message" = "Una escritura o una lectura en el disco falló, o el disco no conservó los ceros que se escribieron en él, por lo que probablemente esté fallando. Puede que su tabla de particiones ya esté borrada, así que sus volúmenes podrían no aparecer en ningún sitio. El uso compartido de archivos sigue desactivado hasta que el dispositivo se reinicie.";
+"backend.recovery.wipe-disk.device_cannot_start_programs.during_wipe.title" = "El dispositivo no puede iniciar programas";
+"backend.recovery.wipe-disk.device_cannot_start_programs.during_wipe.message" = "El dispositivo no pudo iniciar un programa nuevo: ya ejecuta demasiados o le falta memoria. Esto no dice nada sobre su disco. Puede que la tabla de particiones del disco ya esté borrada, así que sus volúmenes podrían no aparecer en ningún sitio. El uso compartido de archivos sigue desactivado hasta que el dispositivo se reinicie.";
 "backend.recovery.wipe-disk.wipe_disk_no_response.check_wipe.title" = "La relectura del disco tras el borrado no terminó";
 "backend.recovery.wipe-disk.wipe_disk_no_response.check_wipe.message" = "El disco se llenó de ceros, pero su relectura no terminó a tiempo. Puede que la conexión con el dispositivo se haya bloqueado, o que el disco sea lento o pueda estar fallando. Su tabla de particiones está borrada, así que sus volúmenes no aparecen en ningún sitio, y el uso compartido de archivos sigue desactivado hasta que el dispositivo se reinicie.";
 "backend.recovery.wipe_disk_no_response.title" = "El borrado no terminó";
 "backend.recovery.wipe_disk_no_response.message" = "El borrado del disco no terminó a tiempo, por lo que puede estar fallando. Puede que su tabla de particiones ya esté borrada, así que sus volúmenes podrían no aparecer en ningún sitio. El uso compartido de archivos sigue desactivado hasta que el dispositivo se reinicie.";
 "backend.recovery.wipe_disk_unconfirmed.title" = "No se confirmó el nuevo volumen";
 "backend.recovery.wipe_disk_unconfirmed.message" = "El dispositivo se reinició tras el borrado, pero no mostró sus discos a tiempo, así que no se sabe si el nuevo volumen está ahí. Puede que el dispositivo aún se esté iniciando, que su servicio AirPort responda con lentitud o que la conexión se haya bloqueado.";
+"backend.recovery.wipe_disk_missing_after_restart.title" = "No se detectó el disco tras el reinicio";
+"backend.recovery.wipe_disk_missing_after_restart.message" = "El disco se borró y se formateó, pero el dispositivo no detectó su disco interno al reiniciarse. No hace falta volver a reformatear el disco.";
 "backend.recovery.wipe_disk_check_unanswered.title" = "No se pudo comprobar si hay otros discos";
 "backend.recovery.wipe_disk_check_unanswered.message" = "El dispositivo no mostró sus discos a tiempo, así que TimeCapsuleSMB no pudo comprobar si hay otro disco conectado. No se cambió nada en el disco. Puede que el dispositivo o la conexión sean lentos.";
 "backend.recovery.wipe_disk_connection_lost.title" = "Se perdió la conexión durante el borrado";
@@ -1425,6 +1448,7 @@
 "timeline.stage.check_dns.title" = "Comprobando DNS";
 "timeline.stage.read_disks.title" = "Leyendo discos";
 "timeline.stage.check_disk_jobs.title" = "Comprobando borrados en curso";
+"timeline.stage.check_in_memory_volumes.title" = "Comprobando discos antes del reinicio";
 "timeline.stage.check_other_disks.title" = "Comprobando otros discos";
 "timeline.stage.read_disk_geometry.title" = "Leyendo el tamaño del disco";
 "timeline.stage.read_partition_table.title" = "Leyendo la tabla de particiones";

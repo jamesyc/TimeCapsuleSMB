@@ -11,14 +11,10 @@ from timecapsulesmb.deploy.verify import render_managed_runtime_verification
 from timecapsulesmb.core.net import endpoint_host
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.diskd import StuckDiskd, handoff_log_fields, stuck_diskd
-from timecapsulesmb.device.disk_errors import (
-    DiskFailingError,
-    DiskNotRespondingError,
-    disk_errors_explain,
-    read_disk_errors_conn,
-)
-from timecapsulesmb.device.processes import StuckProcess, disk_io_stalls, parse_ps_rows
+from timecapsulesmb.device.disk_errors import DiskFailingError, disk_errors_explain, read_disk_errors_conn
+from timecapsulesmb.device.processes import parse_ps_rows
 from timecapsulesmb.device.errors import AcpdQuitError, DeviceError, RsyncNotRunningError
+from timecapsulesmb.device.held_up import DeviceHeldUpError, HeldUp, held_up
 from timecapsulesmb.device.probe import (
     ACPD_QUIT_STEP,
     MANAGER_NOT_RUNNING_STEP,
@@ -148,7 +144,8 @@ def verify_managed_runtime_ready(
         if not verification.ready:
             disk_errors = read("disk_errors", lambda: read_disk_errors(connection), None)
             # NetBSD 4's kernel log often keeps no line of a disk that stopped
-            # answering; a process stuck on it says so instead.
+            # answering; a process stuck on it says so instead. The listing also
+            # shows a device that cannot start a process (device.held_up).
             listing = read("process_listing", lambda: read_processes(connection), "")
             if not any(step.id in (ACPD_QUIT_STEP, MANAGER_NOT_RUNNING_STEP) for step in verification.steps):
                 # The manager's disk-owner handoff and the device clock, read once the
@@ -179,12 +176,12 @@ def verify_managed_runtime_ready(
         return verification
     if disk_errors:
         callbacks.debug(disk_error_lines=list(disk_errors[-5:]))
-    disk_stalls = tuple(disk_io_stalls(listing))
-    if disk_stalls:
-        callbacks.debug(disk_io_stalls=[stall.describe() for stall in disk_stalls])
+    held = held_up(listing)
+    if held is not None:
+        callbacks.debug(**held.fields)
     if handoff is not None:
         callbacks.debug(diskd_handoff=handoff.detail)
-    raise runtime_failure_error(verification, failure_message, disk_errors=disk_errors, disk_stalls=disk_stalls,
+    raise runtime_failure_error(verification, failure_message, disk_errors=disk_errors, held=held,
                                 stuck=stuck_diskd(listing), manager=manager)
 
 
@@ -267,14 +264,14 @@ def runtime_failure_error(
     failure_message: str,
     *,
     disk_errors: tuple[str, ...] | None = None,
-    disk_stalls: tuple[StuckProcess, ...] = (),
+    held: HeldUp | None = None,
     stuck: StuckDiskd | None = None,
     manager: ManagerStartupAgeProbeResult | None = None,
 ) -> DeviceError:
     """The error for a runtime that is not ready: this boot's disk errors
-    when they explain it (disk_errors_explain), else a process stuck on the
-    disk while Samba is off (disk_stalls, processes.disk_io_stalls: the
-    manager cannot stage anything from it), else ACPd gone (the wait's
+    when they explain it (disk_errors_explain), else what holds the device up
+    while Samba is off (device.held_up: the manager can stage nothing
+    from a disk a process is stuck on), else ACPd gone (the wait's
     ACPD_QUIT_STEP: without it the manager sees no disk, so its verdicts say
     nothing), else Apple's diskd stuck for good (`stuck`, diskd.stuck_diskd:
     the unplug it needs restarts the manager too, and the handoff's own
@@ -287,8 +284,8 @@ def runtime_failure_error(
     problem = runtime_payload_problem(verification)
     if disk_errors_explain(disk_errors, (problem,) if problem else (), samba_ready=verification.samba_ready):
         return DiskFailingError(disk_errors)
-    if disk_stalls and not verification.samba_ready:
-        return DiskNotRespondingError(disk_stalls)
+    if held is not None and not verification.samba_ready:
+        return DeviceHeldUpError(held)
     if any(step.id == ACPD_QUIT_STEP for step in verification.steps):
         # The checks that failed, without the ones that passed beside them.
         failed = "; ".join(step.detail for step in verification.steps

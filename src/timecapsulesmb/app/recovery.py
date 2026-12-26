@@ -6,11 +6,15 @@ from dataclasses import dataclass, replace
 
 from timecapsulesmb.checks.network import CLI_TERMINAL_APP_BLOCKED
 from timecapsulesmb.core.error_codes import ErrorCode
-from timecapsulesmb.device.disk_errors import DISK_CHECK_STALL_WAIT
+from timecapsulesmb.device.held_up import DISK_CHECK_STALL_WAIT
 from timecapsulesmb.device.storage import DISK_WRITE_TEST_UNRESPONSIVE_MESSAGE
 from timecapsulesmb.device.wipe import SEAGATE_FAILED_GUIDE_URL, SEAGATE_FAILED_REPORTS_URL
-from timecapsulesmb.transport.errors import LOCAL_NETWORK_FILTERED_MESSAGE, SSH_TIMEOUT_SLOW_DEVICE_MESSAGE
-from timecapsulesmb.transport.errors import ssh_timeout_slow_device_message
+from timecapsulesmb.transport.errors import (
+    CANNOT_START_PROGRAMS_MESSAGE,
+    LOCAL_NETWORK_FILTERED_MESSAGE,
+    SSH_TIMEOUT_SLOW_DEVICE_MESSAGE,
+    ssh_timeout_slow_device_message,
+)
 from timecapsulesmb.services.runtime import WIFI_LINK_SLOW_MESSAGE
 
 
@@ -97,10 +101,25 @@ _MISMATCH_STEPS = (
 # Unplugging ends a restart that stopped partway (services.reboot); only a
 # computer on the device's network can tell that the device went silent.
 _UNPLUG_STEP = "Unplug the device, wait 10 seconds and plug it back in."
+# After a wipe that was cut off: the device goes on with what it was asked for,
+# and a restart meanwhile would leave a broken volume.
+_WAIT_FOR_FORMAT_STEP = "If the device is still formatting the disk, wait until it finishes."
 # Inside the install window, where Samba is stopped until an install finishes.
 _INSTALL_AGAIN_STEPS = (
     "Wait a minute, then run “Install / Update Samba” again.",
     "If it fails the same way, restart the device, then run “Install / Update Samba” again.",
+)
+# A Time Capsule whose internal disk is not listed: its kernel looks for the
+# disk only while it starts, so a power cycle comes before opening the device.
+_POWER_CYCLE_THEN_INSTALL_STEPS = (
+    _UNPLUG_STEP,
+    "Wait 2 minutes for the device to start up, then run “Install / Update Samba”.",
+    "If the disk is still not detected, check that it is connected and seated.",
+)
+_ERASE_USB_DISK_ON_A_MAC_STEPS = (
+    "If the USB disk holds nothing you need, erase it on a Mac in Disk Utility as “Mac OS Extended (Journaled)”. "
+    "This deletes everything on it.",
+    "Connect it to the device, then run “Install / Update Samba”.",
 )
 _UNPLUG_IF_ON_NETWORK_STEP = (
     "If this Mac is on the device's network, unplug the device, wait 10 seconds and plug it back in."
@@ -880,7 +899,7 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         retryable=True,
     ),
     # The stuck processes all wait for kernel memory, not on the disk
-    # (device.disk_errors.disk_stall_code), at a preflight
+    # (device.held_up.HeldUp), at a preflight
     # (device.processes.preflight_stalls) or wherever disk_not_responding is
     # raised. Only a restart ends the wait. Whether ACPd's restart goes
     # through meanwhile is not known, so AirPort Utility's comes first, with
@@ -895,8 +914,27 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         (_RESTART_OR_UNPLUG_STEP, _START_UP_THEN_RETRY_STEP),
         retryable=True,
     ),
+    # sh on the device could not start a process: in the process list a
+    # preflight or a failed step reads (device.held_up.HeldUp), or in the
+    # command that failed (transport.errors.SshCannotForkError), so it may come
+    # before anything changed or partway. Often a burst that ends by itself,
+    # so waiting comes first. No disk step: such a device answers no question
+    # about its disk, which then looks missing. A repair may still run in the
+    # background there: nothing could look for one.
+    ErrorCode.DEVICE_CANNOT_START_PROGRAMS: RecoveryInfo(
+        "The device cannot start programs",
+        CANNOT_START_PROGRAMS_MESSAGE,
+        (
+            "Wait a minute, then try again.",
+            DISK_CHECK_STALL_WAIT,
+            "If it happens again, try restarting the device in AirPort Utility, or unplug it for 10 seconds and "
+            "plug it back in.",
+            _START_UP_THEN_RETRY_STEP,
+        ),
+        retryable=True,
+    ),
     # The stuck process is a disk checker, at the preflight of a command that
-    # restarts the device or of Activate (device.disk_errors.disk_stall_code). A
+    # restarts the device or of Activate (device.held_up.HeldUp). A
     # repair on a failing disk can wait that long on one read and still finish,
     # and the unplug would stop it, so the first step gives it time.
     ErrorCode.DISK_CHECK_NOT_RESPONDING: RecoveryInfo(
@@ -927,6 +965,14 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
             "Keep the device plugged in and wait. On a large disk the check can take an hour or more.",
             "Then try again.",
         ),
+        retryable=True,
+    ),
+    # newfs_hfs runs on the device (services.runtime.DiskCheckRunningError):
+    # AirPort Utility's erase, or a disk Apple's diskd formats by itself.
+    ErrorCode.DISK_FORMAT_RUNNING: RecoveryInfo(
+        "The device is formatting a disk",
+        "The device is formatting a disk. Restarting or unplugging it now could leave the disk unusable.",
+        ("Keep the device plugged in and wait a few minutes.", "Then try again."),
         retryable=True,
     ),
     # A Seagate internal disk running from its ROM: it cannot load its
@@ -1027,20 +1073,34 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         ("Wait a minute, then try again.", "If this keeps happening, restart the device."),
         retryable=True,
     ),
-    # diskd is formatting a disk, or checking or mounting a volume, before the
-    # wipe (services.wipe_disk.require_no_disk_jobs), or the process list did
-    # not answer: diskd's jobs name no disk.
     # prepare_wipe found no internal disk (an AirPort Extreme): retrying cannot
     # help, and a USB disk is erased on a Mac instead.
     ErrorCode.WIPE_DISK_NO_INTERNAL_DISK: RecoveryInfo(
         "This device has no internal disk",
         "Wipe Internal Disk formats a Time Capsule's internal disk, and this device has none.",
-        (
-            "To use a USB disk, erase it on a Mac in Disk Utility as “Mac OS Extended (Journaled)”.",
-            "Connect it to the device, then run “Install / Update Samba”.",
-        ),
+        _ERASE_USB_DISK_ON_A_MAC_STEPS,
         retryable=False,
     ),
+    # A Time Capsule, or a model that could not be read, whose disk list has no
+    # internal disk (services.wipe_disk.no_internal_disk_error). Its kernel
+    # looks for the disk only while it starts, so a power cycle comes before
+    # opening the device; the last two steps are for a disk that is really
+    # gone, and for an AirPort Extreme whose model could not be read.
+    ErrorCode.WIPE_DISK_NOT_DETECTED: RecoveryInfo(
+        "No internal disk detected",
+        "Wipe Internal Disk formats only a Time Capsule's internal disk, never a USB disk, and the device did not "
+        "report any internal disk.",
+        (
+            _UNPLUG_STEP,
+            "Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again.",
+            "If the disk is still not detected, check that it is connected and seated.",
+            *_ERASE_USB_DISK_ON_A_MAC_STEPS,
+        ),
+        retryable=True,
+    ),
+    # diskd is formatting a disk, or checking or mounting a volume, before the
+    # wipe (services.wipe_disk.require_no_disk_jobs), or the process list did
+    # not answer: diskd's jobs name no disk.
     ErrorCode.WIPE_DISK_JOB_RUNNING: RecoveryInfo(
         "The device is busy with a disk",
         "The device is formatting a disk, or checking or mounting a volume. Wiping a disk now could interrupt it.",
@@ -1115,11 +1175,24 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         "connection may have stalled.",
         (
             "Wait a few minutes, then run “Checkup” to see whether the disk shows up.",
-            "If it is missing, run “Wipe Internal Disk” again.",
+            "If it does not show up, unplug the device, wait 10 seconds and plug it back in, then run “Checkup” again.",
+            "Run “Wipe Internal Disk” again only if the disk shows up without its new volume.",
         ),
-        retryable=True,
+        # Retry would wipe a disk that may be fine a second time.
+        retryable=False,
         suggested_operation="doctor",
         action_ids=("run_checkup",),
+    ),
+    # After the restart MaSt answered, without the internal disk: it was
+    # formatted, and another start may bring it back. Retry would wipe it a
+    # second time, so the button is Install, which looks for the disk itself.
+    ErrorCode.WIPE_DISK_MISSING_AFTER_RESTART: RecoveryInfo(
+        "The disk was not detected after the restart",
+        "The disk was wiped and formatted, but the device did not detect its internal disk when it restarted. The disk "
+        "does not need another wipe.",
+        _POWER_CYCLE_THEN_INSTALL_STEPS,
+        retryable=False,
+        suggested_operation="deploy",
     ),
     # The kernel's disk list did not come back, so other disks could not be
     # checked; nothing was changed (services.wipe_disk.disks_with_apple_labels).
@@ -1318,6 +1391,19 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         ),
         retryable=False,
     ),
+    # An unplug, as an ordinary restart does not clear this. Losing power may,
+    # which is not known for certain, so the report comes right after it.
+    ("deploy", ErrorCode.FLASH_WRITE_FAILED): RecoveryInfo(
+        "Could not write to the device's flash storage",
+        "The device's built-in flash storage reported an error while the startup files were written. "
+        "It is not the disk, so repairing or wiping the disk will not help. "
+        "Samba was stopped for the install and is not running now.",
+        (
+            *_STUCK_DEVICE_STEPS,
+            "If it still fails, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues.",
+        ),
+        retryable=True,
+    ),
     ("deploy", ErrorCode.FLASH_CAPACITY_PROBE_FAILED): RecoveryInfo(
         "Could not check the device's flash storage",
         "The device did not report how much room its built-in flash storage has, so the install stopped.",
@@ -1337,12 +1423,6 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         _MIGRATION_DISK_STEPS,
         retryable=True,
         action_ids=("disk_repair",),
-    ),
-    ("deploy", ErrorCode.XATTR_MIGRATION_CRASHED): RecoveryInfo(
-        "The metadata migration crashed",
-        _MIGRATION_RERUN_MESSAGE,
-        ("Run “Install / Update Samba” again.",),
-        retryable=True,
     ),
     ("deploy", ErrorCode.XATTR_MIGRATION_STOPPED): RecoveryInfo(
         "The metadata migration was stopped",
@@ -1588,12 +1668,20 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         retryable=True,
         suggested_operation="deploy",
     ),
-    # disks_unreadable inside the install window: a restart alone starts
-    # nothing, because the boot hook is gone until an install finishes.
+    # disks_unreadable and device_cannot_start_programs inside the install
+    # window: a restart alone starts nothing, because the boot hook is gone
+    # until an install finishes.
     ("deploy", ErrorCode.DEPLOY_DISKS_UNREADABLE): RecoveryInfo(
         "Could not read the list of disks",
         "Apple's AirPort service on the device did not return its list of disks during the install. Samba was stopped "
         "for the install and is not running now.",
+        _INSTALL_AGAIN_STEPS,
+        retryable=True,
+        suggested_operation="deploy",
+    ),
+    ("deploy", ErrorCode.DEPLOY_CANNOT_START_PROGRAMS): RecoveryInfo(
+        "The device cannot start programs",
+        f"{CANNOT_START_PROGRAMS_MESSAGE} Samba was stopped for the install and is not running now.",
         _INSTALL_AGAIN_STEPS,
         retryable=True,
         suggested_operation="deploy",
@@ -2128,6 +2216,11 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         retryable=True,
         action_ids=("disk_repair",),
     ),
+    # Before the repair's script stopped file sharing, or after.
+    ("fsck", ErrorCode.DEVICE_CANNOT_START_PROGRAMS): replace(
+        _DEFAULTS[ErrorCode.DEVICE_CANNOT_START_PROGRAMS],
+        message=f"{CANNOT_START_PROGRAMS_MESSAGE} File sharing may stay off until the device restarts.",
+    ),
 }
 
 
@@ -2135,7 +2228,7 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
 # (services.wipe_disk): the table is already cleared, and only unplugging
 # restarts the device.
 _ERASE_UNANSWERED_STEPS = (
-    "If the device is still formatting the disk, wait until it finishes.",
+    _WAIT_FOR_FORMAT_STEP,
     _UNPLUG_STEP,
     "Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again.",
 )
@@ -2193,7 +2286,7 @@ _STAGE_RECOVERY: dict[tuple[str, str, str], RecoveryInfo] = {
         retryable=True,
     ),
     # The same, but the stuck disk process waits for kernel memory, not on the
-    # disk (device.disk_errors.disk_stall_code): ACPd did not answer, so no
+    # disk (device.held_up.HeldUp): ACPd did not answer, so no
     # AirPort Utility restart, and nothing says the disk is failing.
     ("wipe-disk", ErrorCode.KERNEL_MEMORY_LOW, "erase_disk"): RecoveryInfo(
         "The device ran short of memory during the wipe",
@@ -2401,6 +2494,31 @@ _STAGE_RECOVERY.update(dict.fromkeys(
     (("wipe-disk", ErrorCode.DISK_FAILING, stage) for stage in ("wipe_disk", "check_wipe")),
     _WIPE_DISK_FAILED_DURING_WIPE,
 ))
+# The device could not start a program partway through the wipe: nothing is
+# known of the disk, but unlike this code anywhere else, waiting is not enough,
+# since file sharing is off until a restart.
+_WIPE_DISK_CANNOT_START_PROGRAMS = replace(
+    _DEFAULTS[ErrorCode.DEVICE_CANNOT_START_PROGRAMS],
+    message=(
+        f"{CANNOT_START_PROGRAMS_MESSAGE} The disk's partition table may already be cleared, so its volumes may not show up "
+        "anywhere. File sharing stays off until the device restarts."
+    ),
+    actions=("Restart the device.", "Then run “Wipe Internal Disk” again."),
+    localization_key="wipe-disk.device_cannot_start_programs.during_wipe",
+)
+_STAGE_RECOVERY.update(dict.fromkeys(
+    (("wipe-disk", ErrorCode.DEVICE_CANNOT_START_PROGRAMS, stage) for stage in ("wipe_disk", "check_wipe")),
+    _WIPE_DISK_CANNOT_START_PROGRAMS,
+))
+# Once the erase was asked for, it may go on without us.
+_STAGE_RECOVERY.update({
+    ("wipe-disk", code, stage): replace(card, actions=(_WAIT_FOR_FORMAT_STEP, *card.actions))
+    for code, stage, card in (
+        (ErrorCode.DEVICE_CANNOT_START_PROGRAMS, "erase_disk", _WIPE_DISK_CANNOT_START_PROGRAMS),
+        (ErrorCode.DEVICE_CANNOT_START_PROGRAMS, "wait_for_erase", _WIPE_DISK_CANNOT_START_PROGRAMS),
+        (ErrorCode.WIPE_DISK_CONNECTION_LOST, "wait_for_erase", _DEFAULTS[ErrorCode.WIPE_DISK_CONNECTION_LOST]),
+    )
+})
 # Reading the zeros back did not finish: nothing was read, so the disk is
 # only possibly at fault, beside a stalled link.
 _STAGE_RECOVERY[("wipe-disk", ErrorCode.WIPE_DISK_NO_RESPONSE, "check_wipe")] = RecoveryInfo(
@@ -2439,11 +2557,6 @@ _STAGE_RECOVERY[("wipe-disk", ErrorCode.WIPE_DISK_BUSY, "erase_disk")] = Recover
 # the ones offering Wipe Internal Disk, which refuses it: its disk is a USB
 # disk, erased on a Mac instead. Keyed by the card each replaces; the app shows
 # each from "<that card's key>.no_internal_disk".
-_ERASE_USB_DISK_ON_A_MAC_STEPS = (
-    "If the USB disk holds nothing you need, erase it on a Mac in Disk Utility as “Mac OS Extended (Journaled)”. "
-    "This deletes everything on it.",
-    "Connect it to the device, then run “Install / Update Samba”.",
-)
 _NO_INTERNAL_DISK_RECOVERY: dict[str, RecoveryInfo] = {
     card.localization_key: replace(
         card,

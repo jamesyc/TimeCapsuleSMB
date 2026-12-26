@@ -528,10 +528,9 @@ class FakeInstalledRuntime:
 
             raise DiskFailingError(self.disk_errors)
         if self.disk_stall_listing:
-            from timecapsulesmb.device.disk_errors import DiskNotRespondingError
-            from timecapsulesmb.device.processes import disk_io_stalls
+            from timecapsulesmb.device.held_up import DeviceHeldUpError, held_up
 
-            raise DiskNotRespondingError(disk_io_stalls(self.disk_stall_listing))
+            raise DeviceHeldUpError(held_up(self.disk_stall_listing))
         if self.acpd_quit:
             from timecapsulesmb.device.acpd import ACPD_QUIT_MESSAGE
             from timecapsulesmb.device.errors import AcpdQuitError

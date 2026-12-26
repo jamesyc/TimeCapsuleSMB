@@ -23,9 +23,9 @@ from timecapsulesmb.device.diskd import (
     parse_diskd_handoff,
     stuck_diskd,
 )
-from timecapsulesmb.device.disk_errors import DiskNotRespondingError
 from timecapsulesmb.device.errors import DeviceError, RsyncNotRunningError
-from timecapsulesmb.device.processes import PS_LISTING_END, disk_io_stalls
+from timecapsulesmb.device.held_up import DeviceHeldUpError, held_up
+from timecapsulesmb.device.processes import PS_LISTING_END
 from timecapsulesmb.device.probe import (
     MANAGER_NOT_RUNNING_STEP,
     ManagedRuntimeProbeResult,
@@ -290,9 +290,9 @@ class RuntimeFailureTests(unittest.TestCase):
                 self.assertIn("Failed.", str(error))
 
     def test_a_process_stuck_on_the_disk_comes_before_the_handoff(self) -> None:
-        stalls = tuple(disk_io_stalls("  421 379 39 D 127 biolock 0:00.00 mount_hfs\n"))
-        error = runtime_failure_error(self.failed(), "Failed.", disk_stalls=stalls, manager=manager_read(STARTING))
-        self.assertIsInstance(error, DiskNotRespondingError)
+        held = held_up("  421 379 39 D 127 biolock 0:00.00 mount_hfs\n")
+        error = runtime_failure_error(self.failed(), "Failed.", held=held, manager=manager_read(STARTING))
+        self.assertIsInstance(error, DeviceHeldUpError)
 
     def test_a_stuck_diskd_comes_before_the_handoff_and_the_manager(self) -> None:
         stuck = StuckDiskd(228, 127, True)
@@ -310,9 +310,9 @@ class RuntimeFailureTests(unittest.TestCase):
 
     def test_a_disk_stall_and_a_quit_acpd_come_before_a_stuck_diskd(self) -> None:
         stuck = StuckDiskd(228, 127, True)
-        stalls = tuple(disk_io_stalls("  421 379 39 D 127 biolock 0:00.00 mount_hfs\n"))
-        error = runtime_failure_error(self.failed(), "Failed.", disk_stalls=stalls, stuck=stuck)
-        self.assertIsInstance(error, DiskNotRespondingError)
+        held = held_up("  421 379 39 D 127 biolock 0:00.00 mount_hfs\n")
+        error = runtime_failure_error(self.failed(), "Failed.", held=held, stuck=stuck)
+        self.assertIsInstance(error, DeviceHeldUpError)
         from timecapsulesmb.device.probe import ACPD_QUIT_STEP
         error = runtime_failure_error(self.failed(ACPD_QUIT_STEP), "Failed.", stuck=stuck)
         self.assertEqual(error.code, ErrorCode.ACPD_QUIT)

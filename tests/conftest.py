@@ -106,6 +106,27 @@ def hide_host_crypto_policy(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture(autouse=True)
+def refuse_unlisted_stages(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    # The app shows a stage without a policy by its bare name: its title is
+    # checked only for the listed ones (test_stage_titles.py). Collected, since
+    # an operation would report an error raised here as its own.
+    from timecapsulesmb.app import events
+
+    listed, unlisted = events.stage_policy, []
+
+    def policy(operation: str, stage: str):
+        found = listed(operation, stage)
+        if found is None:
+            unlisted.append((operation, stage))
+        return found
+
+    monkeypatch.setattr(events, "stage_policy", policy)
+    yield
+    if request.node.get_closest_marker("unlisted_stages") is None:
+        assert unlisted == [], "stages without a policy in app/stage_policy.py"
+
+
+@pytest.fixture(autouse=True)
 def block_real_keep_awake(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     # Device commands hold off macOS sleep with a real caffeinate child.
     # Only tests marked real_keep_awake may start one.

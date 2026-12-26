@@ -8,6 +8,7 @@ from typing import Literal, Union
 
 from timecapsulesmb.checks.models import CheckResult
 from timecapsulesmb.core.config import AppConfig
+from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.net import (
     endpoint_host,
     ipv4_literal,
@@ -19,6 +20,7 @@ from timecapsulesmb.core.net import (
 from timecapsulesmb.transport.errors import (
     SshAlgorithmNegotiationError,
     SshAuthenticationError,
+    SshCannotForkError,
     SshClientError,
     SshLocalNetworkFilteredError,
     TransportError,
@@ -452,8 +454,9 @@ def ssh_login_failure_code(error: TransportError | None) -> str:
     """Name who an SSH login failure points at, for Checkup and telemetry:
     a VPN or security app on this computer (a crashed ssh included), this
     computer's ssh itself, the saved password, no algorithm both ends accept,
-    or a device or network that did not answer. Without an error, ssh ran and
-    the command failed.
+    a device that logged in but could not start the command, or a device or
+    network that did not answer. Without an error, ssh ran and the command
+    failed.
     """
     if isinstance(error, SshLocalNetworkFilteredError):
         return "local_network_filtered"
@@ -463,6 +466,8 @@ def ssh_login_failure_code(error: TransportError | None) -> str:
         return "ssh_auth_rejected"
     if isinstance(error, SshAlgorithmNegotiationError):
         return "ssh_algorithm_negotiation_failed"
+    if isinstance(error, SshCannotForkError):
+        return ErrorCode.DEVICE_CANNOT_START_PROGRAMS.value
     if error is not None:
         return "ssh_unreachable"
     return "ssh_command_failed"

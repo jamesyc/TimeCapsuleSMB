@@ -18,7 +18,7 @@ import uuid
 from timecapsulesmb.core.config import MANAGED_PAYLOAD_DIR_NAME
 from timecapsulesmb.device.storage import MaStVolume, VolumeClaims, ensure_volume_root_mounted_conn, read_mast_volumes_conn
 from timecapsulesmb.device.migration_jobs import FLASH_CONFIG_PATH, LEGACY_TDB_SUFFIXES, legacy_payload_names
-from timecapsulesmb.transport.errors import SshError
+from timecapsulesmb.transport.errors import SshCannotForkError, SshError
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh, run_ssh_input
 
 VERSION = 1
@@ -27,7 +27,7 @@ MAX_SOURCES = 32
 STALL_SECONDS = 300
 # The migrator's status when the source databases' records need more memory
 # than the device can spare (TC_MEMORY_EXIT). It reads every source before it
-# writes anything, so the run changed nothing.
+# writes anything, so the run changed nothing (set_aside_reason).
 MEMORY_EXIT = 5
 # A progressing migration may legitimately run for hours. Direct exec preserves
 # its real status; if SSH disappears it may finish without the client, while the
@@ -37,12 +37,25 @@ MEMORY_EXIT = 5
 NATIVE_TIMEOUT_SECONDS: int | None = None
 DIAGNOSTIC_TIMEOUT_SECONDS = 30
 RECEIPT_SUFFIX = ".migration-progress.json"
+# The migrator's own name for a database it keeps instead of deleting
+# (TC_QUARANTINE_SUFFIX), followed by the first free number.
+QUARANTINE_SUFFIX = ".orphaned."
 RAM_HELPER = "/mnt/Memory/tc-xattr-hfs-migrate"
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 _KEY = re.compile(r"[0-9a-f]{32}\Z")
 _HASH = re.compile(r"[0-9a-f]{16}\Z")
 # tc_reserve_tdb_keys's refusal, on the migrator's stderr (its log).
 _MEMORY_REFUSAL = re.compile(r"not enough memory for the records of .*: (\d+) records need (\d+) KiB, (\d+) KiB available")
+# tc_collect_tdb_keys, when TDB found a record of the database damaged. The
+# migrator reads every record's key before it writes anything.
+_DATABASE_DAMAGED = re.compile(
+    r"^unable to enumerate TDB records: NT_STATUS_INTERNAL_DB_CORRUPTION$", re.MULTILINE)
+# tc_source_recover's, as a deploy inspects a database that TDB can open
+# neither to read nor to write, as one whose header is damaged.
+_DATABASE_UNOPENABLE = re.compile(r"^read-only open failed path=.*; read-write open failed too$", re.MULTILINE)
+# tc_multi_open, before it reads a database's records. It logs
+# "source db=N keys=" once it has them all, and only then opens the next.
+_DATABASE_OPENED = re.compile(r"^source db=(\d+)/\d+ uuid=", re.MULTILINE)
 _HEX = re.compile(r"(?:[0-9a-f]{2})+\Z")
 STAT_FIELDS = ("inode", "size", "mtime", "nsec", "hash")
 # M: verified value. O: proven orphan. X: verified, except values too large for
@@ -79,11 +92,13 @@ CRASH_SIGNALS = frozenset({4, 6, 8, 10, 11})
 
 
 class MigrationExitError(RuntimeError):
-    """The native migrator exited with a failure status."""
+    """The native migrator exited with a failure status. detail: what it
+    printed and the end of its log, when they were read."""
 
-    def __init__(self, message: str, status: int) -> None:
+    def __init__(self, message: str, status: int, detail: str = "") -> None:
         super().__init__(message)
         self.status = status
+        self.detail = detail
 
     @property
     def signal(self) -> int | None:
@@ -101,16 +116,60 @@ class MigrationExitError(RuntimeError):
 
 class MigrationMemoryError(MigrationExitError):
     """The records did not fit in the device's free memory (MEMORY_EXIT).
-    Nothing was written: deploy installs without converting them.
+    Nothing was written.
 
     records, need_kib and available_kib are from the migrator's last
     refusal line, None when its log did not hold one."""
 
     def __init__(self, message: str, status: int, detail: str = "") -> None:
-        super().__init__(message, status)
+        super().__init__(message, status, detail)
         found = _MEMORY_REFUSAL.findall(detail)
         self.records, self.need_kib, self.available_kib = (
             tuple(int(number) for number in found[-1]) if found else (None, None, None))
+
+
+def set_aside_reason(exc: BaseException) -> str | None:
+    """Why the migrator cannot use the databases it was given, when another
+    run is likely to end the same way; None for every other failure.
+
+    - insufficient_memory: their records did not fit in the memory the device
+      had free. Another run may find more of it, but Samba is already stopped
+      for this one
+    - crashed: the migrator itself faulted (CRASH_SIGNALS)
+    - database_damaged: TDB could not open a database, or read its records
+
+    Deploy then sets the databases aside (set_databases_aside) and installs
+    without them, because failing would leave the user no way to install but
+    Uninstall, which deletes them. A migrator that stalled, was killed or lost
+    its connection, or a walk that failed on a file or folder, may well
+    succeed the next time, so those fail the install."""
+    if isinstance(exc, MigrationMemoryError):
+        return "insufficient_memory"
+    if isinstance(exc, MigrationExitError):
+        if exc.signal in CRASH_SIGNALS:
+            return "crashed"
+        if _DATABASE_DAMAGED.search(exc.detail) or _DATABASE_UNOPENABLE.search(exc.detail):
+            return "database_damaged"
+    return None
+
+
+def source_being_read(inventory: MigrationInventory, exc: MigrationExitError) -> dict | None:
+    """The database whose records the migrator was reading when it failed.
+    None when it had read them all, which its log then says of the last one,
+    or had not opened any yet."""
+    opened = list(_DATABASE_OPENED.finditer(exc.detail))
+    if not opened:
+        return None
+    number = int(opened[-1][1])
+    if re.compile(rf"^source db={number} keys=", re.MULTILINE).search(exc.detail, opened[-1].end()):
+        return None
+    return inventory.sources[number - 1] if 0 < number <= len(inventory.sources) else None
+
+
+def source_rank(source: dict) -> tuple[int, int, str, bytes]:
+    """tc_rank_compare's order, oldest first: a file's value comes from the
+    newest database that has one."""
+    return source["mtime"], source["nsec"], source["uuid"], os.fsencode(source["relative"])
 
 
 def normalized_uuid(value: str) -> str:
@@ -538,6 +597,9 @@ def _native(connection: SshConnection, arguments: list[str], *, request: bytes =
             timeout=NATIVE_TIMEOUT_SECONDS,
             raw_remote_status=True,
         )
+    except SshCannotForkError:
+        # The migrator never ran.
+        raise
     except SshError as exc:
         tail = _saved_log_snapshot(connection, log)
         raise SshError(
@@ -555,9 +617,8 @@ def _native(connection: SshConnection, arguments: list[str], *, request: bytes =
         message = (f"Native metadata migration failed with exit status {result.returncode}"
                    f"{f': {detail}' if detail else ''}.\n"
                    f"Saved migration log snapshot ({log}; may be incomplete):\n{tail}")
-        if result.returncode == MEMORY_EXIT:
-            raise MigrationMemoryError(message, result.returncode, f"{detail}\n{tail}")
-        raise MigrationExitError(message, result.returncode)
+        error = MigrationMemoryError if result.returncode == MEMORY_EXIT else MigrationExitError
+        raise error(message, result.returncode, f"{detail}\n{tail}")
     try:
         return json.loads(result.stdout)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -609,6 +670,71 @@ def inspect_sources(connection: SshConnection, inventory: MigrationInventory) ->
     # still knows how to interpret both historical FinderInfo representations.
     if inventory.sources:
         save_progress(connection, inventory)
+
+
+def set_databases_aside(
+    connection: SshConnection, plan, inventory: MigrationInventory, *, claims: VolumeClaims,
+    failed: dict | None = None,
+) -> list[str]:
+    """Rename every legacy database this deploy found to the first free
+    quarantine name beside it, as retirement does with one it keeps, and
+    remove its receipt. With `failed`, one of the inventory's sources, only
+    that one and the older ones: without it, an older one would put back tags,
+    Finder info and streams it had replaced, while a newer one still says what
+    is right. Returns the new paths.
+
+    The inventory keeps the candidates that are left and no sources, so a
+    later step migrates only after inspect_sources has read those again. The
+    volumes that finished stay finished: the receipts of the databases left are
+    written again without the ones renamed.
+
+    Renamed rather than left in place: a later migration takes a database's
+    values as the right ones, so it would put back tags, Finder info and
+    streams that were changed over SMB in the meantime.
+
+    Any failure raises: a database left under its old name is one the next
+    deploy reads. Running it again is safe: a renamed one is not there. Stopped
+    halfway, it leaves the newest of those it renames, never an older one alone.
+    Of the ones not inspected, the one whose inspection failed is the first and
+    is renamed last: the next deploy fails on it again and renames the rest."""
+    renamed = sorted((source for source in inventory.sources
+                      if failed is None or source_rank(source) <= source_rank(failed)), key=source_rank)
+    paths = dict.fromkeys(
+        [path for source in renamed for path in (source["path"], *source["aliases"])]
+        + [candidate["path"] for candidate in reversed(inventory.candidates) if failed is None]
+    )
+    for volume in inventory.volumes:
+        if any(path.startswith(volume.volume_root + "/") for path in paths) and not ensure_volume_root_mounted_conn(
+            connection, volume.volume_root, wait_seconds=plan.apple_mount_wait_seconds, claims=claims,
+        ):
+            raise RuntimeError(f"{volume.volume_root} is not mounted, so its legacy database could not be renamed")
+    kept = []
+    for path in paths:
+        old, folder = shlex.quote(path), shlex.quote(str(PurePosixPath(path).parent))
+        # The folder test tells a volume that went away from a database that
+        # is already gone: another spelling of one just renamed, or one the
+        # migrator retired before it failed. -h: an alias can be a symlink
+        # whose database was renamed first.
+        slot = re.search(r"^slot=(\d+)$", run_ssh(
+            connection,
+            f"test -d {folder} || {{ echo {folder} is not there; exit 1; }}; "
+            f"if [ -f {old} ] || [ -h {old} ]; then n=1; "
+            f'while [ -e {old}{QUARANTINE_SUFFIX}$n ] || [ -h {old}{QUARANTINE_SUFFIX}$n ]; do n=$((n + 1)); done; '
+            f"mv {old} {old}{QUARANTINE_SUFFIX}$n || exit 1; echo slot=$n; fi; "
+            f"rm -f {shlex.quote(path + RECEIPT_SUFFIX)} && /bin/sync",
+        ).stdout, re.MULTILINE)
+        if slot is not None:
+            kept.append(f"{path}{QUARANTINE_SUFFIX}{slot.group(1)}")
+    inventory.candidates = [candidate for candidate in inventory.candidates if candidate["path"] not in paths]
+    inventory.sources = [source for source in inventory.sources if source not in renamed]
+    if inventory.sources and inventory.completed:
+        gone = {source_id(source) for source in renamed}
+        inventory.cohort = [source for source in inventory.cohort if source_id(source) not in gone]
+        for entry in inventory.completed.values():
+            entry["coverage"] = {key: records for key, records in entry["coverage"].items() if key not in gone}
+        save_progress(connection, inventory)
+    inventory.sources = []
+    return kept
 
 
 def covered_keys(inventory: MigrationInventory, source: dict) -> dict[str, str]:
@@ -785,9 +911,10 @@ def migrate_phase(
         # was removed, e.g. by uninstall, keeps its ._ files unconverted.
         return f"migration_phase={phase} skipped reason=no_legacy_tdb"
     log = f"{plan.payload_dir}/logs/xattr-migration-{phase}.log"
-    oversized = inventory.oversized.setdefault(phase, OversizedSummary())
-    skipped = inventory.skipped.setdefault(phase, SkippedSummary())
-    memory = inventory.memory.setdefault(phase, MemoryFigures())
+    # Counted anew: a copy that set a database aside runs again without it.
+    oversized = inventory.oversized[phase] = OversizedSummary()
+    skipped = inventory.skipped[phase] = SkippedSummary()
+    memory = inventory.memory[phase] = MemoryFigures()
     run_ssh(connection, f"mkdir -p {shlex.quote(str(PurePosixPath(log).parent))} && printf '%s\\n' {shlex.quote(f'phase={phase} sources={len(inventory.sources)} stall_seconds={STALL_SECONDS}')} > {shlex.quote(log)} && /bin/date -u '+started_at=%Y-%m-%dT%H:%M:%SZ' >> {shlex.quote(log)}")
     current = read_mast_volumes_conn(connection)
     available = {normalized_uuid(v.adisk_uuid): v for v in current}

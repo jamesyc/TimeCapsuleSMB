@@ -33,9 +33,10 @@ class CliWipeDiskTests(CliTestCase):
                 cli, "run_wipe",
                 side_effect=error, return_value=outcome or wipe_disk.WipeOutcome("uuid", "Data", True),
             ))
+            self.evidence = stack.enter_context(mock.patch.object(cli, "wipe_failing_evidence"))
             self.failing_preflight = stack.enter_context(
                 mock.patch.object(cli, "confirm_despite_failing_disk", return_value=None))
-            stack.enter_context(mock.patch.object(cli, "require_acpd_ready"))
+            self.ready = stack.enter_context(mock.patch("timecapsulesmb.services.runtime.require_ready"))
             self.input = stack.enter_context(mock.patch("builtins.input", side_effect=answers or AssertionError("no prompt expected")))
             with redirect_stdout(output):
                 try:

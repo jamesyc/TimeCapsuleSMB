@@ -350,7 +350,7 @@
 "doctor.check.rsync_damaged_on_disk" = "磁盘上的 rsync 文件已损坏，与安装时的内容不再一致，因此 rsync 已关闭。文件共享和时间机器仍可正常使用。请运行“安装 / 更新 Samba”以重新安装。";
 "doctor.check.rsync_unreadable_on_disk" = "设备的磁盘无法读取 rsync 文件，或读取过慢，因此 rsync 已关闭，磁盘很可能出现故障。文件共享和时间机器目前仍可正常使用。重新安装无法修复磁盘：请复制出你需要的文件，更换磁盘，然后在 AirPort 实用工具中抹掉新磁盘，并运行“安装 / 更新 Samba”。";
 "doctor.check.metadata_migration_in_progress" = "设备上仍在运行元数据迁移。“安装 / 更新 Samba”会等待其完成后再安装。";
-"doctor.check.legacy_metadata_pending" = "磁盘上的旧版 Samba 元数据尚未完全迁移，因此部分 Mac 元数据可能无法通过 SMB 查看。当存放这些数据的所有磁盘都已连接且设备有足够的可用内存时，“安装 / 更新 Samba”会迁移它们。";
+"doctor.check.legacy_metadata_pending" = "磁盘上的旧版 Samba 元数据尚未完全迁移，因此部分 Mac 元数据可能无法通过 SMB 查看。当存放这些数据的所有磁盘都已连接时，“安装 / 更新 Samba”会迁移它们。";
 "doctor.check.disk_not_mounting" = "设备上的一个磁盘无法挂载，因此文件共享和时间机器无法使用。请重启设备；如果设备没有恢复，请拔掉电源 10 秒钟。如果磁盘仍无法挂载，请运行“磁盘修复”；如果问题持续发生，可能需要更换磁盘。";
 "doctor.check.disk_seagate_failed" = "设备的内部 Seagate 磁盘报告自己的容量为 3.86 GB，这是 Seagate 磁盘无法加载自身固件时的表现，因此该磁盘已损坏，无法在上面安装任何内容。重启或重新安装都无法解决。如果你需要其中的文件，请不要抹掉磁盘：数据恢复服务或许能找回这些文件。否则请更换磁盘（更换指南：https://github.com/jamesyc/TimeCapsuleSMB/blob/main/FAQ.md#a-seagate-disk-reports-386-gb）。";
 "doctor.check.disk_size_misreported" = "设备报告的内部磁盘容量远小于实际容量，因此无法在上面安装任何内容。请重启设备；如果磁盘仍报告错误的容量，就需要更换磁盘。";
@@ -360,6 +360,7 @@
 "doctor.check.wifi_client" = "设备通过 Wi-Fi 而不是以太网线接入网络。当这条连接信号弱时，文件共享和这些检查会变慢或超时。";
 "doctor.check.process_listing_timed_out" = "虽然 SSH 登录成功，但列出设备进程超时了。原因可能是某个进程卡住、设备的进程数用尽或连接缓慢。不会再次检查 SMB，也不会读取设备磁盘上的日志。";
 "doctor.check.process_listing_timed_out_wifi" = "虽然 SSH 登录成功，但列出设备进程超时了。设备通过 Wi-Fi 而不是以太网线接入网络，连接缓慢可能是原因。不会再次检查 SMB，也不会读取设备磁盘上的日志。";
+"doctor.check.process_list_unreadable" = "未能完整读取设备的进程列表，因此可能遗漏了磁盘检测或卡住的进程。请再次运行“检查”。";
 "doctor.check.disk_volumes_in_memory" = "设备上的一个卷只会存在到下次重启：AirPort 实用工具中的“抹掉磁盘”无法替换其磁盘的分区表。自那次抹掉以来保存在上面的所有内容（包括时间机器备份）都会在下次重启时丢失。请在设备重启前拷贝出你需要的所有内容。然后，如果是内部磁盘，请使用“重新格式化内部磁盘”；如果是 USB 磁盘，请从设备断开，并在再次连接前，在 Mac 上用磁盘工具将其抹掉为“Mac OS 扩展（日志式）”。";
 "doctor.check.acpd_gone" = "设备上的苹果 AirPort 服务（ACPd）已停止运行。拔掉设备电源，等待 10 秒，然后重新插上。";
 "doctor.check.acpd_release_held" = "苹果的 AirPort 服务正在等待它自己的一个程序，而该程序已卡住，因此服务不响应网络（苹果固件的错误）。文件共享可能仍然可用。请运行“安装 / 更新 Samba”：它会停止该程序，并安装一个能自行处理此问题的版本。";
@@ -370,7 +371,10 @@
 "doctor.check.disk_not_responding" = "设备上的一个磁盘已停止响应：一项磁盘操作已等待数分钟仍未完成，苹果 AirPort 服务也在等待该磁盘。拔掉设备电源，等待 10 秒，然后重新插上。如果磁盘再次停止响应，它可能出现故障：请复制出你需要的文件，更换磁盘，然后在 AirPort 实用工具中抹掉新磁盘，并运行“安装 / 更新 Samba”。";
 "doctor.check.disk_check_not_responding" = "设备上的磁盘检测（例如磁盘修复）已等待该磁盘数分钟仍未完成。苹果 AirPort 服务也在等待该磁盘，因此无法通过网络更新或重启设备。在出现故障的磁盘上，修复可能会在一次读取上等待这么久，但仍能完成。如果磁盘修复正在运行，请先再等几分钟：拔掉电源会中断修复。拔掉设备电源，等待 10 秒，然后重新插上。如果磁盘再次停止响应，它可能出现故障：请复制出你需要的文件，更换磁盘，然后在 AirPort 实用工具中抹掉新磁盘，并运行“安装 / 更新 Samba”。";
 "doctor.check.kernel_memory_low" = "设备内存不足：设备上的一个进程已等待内核内存数分钟，在等待期间无法停止。请尝试在 AirPort 实用工具中重启设备，或拔掉电源 10 秒钟后再插回。";
-"doctor.check.disk_check_running" = "设备上正在运行磁盘检测（%@）。检测完成前无法使用该磁盘，现在重启设备或拔掉电源会中断它。";
+"doctor.check.kernel_memory_low.disk_work" = "设备内存不足：设备上的一个进程已等待内核内存数分钟，在等待期间无法停止。设备还在检测或格式化磁盘。完成后，请尝试在 AirPort 实用工具中重启设备，或拔掉电源 10 秒钟后再插回。";
+"doctor.check.device_cannot_start_programs" = "设备无法启动新程序：正在运行的程序过多，或内存不足。这并不能说明磁盘的状况。请在一分钟后再次运行“检查”。如果磁盘修复正在运行，请先再等几分钟：拔掉电源会中断修复。如果再次发生，请尝试在 AirPort 实用工具中重启设备，或拔掉电源 10 秒钟后再插回。";
+"doctor.check.disk_check_running" = "设备上正在运行磁盘检测（%@）。检测完成前无法使用该磁盘，现在重启设备或拔掉电源会中断它。完成后请再次运行“检查”。";
+"doctor.check.disk_format_running" = "设备正在格式化磁盘。现在重启设备或拔掉电源可能会使磁盘无法使用。完成后请再次运行“检查”。";
 "doctor.check.client_on_unshared_network" = "此 Mac 所在的网络中，设备不共享其磁盘，例如设备的互联网（WAN）一侧或访客网络。请通过 Wi-Fi 或设备的某个 LAN 端口将此 Mac 连接到设备的主网络，然后再次运行“检查”。";
 "doctor.check.mac_smb3_disabled" = "%@ 关闭了 SMB 3（protocol_vers_map），而时间机器需要 SMB 3。请删除该行，然后在时间机器设置中移除该磁盘并重新添加。";
 "doctor.check.mac_smb3_disabled_for_server" = "%1$@ 为服务器 [%2$@] 关闭了 SMB 3。如果它就是此设备，请删除该行，然后在时间机器设置中移除该磁盘并重新添加。";
@@ -412,8 +416,8 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "闪存恢复写入已验证；已请求重启。";
 "backend.summary.flash_restore_write_validated_rebooted" = "闪存恢复写入已验证；设备已重启。";
 "backend.summary.flash_write_completed" = "闪存写入已完成。";
-"backend.summary.migration.not_converted_memory" = "设备没有足够的可用内存来完成旧版 Samba 数据库的迁移。该数据库保持原样，因此部分 Mac 元数据可能无法通过 SMB 查看，之后每次安装都会再试一次。";
-"backend.summary.migration.not_removed_memory" = "已连接磁盘上的 Mac 元数据已复制，但设备没有足够的可用内存来完成旧版 Samba 数据库的删除。旧数据库保留在原处，之后每次安装都会再试一次。";
+"backend.summary.migration.not_converted" = "无法迁移旧版 Samba 数据库，因此部分 Mac 元数据可能无法通过 SMB 查看。该数据库已保留在磁盘上，名称为 %@。之后的安装不会使用它，因此其中为当前未连接的磁盘保存的元数据不会被复制。";
+"backend.summary.migration.not_removed" = "已连接磁盘上的 Mac 元数据已复制，但无法删除旧版 Samba 数据库。该数据库已保留在磁盘上，名称为 %@。之后的安装不会使用它，因此其中为当前未连接的磁盘保存的元数据不会被复制。";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "设备无法读取此文件夹：%@";
 "backend.summary.deploy.disk_space" = "“%1$@”有 %2$@ MB 可用空间，安装大约需要 %3$@ MB。";
@@ -434,6 +438,7 @@
 "backend.summary.uninstall_completed" = "卸载已完成。";
 "backend.summary.uninstall_unverified" = "卸载已完成，但未在重启后验证。";
 "backend.summary.uninstall_disks_unread" = "设备没有返回磁盘列表，因此未挂载的磁盘上可能仍有 TimeCapsuleSMB 文件。以后再次卸载时会将其移除。";
+"backend.summary.uninstall_files_left" = "“%@”上仍有 TimeCapsuleSMB 文件：磁盘拒绝将其删除。设备不再使用这些文件。";
 "backend.summary.update_required" = "需要更新。";
 "backend.summary.version_metadata_unavailable" = "版本元数据不可用。";
 "backend.summary.version_supported" = "此版本的 TimeCapsuleSMB 受支持。";
@@ -815,11 +820,12 @@
 "backend.recovery.step.If a disk is connected, check its power and cable, then retry." = "如果已连接磁盘，请检查其电源和数据线，然后重试。";
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "如果磁盘修复正在运行，请先再等几分钟：拔掉电源会中断修复。";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "如果文件共享不可用，请先运行“卸载”。它会从磁盘上删除 TimeCapsuleSMB 的文件，包括早期版本保存但尚未迁移的 Samba 元数据，例如访达标签；文件仍保留在磁盘上。";
+"backend.recovery.step.If it does not show up, unplug the device, wait 10 seconds and plug it back in, then run “Checkup” again." = "如果磁盘没有显示，请拔掉设备电源，等待 10 秒，重新插上，然后再次运行“检查”。";
 "backend.recovery.step.If it fails again, the disk may be failing." = "如果再次失败，磁盘可能出现故障。";
 "backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "如果以同样的方式失败，请重启设备，然后重新运行“安装 / 更新 Samba”。";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "如果以同样的方式失败，请对该磁盘运行“磁盘修复”，然后重新运行“安装 / 更新 Samba”。";
+"backend.recovery.step.If it happens again, try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in." = "如果再次发生，请尝试在 AirPort 实用工具中重启设备，或拔掉电源 10 秒钟后再插回。";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "如果再次发生，请尝试拔掉设备电源 10 秒钟，再插回并等待 2 分钟。";
-"backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "如果磁盘没有显示，请再次运行“重新格式化内部磁盘”。";
 "backend.recovery.step.If it is the internal disk and it holds nothing you need, use “Wipe Internal Disk”. It deletes everything on the internal disk and formats it for the device." = "如果它是内部磁盘且上面没有你需要的内容，请使用“重新格式化内部磁盘”。它会删除内部磁盘上的所有内容，并为设备格式化该磁盘。";
 "backend.recovery.step.If it keeps failing, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues." = "如果仍然失败，请点击“复制诊断信息”，然后在 https://github.com/jamesyc/TimeCapsuleSMB/issues 报告此问题。";
 "backend.recovery.step.If it keeps failing, run “Checkup”." = "如果仍然失败，请运行“检查”。";
@@ -843,6 +849,7 @@
 "backend.recovery.step.If the connection to the device may be slow, such as a weak Wi-Fi link, try again over Ethernet." = "如果与设备的连接可能较慢，例如 Wi-Fi 信号弱，请通过以太网重试。";
 "backend.recovery.step.If the device is restarting, wait a few minutes, then try again." = "如果设备正在重启，请等待几分钟后重试。";
 "backend.recovery.step.If the device is still formatting the disk, wait until it finishes." = "如果设备仍在格式化磁盘，请等待完成。";
+"backend.recovery.step.If the disk is still not detected, check that it is connected and seated." = "如果仍未检测到磁盘，请检查磁盘是否已连接并正确安装。";
 "backend.recovery.step.If the disk still does not mount, try restarting the device." = "如果磁盘仍未挂载，请尝试重启设备。";
 "backend.recovery.step.If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter." = "如果磁盘再次停止响应，它可能出现故障：请复制出你需要的文件。将 USB 磁盘连接到 Mac；如果文件共享已停止，请取出内部磁盘，并用 SATA 转 USB 转接器将其连接到 Mac。";
 "backend.recovery.step.If the disk stops responding again, it may be failing: replace the disk." = "如果磁盘再次停止响应，它可能出现故障：请更换磁盘。";
@@ -868,6 +875,7 @@
 "backend.recovery.step.Install the firmware again with AirPort Utility now." = "立即用 AirPort 实用工具重新安装固件。";
 "backend.recovery.step.Keep the Time Capsule plugged in and do not restart it; on a large disk the repair can take an hour or more." = "请保持 Time Capsule 接通电源，不要重启它；大容量磁盘的修复可能需要一小时或更长时间。";
 "backend.recovery.step.Keep the Time Capsule plugged in and wait; on a large disk the repair can take an hour or more." = "请保持 Time Capsule 接通电源并等待；大容量磁盘的修复可能需要一小时或更长时间。";
+"backend.recovery.step.Keep the device plugged in and wait a few minutes." = "保持设备接通电源，并等待几分钟。";
 "backend.recovery.step.Keep the device plugged in and wait. On a large disk the check can take an hour or more." = "请保持设备接通电源并等待。大容量磁盘的检测可能需要一小时或更长时间。";
 "backend.recovery.step.Later, run “Disk Repair” again. It will not start while the earlier repair runs, and it restarts the device when it finishes." = "稍后再次运行“磁盘修复”。之前的修复仍在运行时它不会开始，完成后它会重启设备。";
 "backend.recovery.step.Leave the device powered on and wait, then run “Checkup” again." = "请保持设备开机并等待，然后再次运行“检查”。";
@@ -927,6 +935,7 @@
 "backend.recovery.step.Run “Install / Update Samba” again. It checks the disk has room before it changes anything." = "重新运行“安装 / 更新 Samba”。安装会在做出任何更改前检查磁盘是否有空间。";
 "backend.recovery.step.Run “Install / Update Samba”." = "运行“安装 / 更新 Samba”。";
 "backend.recovery.step.Run “Uninstall” again." = "重试卸载。";
+"backend.recovery.step.Run “Wipe Internal Disk” again only if the disk shows up without its new volume." = "仅当磁盘显示但没有新卷时，才再次运行“重新格式化内部磁盘”。";
 "backend.recovery.step.Run “Wipe Internal Disk” again." = "再次运行“重新格式化内部磁盘”。";
 "backend.recovery.step.Select a specific HFS volume." = "选择一个特定的 HFS 卷。";
 "backend.recovery.step.Select the volume to repair." = "选择要修复的卷。";
@@ -946,7 +955,6 @@
 "backend.recovery.step.Then use “Wipe Internal Disk”. It deletes everything on the internal disk and formats it for the device." = "然后使用“重新格式化内部磁盘”。它会删除内部磁盘上的所有内容，并为设备格式化该磁盘。";
 "backend.recovery.step.TimeCapsuleSMB supports AirPort Time Capsule and AirPort Extreme. AirPort Express is not supported." = "TimeCapsuleSMB 支持 AirPort Time Capsule 和 AirPort Extreme。不支持 AirPort Express。";
 "backend.recovery.step.To install the firmware again, select the device in AirPort Utility, hold Option and click its version number, then choose the newest version." = "要重新安装固件，请在 AirPort 实用工具中选择设备，按住 Option 键点按其版本号，然后选择最新版本。";
-"backend.recovery.step.To use a USB disk, erase it on a Mac in Disk Utility as “Mac OS Extended (Journaled)”." = "要使用 USB 磁盘，请在 Mac 上用磁盘工具将其抹掉为“Mac OS 扩展（日志式）”。";
 "backend.recovery.step.Try again after the wipe." = "重新格式化完成后，请再试一次。";
 "backend.recovery.step.Try again in a few minutes." = "请几分钟后重试。";
 "backend.recovery.step.Try again once the device is reachable." = "设备可达后请重试。";
@@ -971,6 +979,7 @@
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Checkup”." = "等待 2 分钟让设备完成启动，然后运行“检查”。";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Disk Repair” again." = "等待 2 分钟让设备完成启动，然后再次运行“磁盘修复”。";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Install / Update Samba” again." = "等待 2 分钟让设备完成启动，然后再次运行“安装 / 更新 Samba”。";
+"backend.recovery.step.Wait 2 minutes for the device to start up, then run “Install / Update Samba”." = "等待 2 分钟让设备完成启动，然后运行“安装 / 更新 Samba”。";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Uninstall” again." = "等待 2 分钟让设备完成启动，然后重试卸载。";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again." = "等待 2 分钟让设备完成启动，然后再次运行“重新格式化内部磁盘”。";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then try again." = "等待 2 分钟让设备完成启动，然后重试。";
@@ -1112,6 +1121,8 @@
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "设备未报告任何内部磁盘。";
 "backend.recovery.deploy.deploy_disks_unreadable.title" = "无法读取磁盘列表";
 "backend.recovery.deploy.deploy_disks_unreadable.message" = "安装期间，设备上的苹果 AirPort 服务没有返回磁盘列表。Samba 已为安装而停止，目前未运行。";
+"backend.recovery.deploy.deploy_cannot_start_programs.title" = "设备无法启动程序";
+"backend.recovery.deploy.deploy_cannot_start_programs.message" = "设备无法启动新程序：正在运行的程序过多，或内存不足。这并不能说明磁盘的状况。Samba 已为安装而停止，目前未运行。";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "未检测到 USB 磁盘";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "AirPort Extreme 没有内部磁盘，且设备未报告任何 USB 磁盘。";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "磁盘尚未准备好用于安装";
@@ -1122,6 +1133,8 @@
 "backend.recovery.disk_volumes_in_memory.message" = "AirPort 实用工具中的“抹掉磁盘”无法替换内部磁盘的分区表，因此其上的卷只会存在到下次重启。自那次抹掉以来保存在这些卷上的所有内容（包括时间机器备份）都会在下次重启时丢失。此操作会重启设备，因此已在做出任何更改前停止。";
 "backend.recovery.usb_disk_volumes_in_memory.title" = "磁盘上的卷会在下次重启时消失";
 "backend.recovery.usb_disk_volumes_in_memory.message" = "AirPort 实用工具中的“抹掉磁盘”无法替换 USB 磁盘的分区表，因此其上的卷只会存在到下次重启。自那次抹掉以来保存在这些卷上的所有内容（包括时间机器备份）都会在下次重启时丢失。此操作会重启设备，因此已在做出任何更改前停止。";
+"backend.recovery.disk_format_running.title" = "设备正在格式化磁盘";
+"backend.recovery.disk_format_running.message" = "设备正在格式化磁盘。现在重启设备或拔掉电源可能会使磁盘无法使用。";
 "backend.recovery.deploy.deploy_disk_not_writable.title" = "没有可写入安装文件的卷";
 "backend.recovery.deploy.deploy_disk_not_writable.message" = "设备找到了 HFS 卷，但没有任何卷能够写入 TimeCapsuleSMB 安装文件夹。";
 "backend.recovery.deploy.deploy_disk_full.title" = "磁盘已满";
@@ -1150,8 +1163,6 @@
 "backend.recovery.deploy.xattr_migration_connection_lost.message" = "迁移可能仍在设备上运行。再次运行安装时会等待它完成。";
 "backend.recovery.deploy.xattr_migration_stopped.title" = "元数据迁移被停止";
 "backend.recovery.deploy.xattr_migration_stopped.message" = "已迁移到文件扩展属性中的部分会保留；其余部分会在再次运行安装时迁移。";
-"backend.recovery.deploy.xattr_migration_crashed.title" = "元数据迁移崩溃了";
-"backend.recovery.deploy.xattr_migration_crashed.message" = "已迁移到文件扩展属性中的部分会保留；其余部分会在再次运行安装时迁移。";
 "backend.recovery.deploy.xattr_migration_stalled.title" = "元数据迁移没有进展";
 "backend.recovery.deploy.xattr_migration_stalled.message" = "安装期间，旧版本的 Samba 元数据会迁移到文件的扩展属性中。已迁移的部分会保留。迁移可能正在等待磁盘。";
 "backend.recovery.deploy.xattr_migration_timeout.title" = "元数据迁移的某个步骤耗时过长";
@@ -1160,6 +1171,8 @@
 "backend.recovery.deploy.flash_capacity_probe_failed.message" = "设备没有报告其内置闪存还有多少空间，因此安装已停止。";
 "backend.recovery.deploy.insufficient_flash_space.title" = "设备闪存空间不足";
 "backend.recovery.deploy.insufficient_flash_space.message" = "即使删除了旧文件，设备内置闪存仍没有空间存放 TimeCapsuleSMB 启动文件。";
+"backend.recovery.deploy.flash_write_failed.title" = "无法写入设备闪存";
+"backend.recovery.deploy.flash_write_failed.message" = "写入启动文件时，设备内置闪存报告了错误。问题不在磁盘，因此修复或抹掉磁盘都没有帮助。Samba 已为安装而停止，目前未运行。";
 "backend.recovery.deploy.previous_migration_stalled.title" = "之前的元数据迁移卡住了";
 "backend.recovery.deploy.previous_migration_stalled.message" = "之前一次安装留下的 Samba 元数据迁移已停止进展。它可能正在等待磁盘。";
 "backend.recovery.deploy.manager_stop_timeout.title" = "设备上的某项服务卡住了";
@@ -1242,6 +1255,8 @@
 "backend.recovery.fsck.fsck_volume_not_unmounted.message" = "无法确认磁盘已卸载，因此修复没有开始。在设备重启之前，文件共享会保持关闭。";
 "backend.recovery.fsck.fsck_session_dropped.title" = "磁盘修复期间连接中断";
 "backend.recovery.fsck.fsck_session_dropped.message" = "fsck_hfs 修复磁盘时与设备的连接已中断。修复仍在设备上继续，文件共享在设备重启前保持关闭。";
+"backend.recovery.fsck.device_cannot_start_programs.title" = "设备无法启动程序";
+"backend.recovery.fsck.device_cannot_start_programs.message" = "设备无法启动新程序：正在运行的程序过多，或内存不足。这并不能说明磁盘的状况。在设备重启之前，文件共享可能保持关闭。";
 "backend.recovery.configure.remote_error.acp_enable_ssh.title" = "通过 ACP 启用 SSH 失败";
 "backend.recovery.configure.remote_error.acp_enable_ssh.message" = "无法通过 AirPort ACP 启用 SSH。";
 "backend.recovery.deploy.remote_error.read_mast.title" = "未找到 HFS 卷";
@@ -1306,6 +1321,8 @@
 "backend.recovery.disk_not_responding.message" = "设备上的一项磁盘操作已等待数分钟仍未完成。苹果 AirPort 服务也在等待该磁盘，因此无法通过网络更新或重启设备。";
 "backend.recovery.kernel_memory_low.title" = "设备内存不足";
 "backend.recovery.kernel_memory_low.message" = "设备上的一个进程已等待内核内存数分钟，在等待期间无法停止。在设备重启之前，对它的操作可能无法完成。";
+"backend.recovery.device_cannot_start_programs.title" = "设备无法启动程序";
+"backend.recovery.device_cannot_start_programs.message" = "设备无法启动新程序：正在运行的程序过多，或内存不足。这并不能说明磁盘的状况。";
 "backend.recovery.disk_check_not_responding.title" = "磁盘检测没有响应";
 "backend.recovery.disk_check_not_responding.message" = "设备上的磁盘检测（例如磁盘修复）已等待该磁盘数分钟仍未完成。苹果 AirPort 服务也在等待该磁盘，因此无法通过网络更新或重启设备。在出现故障的磁盘上，修复可能会在一次读取上等待这么久，但仍能完成。";
 "backend.recovery.fsck_already_running.title" = "设备仍在检测磁盘";
@@ -1332,18 +1349,24 @@
 "backend.recovery.disks_unreadable.message" = "设备上的苹果 AirPort 服务没有返回磁盘列表，因此无法知道连接了哪些磁盘。";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "此设备没有内部磁盘";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "“重新格式化内部磁盘”用于格式化 Time Capsule 的内部磁盘，而此设备没有内部磁盘。";
+"backend.recovery.wipe_disk_not_detected.title" = "未检测到内部磁盘";
+"backend.recovery.wipe_disk_not_detected.message" = "“重新格式化内部磁盘”只格式化 Time Capsule 的内部磁盘，绝不会格式化 USB 磁盘，而设备未报告任何内部磁盘。";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "重新格式化期间磁盘停止响应";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.message" = "清除分区表后，设备的磁盘停止响应。苹果 AirPort 服务也在等待该磁盘，因此设备无法自行重启。";
 "backend.recovery.wipe-disk.kernel_memory_low.erase_disk.title" = "重新格式化期间设备内存不足";
 "backend.recovery.wipe-disk.kernel_memory_low.erase_disk.message" = "清除磁盘的分区表后，设备内存不足：设备上的一个进程已等待内核内存数分钟。苹果 AirPort 服务也在等待该进程，因此设备无法自行重启。";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.title" = "磁盘在抹掉过程中出现故障";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.message" = "磁盘写入或读取失败，或没有保留写入的零，因此很可能出现故障。它的分区表可能已被清除，因此它的卷可能在任何地方都不会显示。在设备重启之前，文件共享会保持关闭。";
+"backend.recovery.wipe-disk.device_cannot_start_programs.during_wipe.title" = "设备无法启动程序";
+"backend.recovery.wipe-disk.device_cannot_start_programs.during_wipe.message" = "设备无法启动新程序：正在运行的程序过多，或内存不足。这并不能说明磁盘的状况。磁盘的分区表可能已被清除，因此它的卷可能在任何地方都不会显示。在设备重启之前，文件共享会保持关闭。";
 "backend.recovery.wipe-disk.wipe_disk_no_response.check_wipe.title" = "抹掉后的回读没有完成";
 "backend.recovery.wipe-disk.wipe_disk_no_response.check_wipe.message" = "磁盘已写入零，但回读没有及时完成。与设备的连接可能已停滞，也可能是磁盘速度慢或出现故障。它的分区表已被清除，因此它的卷在任何地方都不会显示；在设备重启之前，文件共享会保持关闭。";
 "backend.recovery.wipe_disk_no_response.title" = "抹掉没有完成";
 "backend.recovery.wipe_disk_no_response.message" = "磁盘没有及时完成抹掉，因此可能出现故障。它的分区表可能已被清除，因此它的卷可能在任何地方都不会显示。在设备重启之前，文件共享会保持关闭。";
 "backend.recovery.wipe_disk_unconfirmed.title" = "未能确认新卷";
 "backend.recovery.wipe_disk_unconfirmed.message" = "抹掉后设备已重启，但没有及时列出它的磁盘，因此无法知道新卷是否存在。设备可能仍在启动，它的 AirPort 服务可能响应缓慢，或者连接可能已停滞。";
+"backend.recovery.wipe_disk_missing_after_restart.title" = "重启后未检测到磁盘";
+"backend.recovery.wipe_disk_missing_after_restart.message" = "磁盘已抹掉并格式化，但设备重启时未检测到内部磁盘。无需再次重新格式化磁盘。";
 "backend.recovery.wipe_disk_check_unanswered.title" = "无法检查是否有其他磁盘";
 "backend.recovery.wipe_disk_check_unanswered.message" = "设备没有及时列出它的磁盘，因此 TimeCapsuleSMB 无法检查是否连接了其他磁盘。磁盘上的内容没有任何更改。设备或连接可能速度慢。";
 "backend.recovery.wipe_disk_connection_lost.title" = "抹掉期间连接中断";
@@ -1425,6 +1448,7 @@
 "timeline.stage.check_dns.title" = "正在检查 DNS";
 "timeline.stage.read_disks.title" = "正在读取磁盘";
 "timeline.stage.check_disk_jobs.title" = "正在检查进行中的抹掉操作";
+"timeline.stage.check_in_memory_volumes.title" = "重启前检查磁盘";
 "timeline.stage.check_other_disks.title" = "正在检查其他磁盘";
 "timeline.stage.read_disk_geometry.title" = "正在读取磁盘容量";
 "timeline.stage.read_partition_table.title" = "正在读取分区表";

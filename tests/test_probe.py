@@ -34,6 +34,7 @@ from tests.acp_replies import acp_ran, device_acp, ended_at_deadline, failed_get
 from timecapsulesmb.transport.errors import (
     SshAlgorithmNegotiationError,
     SshAuthenticationError,
+    SshError,
     SshLocalNetworkFilteredError,
     SshNetworkError,
 )
@@ -876,6 +877,35 @@ class ProbeTests(unittest.TestCase):
         for key in probe.REMOTE_PAYLOAD_LOG_FILENAMES:
             self.assertEqual(logs[key], skipped)
 
+    def test_the_first_data_disk_log_that_times_out_ends_their_reading(self) -> None:
+        # Each read of a disk that does not answer costs its whole timeout and
+        # leaves a process on the device.
+        def tails(error: Exception) -> tuple[dict[str, str], list[str]]:
+            asked: list[str] = []
+
+            def fake_run_ssh(_connection: SshConnection, remote_cmd: str, **_kwargs: object):
+                if "/Volumes/" in remote_cmd:
+                    asked.append(remote_cmd.rsplit("(missing ", 1)[-1].split("/")[-1].split(")")[0])
+                    raise error
+                conf = "[global]\n    log file = /Volumes/dk2/.samba4/logs/log.smbd\n"
+                return subprocess.CompletedProcess(
+                    ["ssh"], 0, conf if probe.RUNTIME_SMB_CONF in remote_cmd else "ram log\n", "")
+
+            with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=fake_run_ssh):
+                return read_runtime_log_tails_conn(SshConnection("root@10.0.0.2", "pw", "")), asked
+
+        logs, asked = tails(SshCommandTimeout("Timed out waiting for ssh command to finish: tail"))
+        first, *rest = probe.REMOTE_PAYLOAD_LOG_FILENAMES
+        self.assertEqual(asked, [probe.REMOTE_PAYLOAD_LOG_FILENAMES[first]])
+        self.assertIn("Timed out", logs[first])
+        for key in rest:
+            self.assertEqual(logs[key], f"(skipped: reading {asked[0]} timed out)")
+        # Any other failure is that log's own.
+        logs, asked = tails(SshError("tail: Input/output error"))
+        self.assertEqual(asked, list(probe.REMOTE_PAYLOAD_LOG_FILENAMES.values()))
+        for key in probe.REMOTE_PAYLOAD_LOG_FILENAMES:
+            self.assertEqual(logs[key], "(unavailable: tail: Input/output error)")
+
     def test_read_process_snapshot_conn_runs_ps_with_short_timeout(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o StrictHostKeyChecking=no")
         listing = "  457   146   457 I       20 select   smbd     /mnt/Memory/samba4/sbin/smbd -F\n"
@@ -1096,6 +1126,7 @@ class ProbeTests(unittest.TestCase):
                 result = probe.probe_device_conn(connection)
                 self.assertEqual(result.ssh_status, status)
                 self.assertIsNone(result.airport_model)
+                self.assertEqual(result.failure is not None, status is SshAccessStatus.TRANSPORT_FAILED)
 
     def test_identity_probe_keeps_missing_or_invalid_mac_optional(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "")
@@ -1132,7 +1163,7 @@ class ProbeTests(unittest.TestCase):
                 mock.patch("timecapsulesmb.device.probe._probe_remote_os_info_conn", side_effect=timeout):
             result = probe.probe_device_conn(connection)
         self.assertEqual(result.ssh_status, SshAccessStatus.TRANSPORT_FAILED)
-        self.assertIs(result.timeout, timeout)
+        self.assertIs(result.failure, timeout)
         self.assertEqual(result.error, str(timeout))
 
     def test_probe_device_conn_reports_auth_rejection_separately(self) -> None:
@@ -1532,6 +1563,30 @@ class DiskEvidenceTests(unittest.TestCase):
         evidence = self.read([timeout, "unused", "unused"], stop_at_failure=True)
         self.assertEqual(evidence, {"remote_kernel_disknames_error": "SshCommandTimeout: Timed out"})
         self.assertEqual(len(self.commands), 1)
+
+    def test_the_flash_evidence_is_the_flash_mount_line_its_space_and_the_last_kernel_messages(self) -> None:
+        # The commands in a real sh, with the device's own `mount` output.
+        def device(_connection, command, **_kwargs):
+            with tempfile.TemporaryDirectory() as tmp:
+                for tool, text in (
+                    ("mount", "/dev/md0a on / type ffs (local)\n"
+                              "/dev/flash2a on /mnt/Flash type ffs (synchronous, nocoredump, noatime, local)\n"
+                              "/dev/dk2 on /Volumes/dk2 type hfs (local, journaled)\n"),
+                    ("dmesg", "".join(f"line {number}\n" for number in range(100))),
+                    ("df", "/dev/flash2a 1052 447 552 44% /mnt/Flash\n"),
+                ):
+                    fake = Path(tmp) / tool
+                    fake.write_text(f"#!/bin/sh\ncat <<'EOF'\n{text}EOF\n")
+                    fake.chmod(0o755)
+                command = command.replace("/sbin/", f"{tmp}/").replace("/bin/df", f"{tmp}/df")
+                return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=10)
+
+        with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=device):
+            evidence = probe.read_flash_evidence_conn(self.CONNECTION)
+        self.assertEqual(evidence["remote_flash_mount"],
+                         "/dev/flash2a on /mnt/Flash type ffs (synchronous, nocoredump, noatime, local)")
+        self.assertEqual(evidence["remote_flash_space"], "/dev/flash2a 1052 447 552 44% /mnt/Flash")
+        self.assertEqual(evidence["remote_kernel_messages"].splitlines(), [f"line {number}" for number in range(60, 100)])
 
 
 class LockWaitersCommandTests(unittest.TestCase):

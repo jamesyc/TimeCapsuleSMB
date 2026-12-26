@@ -78,12 +78,14 @@ from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.install import running_in_app, this_computer
 from timecapsulesmb.core.net import endpoint_host, ipv4_literal, ipv6_literal, select_route_to_address
 from timecapsulesmb.device import acpd
+from timecapsulesmb.device.held_up import HeldUp
 from timecapsulesmb.device.probe import SshCommandProbeResult, probe_ssh_command_conn
 from timecapsulesmb.integrations.acp import ACP_PORT
 from timecapsulesmb.transport import deadline
 from timecapsulesmb.transport.errors import (
     SshAlgorithmNegotiationError,
     SshAuthenticationError,
+    SshCannotForkError,
     SshLocalNetworkFilteredError,
     local_network_filtered_message,
 )
@@ -310,7 +312,7 @@ def ssh_answer(result: SshCommandProbeResult) -> SshAnswer:
     connection short (as when it cannot start a process for it)."""
     if result.ok or result.error is None:
         return SshAnswer.REACHED
-    if isinstance(result.error, (SshAuthenticationError, SshAlgorithmNegotiationError)):
+    if isinstance(result.error, (SshAuthenticationError, SshAlgorithmNegotiationError, SshCannotForkError)):
         return SshAnswer.REACHED
     if isinstance(result.error, SshLocalNetworkFilteredError):
         return SshAnswer.FILTERED
@@ -733,8 +735,13 @@ def _look(
 def check_ssh_login(connection: SshConnection) -> CheckResult:
     """SSH logs in at `connection`. One that failed with port 22 open keeps
     ssh's own error: the session itself is what hung. Otherwise the connection
-    is diagnosed, and one that works after all logs in once more."""
+    is diagnosed, and one that works after all logs in once more. So does a
+    device that could not start the command (acpd.reread_after_cannot_fork's
+    wait), whose verdict is the process list's (held_up.HeldUp)."""
     result = _login(connection)
+    if isinstance(result.error, SshCannotForkError):
+        acpd.pause(acpd.CANNOT_FORK_RECHECK_SECONDS)
+        result = _login(connection)
     if not result.ok and ssh_login_failure_code(result.error) == "ssh_unreachable":
         host = endpoint_host(connection.host)
         error = tcp_connect_error(host, SSH_PORT, PORT_CHECK_TIMEOUT_SECONDS)
@@ -750,6 +757,9 @@ def check_ssh_login(connection: SshConnection) -> CheckResult:
     if result.ok:
         home_of(connection).confirm(connection.host)
         return CheckResult("PASS", f"SSH command works for {connection.host}")
+    if isinstance(result.error, SshCannotForkError):
+        held = HeldUp(cannot_fork=result.detail.splitlines()[-1].strip())
+        return CheckResult("FAIL", f"{held.message} {held.way_out}", {"code": held.code, **held.fields})
     details = {"code": ssh_login_failure_code(result.error)}
     if result.detail.startswith(("Connecting to the device failed, SSH error:", local_network_filtered_message())):
         return CheckResult("FAIL", result.detail, details)

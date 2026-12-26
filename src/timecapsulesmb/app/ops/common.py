@@ -15,7 +15,7 @@ from timecapsulesmb.services.runtime import (
     load_optional_env_config,
     resolve_env_connection,
     require_acpd_ready,
-    require_ready_without_restart,
+    require_ready,
     resolve_validated_managed_target,
 )
 from timecapsulesmb.transport.ssh import SshConnection
@@ -194,15 +194,21 @@ def require_request_acpd_ready(
         raise AppOperationError(str(exc), code=exc.code) from exc
 
 
-def require_request_ready_without_restart(
-    context: AppOperationContext, connection: SshConnection, *, disk_check: bool = True,
-) -> None:
-    """services.runtime.require_ready_without_restart, for work without a
-    restart, raising its code as an AppOperationError."""
+def open_request_device(
+    params: dict[str, object], context: AppOperationContext, *, restarts: bool, disk_check: bool = True,
+) -> SshConnection:
+    """The connection of an operation that works on the device's disks, past
+    the preflight of this mode (services.runtime.require_ready). Uninstall,
+    Disk Repair and Wipe Internal Disk get theirs only here, so no mode of
+    them that reads the device goes without. A restart goes through AirPort
+    ACP, which needs the password; key-only SSH does for the rest."""
+    config = load_request_config(params, context)
+    connection = resolve_request_connection(config, context, allow_empty_password=not restarts)
     try:
-        require_ready_without_restart(
-            connection, context.to_operation_callbacks(),
-            disk_check=disk_check,
+        require_ready(
+            connection, context.to_operation_callbacks(), restarts=restarts, disk_check=disk_check,
+            reading=context.reading_at(connection),
         )
     except DeviceAccessError as exc:
         raise AppOperationError(str(exc), code=exc.code) from exc
+    return connection

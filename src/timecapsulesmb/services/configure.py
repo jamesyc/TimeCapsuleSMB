@@ -60,7 +60,7 @@ from timecapsulesmb.services.runtime import (
 )
 from timecapsulesmb.transport.local import connect_unanswered, normalize_hardware_address
 from timecapsulesmb.transport.errors import SshNetworkError
-from timecapsulesmb.transport.ssh import SSH_LOGIN_SECONDS, SshConnection, close_ssh_masters
+from timecapsulesmb.transport.ssh import SSH_LOGIN_SECONDS, SshCommandTimeout, SshConnection, close_ssh_masters
 
 # SSH's port did not answer, where a device with SSH off refuses it at once.
 SSH_PROBE_AFTER_RESTART_SECONDS = 60
@@ -318,7 +318,8 @@ def _probe_after_restart(
                 state, why = None, "Timed out."
             if wait.interrupted(start):
                 state, why = None, interrupted
-            if state and state.probe_result.ssh_status not in (SshAccessStatus.CLOSED, SshAccessStatus.TRANSPORT_FAILED):
+            if state and state.probe_result.ssh_status not in (
+                    SshAccessStatus.CLOSED, SshAccessStatus.TRANSPORT_FAILED, SshAccessStatus.CANNOT_START_PROGRAMS):
                 return state
             close_ssh_masters(endpoint_host(connection.host))
             if not wait.until_home():
@@ -532,11 +533,11 @@ def run_configure_flow(
         silence = acpd_silence(probe, connection)
         if silence is not None:
             raise ConfigureFlowError(str(silence), code=silence.code, debug=silence.detail)
-        if probe.timeout is not None:
+        if isinstance(probe.failure, SshCommandTimeout):
             # The device did not answer in time: the timeout stays the cause.
-            raise ConfigureFlowError(probe.error or str(probe.timeout), code=ErrorCode.REMOTE_ERROR) from probe.timeout
+            raise ConfigureFlowError(probe.error or str(probe.failure), code=ErrorCode.REMOTE_ERROR) from probe.failure
         raise ConfigureFlowError(probe.error or "SSH transport failed.", code=PROBE_STATUS_ERROR_CODES[probe.ssh_status])
-    elif probe.ssh_status == SshAccessStatus.DEVICE_PROBE_FAILED:
+    elif probe.ssh_status in (SshAccessStatus.DEVICE_PROBE_FAILED, SshAccessStatus.CANNOT_START_PROGRAMS):
         callbacks.update(ssh_final_reachable=probe.ssh_port_reachable)
         raise ConfigureFlowError(
             probe.error or "Failed to probe device compatibility.",

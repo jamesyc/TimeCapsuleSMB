@@ -290,7 +290,7 @@ class CommandContextHelperTests(unittest.TestCase):
         text = self.exit_text(SshCommandTimeout("ssh command timed out after 30s"))
         self.assertNotIn("Next steps:", text)
 
-    TIMEOUT_TEXT = "Timed out waiting for ssh command to finish: /usr/bin/acp MaSt"
+    TIMEOUT_TEXT = "Timed out waiting for ssh command to finish: /usr/bin/acp -q MaSt"
 
     def wrapped_timeout(self, wrapper: BaseException) -> None:
         from timecapsulesmb.transport.errors import SshCommandTimeout

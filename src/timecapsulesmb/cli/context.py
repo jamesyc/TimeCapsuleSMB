@@ -444,6 +444,23 @@ class CommandContext:
         )
         return self.connection
 
+    def open_device(self, *, restarts: bool, disk_check: bool = True) -> SshConnection:
+        """The connection of a command that works on the device's disks, past
+        the preflight of this mode (services.runtime.require_ready). Uninstall,
+        Disk Repair and Wipe Internal Disk get theirs only here, so no mode of
+        them that reads the device goes without. A restart goes through AirPort
+        ACP, which needs the password, so it is asked for before anything is
+        read or changed; key-only SSH does for the rest."""
+        self.set_stage("resolve_connection")
+        connection = self.resolve_env_connection(allow_empty_password=not restarts)
+        if connection.password:
+            self.start_optional_airport_identity_probe(connection)
+        service_runtime.require_ready(
+            connection, self.to_operation_callbacks(), restarts=restarts, disk_check=disk_check,
+            reading=self.reading_at(connection),
+        )
+        return connection
+
     def _follow_saved_device(self) -> None:
         """Reach the device where it answers now, by the MAC configure saved.
 

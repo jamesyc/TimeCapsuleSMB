@@ -7,6 +7,8 @@ from pathlib import Path
 from dataclasses import replace
 from unittest import mock
 
+from timecapsulesmb.app.stage_policy import stage_policy
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src"
@@ -38,6 +40,7 @@ from timecapsulesmb.services.set_ssh import (
     probe_set_ssh_status,
 )
 from timecapsulesmb.transport.errors import (
+    SshCannotForkError,
     SshClientError,
     SshClientStoppedError,
     SshCommandTimeout,
@@ -303,6 +306,8 @@ class SetSshServiceTests(unittest.TestCase):
             ("refused", acp_ran("nope", 22), here, SettingRejected, None, "rejected", "nope"),
             # acp was never run, so nothing was changed.
             ("no acp", acp_ran("sh: /usr/bin/acp: not found", 127), here, SettingRejected, None, "rejected", "not found"),
+            ("no room for a program", SshCannotForkError("sh: Cannot fork"), here, SettingRejected, None, "rejected",
+             "could not start a new program"),
         ):
             now = [here]
 
@@ -353,6 +358,7 @@ class SetSshServiceTests(unittest.TestCase):
         self.assertGreaterEqual(device.device_uptime(), 60)
         self.assertEqual(recorder.stages, ["check_in_memory_volumes", "disable_ssh", "reboot", "wait_for_reboot_down",
                                            "wait_for_reboot_up"])
+        self.assertEqual([stage for stage in recorder.stages if stage_policy("set-ssh", stage) is None], [])
         self.assertFalse(recorder.measurement("reboot_cycle")["expect_ssh"])
         self.assertEqual(result.action, "disable_ssh")
         self.assertFalse(result.ssh_final_reachable)

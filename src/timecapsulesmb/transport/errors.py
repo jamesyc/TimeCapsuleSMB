@@ -98,7 +98,8 @@ def ends_cannot_fork(output: str) -> bool:
 
 
 # What sh's "Cannot fork" means. The device's disk is left out on purpose:
-# commands that cannot start read nothing from it, so it looks missing.
+# commands that cannot start read nothing from it, so it looks missing. The
+# process list says the same (device.held_up.HeldUp).
 CANNOT_START_PROGRAMS_MESSAGE = (
     "The device could not start a new program: it is running too many already, or it is short of memory. "
     "This says nothing about its disk."
@@ -249,9 +250,12 @@ def bare_timeout(exc: BaseException | None) -> bool:
 
 def transport_error_code(exc: TransportError) -> ErrorCode:
     """The code the app and the CLI both report for a connection failure: one
-    this computer dropped gets its own guidance, not the device's."""
+    this computer dropped gets its own guidance, not the device's, and so does
+    a command the device could not start."""
     if isinstance(exc, SshClientError):
         return ErrorCode.SSH_CLIENT_FAILED
     if isinstance(exc, SshLocalNetworkFilteredError):
         return ErrorCode.LOCAL_NETWORK_FILTERED
+    if isinstance(exc, SshCannotForkError):
+        return ErrorCode.DEVICE_CANNOT_START_PROGRAMS
     return ErrorCode.REMOTE_ERROR

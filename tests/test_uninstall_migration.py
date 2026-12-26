@@ -73,12 +73,12 @@ def test_uninstall_stops_a_running_migration_before_removing_it(monkeypatch, tmp
         if command == guard:
             result = subprocess.run(shlex.split(command), capture_output=True, text=True)
             if result.returncode: raise RuntimeError(result.stderr or 'process inspection failed')
+        return subprocess.CompletedProcess([], 0, '', '')
     monkeypatch.setattr(executor, 'run_ssh', ssh)
-    monkeypatch.setattr(maintenance, 'load_request_config', lambda *a: {})
-    monkeypatch.setattr(maintenance, 'resolve_request_connection', lambda *a, **kw: SimpleNamespace(host='fixture', password='pw', home=None))
+    monkeypatch.setattr(maintenance, 'open_request_device', lambda *a, **kw: SimpleNamespace(host='fixture', password='pw', home=None))
     monkeypatch.setattr(maintenance, 'require_disk_failing_confirmation', lambda *a: None)
     monkeypatch.setattr(maintenance_service.storage_service, 'mount_mast_volumes_with_diagnostics',
-                        lambda *a, **kw: [SimpleNamespace(volume_root='/Volumes/dk2')])
+                        lambda *a, **kw: [SimpleNamespace(volume_root='/Volumes/dk2', name='')])
     monkeypatch.setattr(maintenance_service.storage_service, 'require_no_in_memory_volumes', lambda *a, **kw: None)
     reboot = []
     monkeypatch.setattr(maintenance_service, 'reboot_device', lambda *a, wait, **kw: reboot.append('wait' if wait else 'request'))

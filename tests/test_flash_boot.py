@@ -435,7 +435,7 @@ class WriteStagePolicyTests(unittest.TestCase):
         for stage in writes:
             policy = stage_policy("flash", stage)
             self.assertEqual((policy.risk, policy.cancellable), (DESTRUCTIVE, False), stage)
-        for stage in ("load_config", "resolve_connection", "check_compatibility", "read_flash", "inspect_backup",
+        for stage in ("load_config", "resolve_managed_target", "check_compatibility", "read_flash", "inspect_backup",
                       "analyze_flash", "plan_flash", "save_backup", "confirm_write", "pre_write_validation"):
             policy = stage_policy("flash", stage)
             self.assertFalse(policy.risk == DESTRUCTIVE and not policy.cancellable, stage)

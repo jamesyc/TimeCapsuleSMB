@@ -16,9 +16,8 @@ from timecapsulesmb.device.acp import (
     ACP_TIMEOUT_SECONDS, DEVICE_ACP_PATH, AcpReply, ask_acp_conn, read_acp_conn, run_acp_conn,
 )
 from timecapsulesmb.device.command import NEVER_RAN
-from timecapsulesmb.device.disk_errors import disk_stall_code, disk_stall_facts, disk_stall_message
 from timecapsulesmb.device.errors import DeviceError
-from timecapsulesmb.device.processes import disk_io_stalls
+from timecapsulesmb.device.held_up import held_up
 from timecapsulesmb.device.wipe import parse_payload_home_probe, payload_home_probe_command
 from timecapsulesmb.transport.errors import TransportError
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, run_ssh
@@ -382,17 +381,26 @@ def mast_disk_inventory_debug_summary(disks: tuple[MaStDiskSnapshot, ...]) -> li
     ]
 
 
+def raise_if_held_up(listing: str) -> None:
+    """Raise what this process listing (acpd.read_processes) says holds the
+    device up (device.held_up). An Apple diskd stuck on the disk lists no
+    disk, or one without partitions, and a device that cannot start a process
+    cannot list any, so a missing disk is looked for here before it is called
+    missing."""
+    held = held_up(listing)
+    if held is not None:
+        raise StorageDeviceError(held.message, code=held.code, detail=held.facts)
+
+
 def raise_if_acpd_silent(connection: SshConnection, *, after: SshCommandTimeout | None = None) -> None:
-    """After an acp call failed or hung: raise disk_not_responding when a
-    process has waited minutes for the disk (processes.disk_io_stalls), which
-    ACPd waits behind, whether or not it still answers syUT, or
-    kernel_memory_low when every such process waits for kernel memory; else acpd_broken
-    when ACPd itself does not answer syUT, or acpd_quit when it is not running
-    at all (acpd.acpd_quit). `after` is the hang being explained: when SSH
-    cannot run the syUT read either, that hang is re-raised, with the SSH
-    error as its cause, and nothing more is read. A syUT read the device could
-    not start says nothing of ACPd, and is raised when the process list does
-    not name the cause either."""
+    """After an acp call failed or hung: raise raise_if_held_up's error, such
+    as for a process stuck on the disk, which ACPd waits behind, whether or not
+    it still answers syUT; else acpd_broken when ACPd itself does not answer syUT,
+    or acpd_quit when it is not running at all (acpd.acpd_quit). A syUT read the
+    device could not start says nothing of ACPd, and is raised when the process
+    list does not name the cause either. `after` is the hang being explained:
+    when SSH cannot run the syUT read, that hang is re-raised, with the SSH
+    error as its cause, and nothing more is read."""
     answers: bool | TransportError
     try:
         answers = acpd.acpd_answers(connection)
@@ -403,12 +411,7 @@ def raise_if_acpd_silent(connection: SshConnection, *, after: SshCommandTimeout 
             raise
         raise after from exc
     listing = acpd.read_processes(connection)
-    stalls = disk_io_stalls(listing)
-    if stalls:
-        raise StorageDeviceError(
-            disk_stall_message(stalls), code=disk_stall_code(stalls, disk_check=False),
-            detail=disk_stall_facts(stalls),
-        )
+    raise_if_held_up(listing)
     if isinstance(answers, TransportError):
         # Not `after`'s doing, so not read as that timeout (errors.bare_timeout).
         raise answers from None
@@ -475,7 +478,7 @@ def read_mounted_hfs_volumes_conn(connection: SshConnection) -> tuple[MaStVolume
     read gave no list. The mount table does not say which disk a volume is on,
     nor its name, so those stay empty; a volume diskd has not mounted, or
     unmounted to let its disk sleep, is not in it."""
-    proc = run_ssh(connection, "/sbin/mount", timeout=30)
+    proc = run_ssh(connection, "/sbin/mount", check=False, timeout=30)
     return tuple(
         MaStVolume(disk_device="", partition_device=device, volume_root=root, name="", adisk_uuid="", builtin=False, format="hfs")
         for device, root in _MOUNTED_HFS_VOLUME.findall(proc.stdout or "")

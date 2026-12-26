@@ -82,7 +82,12 @@ enum DeviceDashboardSnapshotMapper {
             let replacesDisk = summary.diskFailing || summary.diskSeagateFailed
                 || (summary.payloadProblem?.replacesDisk ?? false)
             let installFixes = summary.payloadProblem.map { $0.stopsSamba && !$0.replacesDisk } ?? false
-            if !replacesDisk && (summary.runtimeNotInstalled || installFixes) {
+            // The device refuses Install meanwhile, and Activate could not help
+            // or is refused too: the cause comes first. A disk check that
+            // stopped responding counts as its disk.
+            let refusesWork = summary.diskNotResponding || summary.deviceShortageCode != nil || summary.diskVolumesInMemory
+                || summary.diskBusy
+            if !replacesDisk && !refusesWork && (summary.runtimeNotInstalled || installFixes) {
                 return DeviceRuntimeStateSnapshot(
                     state: .notInstalled,
                     source: .doctor,
@@ -99,12 +104,10 @@ enum DeviceDashboardSnapshotMapper {
             return DeviceRuntimeStateSnapshot(
                 // Installed but not running: on NetBSD4 that is what Activate
                 // fixes, unless ACPd is gone, which refuses Activate until the
-                // device is unplugged, or the disk is failing or stopped
-                // responding, which Activate cannot start Samba from, or a
-                // process waits for kernel memory, which refuses it too.
+                // device is unplugged, or the disk is failing, which Activate
+                // cannot start Samba from.
                 state: summary.runtimeNotStarted && profile.traits.isNetBSD4 && !summary.acpdGone
-                    && !summary.diskFailing && !summary.diskSeagateFailed && !summary.diskNotResponding
-                    && !summary.kernelMemoryLow
+                    && !summary.diskFailing && !summary.diskSeagateFailed && !refusesWork
                     ? .activationNeeded : .unhealthy,
                 source: .doctor,
                 stage: nil,
@@ -118,20 +121,26 @@ enum DeviceDashboardSnapshotMapper {
                 // to the Checkup, which lists them all. An ACPd that is gone
                 // takes diskd with it, so it explains a disk that will not mount,
                 // and a disk that stopped responding holds up diskd, so it does too.
-                // A process waiting for kernel memory comes after the disk's
-                // verdict, as the helper ranks them, and before the rest: only
-                // a restart ends its wait.
+                // A device short of memory or programs comes after the disk's
+                // verdict, as the helper ranks them, and before the rest, which
+                // it explains. Its fix, and an absent ACPd's, is to restart or
+                // unplug the device, which would cut off a check or erase of a
+                // disk: the Checkup says what to wait for first.
                 errorCode: summary.diskSeagateFailed ? DoctorSummary.diskSeagateFailedResultCode
                     : summary.diskFailing ? DoctorSummary.diskFailingResultCode
                     : summary.diskCheckNotResponding ? DoctorSummary.diskCheckNotRespondingResultCode
                     : summary.diskNotResponding ? DoctorSummary.diskNotRespondingResultCode
-                    : summary.kernelMemoryLow ? DoctorSummary.kernelMemoryLowResultCode
+                    : summary.diskBusy && (summary.deviceShortageCode != nil || summary.acpdGone) ? "doctor_failed"
+                    : summary.deviceShortageCode != nil ? summary.deviceShortageCode
                     : summary.acpdGone ? DoctorSummary.acpdBrokenResultCode
                     : summary.diskNotMounting ? DoctorSummary.diskNotMountingResultCode
                     // Files saved now vanish at the next restart: before any
                     // other fix, which may restart the device.
                     : summary.diskVolumesInMemory ? DoctorSummary.diskVolumesInMemoryResultCode
-                    : device.failCount == 1 ? summary.payloadProblemCode ?? "doctor_failed" : "doctor_failed",
+                    // Work on a disk holds back Install, which a payload
+                    // problem's row may offer.
+                    : device.failCount == 1 && !summary.diskBusy ? summary.payloadProblemCode ?? "doctor_failed"
+                    : "doctor_failed",
                 errorMessage: nil,
                 recovery: nil
             )

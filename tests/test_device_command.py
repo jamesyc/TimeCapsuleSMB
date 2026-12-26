@@ -143,6 +143,7 @@ def test_ssh_is_told_the_program_s_name_and_waits_longer_than_the_device(device,
     device.install("exit 0")
     run_program_conn(CONNECTION, device.program, "-q", "MaSt", timeout=30, end_on_device=end_on_device)
     assert device.calls == [{
+        "raise_no_answer": False,
         "name": f"'{device.program}' -q MaSt",
         "timeout": 30 + (command.SSH_MARGIN_SECONDS if end_on_device else 0),
     }]

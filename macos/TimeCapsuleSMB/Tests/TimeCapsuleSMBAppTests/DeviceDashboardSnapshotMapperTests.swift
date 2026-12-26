@@ -123,6 +123,65 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
         }
     }
 
+    func testWorkOnADiskHoldsBackInstallAndActivate() throws {
+        // Each of these alone offers Install, or Activate on NetBSD 4; both
+        // would cut off a disk check or a format, so the row then sends the
+        // user to the Checkup, which says to wait.
+        let offers: [(code: String, family: String, state: DeviceRuntimeState)] = [
+            (DoctorSummary.runtimeNotInstalledResultCode, "netbsd6_samba4", .notInstalled),
+            (DoctorSummary.payloadDamagedOnDiskResultCode, "netbsd6_samba4", .notInstalled),
+            (DoctorSummary.rsyncDamagedOnDiskResultCode, "netbsd6_samba4", .unhealthy),
+            (DoctorSummary.runtimeNotStartedResultCode, "netbsd4_samba4", .activationNeeded),
+        ]
+        for offer in offers {
+            let failure = testDoctorCheck(status: "FAIL", message: "the helper's line", domain: "device", code: offer.code)
+            for work in [nil, "disk_check_running", "disk_format_running"] {
+                var profile = try makeProfile(payloadFamily: offer.family)
+                let busy = work.map { testDoctorCheck(status: "INFO", message: "a disk is busy", domain: "device", code: $0) }
+                let summary = try makeDoctorSummary(checks: [busy, failure].compactMap { $0 })
+                XCTAssertEqual(summary.diskBusy, work != nil)
+                let state = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                    profile: profile, skipSSH: false, state: .failed, summary: summary)
+                XCTAssertEqual(state?.state, work == nil ? offer.state : .unhealthy, offer.code)
+
+                profile.runtimeState = state
+                let row = try XCTUnwrap(DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(
+                    profile: profile, passwordState: .available, displayStatus: .readyToInstall,
+                    primaryAction: .viewCheckup, hostWarning: nil
+                )).healthSections.first { $0.domain == .runtime }?.rows.first)
+                XCTAssertEqual([.installUpdate, .startSMB].contains(row.action), work == nil, "\(offer.code) \(work ?? "idle")")
+            }
+        }
+    }
+
+    func testWorkOnADiskHoldsBackRestartingOrUnpluggingTheDevice() throws {
+        // Each of these alone tells the user to restart or unplug the device,
+        // which would cut off the work; a disk's own verdict still leads.
+        let profile = try makeProfile(payloadFamily: "netbsd6_samba4")
+        let failures: [(code: String, details: [String: JSONValue])] = [
+            (DoctorSummary.kernelMemoryLowResultCode, [:]),
+            (DoctorSummary.deviceCannotStartProgramsResultCode, [:]),
+            (DoctorSummary.acpdBrokenResultCode, ["acpd_problem": .string("quit"), "acpd_gone": .bool(true)]),
+        ]
+        let failing = testDoctorCheck(status: "FAIL", message: "the disk is failing", domain: "device",
+                                      code: DoctorSummary.diskFailingResultCode)
+        for failure in failures {
+            let line = testDoctorCheck(status: "FAIL", message: "the helper's line", domain: "device",
+                                       code: failure.code, extraDetails: failure.details)
+            for work in [nil, "disk_check_running", "disk_format_running"] {
+                let busy = work.map { testDoctorCheck(status: "INFO", message: "a disk is busy", domain: "device", code: $0) }
+                for (others, code) in [([], work == nil ? failure.code : "doctor_failed"),
+                                       ([failing], DoctorSummary.diskFailingResultCode)] {
+                    let summary = try makeDoctorSummary(checks: [busy, line].compactMap { $0 } + others)
+                    let state = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                        profile: profile, skipSSH: false, state: .failed, summary: summary)
+                    XCTAssertEqual(state?.state, .unhealthy)
+                    XCTAssertEqual(state?.errorCode, code, "\(failure.code) \(work ?? "idle")")
+                }
+            }
+        }
+    }
+
     func testAFailedCheckupWithoutAPayloadCodeHasNoPayloadProblem() throws {
         let summary = try makeDoctorSummary(checks: [
             testDoctorCheck(status: "FAIL", message: "managed smbd parent process is not running", domain: "device")
@@ -177,7 +236,12 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
         // disk's verdict beside it outranks, as the helper ranks them.
         let memory = testDoctorCheck(status: "FAIL", message: "The device has run short of memory",
                                      domain: "device", code: DoctorSummary.kernelMemoryLowResultCode)
+        // The device refused a command it was sent: the Checkup ends there.
+        let refused = testDoctorCheck(status: "FAIL", message: "The device could not start a new program",
+                                      domain: "device", code: DoctorSummary.deviceCannotStartProgramsResultCode)
         let cases: [([JSONValue], String)] = [
+            ([refused], DoctorSummary.deviceCannotStartProgramsResultCode),
+            ([refused, failing], DoctorSummary.diskFailingResultCode),
             ([stalled], DoctorSummary.diskNotRespondingResultCode),
             ([stalled, acpd, mounting], DoctorSummary.diskNotRespondingResultCode),
             ([stalledCheck], DoctorSummary.diskCheckNotRespondingResultCode),
@@ -197,7 +261,8 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
                 profile: profile, skipSSH: false, state: .failed, summary: summary)
             XCTAssertEqual(summary.diskNotResponding, checks.contains(stalled) || checks.contains(stalledCheck))
             XCTAssertEqual(summary.diskCheckNotResponding, checks.contains(stalledCheck))
-            XCTAssertEqual(summary.kernelMemoryLow, checks.contains(memory))
+            XCTAssertEqual(summary.deviceShortageCode, checks.contains(memory) ? DoctorSummary.kernelMemoryLowResultCode
+                : checks.contains(refused) ? DoctorSummary.deviceCannotStartProgramsResultCode : nil)
             XCTAssertEqual(state?.state, .unhealthy)
             XCTAssertEqual(state?.errorCode, code)
         }
@@ -276,15 +341,52 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
         XCTAssertEqual(blockedState?.errorCode, DoctorSummary.acpdBrokenResultCode)
     }
 
+    func testWhatRefusesAnInstallIsShownInsteadOfInstall() throws {
+        // The device refuses Install until these are gone, so the button only
+        // led to an error. Each beside a device with nothing installed, one
+        // whose Samba files are gone, and one with a damaged copy.
+        let causes: [(String, [String: JSONValue], String)] = [
+            (DoctorSummary.diskNotRespondingResultCode, [:], DoctorSummary.diskNotRespondingResultCode),
+            (DoctorSummary.diskNotRespondingResultCode, ["disk_check": .bool(true)],
+             DoctorSummary.diskCheckNotRespondingResultCode),
+            (DoctorSummary.kernelMemoryLowResultCode, [:], DoctorSummary.kernelMemoryLowResultCode),
+            (DoctorSummary.deviceCannotStartProgramsResultCode, [:], DoctorSummary.deviceCannotStartProgramsResultCode),
+            (DoctorSummary.diskVolumesInMemoryResultCode, [:], DoctorSummary.diskVolumesInMemoryResultCode),
+        ]
+        for family in ["netbsd4le_samba4", "netbsd6_samba4"] {
+            let profile = try makeProfile(payloadFamily: family)
+            func state(_ checks: [JSONValue]) throws -> DeviceRuntimeStateSnapshot? {
+                DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                    profile: profile, skipSSH: false, state: .failed, summary: try makeDoctorSummary(checks: checks))
+            }
+            for missing in [DoctorSummary.runtimeNotInstalledResultCode, DoctorSummary.payloadMissingFromDiskResultCode,
+                            DoctorSummary.payloadDamagedOnDiskResultCode] {
+                let notInstalled = testDoctorCheck(status: "FAIL", message: "no files", domain: "device", code: missing)
+                XCTAssertEqual(try state([notInstalled])?.state, .notInstalled, missing)
+                for (code, details, shown) in causes {
+                    let cause = testDoctorCheck(status: "FAIL", message: "the cause", domain: "device", code: code,
+                                                extraDetails: details)
+                    for checks in [[cause], [cause, notInstalled]] {
+                        let result = try state(checks)
+                        XCTAssertEqual(result?.state, .unhealthy, "\(missing) \(shown)")
+                        XCTAssertEqual(result?.errorCode, shown, "\(missing) \(shown)")
+                    }
+                }
+            }
+        }
+    }
+
     func testANetBSD4DiskThatIsFailingOrStoppedRespondingIsShownInsteadOfActivate() throws {
         // Samba never started because the disk is failing or stuck, or a
-        // process waits for kernel memory: Activate cannot start it, or
-        // refuses to, so the dashboard names the cause.
+        // process waits for kernel memory, or the device starts no program:
+        // Activate cannot start it, or refuses to, so the dashboard names the
+        // cause. The same for volumes that are gone after the next restart.
         let profile = try makeProfile(payloadFamily: "netbsd4le_samba4")
         let notStarted = testDoctorCheck(status: "FAIL", message: "the runtime is installed but not running",
                                          domain: "device", code: DoctorSummary.runtimeNotStartedResultCode)
         for code in [DoctorSummary.diskNotRespondingResultCode, DoctorSummary.diskFailingResultCode,
-                     DoctorSummary.kernelMemoryLowResultCode] {
+                     DoctorSummary.kernelMemoryLowResultCode, DoctorSummary.deviceCannotStartProgramsResultCode,
+                     DoctorSummary.diskVolumesInMemoryResultCode] {
             let disk = testDoctorCheck(status: "FAIL", message: "the disk", domain: "device", code: code)
             let state = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
                 profile: profile, skipSSH: false, state: .failed,
@@ -489,6 +591,38 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
                 profile: try makeProfile(payloadFamily: "netbsd6_samba4"), skipSSH: false, state: .warning,
                 summary: try makeDoctorSummary(checks: checks))
             XCTAssertEqual(runtimeState?.state, expected, name)
+        }
+    }
+
+    func testEachCodeWithACatalogLineShowsItAndAnyOtherTheHelpersOwn() throws {
+        func shown(_ code: String) throws -> String? {
+            try makeDoctorSummary(checks: [
+                testDoctorCheck(status: "WARN", message: "the helper's line", domain: "device", code: code)
+            ]).checks.first?.localizedMessage()
+        }
+        // The helper's plain codes: the catalog's line leaves out what its own quotes.
+        for code in [
+            "metadata_migration_in_progress", "legacy_metadata_pending", "disk_not_mounting", "diskd_handoff_pending",
+            "diskd_restart_needed", "diskd_stuck", "acpd_release_held", "disk_seagate_failed", "disk_size_misreported",
+            "disk_volumes_in_memory", "disk_failing", "disk_errors_logged", "disk_errors_logged_internal",
+            "disk_errors_logged_usb", "debug_logging_on", "wifi_client", "kernel_memory_low", "process_list_unreadable",
+            "device_cannot_start_programs", "disk_format_running", "client_on_unshared_network", "ssh_disabled",
+            "ssh_not_answering", "device_unreachable", "device_silent", "device_off_network", "device_restarting",
+            "acp_unreachable", "link_local_interface_gone",
+        ] {
+            let key = "doctor.check.\(code)"
+            XCTAssertNotEqual(L10n.string(key), key)
+            XCTAssertEqual(try shown(code), L10n.string(key), code)
+        }
+        // A line with something to fill in is never shown unfilled.
+        let codes = L10n.strings(language: .english).keys.filter { $0.hasPrefix("doctor.check.") }
+            .map { String($0.dropFirst("doctor.check.".count)) }.filter { !$0.contains(".") }
+        XCTAssertGreaterThan(codes.count, 35)
+        for code in codes {
+            XCTAssertEqual(try shown(code)?.contains("%"), false, code)
+        }
+        for code in ["runtime_not_started", "a_newer_helpers_code"] {
+            XCTAssertEqual(try shown(code), "the helper's line")
         }
     }
 

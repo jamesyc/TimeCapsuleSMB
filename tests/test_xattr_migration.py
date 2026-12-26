@@ -17,7 +17,8 @@ import pytest
 
 from timecapsulesmb.deploy import migration as m
 from timecapsulesmb.device.storage import MaStVolume, VolumeClaims
-from timecapsulesmb.transport.errors import SshCommandTimeout
+from timecapsulesmb.transport import ssh as ssh_transport
+from timecapsulesmb.transport.errors import SshCannotForkError, SshCommandTimeout, SshError
 from timecapsulesmb.transport.ssh import SshConnection
 
 UUID_A = "11111111-1111-1111-1111-111111111111"
@@ -53,6 +54,9 @@ def fake_inventory():
 
 def volume(root, name, uuid):
     return MaStVolume("sd0", name, str(root), name, uuid, True, "hfs")
+
+
+INSTALL_VOLUME = volume("/Volumes/dk2", "dk2", UUID_A)
 
 
 @pytest.fixture
@@ -183,6 +187,22 @@ def test_detects_incomplete_payload_and_old_decoder_without_an_executable(device
     assert inv.candidates == [{"uuid": UUID_A, "relative": ".samba4/private/xattr.tdb", "path": str(device.source), "mode": "netatalk"}]
     device.inspect(inv)
     assert inv.sources[0]["mode"] == "netatalk"
+
+
+def test_a_copy_that_runs_again_reports_each_value_once(device):
+    # The first run stopped after the first disk, on a database the install
+    # then set aside.
+    device.oversized[UUID_A] = {"tdb": 1, "appledouble": 0, "folder_forks": 0, "items": [oversized_item()]}
+    device.skipped[UUID_A] = {**NO_SKIPPED, "not_found": 2}
+    inv = device.inventory()
+    device.inspect(inv)
+    device.fail = UUID_B
+    with pytest.raises(RuntimeError, match="injected"):
+        device.phase(inv, "copy")
+    device.fail = None
+    device.phase(inv, "copy")
+    assert (inv.oversized["copy"].tdb, len(inv.oversized["copy"].values)) == (1, 1)
+    assert sum(inv.skipped["copy"].counts.values()) == 2
 
 
 def test_no_tdb_never_invokes_native_scanner(device):
@@ -582,6 +602,292 @@ def test_the_memory_error_carries_the_migrators_figures(monkeypatch, log, figure
     with pytest.raises(m.MigrationMemoryError) as caught:
         m._native(SshConnection("test", "", ""), ["multi", "copy"], log="/disk/log")
     assert (caught.value.records, caught.value.need_kib, caught.value.available_kib) == figures
+
+
+DAMAGED_LOG = (
+    "phase=copy sources=1 stall_seconds=300\n"
+    "tdb(/Volumes/dk2/.samba4/private/xattr.tdb): tdb_rec_read bad magic 0x0 at offset=8712\n"
+    "unable to enumerate TDB records: NT_STATUS_INTERNAL_DB_CORRUPTION\n"
+    "multi migration failed phase=copy error=No such file or directory\n"
+)
+
+
+@pytest.mark.parametrize("status, stderr, log, reason", [
+    (5, b"", LOG_WITH_REFUSALS, "insufficient_memory"),
+    *[(128 + number, b"migrator stopped by signal", "", "crashed") for number in (4, 6, 8, 10, 11)],
+    (4, b"", DAMAGED_LOG, "database_damaged"),
+    # inspect has no log: what it prints comes back itself.
+    (4, DAMAGED_LOG.encode(), "", "database_damaged"),
+    # Something else ended it, or its connection dropped.
+    (137, b"migrator stopped by signal 9", "", None),
+    (143, b"migrator stopped by signal 15", "", None),
+    (255, b"", "", None),
+    # TDB could not open the database: inspect says which, and that a
+    # read-write open, which repairs an interrupted write, did not help.
+    (3, b"read-only open failed path=/Volumes/dk2/.samba4/private/xattr.tdb; read-write open failed too\n", "",
+     "database_damaged"),
+    # It exits so for a path that is gone too, and that open may have helped.
+    (3, b"", "", None),
+    (3, b"read-only open failed path=/Volumes/dk2/x.tdb; read-write open replayed any interrupted transaction\n", "", None),
+    # A walk that failed on a file, and a file whose name spells the damage.
+    (4, b"", "multi migration failed phase=copy error=Input/output error path=/Volumes/dk2/a\n", None),
+    (4, b"", "readdir failed path=/Volumes/dk2/unable to enumerate TDB records: NT_STATUS_INTERNAL_DB_CORRUPTION "
+             "error=Input/output error\n", None),
+])
+def test_only_a_failure_that_would_repeat_sets_the_databases_aside(monkeypatch, status, stderr, log, reason):
+    monkeypatch.setattr(m, "run_ssh_input", lambda *_a, **_k: subprocess.CompletedProcess([], status, b"", stderr))
+    monkeypatch.setattr(m, "run_ssh", lambda *_a, **_k: SimpleNamespace(stdout=log))
+    with pytest.raises(m.MigrationExitError) as caught:
+        m._native(SshConnection("test", "", ""), ["multi", "copy"], log="/disk/log")
+    assert m.set_aside_reason(caught.value) == reason
+
+
+OPENED = "source db={0}/3 uuid=" + UUID_A + " path=/Volumes/dk2/{0}.tdb mtime=5.000000000 decoder=stream\n"
+READ = "source db={0} keys=12 bytes=8192 collected\n"
+
+
+@pytest.mark.parametrize("log, failed", [
+    (OPENED.format(1), 0),
+    (OPENED.format(1) + READ.format(1) + OPENED.format(2) + "memory records=9 need_kib=1 available_kib=0\n", 1),
+    # The run for the volume before this one, in the same log, read them all.
+    ("".join(OPENED.format(n) + READ.format(n) for n in (1, 2, 3)) + OPENED.format(1), 0),
+    # Every database was read: the walk crashed.
+    ("".join(OPENED.format(n) + READ.format(n) for n in (1, 2, 3)) + "entries=42\n", None),
+    # Nothing was opened, or the log could not be read.
+    ("phase=copy sources=3 stall_seconds=300\n", None), ("unavailable", None),
+    # Not one of the databases it was given, and a file named like the line.
+    (OPENED.format(4), None), ("readdir failed path=/a/source db=1/3 uuid=x error=Input/output error\n", None),
+])
+def test_the_log_names_the_database_the_migrator_was_reading(log, failed):
+    inventory = m.MigrationInventory((), [], [], [], "")
+    inventory.sources = [{"path": f"/Volumes/dk2/{n}.tdb"} for n in (1, 2, 3)]
+    found = m.source_being_read(inventory, m.MigrationExitError("failed", 139, log))
+    assert found is (None if failed is None else inventory.sources[failed])
+
+
+@pytest.mark.parametrize("error", [
+    m.MigrationStalledError("no progress"), SshCommandTimeout("Timed out"),
+    RuntimeError("Invalid migration response"), KeyboardInterrupt(),
+])
+def test_a_failure_without_an_exit_status_never_sets_the_databases_aside(error):
+    assert m.set_aside_reason(error) is None
+
+
+def test_a_migrator_the_device_could_not_start_says_so(monkeypatch):
+    """The shell around it exits before the migrator runs: that says nothing
+    about the database, and its own guidance names the device's shortage."""
+    monkeypatch.setattr(ssh_transport, "_run_ssh", lambda *_a, **_k: subprocess.CompletedProcess([], 2, b"", b"sh: Cannot fork\n"))
+    with pytest.raises(SshCannotForkError):
+        m._native(SshConnection("test", "", ""), ["multi", "copy"], log="/disk/log")
+
+
+class TestSetDatabasesAside:
+    """set_databases_aside runs a real sh on real files: one volume with the
+    database, whose folder names hold spaces and quotes."""
+
+    PLAN = SimpleNamespace(apple_mount_wait_seconds=1)
+
+    @pytest.fixture
+    def disk(self, tmp_path, monkeypatch):
+        root = tmp_path / "James's disk"
+        database = root / ".samba4/private/xattr.tdb"
+        database.parent.mkdir(parents=True)
+        database.write_bytes(b"legacy metadata")
+        Path(f"{database}{m.RECEIPT_SUFFIX}").write_text("{}")
+        state = SimpleNamespace(root=root, database=database, mounted=True, commands=[],
+                                volumes=(volume(root, "dk2", UUID_A),))
+        monkeypatch.setattr(m, "ensure_volume_root_mounted_conn", lambda *_a, **_k: state.mounted)
+
+        def ssh(_conn, command, *, check=True, **_kwargs):
+            state.commands.append(command)
+            result = subprocess.run(["/bin/sh", "-c", command.replace("/bin/sync", "true")],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if check and result.returncode:
+                raise SshError(result.stdout)
+            return result
+
+        monkeypatch.setattr(m, "run_ssh", ssh)
+        return state
+
+    def inventory(self, disk, *paths, sources=()):
+        inventory = m.MigrationInventory(
+            disk.volumes, [{"path": str(path)} for path in paths or (disk.database,)], [], [], "")
+        inventory.sources = [{"path": str(path), "aliases": [str(alias) for alias in aliases], "mtime": 1, "nsec": 0,
+                              "uuid": UUID_A, "relative": str(path)} for path, aliases in sources]
+        return inventory
+
+    def set_aside(self, inventory, **kwargs):
+        return m.set_databases_aside(SshConnection("test", "", ""), self.PLAN, inventory, claims=None, **kwargs)
+
+    def test_the_database_keeps_its_bytes_under_the_first_free_quarantine_name(self, disk):
+        folder = disk.database.parent
+        for taken in (1, 2, 4):
+            (folder / f"xattr.tdb.orphaned.{taken}").write_text(f"earlier {taken}")
+        inventory = self.inventory(disk)
+        assert self.set_aside(inventory) == [f"{disk.database}.orphaned.3"]
+        assert (folder / "xattr.tdb.orphaned.3").read_bytes() == b"legacy metadata"
+        # An earlier quarantine is never replaced, and the receipt, which
+        # describes a database that is gone, does not stay.
+        assert sorted(path.name for path in folder.iterdir()) == [f"xattr.tdb.orphaned.{n}" for n in (1, 2, 3, 4)]
+        assert (folder / "xattr.tdb.orphaned.2").read_text() == "earlier 2"
+        # Nothing is left for a later phase of this deploy to migrate.
+        assert (inventory.candidates, inventory.sources) == ([], [])
+
+    def test_every_database_is_set_aside_and_one_found_twice_is_renamed_once(self, disk):
+        other = disk.root / "samba4/private/xattr.tdb"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"another")
+        # A symlinked folder and a symlinked file spell the first database again.
+        (disk.root / "tc-old").symlink_to(disk.root / ".samba4")
+        spelled = disk.root / "tc-old/private/xattr.tdb"
+        link = disk.root / "link/xattr.tdb"
+        link.parent.mkdir()
+        link.symlink_to(disk.database)
+        inventory = self.inventory(disk, spelled, other, link, sources=[(disk.database, [spelled, link])])
+        kept = self.set_aside(inventory)
+        assert kept == [f"{disk.database}.orphaned.1", f"{link}.orphaned.1", f"{other}.orphaned.1"]
+        assert (disk.database.parent / "xattr.tdb.orphaned.1").read_bytes() == b"legacy metadata"
+        assert Path(kept[2]).read_bytes() == b"another"
+        assert not any(path.is_symlink() or path.exists() for path in (disk.database, other, link))
+
+    @pytest.mark.parametrize("failed, renamed", [("oldest", ["oldest"]), ("middle", ["oldest", "middle"]),
+                                                 ("newest", ["oldest", "middle", "newest"])])
+    def test_a_database_that_failed_takes_the_older_ones_along_and_leaves_the_newer(self, disk, failed, renamed):
+        """The newest database wins a file's value, so an older one is of no
+        use without the one that had replaced its values."""
+        names = {"newest": (9, 0), "oldest": (5, 1), "middle": (5, 2)}
+        sources, spelled = {}, {}
+        for name, (mtime, nsec) in names.items():
+            path = disk.root / name / "xattr.tdb"
+            path.parent.mkdir()
+            path.write_bytes(name.encode())
+            spelled[name] = disk.root / f"{name}-link"
+            spelled[name].symlink_to(path)
+            sources[name] = {"path": str(path), "aliases": [str(spelled[name])], "uuid": UUID_A,
+                             "relative": f"{name}/xattr.tdb", "mtime": mtime, "nsec": nsec}
+        inventory = m.MigrationInventory(disk.volumes, [{"path": str(path)} for path in spelled.values()], [], [], "")
+        inventory.sources = list(sources.values())
+        kept = self.set_aside(inventory, failed=sources[failed])
+        assert {Path(path).read_bytes().decode() for path in kept if Path(path).is_file()} == set(renamed)
+        left = [name for name in names if name not in renamed]
+        assert [name for name in names if Path(sources[name]["path"]).exists()] == left
+        # What is left is read again before anything migrates it.
+        assert inventory.candidates == [{"path": str(spelled[name])} for name in left]
+        assert inventory.sources == []
+
+    @pytest.mark.parametrize("inspected", [("newest", "oldest", "middle"), ("newest",), ()])
+    def test_an_interruption_never_leaves_an_older_database_alone(self, disk, inspected):
+        """The next deploy migrates what is left. The newest says what is
+        right, and one that cannot be read has them all renamed again."""
+        times = {"newest": 9, "oldest": 5, "middle": 7}
+        paths = {name: disk.root / name / "xattr.tdb" for name in times}
+        for path in paths.values():
+            path.parent.mkdir()
+            path.write_bytes(b"")
+        inventory = self.inventory(disk, *paths.values(), sources=[(paths[name], ()) for name in inspected])
+        for name, source in zip(inspected, inventory.sources):
+            source["mtime"] = times[name]
+        renamed = [Path(path).parent.name for path in self.set_aside(inventory)]
+        # Without all of them read, the first one that was not is what failed.
+        last = "newest" if len(inspected) == 3 else [name for name in times if name not in inspected][0]
+        assert sorted(renamed) == sorted(times) and renamed[-1] == last
+        if len(inspected) == 3:
+            assert renamed == ["oldest", "middle", "newest"]
+
+    def test_running_it_again_after_an_interruption_changes_nothing_more(self, disk):
+        other = disk.root / "samba4/private/xattr.tdb"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"another")
+        self.set_aside(self.inventory(disk))
+        assert self.set_aside(self.inventory(disk, disk.database, other)) == [f"{other}.orphaned.1"]
+        assert [path.name for path in disk.database.parent.iterdir()] == ["xattr.tdb.orphaned.1"]
+
+    def test_a_volume_that_is_not_mounted_is_not_taken_for_a_database_that_is_gone(self, disk):
+        disk.mounted = False
+        inventory = self.inventory(disk)
+        with pytest.raises(RuntimeError, match="is not mounted"):
+            self.set_aside(inventory)
+        assert disk.commands == []
+        # Apple unmounted it after that check: the folder is gone too.
+        disk.mounted = True
+        disk.database.parent.rename(disk.root / "elsewhere")
+        with pytest.raises(SshError, match="is not there"):
+            self.set_aside(inventory)
+        assert inventory.candidates
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root writes to a read-only folder")
+    def test_a_rename_the_disk_refuses_raises_and_leaves_the_database(self, disk):
+        inventory = self.inventory(disk)
+        disk.database.parent.chmod(0o555)
+        try:
+            with pytest.raises(SshError, match="Permission denied"):
+                self.set_aside(inventory)
+        finally:
+            disk.database.parent.chmod(0o755)
+        assert disk.database.read_bytes() == b"legacy metadata"
+        assert Path(f"{disk.database}{m.RECEIPT_SUFFIX}").exists()
+        assert inventory.candidates
+
+
+@pytest.mark.parametrize("absent_source", [False, True])
+def test_a_finished_disk_stays_finished_when_an_older_database_is_set_aside(device, absent_source):
+    """A deploy finished disk A, and a later one cannot read the older
+    database: walking A again takes hours, and would put back the values of the
+    one that is left over what changed on A since."""
+    os.utime(device.source, (100, 100))
+    newer = Path(device.volumes[0].volume_root) / "tc-netbsd7/private/xattr.tdb"
+    newer.parent.mkdir(parents=True)
+    newer.write_bytes(b"newer legacy metadata")
+    if absent_source:
+        # A third one, on disk B, which is not connected later.
+        third = Path(device.volumes[1].volume_root) / ".samba4/private/xattr.tdb"
+        third.parent.mkdir(parents=True)
+        third.write_bytes(b"other database")
+    inv = device.inventory(); device.inspect(inv); device.phase(inv, "copy")
+    device.fail = UUID_B
+    with pytest.raises(RuntimeError):
+        device.phase(inv, "cleanup")
+    device.fail = None
+    if absent_source:
+        device.volumes = device.volumes[:1]
+    inv = device.inventory(); device.inspect(inv)
+    [oldest] = [source for source in inv.sources if source["path"] == str(device.source)]
+    kept = m.set_databases_aside(device.connection, device.plan, inv, claims=device.claims, failed=oldest)
+    assert kept == [f"{device.source}.orphaned.1"]
+    device.native[UUID_A] = "new native edit"
+    device.calls.clear()
+    device.inspect(inv); device.phase(inv, "copy"); device.phase(inv, "cleanup")
+    assert device.native[UUID_A] == "new native edit"
+    assert all(f"R {UUID_A} ".encode() not in request for _, request, _ in device.scan_calls())
+    assert inv.completed.keys() == ({UUID_A} if absent_source else {UUID_A, UUID_B})
+    assert len(inv.cohort) == (2 if absent_source else 1)
+
+
+@pytest.mark.parametrize("after", ["inventory", "inspect", "copy", "cleanup"])
+def test_a_database_set_aside_at_any_point_is_migrated_by_no_later_step_or_deploy(device, after):
+    """What the install does with a database the migrator cannot use: its
+    later phases and the next install, which starts with the same inventory,
+    find nothing to migrate, whether this install finishes or not."""
+    inv = device.inventory()
+    if after != "inventory":
+        device.inspect(inv)
+    if after in ("copy", "cleanup"):
+        device.phase(inv, "copy")
+    if after == "cleanup":
+        device.fail = "retire"
+        with pytest.raises(RuntimeError):
+            device.phase(inv, "cleanup")
+        device.fail = None
+    kept = m.set_databases_aside(device.connection, device.plan, inv, claims=device.claims)
+    assert [Path(path).read_bytes() for path in kept] == [b"legacy metadata"]
+    assert [path.name for path in device.source.parent.iterdir()] == ["xattr.tdb.orphaned.1"]
+    device.calls.clear()
+    assert "no_legacy_tdb" in device.phase(inv, "cleanup")
+    again = device.inventory()
+    assert again.candidates == []
+    # Its folder is still a payload the next install cleans and installs into.
+    assert again.payload_dirs == inv.payload_dirs
+    assert device.calls == []
 
 
 def test_a_receipt_is_read_whole_in_time_for_its_size(monkeypatch, tmp_path):

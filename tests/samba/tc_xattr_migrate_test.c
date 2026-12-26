@@ -3338,6 +3338,82 @@ static void test_skips(void)
 	TALLOC_FREE(frame);
 }
 
+/* Break every record of a TDB: their magic, in this machine's byte order. */
+static void damage_records(const char *path)
+{
+	static const uint32_t record_magic = 0x26011999U;
+	uint8_t *data;
+	struct stat st;
+	off_t offset;
+	unsigned damaged = 0;
+	int fd = open(path, O_RDWR);
+
+	CHECK(fd != -1 && fstat(fd, &st) == 0);
+	data = talloc_array(NULL, uint8_t, st.st_size);
+	CHECK(data != NULL && pread(fd, data, st.st_size, 0) == st.st_size);
+	for (offset = 0; offset + (off_t)sizeof(record_magic) <= st.st_size; offset += sizeof(record_magic)) {
+		if (memcmp(data + offset, &record_magic, sizeof(record_magic)) == 0) {
+			const uint8_t zero[sizeof(record_magic)] = {0};
+			CHECK(pwrite(fd, zero, sizeof(zero), offset) == (ssize_t)sizeof(zero));
+			damaged++;
+		}
+	}
+	CHECK(damaged > 0);
+	TALLOC_FREE(data);
+	close(fd);
+}
+
+/* Deploy keeps the databases newer than the one a copy failed on, and learns
+ * which that was from two lines: each source's before its records are read,
+ * and another once they all are (source_being_read in deploy/migration.py). */
+static void test_multi_names_the_source_it_was_reading(void)
+{
+	TALLOC_CTX *frame = talloc_stackframe();
+	char dir[PATH_MAX] = "/tmp/tc-source.XXXXXX", paths[2][PATH_MAX + 16], opened[2][PATH_MAX + 128];
+	char *log = talloc_array(frame, char, 65536);
+	struct file_id id = {.devid = 1, .inode = 2};
+	struct tc_multi multi;
+	struct stat st;
+	size_t bad, i;
+
+	CHECK(log != NULL && mkdtemp(scratch_path(dir, sizeof(dir))) != NULL && stat(dir, &st) == 0);
+	for (bad = 0; bad < 2; bad++) {
+		FILE *input = tmpfile();
+		int saved, capture;
+
+		CHECK(input != NULL);
+		fprintf(input, "TCMIGRATE1\n");
+		for (i = 0; i < 2; i++) {
+			char relative[32];
+			snprintf(paths[i], sizeof(paths[i]), "%s/%zu.tdb", dir, i);
+			snprintf(relative, sizeof(relative), ".samba4/private/%zu.tdb", i);
+			multi_value(paths[i], &id, "user.DOSATTRIB", "x", 1);
+			if (i == bad) damage_records(paths[i]);
+			multi_source_line(input, i, "11111111-1111-1111-1111-111111111111", relative, paths[i]);
+			snprintf(opened[i], sizeof(opened[i]),
+				 "source db=%zu/2 uuid=11111111-1111-1111-1111-111111111111 path=%s ", i + 1, paths[i]);
+		}
+		fprintf(input, "R 33333333-3333-3333-3333-333333333333 ");
+		tc_hex_print(input, (const uint8_t *)dir, strlen(dir));
+		fprintf(input, " %"PRIu64" %"PRIu64"\nE\n", (uint64_t)st.st_dev, (uint64_t)st.st_ino);
+		rewind(input);
+		memset(&multi, 0, sizeof(multi)); multi.ctx = frame;
+		capture = stderr_capture_begin(&saved);
+		CHECK(tc_multi_read(&multi, input) == -1);
+		stderr_capture_end(capture, saved, log, 65536);
+		fclose(input);
+		CHECK(strstr(log, opened[0]) != NULL && (strstr(log, "source db=1 keys=1 ") != NULL) == (bad == 1));
+		CHECK((strstr(log, opened[1]) != NULL) == (bad == 1) && strstr(log, "source db=2 keys=") == NULL);
+		CHECK(strstr(log, "\nunable to enumerate TDB records: NT_STATUS_INTERNAL_DB_CORRUPTION\n") != NULL);
+		for (i = 0; i < 2; i++) {
+			TALLOC_FREE(multi.sources[i].scan.db);
+			CHECK(unlink(paths[i]) == 0);
+		}
+	}
+	CHECK(rmdir(dir) == 0);
+	TALLOC_FREE(frame);
+}
+
 /* Deploy counts a source's records, then holds their keys in one allocation of
  * exactly that size when the device can spare it, with no fixed count of
  * records (issue 454). Every source is read before anything is written, so a
@@ -3574,6 +3650,7 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "multi") || !strcmp(argv[1], "all")) {
 		test_multi();
 		test_multi_progress();
+		test_multi_names_the_source_it_was_reading();
 	}
 	if (strcmp(argv[1], "appledouble") == 0 || strcmp(argv[1], "all") == 0) {
 		test_appledouble();

@@ -420,7 +420,6 @@ class CliDeployTests(CliTestCase):
         self.assertNotIn("AIRPORT_SYAP", flash_config)
         self.assertNotIn("PAYLOAD_VOLUME_HINT", flash_config)
         self.assertNotIn("PAYLOAD_DEVICE_HINT", flash_config)
-        self.assertNotIn("PAYLOAD_INSTALL_ID", flash_config)
         self.assertNotIn("TC_SHARE_NAME", flash_config)
 
     def test_deploy_writes_disabled_install_telemetry_preference_to_flash_config(self) -> None:

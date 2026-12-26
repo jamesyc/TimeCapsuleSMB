@@ -6,6 +6,8 @@ import shlex
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from timecapsulesmb.transport.errors import is_cannot_fork_line
+
 
 # Reading another process's command line (ps's command column, the kernel's
 # KERN_PROC_ARGS) copies it out of that process's memory under its map lock.
@@ -165,13 +167,24 @@ def argv_has_pair(argv: tuple[str, ...], flag: str, value: str) -> bool:
 # The listing doctor's Samba, mDNS, startup and hostname checks read: the
 # manager's and discovery's titles, and diskd's interface.
 PS_CAPTURE_FUNCTION = PS_ROWS_FUNCTION + "capture_ps_out() { ps_rows service diskd; }\n"
-PS_CAPTURE_COMMAND = PS_CAPTURE_FUNCTION + "capture_ps_out || true"
+PS_CAPTURE_COMMAND = PS_CAPTURE_FUNCTION + "capture_ps_out"
 
 
 def listing_complete(output: str) -> bool:
     """Whether a listing ends with PS_LISTING_END: every row is in it."""
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     return bool(lines) and lines[-1] == PS_LISTING_END
+
+
+def cannot_fork_line(output: str) -> str:
+    """sh's line in a listing that did not finish because the device could
+    not start a process, as when its process table is full; "" for any other
+    listing. ps_rows starts ps in a subshell, so such a listing has no row at
+    all: read as an ordinary one, it finds nothing wrong, and whatever cannot
+    run next, such as the read of the disks, gets the blame."""
+    if listing_complete(output):
+        return ""
+    return next((line.strip() for line in output.splitlines() if is_cannot_fork_line(line)), "")
 
 
 def _running(output: str, ucomm: str) -> bool | None:
@@ -416,6 +429,12 @@ def is_disk_check(ucomm: str) -> bool:
     return fnmatch.fnmatchcase(ucomm, DISK_CHECK_UCOMM)
 
 
+def is_disk_format(ucomm: str) -> bool:
+    """Whether a process name is Apple's formatter. diskd runs it for an
+    erase; its other steps take a moment, or run at every mount too."""
+    return ucomm == "newfs_hfs"
+
+
 # The processes diskd runs (through sh -c) to erase a disk and mount the new
 # volume: the teardown's umount, gpt, newfs_hfs, then fsck_hfs and mount_hfs.
 DISK_JOB_COMMANDS = frozenset({"umount", "gpt", "newfs_hfs", "fsck_hfs", "mount_hfs"})
@@ -435,11 +454,13 @@ def diskd_job_pids(rows: Iterable[tuple[int, int, str, str]]) -> list[int]:
 
 
 def disk_jobs_running(ps_output: str, *, diskd_jobs: bool = False) -> list[Process]:
-    """The live disk checkers in a listing, and with `diskd_jobs` diskd's
-    erase, format and mount steps too (diskd_job_pids)."""
+    """The live disk checkers and formatters in a listing, which a restart
+    would cut off, and with `diskd_jobs` diskd's other erase and mount steps
+    too (diskd_job_pids)."""
     processes = parse_ps_rows(ps_output)
     diskd = set(diskd_job_pids((p.pid, p.ppid, p.stat, p.ucomm) for p in processes)) if diskd_jobs else set()
-    return [p for p in processes if not p.zombie and (is_disk_check(p.ucomm) or p.pid in diskd)]
+    return [p for p in processes
+            if not p.zombie and (is_disk_check(p.ucomm) or is_disk_format(p.ucomm) or p.pid in diskd)]
 
 
 # ps's wait channel for a process waiting for a lock another holds: an
@@ -845,11 +866,6 @@ def render_process_present(case_pattern: str, *, when_ps_fails: int = 0) -> str:
         f'case "$comm" in {case_pattern}) exit 0 ;; esac; '
         "done; exit 1; }"
     )
-
-
-def render_process_present_by_ucomm(name: str) -> str:
-    """Exits 0 while a live process has ucomm NAME, and when ps fails."""
-    return render_process_present(shlex.quote(name))
 
 
 # A whole line, so that the SSH error of a stop that timed out, which quotes

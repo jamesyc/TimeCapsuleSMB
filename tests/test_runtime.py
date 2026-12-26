@@ -17,7 +17,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from timecapsulesmb.app.recovery import cli_steps
-from timecapsulesmb.device.disk_errors import KERNEL_MEMORY_LOW_MESSAGE
+from timecapsulesmb.device.held_up import DISK_CHECK_STALL_WAIT, KERNEL_MEMORY_LOW_MESSAGE
 from timecapsulesmb.cli.runtime import (
     DEVICE_PASSWORD_NONINTERACTIVE_MESSAGE,
     TERMINAL_INPUT_ATTEMPTS,
@@ -39,7 +39,9 @@ from timecapsulesmb.device.probe import AirportAcpReading, ProbeResult, ProbedDe
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.deploy import DeployDeviceError, require_supported_payload
 from timecapsulesmb.transport.errors import (
+    CANNOT_START_PROGRAMS_MESSAGE,
     SshAuthenticationError,
+    SshCannotForkError,
     SshCommandTimeout,
     SshConnectTimeout,
     SshError,
@@ -620,6 +622,7 @@ class ProbeFailureErrorTests(unittest.TestCase):
                 "ssh_client_failed",
                 "local_network_filtered",
                 "device_probe_failed",
+                "device_cannot_start_programs",
             },
         )
 
@@ -1182,6 +1185,24 @@ class RequireAcpdReadyAcpdTests(unittest.TestCase):
             "Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in.",
             "Wait 2 minutes for the device to start up, then try again.",
         ])
+
+    def test_a_device_that_cannot_start_a_process_refuses_the_command_before_acpd_is_read(self) -> None:
+        # Seen as "no disk" and "no HFS partition" with Wipe Internal Disk on
+        # offer: nothing the device is asked next can answer.
+        error, debug, answer, processes = self.gate(listing="sh: Cannot fork\n", answers=False)
+        self.assertEqual(error.code, "device_cannot_start_programs")
+        self.assertEqual(str(error).splitlines()[0], f"{CANNOT_START_PROGRAMS_MESSAGE} Nothing was changed.")
+        self.assertEqual(debug["cannot_start_programs"], "sh: Cannot fork")
+        self.assertNotIn("acpd_problems", debug)
+        answer.assert_not_called()
+        self.network.assert_not_called()
+        processes.assert_called_once_with(self.CONNECTION)
+        steps = cli_steps("deploy", error.code)
+        self.assertEqual(steps[0], "Wait a minute, then try again.")
+        # A repair that may still run there is given its time; none is offered.
+        self.assertIn(DISK_CHECK_STALL_WAIT, steps)
+        others = [step for step in steps if step != DISK_CHECK_STALL_WAIT]
+        self.assertFalse([step for step in others if "Wipe" in step or "Repair" in step or "disk" in step])
 
     def test_a_process_waiting_on_the_disk_beside_one_waiting_for_memory_is_the_disk(self) -> None:
         listing = "\n".join((self.MEMORY_WAIT_LISTING, "  421 379 39 D 127 biolock 0:00.00 mount_hfs"))
@@ -1811,7 +1832,7 @@ class RequireAcpdReadyDiskCheckTests(unittest.TestCase):
     def test_a_listing_without_a_live_checker_is_never_rechecked(self) -> None:
         # A first listing that cannot be read shows no checker, as before this check.
         for listing in ("", self.listing("  4211 379 39 Z 0 - 0:00.00 fsck_hfs"),
-                        self.listing("  4212 379 39 D 3 biowait 0:01.00 newfs_hfs")):
+                        self.listing("  4212 379 39 D 3 biowait 0:01.00 mount_hfs")):
             with self.subTest(listing=listing):
                 error, _debug, _answer, processes, pause = self.gate(listing)
                 self.assertIsNone(error)
@@ -1928,7 +1949,7 @@ class ProbeTimeoutErrorTests(unittest.TestCase):
         from timecapsulesmb.transport.errors import bare_timeout
         timeout = SshCommandTimeout("Timed out waiting for ssh command to finish: uname")
         probe = ProbeResult(ssh_status=SshAccessStatus.TRANSPORT_FAILED, error=str(timeout), os_name="",
-                            os_release="", arch="", elf_endianness="unknown", timeout=timeout)
+                            os_release="", arch="", elf_endianness="unknown", failure=timeout)
         error = service_runtime.probe_failure_error(probe, SshConnection("root@10.0.0.2", "pw", ""))
         self.assertEqual(error.code, ErrorCode.REMOTE_ERROR)
         self.assertIs(error.__cause__, timeout)
@@ -1942,7 +1963,7 @@ class ProbeTimeoutErrorTests(unittest.TestCase):
         is ACPd's answer to the syUT read after it."""
         waiting = AcpNoAnswer("acp -q syAP got no answer from the device's AirPort service within 30 seconds")
         probe = ProbeResult(ssh_status=SshAccessStatus.TRANSPORT_FAILED, error=str(waiting), os_name="",
-                            os_release="", arch="", elf_endianness="unknown", timeout=waiting)
+                            os_release="", arch="", elf_endianness="unknown", failure=waiting)
         with mock.patch("timecapsulesmb.device.acpd.acpd_answers", side_effect=[answers]), \
                 mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing):
             return service_runtime.probe_failure_error(probe, SshConnection("root@10.0.0.2", "pw", ""))
@@ -1983,7 +2004,7 @@ class WifiLinkErrorTests(unittest.TestCase):
     only the operation's recorded answer decides. It never reads the device
     itself: a look after a timeout could add more than a minute of silence."""
 
-    TIMEOUT = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp MaSt")
+    TIMEOUT = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp -q MaSt")
 
     def classify(self, exc: BaseException, *, known: object) -> bool:
         with mock.patch("timecapsulesmb.device.acpd.read_processes") as read, \
@@ -2094,19 +2115,50 @@ class StrictDiskCheckTests(unittest.TestCase):
                 error = exc
         return error, processes, pause
 
-    def test_a_lasting_format_by_diskd_refuses_only_the_strict_check(self) -> None:
+    def test_a_lasting_format_refuses_every_command_and_says_that_it_is_a_format(self) -> None:
         busy = self.listing(self.DISKD_ROW, self.FORMAT_ROW)
-        error, processes, _pause = self.check(busy, busy)
-        self.assertIsNotNone(error)
-        self.assertEqual([check.describe() for check in error.checks], ["newfs_hfs (pid 501)"])
-        self.assertEqual(
-            self.messages, ["A disk job (newfs_hfs) is running on the device. Checking again in 10 seconds..."],
-        )
-        self.assertEqual(self.measurements[0][1]["strict"], True)
-        # A restart does not wait for diskd: nothing showed one cut a format off.
+        for strict in (True, False):
+            with self.subTest(strict=strict):
+                error, _processes, _pause = self.check(busy, busy, strict=strict)
+                self.assertEqual([check.describe() for check in error.checks], ["newfs_hfs (pid 501)"])
+                self.assertEqual(error.code, "disk_format_running")
+                self.assertEqual(error.message, "The device is formatting a disk. Restarting or unplugging the device "
+                                                "now would interrupt it. Nothing was changed.")
+                self.assertEqual(
+                    self.messages, ["A disk job (newfs_hfs) is running on the device. Checking again in 10 seconds..."],
+                )
+                self.assertEqual(self.measurements[0][1]["strict"], strict)
+
+    def test_a_format_that_ends_meanwhile_lets_every_command_go_on(self) -> None:
+        for strict in (True, False):
+            with self.subTest(strict=strict):
+                error, _processes, _pause = self.check(
+                    self.listing(self.DISKD_ROW, self.FORMAT_ROW), self.listing(self.DISKD_ROW), strict=strict)
+                self.assertIsNone(error)
+
+    def test_a_device_that_stops_answering_during_a_format_may_still_be_formatting(self) -> None:
+        error, _processes, _pause = self.check(self.listing(self.DISKD_ROW, self.FORMAT_ROW), "", "", "", strict=False)
+        self.assertEqual(error.code, "disk_format_running")
+        self.assertIn("was formatting a disk, and it stopped answering", error.message)
+
+    def test_diskds_other_steps_refuse_only_the_strict_check(self) -> None:
+        busy = self.listing(self.DISKD_ROW, "  501 379 379 D 2 biowait 0:03.00 mount_hfs")
+        error, _processes, _pause = self.check(busy, busy)
+        self.assertEqual(error.code, "fsck_already_running")
+        # They take a moment, or run at every mount: a restart does not wait.
         error, processes, _pause = self.check(busy, strict=False)
         self.assertIsNone(error)
         self.assertEqual(processes.call_count, 1)
+
+    def test_a_list_the_device_could_not_start_is_left_for_the_caller_to_name(self) -> None:
+        # Not "unreadable", whose way out is about a disk job: the listing
+        # goes back, and the caller refuses with what it says.
+        for strict in (True, False):
+            with self.subTest(strict=strict):
+                error, processes, pause = self.check("sh: Cannot fork\n", strict=strict)
+                self.assertIsNone(error)
+                self.assertEqual(processes.call_count, 1)
+                pause.assert_not_called()
 
     def test_an_unreadable_first_list_refuses_only_the_strict_check(self) -> None:
         from timecapsulesmb.device.disk_errors import PROCESS_LIST_UNREADABLE_MESSAGE
@@ -2411,7 +2463,9 @@ class LeftNetworkErrorTests(unittest.TestCase):
         dead_disk = DeviceError("The disk is not responding.", code=ErrorCode.DISK_NOT_RESPONDING)
         dead_disk.__context__ = self.LOST
         for exc in (dead_disk, SshAuthenticationError("denied"), SshLocalNetworkFilteredError("filtered"),
-                    DeviceError("The payload is damaged."), ValueError("bad")):
+                    DeviceError("The payload is damaged."), ValueError("bad"),
+                    # The device itself answered.
+                    SshCannotForkError("sh: Cannot fork")):
             with self.subTest(exc=repr(exc)):
                 self.assertIsNone(self.ask(exc))
         self.assertIsNone(self.ask(self.LOST, connection=None))

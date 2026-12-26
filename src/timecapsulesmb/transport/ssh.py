@@ -26,6 +26,7 @@ from timecapsulesmb.core.net import endpoint_host
 from timecapsulesmb.transport.errors import (
     SshAlgorithmNegotiationError,
     SshAuthenticationError,
+    SshCannotForkError,
     SshClientConfigError,
     SshClientError,
     SshClientCrashedError as SshClientCrashedError,
@@ -37,6 +38,7 @@ from timecapsulesmb.transport.errors import (
     SshLocalNetworkFilteredError,
     SshNetworkError,
     SshUploadTimeout,
+    ends_cannot_fork,
     local_network_filtered_message,
     remote_command_error,
 )
@@ -214,16 +216,19 @@ def client_hosts_line_command(hosts_path: str = DEVICE_HOSTS_PATH) -> str:
     are harmless and go at reboot. The leading newline keeps a last line without
     one intact. Link-local addresses are skipped, since a hosts line cannot
     carry their scope. The prefix is silent and ends in ";", so the caller's
-    command runs after it with its own stdin, output and exit status.
+    command runs after it with its own stdin, output and exit status. It is a
+    subshell for that: a redirected { } in the shell itself would also silence
+    that shell's "Cannot fork", and a device without a process to spare would
+    end the command with no word of why.
     """
     hosts = shlex.quote(hosts_path)
     return (
-        "{ _tc=${SSH_CLIENT%% *}\n"
+        "( _tc=${SSH_CLIENT%% *}\n"
         "case $_tc in ''|*%*|[Ff][Ee]80:*) ;;\n"
         f'*) case "\n$(cat {hosts})" in *"\n$_tc tcsmb-"*) ;;\n'
         f"""*) printf '\\n%s tcsmb-%s\\n' "$_tc" "$(echo "$_tc" | sed 's/[.:]/-/g')" >> {hosts} ;;\n"""
         "esac ;;\n"
-        "esac; unset _tc; } </dev/null >/dev/null 2>&1; "
+        "esac ) </dev/null >/dev/null 2>&1; "
     )
 
 
@@ -245,6 +250,18 @@ def _decode_remote_error_output(stderr: bytes, stdout: bytes = b"", *, include_s
     stderr_text = stderr[:SSH_ERROR_STDERR_LIMIT_BYTES].decode("utf-8", errors="replace")
     stdout_text = stdout[:SSH_ERROR_STDOUT_PREFIX_BYTES].decode("utf-8", errors="replace") if include_stdout else ""
     return stderr_text + stdout_text
+
+
+def _failed_command_error(
+    proc: subprocess.CompletedProcess[bytes], fallback: str, *, include_stdout: bool = True,
+) -> SshError:
+    """failed_run_error for a command whose stderr was kept apart."""
+    if proc.returncode == SSH_FAILED_STATUS:
+        return SshConnectionLostError()
+    return remote_command_error(
+        _decode_remote_error_output(proc.stderr, proc.stdout, include_stdout=include_stdout), fallback,
+        stderr=proc.stderr[-SSH_ERROR_STDERR_LIMIT_BYTES:].decode("utf-8", errors="replace"),
+    )
 
 
 def _parse_no_matching_algorithm(line: str) -> SshAlgorithmNegotiationError | None:
@@ -406,9 +423,9 @@ def _ssh_client_error_for_result(
         startup_error = _classify_ssh_startup_error(startup_output)
         if startup_error is not None:
             return startup_error
-    if returncode == 255 and not diagnostics.authenticated:
+    if returncode == SSH_FAILED_STATUS and not diagnostics.authenticated:
         detail = _client_failure_detail(diagnostics)
-        return SshError(detail or startup_output.strip() or "ssh client failed with rc=255")
+        return SshConnectionLostError(detail or startup_output.strip())
     return None
 
 
@@ -972,8 +989,25 @@ def run_ssh(
     on_line: Callable[[str], None] | None = None,
     logs_in: bool = True,
     name: str | None = None,
+    raise_no_answer: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Run a command and return its stdout and stderr joined, as text.
+
+    How it ends:
+
+        it ran, exit 0                      returned
+        it ran and failed                   SshError; returned with check=False
+        the device could not start it       SshCannotForkError, with check=False
+                                            too (see below)
+        the session was lost partway,       SshConnectionLostError, the same
+        or the shell was killed (255)
+        no answer in time                   SshCommandTimeout
+        the session never came up           another TransportError
+
+    A command that was not started or did not finish says nothing of what was
+    asked, so no caller can take it for an answer. raise_no_answer=False with
+    check=False returns it, for a command whose output is what the caller
+    judges.
 
     `tty`, `on_line` and `logs_in` are _run_ssh's: a program that buffers its
     output on a pipe writes each line at once on a terminal. `name` is what a
@@ -991,6 +1025,9 @@ def run_ssh(
     )
     stdout = proc.stdout.decode("utf-8", errors="replace")
     if check and proc.returncode != 0:
+        raise failed_run_error(proc.returncode, stdout)
+    if raise_no_answer and (
+            proc.returncode == SSH_FAILED_STATUS or proc.returncode != 0 and ends_cannot_fork(stdout)):
         raise failed_run_error(proc.returncode, stdout)
     return subprocess.CompletedProcess(proc.args, proc.returncode, stdout=stdout, stderr="")
 
@@ -1012,15 +1049,17 @@ def run_ssh_input(
 ) -> subprocess.CompletedProcess[bytes]:
     """Send a bounded request, keeping stdout and logs separate.
 
-    raw_remote_status returns a nonzero remote status instead of raising.
+    raw_remote_status returns a nonzero remote status instead of raising,
+    except for a command the device could not start (see run_ssh).
     """
     proc = _run_ssh(
         connection, remote_cmd, input_bytes=input_bytes, timeout=timeout,
         timeout_message=f"Timed out waiting for ssh command to finish: {_summarize_remote_command(remote_cmd)}",
     )
-    if proc.returncode and not raw_remote_status:
-        raise SshError(_decode_remote_error_output(proc.stderr, proc.stdout).strip()
-                       or f"ssh command failed with rc={proc.returncode}")
+    if proc.returncode:
+        error = _failed_command_error(proc, f"ssh command failed with rc={proc.returncode}")
+        if not raw_remote_status or isinstance(error, SshCannotForkError):
+            raise error
     return proc
 
 
@@ -1033,8 +1072,7 @@ def run_ssh_capture_bytes(connection: SshConnection, remote_cmd: str, *, timeout
         timeout_message=f"Timed out waiting for ssh command to finish: {_summarize_remote_command(remote_cmd)}",
     )
     if proc.returncode != 0:
-        detail = _decode_remote_error_output(proc.stderr, include_stdout=False).strip() or f"ssh command failed with rc={proc.returncode}"
-        raise SshError(detail)
+        raise _failed_command_error(proc, f"ssh command failed with rc={proc.returncode}", include_stdout=False)
     return proc.stdout
 
 
@@ -1197,8 +1235,8 @@ def upload_file(connection: SshConnection, src: Path, dest: str, *, timeout: int
             bytes_on_device=on_device, elapsed_sec=elapsed,
         ) from exc
     if proc.returncode != 0:
-        stdout = _decode_remote_error_output(proc.stderr, proc.stdout).strip()
-        raise SshError(stdout or f"SSH upload failed for {src.name} to remote path {dest} with rc={proc.returncode}")
+        raise _failed_command_error(
+            proc, f"SSH upload failed for {src.name} to remote path {dest} with rc={proc.returncode}")
     sizes = re.findall(rb"^\s*([0-9]+)\s*$", proc.stdout, flags=re.MULTILINE)
     actual_size = int(sizes[-1]) if sizes else None
     if actual_size != expected_size:

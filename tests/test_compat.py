@@ -15,6 +15,7 @@ from timecapsulesmb.device.compat import (
     PAYLOAD_FAMILY_NETBSD4BE,
     PAYLOAD_FAMILY_NETBSD4LE,
     PAYLOAD_FAMILY_NETBSD6,
+    airport_has_no_internal_disk,
     airport_syap_supported,
     classify_device_compatibility,
     is_netbsd4_payload_family,
@@ -239,6 +240,12 @@ class CompatibilityTests(unittest.TestCase):
         for syap in (None, "", "   ", "bad", "0x77", "11a", "-119", "１１９"):
             with self.subTest(syap=syap):
                 self.assertIsNone(airport_syap_supported(syap))
+
+    def test_only_a_known_airport_extreme_has_no_internal_disk(self) -> None:
+        for model, syap, expected in (("AirPort7,120", "120", True), (None, "114", True), ("AirPort5,117", None, True),
+                                      ("TimeCapsule8,119", "119", False), (None, None, False), (None, "999", False)):
+            with self.subTest(model=model, syap=syap):
+                self.assertIs(airport_has_no_internal_disk(model=model, syap=syap), expected)
 
     def test_unsupported_syaps_lists_distinct_unsupported_codes_for_telemetry(self) -> None:
         self.assertEqual(

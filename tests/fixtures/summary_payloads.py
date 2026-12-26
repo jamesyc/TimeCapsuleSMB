@@ -27,6 +27,7 @@ from timecapsulesmb.checks.models import CheckResult
 from timecapsulesmb.core.config import AppConfig
 from timecapsulesmb.core.messages import netbsd4_activation_summary
 from timecapsulesmb.core.summaries import Summary
+from timecapsulesmb.deploy.executor import uninstall_files_left
 from timecapsulesmb.deploy.migration import OversizedSummary, OversizedValue, SkippedEntry, SkippedSummary
 from timecapsulesmb.flash import PATCHED_LOGIN_SCRIPT, STOCK_LOGIN_NETBSD4_DUMMY, FlashInspection
 from timecapsulesmb.flash_boot import FollowUp
@@ -58,12 +59,12 @@ from timecapsulesmb.services.maintenance import (
 )
 from timecapsulesmb.services.reachability import ReachabilityCheck, ReachabilityResult, result_from_checks, run_reachability
 from timecapsulesmb.services.deploy import (
-    MIGRATION_NOT_CONVERTED_MEMORY,
-    MIGRATION_NOT_REMOVED_MEMORY,
     WAITING_FOR_PREVIOUS_MIGRATION,
     _oversized_summaries,
     _skipped_summaries,
     disk_space_summary,
+    migration_not_converted_summary,
+    migration_not_removed_summary,
     unreadable_folder_summary,
 )
 from timecapsulesmb.services.set_ssh import SetSshResult, SetSshStatusResult, disable_set_ssh, enable_set_ssh
@@ -483,6 +484,8 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
         ("uninstall_unverified", result, "uninstall", True, contracts.uninstall_result_payload(rebooted=True, verified=False)),
         ("uninstall_disks_unread", result, "uninstall", True, contracts.uninstall_result_payload(
             rebooted=True, verified=True, left=UNINSTALL_DISKS_UNREAD)),
+        ("uninstall_files_left", result, "uninstall", True, contracts.uninstall_result_payload(
+            rebooted=True, verified=True, left=uninstall_files_left(("Data",)))),
         ("fsck_volumes", result, "fsck", True, contracts.fsck_volume_list_payload({"targets": [{"device": "/dev/dk2", "mountpoint": "/Volumes/dk2"}]})),
         ("fsck_plan", result, "fsck", True, contracts.fsck_plan_payload(fsck_plan_to_jsonable(FSCK_TARGET, reboot=True, wait=True))),
         ("fsck_completed", result, "fsck", True, contracts.fsck_result_payload(
@@ -585,8 +588,10 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
     rows.append(("log_stopped_stuck_release", "log", "deploy", True, STOPPED_STUCK_RELEASE))
     rows.append(("log_waiting_for_airport_service", "log", "deploy", True, WAITING_FOR_AIRPORT_SERVICE))
     rows.append(("log_waiting_for_previous_migration", "log", "deploy", True, WAITING_FOR_PREVIOUS_MIGRATION))
-    rows.append(("log_migration_not_converted_memory", "log", "deploy", True, MIGRATION_NOT_CONVERTED_MEMORY))
-    rows.append(("log_migration_not_removed_memory", "log", "deploy", True, MIGRATION_NOT_REMOVED_MEMORY))
+    set_aside = "/Volumes/dk2/.samba4/private/xattr.tdb.orphaned.1"
+    rows.append(("log_migration_not_converted", "log", "deploy", True, migration_not_converted_summary([set_aside])))
+    rows.append(("log_migration_not_removed", "log", "deploy", True,
+                 migration_not_removed_summary([set_aside, set_aside.replace("dk2", "dk3")])))
     rows.append(("log_unreadable_folder", "log", "deploy", True,
                  unreadable_folder_summary("Data/MacBook Pro.incomplete/bands")))
     rows.append(("log_disk_space", "log", "deploy", True, disk_space_summary("Data", 0, 13)))

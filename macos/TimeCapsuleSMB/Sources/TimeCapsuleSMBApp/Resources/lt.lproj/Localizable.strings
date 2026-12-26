@@ -350,7 +350,7 @@
 "doctor.check.rsync_damaged_on_disk" = "rsync failas diske sugadintas ir nebesutampa su tuo, kas buvo įdiegta, todėl rsync išjungtas. Failų bendrinimas ir Time Machine toliau veikia. Paleiskite „Įdiegti / atnaujinti Samba“, kad įdiegtumėte iš naujo.";
 "doctor.check.rsync_unreadable_on_disk" = "Įrenginio diskas negalėjo nuskaityti rsync failo arba skaitė jį per lėtai, todėl rsync išjungtas, o diskas greičiausiai genda. Failų bendrinimas ir Time Machine kol kas veikia. Įdiegimas iš naujo disko nesutaisys: nukopijuokite reikalingus failus, pakeiskite diską, tada AirPort Utility ištrinkite naująjį diską ir paleiskite „Įdiegti / atnaujinti Samba“.";
 "doctor.check.metadata_migration_in_progress" = "Įrenginyje vis dar vyksta metaduomenų perkėlimas. Paleidus „Įdiegti / atnaujinti Samba“, diegimas palauks, kol jis baigsis.";
-"doctor.check.legacy_metadata_pending" = "Senesni Samba metaduomenys diske dar ne visiškai perkelti, todėl kai kurie Mac metaduomenys gali būti nematomi per SMB. „Įdiegti / atnaujinti Samba“ juos perkels, kai bus prijungti visi diskai, kuriuose jie buvo, ir įrenginys turės pakankamai laisvos atminties.";
+"doctor.check.legacy_metadata_pending" = "Senesni Samba metaduomenys diske dar ne visiškai perkelti, todėl kai kurie Mac metaduomenys gali būti nematomi per SMB. Paleidus „Įdiegti / atnaujinti Samba“, jie bus perkelti, kai bus prijungti visi diskai, kuriuose jie buvo.";
 "doctor.check.disk_not_mounting" = "Nepavyksta prijungti įrenginio disko, todėl failų bendrinimas ir Time Machine neveikia. Paleiskite įrenginį iš naujo; jei jis neatsiranda, 10 sekundžių atjunkite jį nuo maitinimo. Jei diskas vis tiek neprijungiamas, paleiskite operaciją „Disko taisymas“; jei tai kartojasi, diską gali reikėti pakeisti.";
 "doctor.check.disk_seagate_failed" = "Įrenginio vidinis Seagate diskas praneša, kad jo dydis 3,86 GB. Taip Seagate diskas elgiasi, kai negali įkelti savo programinės įrangos, todėl jis sugedo ir į jį nieko negalima įdiegti. Paleidimas iš naujo ar įdiegimas iš naujo to neištaisys. Jei jums reikia jo failų, neištrinkite disko: duomenų atkūrimo tarnybai gali pavykti juos atgauti. Kitu atveju pakeiskite diską (keitimo instrukcija: https://github.com/jamesyc/TimeCapsuleSMB/blob/main/FAQ.md#a-seagate-disk-reports-386-gb).";
 "doctor.check.disk_size_misreported" = "Įrenginys praneša, kad jo vidinis diskas daug mažesnis, nei yra iš tikrųjų, todėl į jį nieko negalima įdiegti. Paleiskite įrenginį iš naujo; jei diskas ir toliau praneša neteisingą dydį, jį reikia pakeisti.";
@@ -360,6 +360,7 @@
 "doctor.check.wifi_client" = "Įrenginys prie savo tinklo prijungtas per Wi-Fi, o ne Ethernet kabeliu. Kai šis ryšys silpnas, failų bendrinimas ir šie patikrinimai sulėtėja arba baigiasi jų laikas.";
 "doctor.check.process_listing_timed_out" = "Įrenginio procesų sąrašas laiku negautas, nors prisijungimas per SSH veikė. Priežastis gali būti užstrigęs procesas, įrenginiui pritrūkę procesų arba lėtas ryšys. SMB dar kartą netikrinamas, o įrenginio disko žurnalai neskaitomi.";
 "doctor.check.process_listing_timed_out_wifi" = "Įrenginio procesų sąrašas laiku negautas, nors prisijungimas per SSH veikė. Įrenginys prie savo tinklo prijungtas per Wi-Fi, o ne Ethernet kabeliu, ir priežastis gali būti lėtas ryšys. SMB dar kartą netikrinamas, o įrenginio disko žurnalai neskaitomi.";
+"doctor.check.process_list_unreadable" = "Nepavyko nuskaityti viso įrenginio procesų sąrašo, todėl disko tikrinimas arba užstrigęs procesas galėjo likti nepastebėtas. Dar kartą paleiskite operaciją „Patikrinimas“.";
 "doctor.check.disk_volumes_in_memory" = "Vienas įrenginio tomas egzistuos tik iki kito paleidimo iš naujo: AirPort Utility komanda „Erase Disk“ negalėjo pakeisti jo disko skaidinių lentelės. Viskas, kas jame išsaugota nuo to ištrynimo, įskaitant Time Machine atsargines kopijas, bus prarasta per kitą paleidimą iš naujo. Nukopijuokite viską, ko jums reikia, kol įrenginys dar nepaleistas iš naujo. Tada, jei tai vidinis diskas, paleiskite „Performatuoti vidinį diską“; USB diską ištraukite iš įrenginio ir, prieš vėl jį įkišdami, ištrinkite jį Mac kompiuteryje su Disk Utility kaip „Mac OS Extended (Journaled)“.";
 "doctor.check.acpd_gone" = "Apple AirPort tarnyba (ACPd) įrenginyje sustojo. Atjunkite įrenginį, palaukite 10 sekundžių, tada vėl prijunkite.";
 "doctor.check.acpd_release_held" = "Apple AirPort tarnyba laukia vienos iš savo programų, kuri užstrigo, ir neatsako tinkle (Apple programinės įrangos klaida). Failų bendrinimas gali vis dar veikti. Paleiskite „Įdiegti / atnaujinti Samba“: ši programa bus sustabdyta ir bus įdiegta versija, kuri tai daro pati.";
@@ -370,7 +371,10 @@
 "doctor.check.disk_not_responding" = "Vienas iš įrenginio diskų nebeatsako: disko operacija jau kelias minutes laukia ir nesibaigia, o Apple AirPort tarnyba taip pat laukia disko. Atjunkite įrenginį, palaukite 10 sekundžių, tada vėl prijunkite. Jei diskas vėl nustos atsakyti, jis gali gesti: nukopijuokite reikalingus failus, pakeiskite diską, tada AirPort Utility ištrinkite naująjį diską ir paleiskite „Įdiegti / atnaujinti Samba“.";
 "doctor.check.disk_check_not_responding" = "Disko tikrinimas įrenginyje, pavyzdžiui, disko taisymas, jau kelias minutes laukia disko ir nesibaigia. Apple AirPort tarnyba taip pat laukia disko, todėl įrenginio negalima atnaujinti ar paleisti iš naujo per tinklą. Gendančiame diske taisymas gali tiek laukti vieno skaitymo ir vis tiek baigtis. Jei vykdomas disko taisymas, pirma palaukite dar kelias minutes: atjungus įrenginį nuo maitinimo, jis bus nutrauktas. Atjunkite įrenginį, palaukite 10 sekundžių, tada vėl prijunkite. Jei diskas vėl nustos atsakyti, jis gali gesti: nukopijuokite reikalingus failus, pakeiskite diską, tada AirPort Utility ištrinkite naująjį diską ir paleiskite „Įdiegti / atnaujinti Samba“.";
 "doctor.check.kernel_memory_low" = "Įrenginiui trūksta atminties: procesas įrenginyje jau kelias minutes laukia branduolio atminties, ir kol jis laukia, jo sustabdyti negalima. Pabandykite paleisti įrenginį iš naujo per AirPort Utility arba atjunkite jį nuo maitinimo 10 sekundžių ir vėl prijunkite.";
-"doctor.check.disk_check_running" = "Įrenginyje vykdomas disko tikrinimas (%@). Kol jis nesibaigs, diskas negali būti naudojamas, o paleidus įrenginį iš naujo ar atjungus nuo maitinimo dabar, jis būtų nutrauktas.";
+"doctor.check.kernel_memory_low.disk_work" = "Įrenginiui trūksta atminties: procesas įrenginyje jau kelias minutes laukia branduolio atminties, ir kol jis laukia, jo sustabdyti negalima. Be to, įrenginys tikrina arba formatuoja diską. Kai tai baigsis, pabandykite paleisti įrenginį iš naujo per AirPort Utility arba atjunkite jį nuo maitinimo 10 sekundžių ir vėl prijunkite.";
+"doctor.check.device_cannot_start_programs" = "Įrenginiui nepavyko paleisti naujos programos: jų jau veikia per daug arba trūksta atminties. Apie jo diską tai nieko nepasako. Po minutės dar kartą paleiskite operaciją „Patikrinimas“. Jei vykdomas disko taisymas, pirma palaukite dar kelias minutes: atjungus įrenginį nuo maitinimo, jis bus nutrauktas. Jei tai pasikartos, pabandykite paleisti įrenginį iš naujo per AirPort Utility arba atjunkite jį nuo maitinimo 10 sekundžių ir vėl prijunkite.";
+"doctor.check.disk_check_running" = "Įrenginyje vykdomas disko tikrinimas (%@). Kol jis nesibaigs, diskas negali būti naudojamas, o paleidus įrenginį iš naujo ar atjungus nuo maitinimo dabar, jis būtų nutrauktas. Kai tai baigsis, dar kartą paleiskite operaciją „Patikrinimas“.";
+"doctor.check.disk_format_running" = "Įrenginys formatuoja diską. Dabar paleidus jį iš naujo ar atjungus nuo maitinimo, diskas gali tapti netinkamas naudoti. Kai tai baigsis, dar kartą paleiskite operaciją „Patikrinimas“.";
 "doctor.check.client_on_unshared_network" = "Šis Mac yra tinkle, kuriame įrenginys nebendrina savo diskų, pavyzdžiui, įrenginio interneto (WAN) pusėje arba svečių tinkle. Prijunkite šį Mac prie pagrindinio įrenginio tinklo per Wi-Fi arba vieną iš jo LAN prievadų ir dar kartą paleiskite operaciją „Patikrinimas“.";
 "doctor.check.mac_smb3_disabled" = "%@ išjungia SMB 3 (protocol_vers_map), o Time Machine reikia SMB 3. Ištrinkite tą eilutę, tada Time Machine nustatymuose pašalinkite diską ir pridėkite jį iš naujo.";
 "doctor.check.mac_smb3_disabled_for_server" = "%1$@ išjungia SMB 3 serveriui [%2$@]. Jei tai šis įrenginys, ištrinkite tą eilutę, tada Time Machine nustatymuose pašalinkite diską ir pridėkite jį iš naujo.";
@@ -412,8 +416,8 @@
 "backend.summary.flash_restore_write_validated_reboot_requested" = "Flash atminties atkūrimo įrašymas patvirtintas; paprašyta paleisti iš naujo.";
 "backend.summary.flash_restore_write_validated_rebooted" = "Flash atminties atkūrimo įrašymas patvirtintas; įrenginys paleistas iš naujo.";
 "backend.summary.flash_write_completed" = "Įrašymas į flash atmintį baigtas.";
-"backend.summary.migration.not_converted_memory" = "Įrenginys neturėjo pakankamai laisvos atminties senosios Samba duomenų bazės perkėlimui užbaigti. Duomenų bazė liko nepakeista, todėl kai kurie Mac metaduomenys gali būti nematomi per SMB, o kiekvienas vėlesnis diegimas bandys dar kartą.";
-"backend.summary.migration.not_removed_memory" = "Įrenginio diskų Mac metaduomenys nukopijuoti, tačiau įrenginys neturėjo pakankamai laisvos atminties senosios Samba duomenų bazės šalinimui užbaigti. Senoji duomenų bazė lieka, kur yra, o kiekvienas vėlesnis diegimas bandys dar kartą.";
+"backend.summary.migration.not_converted" = "Nepavyko perkelti senosios Samba duomenų bazės, todėl kai kurie Mac metaduomenys gali būti nematomi per SMB. Duomenų bazė palikta diske kaip %@. Vėlesni diegimai jos nenaudoja, todėl joje esantys metaduomenys diskui, kuris dabar neprijungtas prie įrenginio, nebus nukopijuoti.";
+"backend.summary.migration.not_removed" = "Mac metaduomenys prijungtuose diskuose nukopijuoti, tačiau senosios Samba duomenų bazės pašalinti nepavyko. Duomenų bazė palikta diske kaip %@. Vėlesni diegimai jos nenaudoja, todėl joje esantys metaduomenys diskui, kuris dabar neprijungtas prie įrenginio, nebus nukopijuoti.";
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "Įrenginys negalėjo perskaityti šio aplanko: %@";
 "backend.summary.deploy.disk_space" = "„%1$@“ turi %2$@ MB laisvos vietos, o diegimui reikia apie %3$@ MB.";
@@ -434,6 +438,7 @@
 "backend.summary.uninstall_completed" = "Pašalinimas baigtas.";
 "backend.summary.uninstall_unverified" = "Pašalinimas baigtas be patikrinimo po paleidimo iš naujo.";
 "backend.summary.uninstall_disks_unread" = "Įrenginys nepateikė diskų sąrašo, todėl neprijungtame diske gali būti likę TimeCapsuleSMB failų. Vėlesnis pašalinimas juos ištrins.";
+"backend.summary.uninstall_files_left" = "Diske „%@“ liko TimeCapsuleSMB failų: diskas atsisakė juos ištrinti. Įrenginys jų nebenaudoja.";
 "backend.summary.update_required" = "Reikalingas naujinimas.";
 "backend.summary.version_metadata_unavailable" = "Versijos metaduomenys nepasiekiami.";
 "backend.summary.version_supported" = "Ši TimeCapsuleSMB versija palaikoma.";
@@ -815,11 +820,12 @@
 "backend.recovery.step.If a disk is connected, check its power and cable, then retry." = "Jei diskas prijungtas, patikrinkite jo maitinimą ir kabelį, tada bandykite dar kartą.";
 "backend.recovery.step.If a disk repair is running, give it a few more minutes first: unplugging the device stops it." = "Jei vykdomas disko taisymas, pirma palaukite dar kelias minutes: atjungus įrenginį nuo maitinimo, jis bus nutrauktas.";
 "backend.recovery.step.If file sharing does not work, run “Uninstall” first. It removes TimeCapsuleSMB's files from the disk, including Samba metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on the disk." = "Jei failų bendrinimas neveikia, pirmiausia paleiskite operaciją „Pašalinimas“. Ji pašalina TimeCapsuleSMB failus iš disko, įskaitant dar neperkeltus ankstesnės versijos Samba metaduomenis, pvz., Finder žymas; jūsų failai lieka diske.";
+"backend.recovery.step.If it does not show up, unplug the device, wait 10 seconds and plug it back in, then run “Checkup” again." = "Jei jo nematyti, atjunkite įrenginį, palaukite 10 sekundžių, vėl prijunkite ir dar kartą paleiskite operaciją „Patikrinimas“.";
 "backend.recovery.step.If it fails again, the disk may be failing." = "Jei vėl nepavyks, diskas gali gesti.";
 "backend.recovery.step.If it fails the same way, restart the device, then run “Install / Update Samba” again." = "Jei vėl nepavyksta taip pat, paleiskite įrenginį iš naujo, tada vėl paleiskite „Įdiegti / atnaujinti Samba“.";
 "backend.recovery.step.If it fails the same way, run “Disk Repair” on the disk, then run “Install / Update Samba” again." = "Jei vėl nepavyksta taip pat, paleiskite operaciją „Disko taisymas“ šiam diskui, tada vėl paleiskite „Įdiegti / atnaujinti Samba“.";
+"backend.recovery.step.If it happens again, try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in." = "Jei tai pasikartos, pabandykite paleisti įrenginį iš naujo per AirPort Utility arba atjunkite jį nuo maitinimo 10 sekundžių ir vėl prijunkite.";
 "backend.recovery.step.If it happens again, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Jei tai pasikartos, pabandykite atjungti įrenginį nuo maitinimo 10 sekundžių, vėl prijungti ir palaukti 2 minutes.";
-"backend.recovery.step.If it is missing, run “Wipe Internal Disk” again." = "Jei jo nėra, vėl paleiskite „Performatuoti vidinį diską“.";
 "backend.recovery.step.If it is the internal disk and it holds nothing you need, use “Wipe Internal Disk”. It deletes everything on the internal disk and formats it for the device." = "Jei tai vidinis diskas ir jame nėra nieko, ko jums reikia, naudokite „Performatuoti vidinį diską“. Tai ištrina viską, kas yra vidiniame diske, ir suformatuoja jį įrenginiui.";
 "backend.recovery.step.If it keeps failing, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues." = "Jei vis tiek nepavyksta, spustelėkite „Kopijuoti diagnostiką“ ir praneškite apie problemą adresu https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.step.If it keeps failing, run “Checkup”." = "Jei vis tiek nepavyksta, paleiskite operaciją „Patikrinimas“.";
@@ -843,6 +849,7 @@
 "backend.recovery.step.If the connection to the device may be slow, such as a weak Wi-Fi link, try again over Ethernet." = "Jei ryšys su įrenginiu gali būti lėtas, pavyzdžiui, silpnas Wi-Fi ryšys, bandykite dar kartą per Ethernet.";
 "backend.recovery.step.If the device is restarting, wait a few minutes, then try again." = "Jei įrenginys paleidžiamas iš naujo, palaukite kelias minutes ir bandykite dar kartą.";
 "backend.recovery.step.If the device is still formatting the disk, wait until it finishes." = "Jei įrenginys dar formatuoja diską, palaukite, kol baigs.";
+"backend.recovery.step.If the disk is still not detected, check that it is connected and seated." = "Jei diskas vis dar neaptinkamas, patikrinkite, ar jis prijungtas ir tinkamai įstatytas.";
 "backend.recovery.step.If the disk still does not mount, try restarting the device." = "Jei diskas vis dar neprijungiamas, pabandykite paleisti įrenginį iš naujo.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter." = "Jei diskas vėl nustos atsakyti, jis gali gesti: nukopijuokite reikalingus failus. USB diską įkiškite į Mac; jei failų bendrinimas sustabdytas, išimkite vidinį diską ir prijunkite jį prie Mac per SATA–USB adapterį.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: replace the disk." = "Jei diskas vėl nustos atsakyti, jis gali gesti: pakeiskite diską.";
@@ -868,6 +875,7 @@
 "backend.recovery.step.Install the firmware again with AirPort Utility now." = "Dabar iš naujo įdiekite programinę įrangą per AirPort Utility.";
 "backend.recovery.step.Keep the Time Capsule plugged in and do not restart it; on a large disk the repair can take an hour or more." = "Neatjunkite Time Capsule nuo maitinimo ir nepaleiskite jo iš naujo; dideliame diske taisymas gali užtrukti valandą ar ilgiau.";
 "backend.recovery.step.Keep the Time Capsule plugged in and wait; on a large disk the repair can take an hour or more." = "Neatjunkite Time Capsule nuo maitinimo ir palaukite; dideliame diske taisymas gali užtrukti valandą ar ilgiau.";
+"backend.recovery.step.Keep the device plugged in and wait a few minutes." = "Palikite įrenginį prijungtą prie maitinimo ir palaukite kelias minutes.";
 "backend.recovery.step.Keep the device plugged in and wait. On a large disk the check can take an hour or more." = "Neatjunkite įrenginio nuo maitinimo ir palaukite. Dideliame diske tikrinimas gali užtrukti valandą ar ilgiau.";
 "backend.recovery.step.Later, run “Disk Repair” again. It will not start while the earlier repair runs, and it restarts the device when it finishes." = "Vėliau vėl paleiskite operaciją „Disko taisymas“. Ji neprasidės, kol vykdomas ankstesnis taisymas, o baigusi paleis įrenginį iš naujo.";
 "backend.recovery.step.Leave the device powered on and wait, then run “Checkup” again." = "Palikite įrenginį įjungtą ir palaukite, tada dar kartą paleiskite operaciją „Patikrinimas“.";
@@ -927,6 +935,7 @@
 "backend.recovery.step.Run “Install / Update Samba” again. It checks the disk has room before it changes anything." = "Vėl paleiskite „Įdiegti / atnaujinti Samba“. Diegimas prieš ką nors keisdamas patikrina, ar diske yra vietos.";
 "backend.recovery.step.Run “Install / Update Samba”." = "Paleiskite „Įdiegti / atnaujinti Samba“.";
 "backend.recovery.step.Run “Uninstall” again." = "Bandykite pašalinti dar kartą.";
+"backend.recovery.step.Run “Wipe Internal Disk” again only if the disk shows up without its new volume." = "„Performatuoti vidinį diską“ vėl paleiskite tik tada, jei diskas matomas be naujojo tomo.";
 "backend.recovery.step.Run “Wipe Internal Disk” again." = "Vėl paleiskite „Performatuoti vidinį diską“.";
 "backend.recovery.step.Select a specific HFS volume." = "Pasirinkite konkretų HFS tomą.";
 "backend.recovery.step.Select the volume to repair." = "Pasirinkite tomą, kurį reikia taisyti.";
@@ -946,7 +955,6 @@
 "backend.recovery.step.Then use “Wipe Internal Disk”. It deletes everything on the internal disk and formats it for the device." = "Tada paleiskite „Performatuoti vidinį diską“. Tai ištrina viską, kas yra vidiniame diske, ir suformatuoja jį įrenginiui.";
 "backend.recovery.step.TimeCapsuleSMB supports AirPort Time Capsule and AirPort Extreme. AirPort Express is not supported." = "TimeCapsuleSMB palaiko AirPort Time Capsule ir AirPort Extreme. AirPort Express nepalaikomas.";
 "backend.recovery.step.To install the firmware again, select the device in AirPort Utility, hold Option and click its version number, then choose the newest version." = "Norėdami iš naujo įdiegti programinę įrangą, per AirPort Utility pasirinkite įrenginį, laikydami nuspaudę Option klavišą spustelėkite jo versijos numerį, tada pasirinkite naujausią versiją.";
-"backend.recovery.step.To use a USB disk, erase it on a Mac in Disk Utility as “Mac OS Extended (Journaled)”." = "Jei norite naudoti USB diską, ištrinkite jį Mac kompiuteryje su Disk Utility kaip „Mac OS Extended (Journaled)“.";
 "backend.recovery.step.Try again after the wipe." = "Po performatavimo bandykite dar kartą.";
 "backend.recovery.step.Try again in a few minutes." = "Bandykite dar kartą po kelių minučių.";
 "backend.recovery.step.Try again once the device is reachable." = "Kai įrenginys bus pasiekiamas, bandykite dar kartą.";
@@ -971,6 +979,7 @@
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Checkup”." = "Palaukite 2 minutes, kol įrenginys pasileis, tada paleiskite operaciją „Patikrinimas“.";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Disk Repair” again." = "Palaukite 2 minutes, kol įrenginys pasileis, tada vėl paleiskite operaciją „Disko taisymas“.";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Install / Update Samba” again." = "Palaukite 2 minutes, kol įrenginys pasileis, tada dar kartą paleiskite „Įdiegti / atnaujinti Samba“.";
+"backend.recovery.step.Wait 2 minutes for the device to start up, then run “Install / Update Samba”." = "Palaukite 2 minutes, kol įrenginys pasileis, tada paleiskite „Įdiegti / atnaujinti Samba“.";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Uninstall” again." = "Palaukite 2 minutes, kol įrenginys pasileis, tada bandykite pašalinti dar kartą.";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then run “Wipe Internal Disk” again." = "Palaukite 2 minutes, kol įrenginys pasileis, tada vėl paleiskite „Performatuoti vidinį diską“.";
 "backend.recovery.step.Wait 2 minutes for the device to start up, then try again." = "Palaukite 2 minutes, kol įrenginys pasileis, tada bandykite dar kartą.";
@@ -1112,6 +1121,8 @@
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "Įrenginys nepranešė apie jokį vidinį diską.";
 "backend.recovery.deploy.deploy_disks_unreadable.title" = "Nepavyko perskaityti diskų sąrašo";
 "backend.recovery.deploy.deploy_disks_unreadable.message" = "Diegimo metu Apple AirPort tarnyba įrenginyje nepateikė diskų sąrašo. Samba buvo sustabdyta diegimui ir dabar neveikia.";
+"backend.recovery.deploy.deploy_cannot_start_programs.title" = "Įrenginys negali paleisti programų";
+"backend.recovery.deploy.deploy_cannot_start_programs.message" = "Įrenginiui nepavyko paleisti naujos programos: jų jau veikia per daug arba trūksta atminties. Apie jo diską tai nieko nepasako. Samba buvo sustabdyta diegimui ir dabar neveikia.";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.title" = "USB diskas neaptiktas";
 "backend.recovery.deploy.deploy_no_usb_disk_detected.message" = "AirPort Extreme neturi vidinio disko, o įrenginys nepranešė apie jokį USB diską.";
 "backend.recovery.deploy.deploy_no_hfs_partition.title" = "Diskas neparuoštas diegimui";
@@ -1122,6 +1133,8 @@
 "backend.recovery.disk_volumes_in_memory.message" = "AirPort Utility komanda „Erase Disk“ negalėjo pakeisti vidinio disko skaidinių lentelės, todėl jo tomai egzistuos tik iki kito paleidimo iš naujo. Viskas, kas juose išsaugota nuo to ištrynimo, įskaitant Time Machine atsargines kopijas, bus prarasta per kitą paleidimą iš naujo. Šis veiksmas paleidžia įrenginį iš naujo, todėl jis sustabdytas prieš ką nors pakeičiant.";
 "backend.recovery.usb_disk_volumes_in_memory.title" = "Disko tomai išnyks per kitą paleidimą iš naujo";
 "backend.recovery.usb_disk_volumes_in_memory.message" = "AirPort Utility komanda „Erase Disk“ negalėjo pakeisti USB disko skaidinių lentelės, todėl jo tomai egzistuos tik iki kito paleidimo iš naujo. Viskas, kas juose išsaugota nuo to ištrynimo, įskaitant Time Machine atsargines kopijas, bus prarasta per kitą paleidimą iš naujo. Šis veiksmas paleidžia įrenginį iš naujo, todėl jis sustabdytas prieš ką nors pakeičiant.";
+"backend.recovery.disk_format_running.title" = "Įrenginys formatuoja diską";
+"backend.recovery.disk_format_running.message" = "Įrenginys formatuoja diską. Dabar paleidus jį iš naujo ar atjungus nuo maitinimo, diskas gali tapti netinkamas naudoti.";
 "backend.recovery.deploy.deploy_disk_not_writable.title" = "Nėra įrašomo diegimo tomo";
 "backend.recovery.deploy.deploy_disk_not_writable.message" = "Įrenginys rado HFS tomų, bet į nė vieną iš jų nepavyko įrašyti TimeCapsuleSMB diegimo aplanko.";
 "backend.recovery.deploy.deploy_disk_full.title" = "Diskas pilnas";
@@ -1150,8 +1163,6 @@
 "backend.recovery.deploy.xattr_migration_connection_lost.message" = "Perkėlimas įrenginyje gali vis dar vykti. Dar kartą paleistas diegimas palauks, kol jis baigsis.";
 "backend.recovery.deploy.xattr_migration_stopped.title" = "Metaduomenų perkėlimas buvo sustabdytas";
 "backend.recovery.deploy.xattr_migration_stopped.message" = "Tai, kas jau perkelta į failų išplėstinius atributus, išsaugoma; likusi dalis bus perkelta, kai diegimas bus paleistas dar kartą.";
-"backend.recovery.deploy.xattr_migration_crashed.title" = "Metaduomenų perkėlimas užlūžo";
-"backend.recovery.deploy.xattr_migration_crashed.message" = "Tai, kas jau perkelta į failų išplėstinius atributus, išsaugoma; likusi dalis bus perkelta, kai diegimas bus paleistas dar kartą.";
 "backend.recovery.deploy.xattr_migration_stalled.title" = "Metaduomenų perkėlimas nejudėjo į priekį";
 "backend.recovery.deploy.xattr_migration_stalled.message" = "Diegimo metu ankstesnės versijos Samba metaduomenys perkeliami į failų išplėstinius atributus. Tai, kas jau perkelta, išsaugoma. Galbūt perkėlimas laukia disko.";
 "backend.recovery.deploy.xattr_migration_timeout.title" = "Vienas metaduomenų perkėlimo žingsnis užtruko per ilgai";
@@ -1160,6 +1171,8 @@
 "backend.recovery.deploy.flash_capacity_probe_failed.message" = "Įrenginys nepranešė, kiek vietos liko jo integruotoje flash atmintyje, todėl diegimas sustojo.";
 "backend.recovery.deploy.insufficient_flash_space.title" = "Įrenginio flash atmintyje nepakanka vietos";
 "backend.recovery.deploy.insufficient_flash_space.message" = "Įrenginio integruotoje flash atmintyje nėra vietos TimeCapsuleSMB paleidimo failams, net ir pašalinus senuosius.";
+"backend.recovery.deploy.flash_write_failed.title" = "Nepavyko įrašyti į įrenginio flash atmintį";
+"backend.recovery.deploy.flash_write_failed.message" = "Įrenginio integruota flash atmintis pranešė apie klaidą, kai buvo rašomi paleidimo failai. Problema ne diske, todėl jo taisymas ar ištrynimas nepadės. Samba buvo sustabdyta diegimui ir dabar neveikia.";
 "backend.recovery.deploy.previous_migration_stalled.title" = "Ankstesnis metaduomenų perkėlimas užstrigo";
 "backend.recovery.deploy.previous_migration_stalled.message" = "Ankstesnio diegimo paliktas veikti Samba metaduomenų perkėlimas nebejuda į priekį. Galbūt jis laukia disko.";
 "backend.recovery.deploy.manager_stop_timeout.title" = "Įrenginio paslauga užstrigo";
@@ -1242,6 +1255,8 @@
 "backend.recovery.fsck.fsck_volume_not_unmounted.message" = "Taisymas nepradėtas, nes nepavyko patvirtinti, kad diskas atjungtas. Failų bendrinimas liks išjungtas, kol įrenginys bus paleistas iš naujo.";
 "backend.recovery.fsck.fsck_session_dropped.title" = "Ryšys nutrūko taisant diską";
 "backend.recovery.fsck.fsck_session_dropped.message" = "Ryšys su įrenginiu nutrūko, kol fsck_hfs taisė diską. Taisymas tęsiamas įrenginyje, o failų bendrinimas lieka išjungtas, kol įrenginys bus paleistas iš naujo.";
+"backend.recovery.fsck.device_cannot_start_programs.title" = "Įrenginys negali paleisti programų";
+"backend.recovery.fsck.device_cannot_start_programs.message" = "Įrenginiui nepavyko paleisti naujos programos: jų jau veikia per daug arba trūksta atminties. Apie jo diską tai nieko nepasako. Failų bendrinimas gali likti išjungtas, kol įrenginys bus paleistas iš naujo.";
 "backend.recovery.configure.remote_error.acp_enable_ssh.title" = "Nepavyko įjungti SSH per ACP";
 "backend.recovery.configure.remote_error.acp_enable_ssh.message" = "Nepavyko įjungti SSH per AirPort ACP.";
 "backend.recovery.deploy.remote_error.read_mast.title" = "HFS tomų nerasta";
@@ -1306,6 +1321,8 @@
 "backend.recovery.disk_not_responding.message" = "Disko operacija įrenginyje jau kelias minutes laukia ir nesibaigia. Apple AirPort tarnyba taip pat laukia disko, todėl įrenginio negalima atnaujinti ar paleisti iš naujo per tinklą.";
 "backend.recovery.kernel_memory_low.title" = "Įrenginiui trūksta atminties";
 "backend.recovery.kernel_memory_low.message" = "Procesas įrenginyje jau kelias minutes laukia branduolio atminties, ir kol jis laukia, jo sustabdyti negalima. Kol įrenginys nebus paleistas iš naujo, darbai su juo gali nepasibaigti.";
+"backend.recovery.device_cannot_start_programs.title" = "Įrenginys negali paleisti programų";
+"backend.recovery.device_cannot_start_programs.message" = "Įrenginiui nepavyko paleisti naujos programos: jų jau veikia per daug arba trūksta atminties. Apie jo diską tai nieko nepasako.";
 "backend.recovery.disk_check_not_responding.title" = "Disko tikrinimas neatsako";
 "backend.recovery.disk_check_not_responding.message" = "Disko tikrinimas įrenginyje, pavyzdžiui, disko taisymas, jau kelias minutes laukia disko ir nesibaigia. Apple AirPort tarnyba taip pat laukia disko, todėl įrenginio negalima atnaujinti ar paleisti iš naujo per tinklą. Gendančiame diske taisymas gali tiek laukti vieno skaitymo ir vis tiek baigtis.";
 "backend.recovery.fsck_already_running.title" = "Diskas vis dar tikrinamas";
@@ -1332,18 +1349,24 @@
 "backend.recovery.disks_unreadable.message" = "Apple AirPort tarnyba įrenginyje nepateikė diskų sąrašo, todėl nežinoma, kokie diskai prijungti.";
 "backend.recovery.wipe_disk_no_internal_disk.title" = "Šis įrenginys neturi vidinio disko";
 "backend.recovery.wipe_disk_no_internal_disk.message" = "Paleidus „Performatuoti vidinį diską“, formatuojamas Time Capsule vidinis diskas, o šis įrenginys jo neturi.";
+"backend.recovery.wipe_disk_not_detected.title" = "Vidinis diskas neaptiktas";
+"backend.recovery.wipe_disk_not_detected.message" = "Paleidus „Performatuoti vidinį diską“, formatuojamas tik Time Capsule vidinis diskas, niekada USB diskas, o įrenginys nepranešė apie jokį vidinį diską.";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.title" = "Diskas nustojo atsakyti performatavimo metu";
 "backend.recovery.wipe-disk.disk_not_responding.erase_disk.message" = "Įrenginio diskas nustojo atsakyti, kai buvo išvalyta jo skaidinių lentelė. Apple AirPort tarnyba taip pat laukia disko, todėl įrenginys negali pats pasileisti iš naujo.";
 "backend.recovery.wipe-disk.kernel_memory_low.erase_disk.title" = "Performatavimo metu įrenginiui pritrūko atminties";
 "backend.recovery.wipe-disk.kernel_memory_low.erase_disk.message" = "Įrenginiui pritrūko atminties po to, kai buvo išvalyta disko skaidinių lentelė: procesas įrenginyje jau kelias minutes laukia branduolio atminties. Apple AirPort tarnyba taip pat laukia šio proceso, todėl įrenginys negali pats pasileisti iš naujo.";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.title" = "Diskas sugedo jį trinant";
 "backend.recovery.wipe-disk.disk_failing.during_wipe.message" = "Įrašymas į diską arba skaitymas iš jo nepavyko, arba diskas neišlaikė į jį įrašytų nulių, todėl jis greičiausiai genda. Jo skaidinių lentelė jau gali būti išvalyta, todėl jo tomai gali niekur nebesimatyti. Failų bendrinimas liks išjungtas, kol įrenginys bus paleistas iš naujo.";
+"backend.recovery.wipe-disk.device_cannot_start_programs.during_wipe.title" = "Įrenginys negali paleisti programų";
+"backend.recovery.wipe-disk.device_cannot_start_programs.during_wipe.message" = "Įrenginiui nepavyko paleisti naujos programos: jų jau veikia per daug arba trūksta atminties. Apie jo diską tai nieko nepasako. Disko skaidinių lentelė jau gali būti išvalyta, todėl jo tomai gali niekur nebesimatyti. Failų bendrinimas liks išjungtas, kol įrenginys bus paleistas iš naujo.";
 "backend.recovery.wipe-disk.wipe_disk_no_response.check_wipe.title" = "Nuskaitymas po trynimo nebaigtas";
 "backend.recovery.wipe-disk.wipe_disk_no_response.check_wipe.message" = "Diskas užpildytas nuliais, bet jo nuskaitymas laiku nebaigtas. Ryšys su įrenginiu galėjo užstrigti, arba diskas gali būti lėtas ar gesti. Jo skaidinių lentelė išvalyta, todėl jo tomai niekur nesimato, o failų bendrinimas liks išjungtas, kol įrenginys bus paleistas iš naujo.";
 "backend.recovery.wipe_disk_no_response.title" = "Trynimas nebaigtas";
 "backend.recovery.wipe_disk_no_response.message" = "Disko trynimas laiku nebaigtas, todėl jis gali gesti. Jo skaidinių lentelė jau gali būti išvalyta, todėl jo tomai gali niekur nebesimatyti. Failų bendrinimas liks išjungtas, kol įrenginys bus paleistas iš naujo.";
 "backend.recovery.wipe_disk_unconfirmed.title" = "Naujas tomas nepatvirtintas";
 "backend.recovery.wipe_disk_unconfirmed.message" = "Po trynimo įrenginys buvo paleistas iš naujo, bet laiku neišvardijo savo diskų, todėl nežinoma, ar naujas tomas yra. Įrenginys gali dar būti paleidžiamas, jo AirPort tarnyba gali lėtai atsakyti arba ryšys galėjo užstrigti.";
+"backend.recovery.wipe_disk_missing_after_restart.title" = "Po paleidimo iš naujo diskas neaptiktas";
+"backend.recovery.wipe_disk_missing_after_restart.message" = "Diskas buvo ištrintas ir suformatuotas, bet pasileisdamas iš naujo įrenginys neaptiko savo vidinio disko. Dar kartą performatuoti disko nereikia.";
 "backend.recovery.wipe_disk_check_unanswered.title" = "Nepavyko patikrinti, ar yra kitų diskų";
 "backend.recovery.wipe_disk_check_unanswered.message" = "Įrenginys laiku neišvardijo savo diskų, todėl TimeCapsuleSMB negalėjo patikrinti, ar įrenginyje yra kitas diskas. Diske niekas nepakeista. Įrenginys arba ryšys gali būti lėtas.";
 "backend.recovery.wipe_disk_connection_lost.title" = "Trynimo metu nutrūko ryšys";
@@ -1425,6 +1448,7 @@
 "timeline.stage.check_dns.title" = "Tikrinamas DNS";
 "timeline.stage.read_disks.title" = "Nuskaitomi diskai";
 "timeline.stage.check_disk_jobs.title" = "Tikrinama, ar vyksta ištrynimas";
+"timeline.stage.check_in_memory_volumes.title" = "Tikrinami diskai prieš paleidimą iš naujo";
 "timeline.stage.check_other_disks.title" = "Tikrinami kiti diskai";
 "timeline.stage.read_disk_geometry.title" = "Nuskaitomas disko dydis";
 "timeline.stage.read_partition_table.title" = "Nuskaitoma skaidinių lentelė";

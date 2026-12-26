@@ -4,6 +4,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import types
 import os
 import re
 import unittest
@@ -20,7 +21,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from tests.native.build import header_define
 from tests.test_xattr_migration import fake_inventory
-from timecapsulesmb.app.recovery import cli_steps
+from timecapsulesmb.app.recovery import cli_steps, recovery_for
 from timecapsulesmb.app.stage_policy import stage_policy
 from timecapsulesmb.device.migration_jobs import MigrationActivity, MigrationProgress, RunningMigration
 from timecapsulesmb.checks.doctor_steps import DOCTOR_STARTUP_WINDOW_SECONDS, TRANSIENT_SMBD_READINESS_FAILURES
@@ -30,6 +31,7 @@ from timecapsulesmb.deploy.commands import (
     EnsureVolumeMountedAction,
     InstallPermissionsAction,
     PrepareDirsAction,
+    REMOVAL_REFUSED_LINE,
     RemotePermission,
     RemoteSymlink,
     RemovePathsAction,
@@ -100,7 +102,7 @@ from timecapsulesmb.device.processes import (
     PS_LISTING_END,
     STUCK_PROCESS_PS_COMMAND,
     UNREADABLE_COMMAND,
-    render_process_present_by_ucomm,
+    render_process_present,
 )
 from timecapsulesmb.device.probe import (
     DUAL_STACK_MISSING_FAMILIES,
@@ -135,6 +137,8 @@ from timecapsulesmb.device.probe import (
     probe_managed_smbd_conn,
 )
 from timecapsulesmb.device.storage import (
+    MaStDiskSnapshot,
+    MaStPartitionSnapshot,
     MaStVolume,
     PayloadHome,
     PayloadHomeSelection,
@@ -175,9 +179,15 @@ from timecapsulesmb.services.runtime_verification import (
     recheck_cached_adisk,
     verify_managed_runtime_ready,
 )
-from timecapsulesmb.transport.errors import SshConnectTimeout, SshLocalNetworkFilteredError, SshUploadTimeout
+from timecapsulesmb.transport.errors import (
+    SshCannotForkError,
+    SshConnectTimeout,
+    SshLocalNetworkFilteredError,
+    SshUploadTimeout,
+)
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, SshError, upload_timeout_seconds
 from timecapsulesmb.device.acpd import RestartVerdict
+from timecapsulesmb.device.held_up import DeviceHeldUpError, held_up
 
 
 def roomy_payload_disk(*_args) -> VolumeSpace:
@@ -1153,13 +1163,11 @@ class DeployModuleTests(unittest.TestCase):
                     for call in remote_actions.call_args_list
                 ))
 
-    def test_migrator_ended_by_a_signal_is_reported_as_stopped_or_crashed(self) -> None:
+    def test_a_migrator_something_else_ended_is_reported_as_stopped(self) -> None:
+        # A migrator that crashed itself is set_aside_reason's instead.
         cases = (
             (137, 9, "xattr_migration_stopped", "The device stopped the Samba metadata migration (signal 9)."),
             (143, 15, "xattr_migration_stopped", "The device stopped the Samba metadata migration (signal 15)."),
-            (139, 11, "xattr_migration_crashed", "The Samba metadata migration crashed on the device (signal 11)."),
-            (138, 10, "xattr_migration_crashed", "The Samba metadata migration crashed on the device (signal 10)."),
-            (134, 6, "xattr_migration_crashed", "The Samba metadata migration crashed on the device (signal 6)."),
             (4, None, "xattr_migration_failed", "Native HFS metadata migration (copy) failed."),
             # Only ssh reports 255, after its login: the connection dropped.
             (255, None, "xattr_migration_connection_lost",
@@ -1240,119 +1248,372 @@ class DeployModuleTests(unittest.TestCase):
                 )
         return caught.exception, summaries, unreadable, prepared.plan.payload_dir
 
-    def _deploy_short_of_memory(self, failing: str, finished: SkippedSummary | None = None,
-                                kept: OversizedSummary | None = None):
-        """Run a deploy whose migrator finds too little free memory in the
-        failing phase, after the volumes before it left finished's skipped
-        entries. Returns the phases it ran, the summaries shown, the
-        measurements and the uploads."""
+    # What the migrator fails with when it cannot use the databases, by the
+    # reason the telemetry gives: too little memory for their records, a crash
+    # (128 + the signal) and a record TDB found damaged.
+    UNUSABLE_DATABASE = {
+        "insufficient_memory": MigrationMemoryError(
+            "Native metadata migration failed with exit status 5.", 5,
+            "not enough memory for the records of /Volumes/dk2/.samba4/private/xattr.tdb: "
+            "6000000 records need 123046 KiB, 98304 KiB available"),
+        "crashed": MigrationExitError(
+            "Native metadata migration failed with exit status 139.", 139, "migrator stopped by signal 11\nentries=42"),
+        "database_damaged": MigrationExitError(
+            "Native metadata migration failed with exit status 4.", 4,
+            "tdb(/Volumes/dk2/.samba4/private/xattr.tdb): tdb_rec_read bad magic 0x0 at offset=8712\n"
+            "unable to enumerate TDB records: NT_STATUS_INTERNAL_DB_CORRUPTION\n"
+            "multi migration failed phase=copy error=No such file or directory"),
+    }
+    DATABASE = "/Volumes/dk2/.samba4/private/xattr.tdb"
+
+    def deploy_with_an_unusable_database(self, failing: str, error: BaseException, *, finished: SkippedSummary | None = None,
+                                         kept: OversizedSummary | None = None, disk_errors=(), disks=None,
+                                         rename_error: BaseException | None = None, raises: bool = False,
+                                         other_volumes=(), unavailable=()):
+        """Run a deploy whose migrator fails with `error` in the phase
+        `failing` (inspect, copy or cleanup), after the volumes before it left
+        finished's skipped entries and kept's values. The rename of the
+        database fails with `rename_error`, if given. Returns what happened."""
         volume = self._mast_volume()
-        path = "/Volumes/dk2/.samba4/private/xattr.tdb"
-        inventory = MigrationInventory((volume,), [{"path": path}], [], [], "")
-        inventory.sources = [{"uuid": volume.adisk_uuid, "path": path, "aliases": []}]
-        phases: list[str] = []
+        inventory = MigrationInventory((volume, *other_volumes), [{"path": self.DATABASE}], [], list(unavailable), "")
+        inventory.sources = [{"uuid": volume.adisk_uuid, "path": self.DATABASE, "aliases": [], "mtime": 1, "nsec": 0,
+                              "relative": ".samba4/private/xattr.tdb"}]
+        events: list[str] = []
         summaries: list[Summary] = []
         measurements: list[tuple[str, dict]] = []
-        uploads = mock.Mock()
+        debug: dict[str, object] = {}
         prepared = self._prepared_deploy_plan()
 
         def migrate(_connection, _plan, *, phase: str, inventory, claims):
-            phases.append(phase)
+            events.append(phase)
             if phase == failing:
                 inventory.skipped[phase] = finished
                 if kept is not None:
                     inventory.oversized[phase] = kept
-                raise MigrationMemoryError(
-                    "Native metadata migration failed with exit status 5.", 5,
-                    "not enough memory for the records of /Volumes/dk2/.samba4/private/xattr.tdb: "
-                    "6000000 records need 123046 KiB, 98304 KiB available")
+                raise error
             return XattrMigrationResult(f"phase={phase}", (volume,), (), None, 0, False, None)
 
+        def set_aside(_connection, _plan, inventory, *, claims, failed=None):
+            events.append("set_aside")
+            if rename_error is not None:
+                raise rename_error
+            inventory.candidates.clear()
+            inventory.sources.clear()
+            return [self.DATABASE + ".orphaned.1"]
+
+        def upload(plan, **_kwargs):
+            events.extend(transfer.destination for transfer in plan.uploads)
+
+        raised = None
         with mock.patch("timecapsulesmb.services.deploy.inventory_metadata", return_value=inventory), \
-                mock.patch("timecapsulesmb.services.deploy.inspect_sources"):
-            upload_and_verify_deployment_payload(
-                AppConfig.from_values({}), SshConnection("host", "pw", ""), prepared, DeployRuntimeConfig(),
-                callbacks=OperationCallbacks(
-                    log_summary=summaries.append,
-                    record_execution_measurement=lambda kind, **fields: measurements.append((kind, fields))),
-                run_remote_actions_func=mock.Mock(), upload_payload_func=uploads,
-                migrate_xattrs_func=migrate,
-                probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
-                read_volume_space_func=roomy_payload_disk,
-                flush_remote_writes=mock.Mock(),
-                verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
-            )
-        return phases, summaries, measurements, uploads, prepared.plan
+                mock.patch("timecapsulesmb.services.deploy.inspect_sources",
+                           side_effect=error if failing == "inspect" else None), \
+                mock.patch("timecapsulesmb.services.deploy.set_databases_aside", set_aside), \
+                mock.patch("timecapsulesmb.services.deploy.read_disk_errors_conn", return_value=disk_errors), \
+                mock.patch("timecapsulesmb.services.deploy.read_disk_inventory_conn", return_value=disks), \
+                mock.patch("timecapsulesmb.services.deploy.unreadable_folder", return_value=None):
+            try:
+                upload_and_verify_deployment_payload(
+                    AppConfig.from_values({}), SshConnection("host", "pw", ""), prepared, DeployRuntimeConfig(),
+                    callbacks=OperationCallbacks(
+                        log_summary=summaries.append, add_debug_fields=debug.update,
+                        record_execution_measurement=lambda kind, **fields: measurements.append((kind, fields))),
+                    run_remote_actions_func=mock.Mock(), upload_payload_func=upload,
+                    migrate_xattrs_func=migrate,
+                    probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
+                    read_volume_space_func=roomy_payload_disk,
+                    flush_remote_writes=mock.Mock(),
+                    verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
+                )
+            except Exception as exc:
+                raised = exc
+        self.assertEqual(raised is not None, raises, raised)
+        return types.SimpleNamespace(
+            events=events, raised=raised, debug=debug, plan=prepared.plan,
+            notices=[s for s in summaries if s.key.startswith("migration.")],
+            migrations=[fields for kind, fields in measurements if kind == "xattr_migration"])
 
-    def test_a_migration_short_of_memory_installs_without_migrating(self) -> None:
-        """The migrator reads every legacy database before it writes anything,
-        so a run that found too little free memory changed nothing: the
-        install finishes, the user hears what that leaves, and the next
-        deploy tries again. Short in copy, metadata may be missing; short in
-        cleanup, copy finished and only the old database stays."""
-        for failing, ran, notice in (("copy", ["copy"], "migration.not_converted_memory"),
-                                     ("cleanup", ["copy", "cleanup"], "migration.not_removed_memory")):
-            with self.subTest(failing=failing):
-                phases, summaries, measurements, uploads, plan = self._deploy_short_of_memory(failing)
-                # A copy short of memory skips cleanup and retirement too.
-                self.assertEqual(phases, ran)
-                self.assertEqual([s.key for s in summaries if s.key.startswith("migration.")], [notice])
-                skipped = [fields for kind, fields in measurements
-                           if kind == "xattr_migration" and fields["result"] == "skipped"]
-                self.assertEqual([(f["phase"], f["reason"]) for f in skipped], [(failing, "insufficient_memory")])
-                # How far past the device's memory it was, from the
-                # migrator's refusal.
-                self.assertEqual((skipped[0]["records"], skipped[0]["need_kib"], skipped[0]["available_kib"]),
-                                 (6_000_000, 123_046, 98_304))
-                # The install went on to its last writes: the config and rc.local.
-                written = [transfer.destination for call in uploads.call_args_list
-                           for transfer in call.args[0].uploads]
-                self.assertIn(plan.boot_upload.destination, written)
-                self.assertIn(plan.config_upload.destination, written)
+    def test_an_install_goes_on_without_a_database_the_migrator_cannot_use(self) -> None:
+        # Another run would end the same way, so failing would leave Uninstall,
+        # which deletes the database, as the only way to install. The database
+        # is renamed before anything else is written, so an install that stops
+        # there finds nothing to migrate when it runs again.
+        for reason, error in self.UNUSABLE_DATABASE.items():
+            for failing, ran, notice in (("inspect", [], "migration.not_converted"),
+                                         ("copy", ["copy"], "migration.not_converted"),
+                                         ("cleanup", ["copy", "cleanup"], "migration.not_removed")):
+                # No kernel disk errors, or a log that could not be read.
+                for disk_errors in ((), None):
+                    with self.subTest(reason=reason, failing=failing, disk_errors=disk_errors):
+                        run = self.deploy_with_an_unusable_database(failing, error, disk_errors=disk_errors)
+                        phases = [event for event in run.events if event in ("copy", "cleanup", "set_aside")]
+                        self.assertEqual(phases, [*ran, "set_aside"])
+                        uploads = [event for event in run.events if event.startswith("/")]
+                        self.assertEqual(uploads[-2:], [run.plan.config_upload.destination, run.plan.boot_upload.destination])
+                        # After the migrator's own upload, and before the
+                        # software's unless that was already in place.
+                        before = run.events[:run.events.index("set_aside")]
+                        self.assertNotIn(run.plan.boot_upload.destination, before)
+                        if failing != "cleanup":
+                            self.assertEqual([event for event in before if event.startswith("/")], [RAM_HELPER])
+                        [shown] = run.notices
+                        self.assertEqual((shown.key, shown.args), (notice, (self.DATABASE + ".orphaned.1",)))
+                        self.assertIn(f"kept on the disk as {self.DATABASE}.orphaned.1.", shown.text)
+                        last = run.migrations[-1]
+                        self.assertEqual((last["phase"], last["result"], last["reason"], last["databases_kept"]),
+                                         (failing, "skipped", reason, 1))
+                        self.assertEqual(last["exit_signal"], 11 if reason == "crashed" else None)
+                        self.assertEqual(last["log_tail"], error.detail)
+                        self.assertEqual(run.debug[f"xattr_migration_{failing}_skipped"], str(error))
 
-    def test_skips_of_volumes_finished_before_memory_ran_short_are_still_shown(self) -> None:
-        """A volume whose cleanup finished is saved as complete and never
-        walked again: a later volume, or the retirement, running short of
-        memory must not swallow its skipped entries. Copy's are not final
-        (every volume is walked again), so they are only counted."""
+    def deploy_with_several_databases(self, copies, *, cleanup=None, disk_errors=(), raises: bool = False):
+        """Run a deploy that finds three databases, "new" on the internal disk
+        and "old" and "middle" on a USB disk, in that order. Each entry of
+        `copies` is what the next copy does: a database's name and the reason
+        the migrator failed while it read that one, (None, reason) for a
+        failure after it had read them all, or None to finish. `cleanup`: the
+        same for the cleanup."""
+        internal, usb = self._mast_volume(), self._mast_volume("dk5", disk_device="sd0", name="USB", builtin=False)
+        found = {"new": (internal, 30), "old": (usb, 10), "middle": (usb, 20)}
+        candidates = [{"path": f"{volume.volume_root}/{name}/xattr.tdb", "name": name} for name, (volume, _) in found.items()]
+        inventory = MigrationInventory((internal, usb), candidates, [], [], "")
+        copies = list(copies)
+        events: list[object] = []
+        summaries: list[Summary] = []
+        measurements: list[dict] = []
+
+        def names(items):
+            return [item["path"].split("/")[-2] for item in items]
+
+        def inspect(_connection, inventory):
+            inventory.sources = [
+                {"path": item["path"], "aliases": [], "uuid": found[item["name"]][0].adisk_uuid, "nsec": 0,
+                 "relative": f"{item['name']}/xattr.tdb", "mtime": found[item["name"]][1]} for item in inventory.candidates]
+
+        def migrate(_connection, _plan, *, phase: str, inventory, claims):
+            events.append((phase, names(inventory.sources)))
+            step = copies.pop(0) if phase == "copy" else cleanup
+            if step is None:
+                return XattrMigrationResult(f"phase={phase}", inventory.volumes, (), None, 0, False, None)
+            failed, reason = step
+            error, log, held = self.UNUSABLE_DATABASE[reason], "", names(inventory.sources)
+            for number, name in enumerate(held, start=1):
+                log += f"source db={number}/{len(held)} uuid=x path=/x mtime=1.000000000 decoder=stream\n"
+                if name == failed:
+                    break
+                log += f"source db={number} keys=1 bytes=1 collected\n"
+            raise type(error)(str(error), error.status, log + error.detail)
+
+        def rename(_connection, command, **_kwargs):
+            events.append(("set_aside", [name for name in found if f"/{name}/" in command][0]))
+            return types.SimpleNamespace(stdout="slot=1\n")
+
+        disks = tuple(
+            MaStDiskSnapshot(volume.disk_device, "", 1, volume.builtin,
+                             (MaStPartitionSnapshot(volume.partition_device, volume.name, "hfs"),))
+            for volume in (internal, usb))
+        raised = None
+        with mock.patch("timecapsulesmb.services.deploy.inventory_metadata", return_value=inventory), \
+                mock.patch("timecapsulesmb.services.deploy.inspect_sources", inspect), \
+                mock.patch("timecapsulesmb.deploy.migration.run_ssh", rename), \
+                mock.patch("timecapsulesmb.deploy.migration.ensure_volume_root_mounted_conn", return_value=True), \
+                mock.patch("timecapsulesmb.services.deploy.read_disk_errors_conn", return_value=disk_errors), \
+                mock.patch("timecapsulesmb.services.deploy.read_disk_inventory_conn", return_value=disks), \
+                mock.patch("timecapsulesmb.services.deploy.unreadable_folder", return_value=None):
+            try:
+                upload_and_verify_deployment_payload(
+                    AppConfig.from_values({}), SshConnection("host", "pw", ""), self._prepared_deploy_plan(),
+                    DeployRuntimeConfig(),
+                    callbacks=OperationCallbacks(
+                        log_summary=summaries.append,
+                        record_execution_measurement=lambda kind, **fields: measurements.append({"kind": kind, **fields})),
+                    run_remote_actions_func=mock.Mock(), upload_payload_func=mock.Mock(),
+                    migrate_xattrs_func=migrate,
+                    probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
+                    read_volume_space_func=roomy_payload_disk,
+                    flush_remote_writes=mock.Mock(),
+                    verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
+                )
+            except Exception as exc:
+                raised = exc
+        self.assertEqual(raised is not None, raises, raised)
+        self.assertEqual(copies, [])
+        return types.SimpleNamespace(
+            events=events, raised=raised, notices=[s for s in summaries if s.key.startswith("migration.")],
+            migrations=[fields for fields in measurements if fields["kind"] == "xattr_migration"])
+
+    def test_a_copy_that_fails_on_one_database_goes_on_with_the_newer_ones(self) -> None:
+        every = ["new", "old", "middle"]
+        oldest_first = [("set_aside", name) for name in ("old", "middle", "new")]
+        for reason in ("crashed", "database_damaged"):
+            for copies, expected in (
+                # Only the oldest is lost.
+                ([("old", reason), None],
+                 [("copy", every), ("set_aside", "old"), ("copy", ["new", "middle"]), ("cleanup", ["new", "middle"])]),
+                # The one that failed takes the older one along.
+                ([("middle", reason), None],
+                 [("copy", every), ("set_aside", "old"), ("set_aside", "middle"), ("copy", ["new"]), ("cleanup", ["new"])]),
+                # The next copy fails on another one.
+                ([("old", reason), ("middle", reason), None],
+                 [("copy", every), ("set_aside", "old"), ("copy", ["new", "middle"]), ("set_aside", "middle"),
+                  ("copy", ["new"]), ("cleanup", ["new"])]),
+                # Nothing may outlive the newest, or a failure of no one database.
+                ([("new", reason)], [("copy", every), *oldest_first]),
+                ([(None, reason)], [("copy", every), *oldest_first]),
+            ):
+                self.check_copies(reason, copies, expected)
+
+    def test_databases_that_do_not_fit_in_memory_go_one_by_one_from_the_oldest(self) -> None:
+        # Which one the device was reading as it ran out says nothing: they
+        # are all held at once.
+        short, every = "insufficient_memory", ["new", "old", "middle"]
+        one = [("copy", every), ("set_aside", "old"), ("copy", ["new", "middle"])]
+        for failed in ("old", "middle", "new", None):
+            self.check_copies(short, [(failed, short), None], [*one, ("cleanup", ["new", "middle"])])
+        self.check_copies(short, [("new", short), ("new", short), None],
+                          [*one, ("set_aside", "middle"), ("copy", ["new"]), ("cleanup", ["new"])])
+        # The newest alone is too much.
+        self.check_copies(short, [("new", short)] * 3, [*one, ("set_aside", "middle"), ("copy", ["new"]), ("set_aside", "new")])
+
+    def check_copies(self, reason: str, copies, expected) -> None:
+        with self.subTest(reason=reason, copies=copies):
+            run = self.deploy_with_several_databases(copies)
+            self.assertEqual(run.events, expected)
+            lost = [name for event, name in expected if event == "set_aside"]
+            failed = [fields for fields in run.migrations if fields["result"] == "skipped"]
+            self.assertEqual(sum(fields["databases_kept"] for fields in failed), len(lost))
+            self.assertEqual(failed[-1]["databases_left"], 3 - len(lost))
+            named = [path.split("/")[-2] for notice in run.notices for path in notice.args[0].split(", ")]
+            self.assertEqual(named, lost)
+
+    def test_a_cleanup_that_fails_on_one_database_sets_all_of_them_aside(self) -> None:
+        # The copy finished with their values. One left under its name would
+        # put them back over what changed since, at the next install.
+        every = ["new", "old", "middle"]
+        for reason in self.UNUSABLE_DATABASE:
+            with self.subTest(reason):
+                run = self.deploy_with_several_databases([None], cleanup=("old", reason))
+                self.assertEqual(run.events, [("copy", every), ("cleanup", every),
+                                              *(("set_aside", name) for name in ("old", "middle", "new"))])
+                self.assertEqual([notice.key for notice in run.notices], ["migration.not_removed"])
+
+    def test_a_damaged_database_is_judged_by_the_errors_of_its_own_disk(self) -> None:
+        internal = "wd0c: error reading fsbn 123 of 123-130 (wd0 bn 123; cn 0 tn 2 sn 3)"
+        usb = "sd0a: error reading fsbn 8 of 8-15 (sd0 bn 8; cn 0 tn 0 sn 8)"
+        self.deploy_with_several_databases([("old", "database_damaged"), None], disk_errors=(internal,))
+        run = self.deploy_with_several_databases([("old", "database_damaged")], disk_errors=(usb,), raises=True)
+        self.assertEqual((run.raised.code, run.raised.detail), ("disk_failing", usb))
+        self.assertNotIn(("set_aside", "old"), run.events)
+
+    def test_the_telemetry_of_a_set_aside_database_keeps_the_logs_last_lines_and_the_memory_figures(self) -> None:
+        from timecapsulesmb.telemetry.execution import ExecutionTelemetryRecorder
+
+        long = MigrationExitError("Native metadata migration failed.", 139, "x" * 5000 + "\nthe last line")
+        run = self.deploy_with_an_unusable_database("copy", long)
+        recorder = ExecutionTelemetryRecorder()
+        recorder.record_measurement("xattr_migration", **run.migrations[-1])
+        [sent] = recorder.to_jsonable(result="success")["measurements"]["xattr_migration"]
+        self.assertTrue(sent["log_tail"].endswith("\nthe last line"))
+        self.assertNotIn("records", sent)
+        # How far past the device's memory it was, from the migrator's refusal.
+        run = self.deploy_with_an_unusable_database("copy", self.UNUSABLE_DATABASE["insufficient_memory"])
+        self.assertEqual([run.migrations[-1][field] for field in ("records", "need_kib", "available_kib")],
+                         [6_000_000, 123_046, 98_304])
+
+    def test_a_crash_or_damage_on_a_disk_the_kernel_reports_errors_for_is_the_disks(self) -> None:
+        internal = MaStDiskSnapshot("wd0", "", 1907729, True, (MaStPartitionSnapshot("dk2", "Data", "hfs"),))
+        usb = MaStDiskSnapshot("sd0", "", 953869, False, (MaStPartitionSnapshot("dk5", "USB", "hfs"),))
+        own = "wd0c: error reading fsbn 123 of 123-130 (wd0 bn 123; cn 0 tn 2 sn 3)"
+        other = "sd0a: error writing fsbn 8 of 8-15 (sd0 bn 8; cn 0 tn 0 sn 8)"
+        for reason, disk_errors, usb_read, failing_disk in (
+            ("crashed", (own,), True, True), ("database_damaged", (own,), True, True),
+            # The USB disk holds no database, but the walk read it, unless it
+            # did not mount.
+            ("crashed", (other,), True, True), ("crashed", (other,), False, False),
+            ("database_damaged", (other,), True, False),
+            # Too little memory says nothing about a disk.
+            ("insufficient_memory", (own,), True, False),
+        ):
+            with self.subTest(reason=reason, disk_errors=disk_errors, usb_read=usb_read):
+                error = self.UNUSABLE_DATABASE[reason]
+                run = self.deploy_with_an_unusable_database(
+                    "copy", error, disk_errors=disk_errors, disks=(internal, usb), raises=failing_disk,
+                    other_volumes=(self._mast_volume("dk5", disk_device="sd0", name="USB", builtin=False),),
+                    unavailable=() if usb_read else ("/Volumes/dk5",))
+                self.assertEqual("set_aside" in run.events, not failing_disk)
+                if failing_disk:
+                    self.assertEqual((run.raised.code, run.raised.detail), ("disk_failing", disk_errors[-1]))
+                    self.assertEqual((run.migrations[-1]["result"], run.migrations[-1]["exit_status"]),
+                                     ("failure", error.status))
+                    self.assertEqual(run.notices, [])
+
+    def test_a_database_that_cannot_be_renamed_fails_the_install(self) -> None:
+        # Left under its old name, the next install would read it.
+        from timecapsulesmb.transport.errors import SshCommandTimeout
+
+        refused = "mv: rename xattr.tdb to xattr.tdb.orphaned.1: Read-only file system"
+        for rename_error, code in ((SshError(refused), "xattr_migration_failed"),
+                                   (SshCommandTimeout("Timed out"), "xattr_migration_timeout")):
+            for failing in ("inspect", "copy", "cleanup"):
+                with self.subTest(code=code, failing=failing):
+                    run = self.deploy_with_an_unusable_database(
+                        failing, self.UNUSABLE_DATABASE["crashed"], rename_error=rename_error, raises=True)
+                    self.assertEqual(run.raised.code, code)
+                    self.assertIn(str(rename_error), run.raised.detail)
+                    self.assertEqual(run.notices, [])
+                    self.assertNotIn(run.plan.boot_upload.destination, run.events)
+                    # What the migrator failed with stays in the diagnostics.
+                    self.assertIn("exit status 139", str(run.debug[f"xattr_migration_{failing}_skipped"]))
+
+    def test_skips_of_volumes_finished_before_the_failure_are_still_shown(self) -> None:
+        """A volume whose cleanup finished is never walked again: a later
+        volume, or the retirement, that fails must not swallow its skipped
+        entries. Copy's are not final (cleanup walks every volume again), so
+        they are only counted."""
         finished = SkippedSummary({**dict.fromkeys(SKIP_REASONS, 0), "malformed": 1},
                                   [SkippedEntry("malformed", "/Volumes/dk2/Photos/._x.jpg")])
         for failing, shown in (("copy", []), ("cleanup", ["migration.skipped_malformed", "migration.skipped_path"])):
             with self.subTest(failing=failing):
-                _phases, summaries, measurements, _uploads, _plan = self._deploy_short_of_memory(failing, finished)
-                notice = "migration.not_converted_memory" if failing == "copy" else "migration.not_removed_memory"
-                self.assertEqual([s.key for s in summaries if s.key.startswith("migration.")], [*shown, notice])
-                self.assertEqual([s.args for s in summaries if s.key == "migration.skipped_path"],
+                run = self.deploy_with_an_unusable_database(
+                    failing, self.UNUSABLE_DATABASE["crashed"], finished=finished)
+                notice = "migration.not_converted" if failing == "copy" else "migration.not_removed"
+                self.assertEqual([s.key for s in run.notices], [*shown, notice])
+                self.assertEqual([s.args for s in run.notices if s.key == "migration.skipped_path"],
                                  [("/Volumes/dk2/Photos/._x.jpg",)] if shown else [])
-                skipped = [fields for kind, fields in measurements
-                           if kind == "xattr_migration" and fields["result"] == "skipped"]
-                self.assertEqual(skipped[0]["skipped_malformed"], 1)
+                self.assertEqual(run.migrations[-1]["skipped_malformed"], 1)
 
-    def test_kept_values_of_volumes_finished_before_memory_ran_short_are_still_shown(self) -> None:
+    def test_kept_values_of_volumes_finished_before_the_failure_are_still_shown(self) -> None:
         """A volume whose cleanup finished is never walked again, so its kept
-        values show now. Its database stays in place, and the sentence that
-        says everything else was migrated is left out: it is not true yet."""
+        values show now, in the database that was just set aside. The sentence
+        that says everything else was migrated is left out: that is not known."""
         kept = OversizedSummary(tdb=2, appledouble=0, values=[
             OversizedValue("tdb", "/Volumes/dk2/Library/Containers/app", "com.apple.data-container-personality", 8192),
             OversizedValue("tdb", "/Volumes/dk2/Photos", "com.apple.ResourceFork", 9000)])
-        for failing, shown in (("copy", []), ("cleanup", ["migration.kept_too_large", "migration.kept_in_database_in_place",
+        for failing, shown in (("copy", []), ("cleanup", ["migration.kept_too_large",
+                                                          "migration.kept_in_database_quarantined",
                                                           "migration.kept_value", "migration.kept_value"])):
             with self.subTest(failing=failing):
-                _phases, summaries, measurements, _uploads, _plan = self._deploy_short_of_memory(
-                    failing, kept=OversizedSummary(kept.tdb, kept.appledouble, list(kept.values)))
-                notice = "migration.not_converted_memory" if failing == "copy" else "migration.not_removed_memory"
-                self.assertEqual([s.key for s in summaries if s.key.startswith("migration.")], [*shown, notice])
-                skipped = [fields for kind, fields in measurements
-                           if kind == "xattr_migration" and fields["result"] == "skipped"]
-                self.assertEqual(skipped[0]["oversized_tdb"], 2)
+                run = self.deploy_with_an_unusable_database(
+                    failing, self.UNUSABLE_DATABASE["insufficient_memory"],
+                    kept=OversizedSummary(kept.tdb, kept.appledouble, list(kept.values), database_outcome="in_place"))
+                notice = "migration.not_converted" if failing == "copy" else "migration.not_removed"
+                self.assertEqual([s.key for s in run.notices], [*shown, notice])
+                self.assertEqual(run.migrations[-1]["oversized_tdb"], 2)
+                if failing == "cleanup":
+                    self.assertEqual(run.migrations[-1]["oversized_database"], "quarantined")
 
-    def test_only_the_memory_status_installs_without_migrating(self) -> None:
-        """Any other exit status still fails the deploy: the run may have
-        written values, and the user needs its guidance."""
-        caught, summaries, _unreadable, _dir = self._fail_migration(
-            MigrationExitError("Native metadata migration failed with exit status 4.", 4))
-        self.assertEqual(caught.code, "xattr_migration_failed")
-        self.assertFalse(any(s.key == "migration.not_converted_memory" for s in summaries))
+    def test_any_other_failure_of_the_migrator_still_fails_the_install(self) -> None:
+        """The next run may well succeed, so the database stays where it is
+        and the user needs that failure's guidance."""
+        for error in (MigrationExitError("Native metadata migration failed with exit status 4.", 4,
+                                         "multi migration failed phase=copy error=Input/output error"),
+                      MigrationExitError("Native metadata migration failed with exit status 137.", 137),
+                      MigrationExitError("Native metadata migration failed with exit status 255.", 255),
+                      MigrationStalledError("no progress")):
+            with self.subTest(error=str(error)):
+                run = self.deploy_with_an_unusable_database("copy", error, raises=True)
+                self.assertNotIn("set_aside", run.events)
+                self.assertEqual(run.notices, [])
 
     def _assert_names_folder(self, summaries: list[Summary]) -> None:
         # The app's error line is fixed text, so its log names the folder.
@@ -1429,8 +1690,8 @@ class DeployModuleTests(unittest.TestCase):
             (SshCommandTimeout("migration emergency deadline exceeded"), "xattr_migration_timeout"),
             (MigrationExitError("Native metadata migration failed with exit status 255.", 255),
              "xattr_migration_connection_lost"),
-            (MigrationExitError("Native metadata migration failed with exit status 139.", 139),
-             "xattr_migration_crashed"),
+            (MigrationExitError("Native metadata migration failed with exit status 137.", 137),
+             "xattr_migration_stopped"),
             # The migrator exited but its response was not a failed walk's.
             (RuntimeError("Invalid migration response"), "xattr_migration_failed"),
         )
@@ -1722,7 +1983,7 @@ class DeployModuleTests(unittest.TestCase):
         migrate.assert_not_called()
 
     def _deploy_failing(self, *, master_alive: bool, error: BaseException | None = None, step: str | None = None,
-                        stage: str | None = None, migrate=None, wait_for_previous=None,
+                        stage: str | None = None, migrate=None, wait_for_previous=None, flash_capacity=None,
                         debug: dict[str, object] | None = None):
         """Run a deploy whose remote actions, upload or flush (step) raise error
         in the given stage, with the shared SSH connection up or gone at the
@@ -1755,7 +2016,7 @@ class DeployModuleTests(unittest.TestCase):
                 run_remote_actions_func=fails("actions"),
                 upload_payload_func=fails("upload"),
                 migrate_xattrs_func=migrate or mock.Mock(return_value=XattrMigrationResult("migration=complete", ())),
-                probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
+                probe_flash_capacity_func=flash_capacity or mock.Mock(return_value=(1_000_000, 100_000)),
                 read_volume_space_func=roomy_payload_disk,
                 verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
             )
@@ -1798,6 +2059,52 @@ class DeployModuleTests(unittest.TestCase):
                     master_alive=True, migrate=mock.Mock(side_effect=verdict), stage="migrate_xattrs_copy")
                 self.assertIs(error, verdict)
                 self.assertEqual(failed_in, "migrate_xattrs_copy")
+
+    def test_a_disk_list_not_returned_mid_install_says_samba_is_stopped(self) -> None:
+        # Whatever the shared connection does. A verdict on ACPd or a disk
+        # keeps its own code.
+
+        unread = StorageDeviceError("no list", code=ErrorCode.DISKS_UNREADABLE, detail="acp: (no output)")
+        for stage in ("migrate_xattrs_copy", "migrate_xattrs_cleanup"):
+            def migrate(*_args, phase, **_kwargs):
+                if stage.endswith(phase):
+                    raise unread
+                return XattrMigrationResult("migration=complete", ())
+
+            for master_alive in (True, False):
+                with self.subTest(stage=stage, master_alive=master_alive):
+                    error, _alive, failed_in = self._deploy_failing(
+                        master_alive=master_alive, migrate=migrate, stage=stage)
+                    self.assertEqual(failed_in, stage)
+                    self.assertEqual((error.code, error.detail), (ErrorCode.DEPLOY_DISKS_UNREADABLE, "acp: (no output)"))
+                    self.assertIs(error.__cause__, unread)
+                    card = recovery_for("deploy", error.code, stage=stage)
+                    self.assertEqual(card["localization_key"], "deploy.deploy_disks_unreadable")
+                    self.assertIn("Samba was stopped for the install", card["message"])
+
+    def test_a_device_that_starts_no_program_mid_install_says_samba_is_stopped(self) -> None:
+        # The usual card says to try again or restart, and a restart alone
+        # starts nothing here: the boot hook is gone.
+        refusal = SshCannotForkError("sh: Cannot fork")
+        # A sync that timed out, whose process listing the device refused.
+        held = held_up("sh: Cannot fork")
+        assert held is not None
+        for point in ({"step": "actions", "stage": "pre_upload_actions"},
+                      {"step": "flush", "stage": "pre_upload_actions", "error": DeviceHeldUpError(held)},
+                      {"migrate": mock.Mock(side_effect=refusal), "stage": "migrate_xattrs_copy"},
+                      {"flash_capacity": mock.Mock(side_effect=refusal), "stage": "check_flash_capacity"},
+                      {"step": "upload", "stage": "upload_smbd"},
+                      {"step": "flush", "stage": "flush_boot_hook"}):
+            for master_alive in (True, False):
+                with self.subTest(stage=point["stage"], master_alive=master_alive):
+                    error, _alive, failed_in = self._deploy_failing(master_alive=master_alive, **{"error": refusal, **point})
+                    self.assertEqual(failed_in, point["stage"])
+                    self.assertEqual(error.code, ErrorCode.DEPLOY_CANNOT_START_PROGRAMS)
+                    self.assertIs(error.__cause__, point.get("error", refusal))
+                    card = recovery_for("deploy", error.code, stage=failed_in)
+                    self.assertEqual(card["localization_key"], "deploy.deploy_cannot_start_programs")
+                    self.assertIn("Samba was stopped for the install", card["message"])
+                    self.assertIn("Install / Update Samba", card["actions"][-1])
 
     def test_a_connection_lost_mid_install_says_to_run_the_install_again(self) -> None:
         dropped = SshError("ssh command failed with rc=255")
@@ -2238,6 +2545,7 @@ class DeployModuleTests(unittest.TestCase):
 
     def deploy_whose_write_fails(
         self, error: BaseException, *, step: str, disk_errors=None, disks=None, inventory: list | None = None,
+        debug: dict[str, object] | None = None,
     ) -> BaseException:
         """The error a deploy raises when `step` fails with `error`, given
         this boot's kernel disk errors (read_disk_errors_conn's answer) and
@@ -2245,7 +2553,7 @@ class DeployModuleTests(unittest.TestCase):
         each read is appended to `inventory`). The
         steps: pre_upload, replace_software, upload (the payload and flash
         files), post_upload (their permissions), config (tcapsulesmb.conf)
-        and boot (rc.local)."""
+        and boot (rc.local). `debug` takes the telemetry's debug fields."""
         prepared_plan = self._prepared_deploy_plan()
         config_upload, boot_upload = prepared_plan.plan.config_upload, prepared_plan.plan.boot_upload
 
@@ -2286,6 +2594,7 @@ class DeployModuleTests(unittest.TestCase):
                 SshConnection("host", "pw", "-o foo"),
                 prepared_plan,
                 DeployRuntimeConfig(),
+                callbacks=OperationCallbacks(add_debug_fields=(debug if debug is not None else {}).update),
                 run_remote_actions_func=remote,
                 upload_payload_func=upload,
                 migrate_xattrs_func=mock.Mock(return_value=XattrMigrationResult("migration=complete", ())),
@@ -2368,7 +2677,6 @@ class DeployModuleTests(unittest.TestCase):
         # Another disk's errors (a failing USB disk's) do not make the disk
         # written probably failing; its own do. MaSt unread, or a volume it
         # does not list: every line counts, as before the volume was known.
-        from timecapsulesmb.device.storage import MaStDiskSnapshot, MaStPartitionSnapshot
         from timecapsulesmb.services.deploy import DISK_IO_ERROR_MESSAGE
 
         internal = MaStDiskSnapshot("wd0", "", 1907729, True, (MaStPartitionSnapshot("dk2", "Data", "hfs"),))
@@ -2432,6 +2740,71 @@ class DeployModuleTests(unittest.TestCase):
                 self.assertEqual((raised.code, raised.message), (ErrorCode.INSUFFICIENT_FLASH_SPACE, FLASH_FULL_MESSAGE))
                 self.assertIs(raised.__cause__, error)
 
+    def flash_answers(self, *, failing: str | None = None):
+        """The device's answers about its flash (probe.FLASH_EVIDENCE_COMMANDS),
+        the command containing `failing` timing out."""
+        def answer(_connection, command: str) -> str:
+            if failing is not None and failing in command:
+                raise SshCommandTimeout("Timed out")
+            return next(text for part, text in (
+                ("/sbin/mount", "/dev/flash2a on /mnt/Flash type ffs (synchronous, local)\n"),
+                ("/bin/df", "/dev/flash2a 1052 447 552 44% /mnt/Flash\n"),
+                ("/sbin/dmesg", "flash2a: uncorrectable\n"),
+            ) if part in command)
+        return mock.patch("timecapsulesmb.device.probe.read_remote_command_conn", side_effect=answer)
+
+    def test_an_error_of_the_flash_is_named_whatever_step_wrote_it(self) -> None:
+        # The device's own flash, not the disk: its own code, and what the
+        # device says about that flash in the telemetry.
+        from timecapsulesmb.services.deploy import FLASH_WRITE_FAILED_MESSAGE
+
+        records = "\n0+1 records in\n0+0 records out\n0 bytes transferred in 0.012 secs (0 bytes/sec)"
+        disk_io = "dd: /Volumes/dk2/.samba4/smbd: Input/output error"
+        cases = (
+            ("upload", f"dd: /mnt/Flash/dfree.sh: Input/output error{records}"),
+            ("config", f"dd: /mnt/Flash/tcapsulesmb.conf: Input/output error{records}"),
+            ("boot", f"dd: /mnt/Flash/rc.local: Input/output error{records}"),
+            ("boot", "dd: /mnt/Flash/rc.local: Read-only file system"),
+            # The first change of an install: rc.local goes, once Samba stopped.
+            ("pre_upload", "rm: /mnt/Flash/rc.local: Read-only file system"),
+            ("post_upload", "chmod: /mnt/Flash/service: Input/output error"),
+            # Beside an error of the disk: the flash starts Samba either way.
+            ("upload", f"{disk_io}\ndd: /mnt/Flash/dfree.sh: Input/output error"),
+        )
+        for step, text in cases:
+            with self.subTest(step=step, text=text), self.flash_answers():
+                error = SshError(text)
+                debug: dict[str, object] = {}
+                raised = self.deploy_whose_write_fails(
+                    error, step=step, disk_errors=("wd0c: error reading fsbn 123",), debug=debug)
+                self.assertEqual((raised.code, raised.message, raised.detail),
+                                 (ErrorCode.FLASH_WRITE_FAILED, FLASH_WRITE_FAILED_MESSAGE, text))
+                self.assertIs(raised.__cause__, error)
+                self.assertEqual({field: value for field, value in debug.items() if field.startswith("remote_")}, {
+                    "remote_flash_mount": "/dev/flash2a on /mnt/Flash type ffs (synchronous, local)",
+                    "remote_flash_space": "/dev/flash2a 1052 447 552 44% /mnt/Flash",
+                    "remote_kernel_messages": "flash2a: uncorrectable",
+                })
+
+    def test_a_full_flash_is_named_before_any_other_error_of_it(self) -> None:
+        raised = self.deploy_whose_write_fails(SshError(
+            "dd: /mnt/Flash/dfree.sh: Input/output error\ndd: /mnt/Flash/service: No space left on device",
+        ), step="upload")
+        self.assertEqual(raised.code, ErrorCode.INSUFFICIENT_FLASH_SPACE)
+
+    def test_a_device_that_stops_answering_still_gets_the_flash_error(self) -> None:
+        # One read that timed out ends the reads, and never replaces the error.
+        for failing, read in (("/sbin/mount", set()), ("/bin/df", {"remote_flash_mount"})):
+            with self.subTest(failing=failing), self.flash_answers(failing=failing) as reads:
+                debug: dict[str, object] = {}
+                raised = self.deploy_whose_write_fails(
+                    SshError("dd: /mnt/Flash/rc.local: Input/output error"), step="boot", debug=debug)
+                self.assertEqual(raised.code, ErrorCode.FLASH_WRITE_FAILED)
+                fields = {field for field in debug if field.startswith("remote_")}
+                self.assertEqual({field for field in fields if not field.endswith("_error")}, read)
+                self.assertEqual(len(fields), len(read) + 1)
+                self.assertEqual(reads.call_count, len(fields))
+
     def test_any_other_write_failure_keeps_its_own_error(self) -> None:
         # The same steps write the flash and the RAM disk, whose errors are not
         # the HFS disk's; nor is an error that names no path, or another tool's
@@ -2443,8 +2816,7 @@ class DeployModuleTests(unittest.TestCase):
             "mkdir: /mnt/Memory/samba4: Invalid argument",
             "write failed: No space left on device",
             "rm: /Volumes/dk2/.samba4/private: Bad file descriptor",
-            # The flash read-only is not a disk's refusal.
-            "dd: /mnt/Flash/rc.local: Read-only file system",
+            "dd: /mnt/Memory/samba4/sbin/smbd: Input/output error",
         )
         for step in ("upload", "pre_upload", "replace_software", "post_upload", "config", "boot"):
             for text in texts:
@@ -2777,7 +3149,7 @@ class DeployModuleTests(unittest.TestCase):
         )
 
     def test_verify_post_uninstall_returns_structured_result_and_rendered_lines(self) -> None:
-        plan = mock.Mock(verify_absent_targets=("/Volumes/dk2/samba4", "/mnt/Flash/rc.local"))
+        plan = mock.Mock(verify_absent_targets=("/Volumes/dk2/samba4", "/mnt/Flash/rc.local"), refused_dirs=[])
         probe_result = mock.Mock(returncode=1, stdout="ABSENT:/Volumes/dk2/samba4\nPRESENT:/mnt/Flash/rc.local\n")
 
         with mock.patch("timecapsulesmb.deploy.verify.probe_paths_absent_conn", return_value=probe_result):
@@ -5081,7 +5453,7 @@ describe_managed_smbd_status "" ""
         logs_rm, payload_rm = [
             line.strip() for line in text.splitlines() if line.strip().startswith(f"rm -rf {payload_dir}/")
         ]
-        self.assertEqual(logs_rm, f"rm -rf {payload_dir}/logs/log.smbd {payload_dir}/logs/log.smbd.old || true")
+        self.assertEqual(logs_rm, f"rm -rf {payload_dir}/logs/log.smbd {payload_dir}/logs/log.smbd.old || echo {shlex.quote(REMOVAL_REFUSED_LINE)}")
         self.assertNotIn("/logs/", payload_rm)
         for name in ("smb.conf.template", "private/adisk.uuid", "private/nbns.enabled"):
             self.assertIn(f" {payload_dir}/{name}", payload_rm)
@@ -5456,6 +5828,7 @@ describe_managed_smbd_status "" ""
         def run_ssh(_connection, command, **_kwargs):
             if command == FLUSH_REMOTE_FILESYSTEMS_COMMAND:
                 raise error
+            return subprocess.CompletedProcess([], 0, "", "")
 
         with mock.patch("timecapsulesmb.deploy.executor.run_ssh", side_effect=run_ssh):
             with self.assertRaises(SshLocalNetworkFilteredError) as caught:
@@ -5484,8 +5857,8 @@ describe_managed_smbd_status "" ""
             self.assertEqual(result.stderr, "")
             return result.returncode == 0
 
-        self.assertFalse(process_present(render_process_present_by_ucomm("wcifsnd"), rows=["9 Z wcifsnd (wcifsnd)"]))
-        self.assertTrue(process_present(render_process_present_by_ucomm("wcifsnd"), rows=["9 S wcifsnd wcifsnd"]))
+        self.assertFalse(process_present(render_process_present("wcifsnd"), rows=["9 Z wcifsnd (wcifsnd)"]))
+        self.assertTrue(process_present(render_process_present("wcifsnd"), rows=["9 S wcifsnd wcifsnd"]))
 
     def test_render_process_present_rejects_generic_full_substring_matches(self) -> None:
         with self.assertRaises(ValueError):
@@ -5628,7 +6001,12 @@ class NoDiskErrorTests(unittest.TestCase):
         stuck = f"  204 1 204 D 572 tstile 0:03.00 diskd\n{PS_LISTING_END}"
         # diskd waiting for kernel memory cannot list the disk either.
         memory = f"  377 1 39 D 127 vmmapva 0:00.40 diskd\n{PS_LISTING_END}"
-        for listing, code in ((stuck, "disk_not_responding"), (memory, "kernel_memory_low")):
+        # Nor can a device that starts no process, whose disk is not known at
+        # all: its reads of the disk would fail as those of a blank one.
+        refused = "sh: Cannot fork\n"
+        for listing, code in (
+            (stuck, "disk_not_responding"), (memory, "kernel_memory_low"), (refused, "device_cannot_start_programs"),
+        ):
             with self.subTest(code=code):
                 self.assertEqual(self.no_volume_error(list_of(INTERNAL_BLANK), listing=listing).code, code)
                 self.gpt.assert_not_called()
@@ -5636,11 +6014,11 @@ class NoDiskErrorTests(unittest.TestCase):
 
     def test_a_sync_timeout_names_a_stuck_disk_and_keeps_any_other(self) -> None:
         from timecapsulesmb.device.processes import PS_LISTING_END
-        from timecapsulesmb.services.deploy import SYNC_STUCK_DISK_PREFIX, _flush_naming_a_stuck_disk
+        from timecapsulesmb.services.deploy import SYNC_STUCK_DISK_PREFIX, _flush_naming_what_holds_it_up
         from timecapsulesmb.transport.errors import SshCommandTimeout
 
         timeout = SshCommandTimeout("Timed out waiting for ssh command to finish: /bin/sync")
-        flushed = _flush_naming_a_stuck_disk(mock.Mock(side_effect=timeout), SYNC_STUCK_DISK_PREFIX)
+        flushed = _flush_naming_what_holds_it_up(mock.Mock(side_effect=timeout), SYNC_STUCK_DISK_PREFIX)
         connection = SshConnection("root@10.0.0.2", "pw", "")
         stuck = f"  8115 1 8115 D 127 biowait 0:04.00 smbd\n{PS_LISTING_END}"
         with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=stuck), \
@@ -5658,13 +6036,19 @@ class NoDiskErrorTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "kernel_memory_low")
         self.assertTrue(str(raised.exception).startswith(f"{SYNC_STUCK_DISK_PREFIX} The device has run short of memory"))
 
+        # A device that cannot start sync: that, after the same prefix.
+        with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value="sh: Cannot fork\n"), \
+                self.assertRaises(DeviceError) as raised:
+            flushed(connection)
+        self.assertEqual(raised.exception.code, "device_cannot_start_programs")
+
         # No stuck process: the timeout stays, with its own slow-device card.
         with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=PS_LISTING_END), \
                 self.assertRaises(SshCommandTimeout) as raised_timeout:
             flushed(connection)
         self.assertIs(raised_timeout.exception, timeout)
         # Another failure is not looked behind.
-        other = _flush_naming_a_stuck_disk(
+        other = _flush_naming_what_holds_it_up(
             mock.Mock(side_effect=SshError("sync: Read-only file system")), SYNC_STUCK_DISK_PREFIX,
         )
         with mock.patch("timecapsulesmb.device.acpd.read_processes") as listing, self.assertRaises(SshError):

@@ -23,7 +23,7 @@ def read(*outputs, key="syXX"):
     with mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=outputs) as run_ssh:
         reply = read_acp_conn(CONNECTION, key)
     run_ssh.assert_called_once_with(
-        CONNECTION, mock.ANY, check=False, name=f"/usr/bin/acp -q {key}",
+        CONNECTION, mock.ANY, check=False, raise_no_answer=False, name=f"/usr/bin/acp -q {key}",
         timeout=acp.ACP_TIMEOUT_SECONDS + SSH_MARGIN_SECONDS)
     return reply
 
@@ -94,4 +94,4 @@ def test_a_request_gives_its_exit_status_with_or_without_output(printed, status)
     with mock.patch("timecapsulesmb.device.command.run_ssh", return_value=acp_ran(printed, status)) as run_ssh:
         reply = run_acp_conn(CONNECTION, "remove", "dbug", timeout=50)
     assert (reply.text, reply.status) == (printed, status)
-    run_ssh.assert_called_once_with(CONNECTION, mock.ANY, check=False, name="/usr/bin/acp remove dbug", timeout=50)
+    run_ssh.assert_called_once_with(CONNECTION, mock.ANY, check=False, raise_no_answer=False, name="/usr/bin/acp remove dbug", timeout=50)

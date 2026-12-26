@@ -68,11 +68,15 @@ class StopIdleJobsAction:
     pass
 
 
+REMOVAL_REFUSED_LINE = "tcapsule-rm: not everything was removed"
+
+
 @dataclass(frozen=True)
 class RemovePathsAction:
     paths: tuple[str, ...]
-    # What is left behind does no harm, so an rm that fails is ignored. One that
-    # hangs still times out and stops the operation.
+    # What is left behind does no harm, so an rm that fails does not stop the
+    # operation: it prints REMOVAL_REFUSED_LINE, which run_remote_actions
+    # reports. One that hangs still times out and stops the operation.
     best_effort: bool = False
 
 
@@ -164,7 +168,7 @@ def _render_remove_paths_action(action: RemovePathsAction) -> str:
         ):
             raise ValueError(f"Refusing to remove flash root path: {path}")
     command = "rm -rf " + " ".join(shlex.quote(path) for path in action.paths)
-    return f"{command} || true" if action.best_effort else command
+    return f"{command} || echo {shlex.quote(REMOVAL_REFUSED_LINE)}" if action.best_effort else command
 
 
 def render_remote_action(action: RemoteAction) -> str:

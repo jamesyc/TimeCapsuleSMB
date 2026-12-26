@@ -16,13 +16,12 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from timecapsulesmb.checks.bonjour import BonjourServiceTarget  # noqa: E402
-from timecapsulesmb.core.smb_config import (  # noqa: E402
+from timecapsulesmb.core.smb_config import (
     SmbShare,
     apple_precompose,
     parse_active_netbios_name,
     parse_active_payload_dir,
     parse_active_share_names,
-    parse_active_share_paths,
     parse_active_shares,
     parse_xattr_tdb_paths,
 )
@@ -456,7 +455,6 @@ class DoctorHelperTests(unittest.TestCase):
                 SmbShare("Empty", None),
             ],
         )
-        self.assertEqual(parse_active_share_paths(smb_conf), ["/Volumes/dk2/ShareRoot", "/Volumes/dk3"])
 
     def test_parse_active_payload_dir_derives_parent_from_global_log_file(self) -> None:
         smb_conf = """

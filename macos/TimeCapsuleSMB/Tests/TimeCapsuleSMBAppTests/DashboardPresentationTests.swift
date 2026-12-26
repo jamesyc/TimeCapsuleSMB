@@ -504,7 +504,7 @@ final class DashboardPresentationTests: XCTestCase {
         let payload = try testDoctorPayload(checks: [
             testDoctorCheck(
                 status: "INFO",
-                message: "older Samba metadata is not fully migrated yet (/Volumes/dk2/.samba4/private/xattr.tdb): some Mac metadata may not be visible over SMB. Install / Update Samba migrates it once every disk that held it is connected and the device has enough free memory",
+                message: "older Samba metadata is not fully migrated yet (/Volumes/dk2/.samba4/private/xattr.tdb): some Mac metadata may not be visible over SMB. Install / Update Samba migrates it once every disk that held it is connected",
                 domain: "device",
                 code: "legacy_metadata_pending"
             )
@@ -516,7 +516,7 @@ final class DashboardPresentationTests: XCTestCase {
 
         XCTAssertEqual(
             row.message,
-            "Older Samba metadata on a disk is not fully migrated yet, so some Mac metadata may not be visible over SMB. “Install / Update Samba” migrates it once every disk that held it is connected and the device has enough free memory."
+            "Older Samba metadata on a disk is not fully migrated yet, so some Mac metadata may not be visible over SMB. “Install / Update Samba” migrates it once every disk that held it is connected."
         )
         XCTAssertFalse(row.message.contains("/Volumes"))
     }
@@ -635,12 +635,34 @@ final class DashboardPresentationTests: XCTestCase {
             )
         ]).decode(DoctorPayload.self)
         let summary = DoctorSummary(payload: payload)
-        XCTAssertTrue(summary.kernelMemoryLow)
+        XCTAssertEqual(summary.deviceShortageCode, DoctorSummary.kernelMemoryLowResultCode)
         XCTAssertFalse(summary.diskNotResponding)
         XCTAssertFalse(summary.diskCheckNotResponding)
 
         let row = try XCTUnwrap(CheckupPresentation(summary: summary, state: .failed).domains.first?.rows.first)
         XCTAssertEqual(row.message, L10n.string("doctor.check.kernel_memory_low"))
+    }
+
+    func testCheckupPresentationNamesADeviceThatCannotStartProgramsInEveryLanguage() throws {
+        let originalLanguage = L10n.currentLanguage
+        defer { L10n.apply(language: originalLanguage) }
+
+        // The helper's English quotes the device's own words; the catalog
+        // says what they mean, and in no language that the disk is at fault.
+        let summary = DoctorSummary(payload: try testDoctorPayload(checks: [
+            testDoctorCheck(status: "FAIL", message: "The device could not start a new program. sh: Cannot fork",
+                            domain: "device", code: "device_cannot_start_programs")
+        ]).decode(DoctorPayload.self))
+        XCTAssertEqual(summary.deviceShortageCode, DoctorSummary.deviceCannotStartProgramsResultCode)
+        XCTAssertFalse(summary.diskNotResponding)
+        var lines: Set<String> = []
+        for language in AppLanguage.allCases {
+            L10n.apply(language: language)
+            let row = try XCTUnwrap(CheckupPresentation(summary: summary, state: .failed).domains.first?.rows.first)
+            XCTAssertFalse(row.message.contains("Cannot fork"), language.rawValue)
+            lines.insert(row.message)
+        }
+        XCTAssertGreaterThanOrEqual(lines.count, 10)
     }
 
     func testCheckupNamesSettingsChangedSinceTheLastInstallByTheirLabels() throws {
@@ -1575,25 +1597,27 @@ final class DashboardPresentationTests: XCTestCase {
             hostWarning: nil
         ))
         let stalledCheckRow = try row(.runtime, in: stalledCheck)
-        XCTAssertEqual(stalledCheckRow.id, "runtime-disk-not-responding")
+        XCTAssertEqual(stalledCheckRow.id, "runtime-disk-check-not-responding")
         XCTAssertEqual(stalledCheckRow.status, .failed)
         XCTAssertEqual(stalledCheckRow.action, .viewCheckup)
         XCTAssertEqual(stalledCheckRow.detail, L10n.string("doctor.check.disk_check_not_responding"))
-        // Processes waiting for kernel memory: the same row, in words that
-        // leave the disk out.
-        stuckProfile.runtimeState?.errorCode = DoctorSummary.kernelMemoryLowResultCode
-        let memory = DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(
-            profile: stuckProfile,
-            passwordState: .available,
-            displayStatus: .failed,
-            primaryAction: .viewCheckup,
-            hostWarning: nil
-        ))
-        let memoryRow = try row(.runtime, in: memory)
-        XCTAssertEqual(memoryRow.id, "runtime-disk-not-responding")
-        XCTAssertEqual(memoryRow.status, .failed)
-        XCTAssertEqual(memoryRow.action, .viewCheckup)
-        XCTAssertEqual(memoryRow.detail, L10n.string("doctor.check.kernel_memory_low"))
+        // A device short of memory or programs: words that leave the disk out.
+        for (code, line) in [
+            (DoctorSummary.kernelMemoryLowResultCode, "doctor.check.kernel_memory_low"),
+            (DoctorSummary.deviceCannotStartProgramsResultCode, "doctor.check.device_cannot_start_programs"),
+        ] {
+            stuckProfile.runtimeState?.errorCode = code
+            let short = try row(.runtime, in: DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(
+                profile: stuckProfile,
+                passwordState: .available,
+                displayStatus: .failed,
+                primaryAction: .viewCheckup,
+                hostWarning: nil
+            )))
+            XCTAssertEqual(short.status, .failed, code)
+            XCTAssertEqual(short.action, .viewCheckup, code)
+            XCTAssertEqual(short.detail, L10n.string(line), code)
+        }
         // Apple's ACPd is gone: say unplug, not only how many checks failed.
         stuckProfile.runtimeState?.errorCode = DoctorSummary.acpdBrokenResultCode
         let acpdGone = DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(

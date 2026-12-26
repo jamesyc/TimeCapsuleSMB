@@ -29,7 +29,7 @@ from timecapsulesmb.services.deploy import (
     DeployDeviceError,
     wait_for_previous_migration,
 )
-from timecapsulesmb.transport.errors import SshError
+from timecapsulesmb.transport.errors import SshCommandTimeout, SshError
 from timecapsulesmb.transport.ssh import SshConnection
 
 LOG = "/Volumes/dk2/.samba4/logs/xattr-migration-copy.log"
@@ -189,6 +189,13 @@ class ProbeTests(unittest.TestCase):
                         side_effect=[completed(COPY_ROW + "\n"), completed("", returncode=1)]):
             activity = probe_migration_activity(self.connection)
         self.assertEqual(activity, MigrationActivity((migration(),)))
+
+    def test_a_log_that_could_not_be_read_leaves_only_the_process(self) -> None:
+        # Checkup reports the migration it saw, whatever became of its log.
+        for error in (SshError("lost"), SshCommandTimeout("slow")):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch("timecapsulesmb.device.migration_jobs.run_ssh", side_effect=[completed(COPY_ROW + "\n"), error]):
+                self.assertEqual(probe_migration_activity(self.connection), MigrationActivity((migration(),)))
 
     def test_a_failed_ps_is_an_error_not_an_idle_device(self) -> None:
         with mock.patch("timecapsulesmb.device.migration_jobs.run_ssh", side_effect=SshError("ps failed")):

@@ -311,6 +311,12 @@ def compatibility_from_probe_result(result: ProbeFacts) -> DeviceCompatibility |
     )
 
 
+def airport_has_no_internal_disk(*, model: str | None = None, syap: str | None = None) -> bool:
+    """Whether this model is an AirPort Extreme; False for an unknown one."""
+    identity = airport_identity_from_model_or_syap(model=model, syap=syap)
+    return identity is not None and identity.family == "airport_extreme"
+
+
 def device_has_no_internal_disk(compatibility: DeviceCompatibility | None) -> bool:
     """True when every model the probe could be is an AirPort Extreme.
 
@@ -318,9 +324,7 @@ def device_has_no_internal_disk(compatibility: DeviceCompatibility | None) -> bo
     attached, not that an internal disk failed to appear."""
     if compatibility is None:
         return False
-    identities = [airport_identity_from_model_or_syap(syap=syap) for syap in compatibility.syap_candidates]
-    if not identities:
-        identities = [airport_identity_from_model_or_syap(model=model) for model in compatibility.model_candidates]
-    return bool(identities) and all(
-        identity is not None and identity.family == "airport_extreme" for identity in identities
-    )
+    extremes = [airport_has_no_internal_disk(syap=syap) for syap in compatibility.syap_candidates]
+    if not extremes:
+        extremes = [airport_has_no_internal_disk(model=model) for model in compatibility.model_candidates]
+    return bool(extremes) and all(extremes)

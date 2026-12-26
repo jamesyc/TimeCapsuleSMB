@@ -45,11 +45,14 @@ from timecapsulesmb.core.net import endpoint_host
 from timecapsulesmb.integrations import acp
 from timecapsulesmb.transport.local import mac_network_filters, tcp_connect_error
 from timecapsulesmb.transport.errors import (
+    CANNOT_START_PROGRAMS_MESSAGE,
     SshAlgorithmNegotiationError,
     SshAuthenticationError,
+    SshCannotForkError,
     SshLocalNetworkFilteredError,
     SshClientError,
     TransportError,
+    is_cannot_fork_line,
     ssh_connection_failed,
 )
 from timecapsulesmb.transport.ssh import (
@@ -87,8 +90,7 @@ REMOTE_LOG_TAIL_TIMEOUT_SECONDS = 30
 # kernel); taking much longer means the device is short of processes, or one
 # of those went to sleep holding its map lock between two reads. The rest of
 # the deadline is for a Time Capsule that joins another Wi-Fi network, whose
-# link can lose packets for seconds at a time. The same listing gets the same
-# deadline in every command's preflight (acpd.ACPD_SSH_TIMEOUT_SECONDS).
+# link can lose packets for seconds at a time.
 PROCESS_SNAPSHOT_TIMEOUT_SECONDS = 30
 # A listing without command lines, read after one that timed out.
 UNINTERRUPTIBLE_LISTING_TIMEOUT_SECONDS = 30
@@ -100,6 +102,9 @@ MANAGER_UNREADABLE = f"manager could not be identified: a service process {_UNRE
 DISCOVERY_UNREADABLE = f"discovery process could not be identified: a service process {_UNREADABLE_NOTE}"
 DISKD_UNREADABLE = f"Apple diskd {_UNREADABLE_NOTE}; its interface was not checked"
 SMBD_READINESS_PROBE_TIMEOUT_SECONDS = 30
+SMBD_PROBE_TIMED_OUT = "managed smbd readiness probe timed out"
+# A check whose process listing failed says this, never that nothing runs.
+PROCESS_LIST_FAILED = "the device's process list could not be read"
 MDNS_BINARY_PROBE_TIMEOUT_SECONDS = 30
 MDNS_BINARY_PROBE_ATTEMPTS = 2
 MDNS_PROCESS_TABLE_PROBE_TIMEOUT_SECONDS = 30
@@ -395,6 +400,8 @@ class SshAccessStatus(str, Enum):
     # This computer dropped the connection (SshLocalNetworkFilteredError).
     LOCAL_NETWORK_FILTERED = "local_network_filtered"
     DEVICE_PROBE_FAILED = "device_probe_failed"
+    # The login worked, but the device could not start a program (SshCannotForkError).
+    CANNOT_START_PROGRAMS = "cannot_start_programs"
 
 
 @dataclass(frozen=True)
@@ -415,10 +422,10 @@ class ProbeResult:
     # For LOCAL_NETWORK_FILTERED: transport.local.mac_network_filters().
     # Left out of the hash: a dict cannot be hashed, and every other field can.
     mac_network_filters: dict[str, object] | None = field(default=None, hash=False)
-    # For TRANSPORT_FAILED: the SSH timeout itself, when a command or the
-    # connection did not answer in time, so the error raised for it keeps the
-    # timeout's guidance (transport.errors.bare_timeout).
-    timeout: SshCommandTimeout | None = field(default=None, hash=False, compare=False)
+    # For TRANSPORT_FAILED and CANNOT_START_PROGRAMS: the SSH error itself. An
+    # error raised for a timeout keeps the timeout's guidance
+    # (transport.errors.bare_timeout), and Checkup asks again after a refusal.
+    failure: TransportError | None = field(default=None, hash=False, compare=False)
     # For CLOSED: transport.local.tcp_connect_error's text for port 22. A
     # refused connect is SSH off; one that timed out may be a slow device.
     ssh_port_error: str | None = None
@@ -632,6 +639,11 @@ def probe_device_conn(connection: SshConnection, *, ssh_works: bool = False) -> 
             ssh_status=SshAccessStatus.CLIENT_FAILED,
             error=str(exc), os_name="", os_release="", arch="", elf_endianness="unknown",
         )
+    except SshCannotForkError as exc:
+        return ProbeResult(
+            ssh_status=SshAccessStatus.CANNOT_START_PROGRAMS,
+            error=str(exc), os_name="", os_release="", arch="", elf_endianness="unknown", failure=exc,
+        )
     except TransportError as exc:
         return ProbeResult(
             ssh_status=SshAccessStatus.TRANSPORT_FAILED,
@@ -640,7 +652,7 @@ def probe_device_conn(connection: SshConnection, *, ssh_works: bool = False) -> 
             os_release="",
             arch="",
             elf_endianness="unknown",
-            timeout=exc if isinstance(exc, SshCommandTimeout) else None,
+            failure=exc,
         )
     except DeviceError as exc:
         return ProbeResult(
@@ -795,8 +807,7 @@ def probe_ssh_command_conn(
         stdout = proc.stdout.strip()
         if expected_stdout_suffix is None or stdout.endswith(expected_stdout_suffix):
             return SshCommandProbeResult(ok=True, detail=stdout)
-    detail = proc.stdout.strip() or f"rc={proc.returncode}"
-    return SshCommandProbeResult(ok=False, detail=detail)
+    return SshCommandProbeResult(ok=False, detail=proc.stdout.strip() or f"rc={proc.returncode}")
 
 
 NETBSD4_AUTOSTART_YES = "rc.local-autostart"
@@ -1235,6 +1246,18 @@ def _readiness_result_from_steps(
     )
 
 
+def _run_script(connection: SshConnection, command: str, *, timeout: int) -> subprocess.CompletedProcess[str]:
+    """run_ssh for a script whose output has no line but its own, never a log.
+    Raises SshCannotForkError when the device had no process for any step of
+    it, not only for the last one: sh goes on without that step's answer, and
+    what it prints next says that something is missing."""
+    proc = run_ssh(connection, command, check=False, timeout=timeout)
+    for line in (proc.stdout or "").splitlines():
+        if is_cannot_fork_line(line):
+            raise SshCannotForkError(line.strip())
+    return proc
+
+
 def _run_timed_probe_step(
     connection: SshConnection,
     *,
@@ -1245,10 +1268,9 @@ def _run_timed_probe_step(
 ) -> tuple[ProbeStepResult, subprocess.CompletedProcess[str] | None]:
     started = time.monotonic()
     try:
-        proc = run_ssh(
+        proc = _run_script(
             connection,
             f"/bin/sh -c {shlex.quote(script)}",
-            check=False,
             timeout=transport_deadline.cap(timeout_seconds),
         )
     except SshCommandTimeout:
@@ -1322,7 +1344,7 @@ if [ ! -x /usr/bin/fstat ]; then
     echo "FAIL:fstat missing"
     exit 1
 fi
-ps_out="$(capture_ps_out)"
+ps_out="$(capture_ps_out)" || {{ echo "FAIL:{PROCESS_LIST_FAILED}"; exit 1; }}
 out="$(capture_fstat_for_ucomm "$ps_out" smbd)"
 status=0
 if ! describe_managed_smbd_status "$ps_out" "$out"; then
@@ -1331,15 +1353,14 @@ fi
 exit "$status"
 '''
     try:
-        proc = run_ssh(
+        proc = _run_script(
             connection,
             f"/bin/sh -c {shlex.quote(script)}",
-            check=False,
             timeout=transport_deadline.cap(timeout_seconds),
         )
     except SshCommandTimeout:
-        detail = "managed smbd readiness probe timed out"
-        return ReadinessProbeResult(False, detail, (ProbeStepResult("smbd", "timeout", detail),))
+        return ReadinessProbeResult(
+            False, SMBD_PROBE_TIMED_OUT, (ProbeStepResult("smbd", "timeout", SMBD_PROBE_TIMED_OUT),))
     lines = _probe_lines(proc.stdout)
     if proc.returncode == 0:
         return _readiness_result_from_lines(ready=True, lines=lines, default_detail="managed smbd ready")
@@ -1652,6 +1673,9 @@ exit 0
         script=PS_CAPTURE_COMMAND,
         timeout_seconds=process_timeout_seconds,
     )
+    if ps_step.status == "fail":
+        steps.append(replace(ps_step, detail=PROCESS_LIST_FAILED))
+        return _readiness_result_from_steps(ready=False, steps=steps, default_detail=not_ready)
     if ps_step.status == "timeout":
         steps.append(_with_uninterruptible_processes(connection, ps_step))
         return _readiness_result_from_steps(ready=False, steps=steps, default_detail=not_ready)
@@ -1859,7 +1883,12 @@ def probe_managed_rsync_conn(
     *,
     timeout_seconds: int = REMOTE_STATE_PROBE_TIMEOUT_SECONDS,
 ) -> ReadinessProbeResult:
-    payload_dir = read_runtime_payload_dir_conn(connection, timeout_seconds=timeout_seconds) or ""
+    detail = "managed rsync readiness probe timed out"
+    timed_out = ReadinessProbeResult(False, detail, (ProbeStepResult("rsync", "timeout", detail),))
+    try:
+        payload_dir = read_runtime_payload_dir_conn(connection, timeout_seconds=timeout_seconds) or ""
+    except SshCommandTimeout:
+        return timed_out
     script = rf'''
 RUNTIME_CONFIG_FILE=${{RUNTIME_CONFIG_FILE:-{FLASH_RUNTIME_CONFIG}}}
 RUNTIME_RSYNC_BIN=${{RUNTIME_RSYNC_BIN:-{RUNTIME_RSYNC_BIN}}}
@@ -1893,37 +1922,36 @@ fi
 # (issue #346), so they neither satisfy nor fail these checks.
 rsync_pids=
 {PS_ROWS_FUNCTION}
-if ps_out=$(ps_rows rsync); then
-    old_ifs=$IFS
-    IFS='
+ps_out=$(ps_rows rsync) || {{ echo "FAIL:{PROCESS_LIST_FAILED}"; exit 1; }}
+old_ifs=$IFS
+IFS='
 '
-    # A client's arguments may hold glob patterns; never expand them.
-    set -f
-    for line in $ps_out; do
-        [ -n "$line" ] || continue
-        line_ifs=$IFS
-        IFS=' 	'
-        set -- $line
-        IFS=$line_ifs
-        [ "$#" -ge 8 ] || continue
-        case "$4" in Z*) continue ;; esac
-        [ "$8" = rsync ] || continue
-        rsync_pid=$1
-        rsync_daemon=0
-        rsync_server=0
-        shift 8
-        for rsync_arg in "$@"; do
-            case "$rsync_arg" in
-                --daemon) rsync_daemon=1 ;;
-                --server) rsync_server=1 ;;
-            esac
-        done
-        [ "$rsync_daemon" = 1 ] && [ "$rsync_server" = 0 ] || continue
-        rsync_pids="$rsync_pids $rsync_pid"
+# A client's arguments may hold glob patterns; never expand them.
+set -f
+for line in $ps_out; do
+    [ -n "$line" ] || continue
+    line_ifs=$IFS
+    IFS=' 	'
+    set -- $line
+    IFS=$line_ifs
+    [ "$#" -ge 8 ] || continue
+    case "$4" in Z*) continue ;; esac
+    [ "$8" = rsync ] || continue
+    rsync_pid=$1
+    rsync_daemon=0
+    rsync_server=0
+    shift 8
+    for rsync_arg in "$@"; do
+        case "$rsync_arg" in
+            --daemon) rsync_daemon=1 ;;
+            --server) rsync_server=1 ;;
+        esac
     done
-    set +f
-    IFS=$old_ifs
-fi
+    [ "$rsync_daemon" = 1 ] && [ "$rsync_server" = 0 ] || continue
+    rsync_pids="$rsync_pids $rsync_pid"
+done
+set +f
+IFS=$old_ifs
 
 if [ "$RSYNC_ENABLED" != "1" ]; then
     if [ -n "$rsync_pids" ]; then
@@ -1977,15 +2005,13 @@ fi
 exit "$status"
 '''
     try:
-        proc = run_ssh(
+        proc = _run_script(
             connection,
             f"/bin/sh -c {shlex.quote(script)}",
-            check=False,
             timeout=transport_deadline.cap(timeout_seconds),
         )
     except SshCommandTimeout:
-        detail = "managed rsync readiness probe timed out"
-        return ReadinessProbeResult(False, detail, (ProbeStepResult("rsync", "timeout", detail),))
+        return timed_out
     lines = _probe_lines(proc.stdout)
     return _readiness_result_from_lines(
         ready=proc.returncode == 0,
@@ -2184,9 +2210,8 @@ def _runtime_timeout_detail(timeout_seconds: int, final_attempts_allowed: int) -
 
 # Checkup's results say what to do; an error's next steps come from its code.
 _PAYLOAD_REINSTALL = 'run "Install / Update Samba" in the macOS app, or tcapsule deploy from the command line'
-# The same for a disk that stopped responding (device.disk_errors
-# .DISK_NOT_RESPONDING_WAY_OUT): which disk it is goes unsaid, and a USB disk
-# connects to a Mac as it is.
+# The same for a disk that stopped responding (device.held_up.HeldUp): which
+# disk it is goes unsaid, and a USB disk connects to a Mac as it is.
 DISK_STALL_REPLACE = (
     "copy off the files you need (connect a USB disk to a Mac; if file sharing is off, take an internal disk "
     "out and connect it to a Mac with a SATA-to-USB adapter), replace the disk, then erase the new disk in "
@@ -2326,7 +2351,7 @@ def read_manager_state(connection: SshConnection) -> ManagerState | None:
     reading this does not need."""
     try:
         proc = run_ssh(connection, PROCESS_SNAPSHOT_COMMAND, check=False, timeout=transport_deadline.cap(REMOTE_STATE_PROBE_TIMEOUT_SECONDS))
-    except SshCommandTimeout:
+    except TransportError:
         return None
     if proc.returncode != 0:
         return None
@@ -2485,7 +2510,7 @@ def probe_managed_runtime_conn(
     phase: RuntimeProbeAttemptPhase = "soft_window"
     finals_left = final_attempts
     lost: TransportError | None = None
-    told = False
+    refused = told = False
 
     def finish(result: ManagedRuntimeProbeResult) -> ManagedRuntimeProbeResult:
         return _runtime_result_with_attempts(
@@ -2517,6 +2542,7 @@ def probe_managed_runtime_conn(
                 break
             finals_left -= 1
         start = wait.begin() if wait else None
+        spent = 0.0
         try:
             result, summary = _run_runtime_probe_attempt(
                 connection,
@@ -2531,23 +2557,28 @@ def probe_managed_runtime_conn(
             except transport_deadline.Expired:
                 # The pass is complete, and only its result decides.
                 manager = None
-            ended, lost = "complete", None
+            ended, lost, refused, spent = "complete", None, False, summary.duration_seconds
         except transport_deadline.Expired:
             if not wait:
                 raise
             ended = "cut"
+        except SshCannotForkError:
+            # The device had no process or memory to spare for one of the
+            # checks, as while it starts: that says nothing of its services,
+            # and the pass may find them ready once it has.
+            ended, refused = "refused", True
         except TransportError as exc:
             if not wait or not ssh_connection_failed(exc):
                 raise
             ended, lost = "lost", exc
-        # A complete pass counts however late it is, and one cut off by the
-        # time leaves what the ones before it found. This computer's move or
-        # sleep, or a lost connection, voids that too.
+        # A complete pass counts however late it is, and one that was refused
+        # or cut off by the time leaves what the ones before it found. This
+        # computer's move or sleep, or a lost connection, voids that too.
         if wait and wait.interrupted(start):
             ended = "moved"
         if ended == "cut":
             continue
-        if ended != "complete":
+        if ended in ("lost", "moved"):
             verdicts, last_result = ManagerVerdicts(), None
             close_ssh_masters(endpoint_host(connection.host))
             if lost and not told:
@@ -2557,22 +2588,32 @@ def probe_managed_runtime_conn(
                 # The connection gets a moment before the last passes too.
                 time.sleep(min(poll_interval_seconds, max(0.0, wait.limit())))
             continue
-        last_result = result
-        verdicts.update_state(manager)
-        outcome = _runtime_outcome(result, verdicts if phase == "final_check" else verdicts.lasting())
-        if outcome is not None:
-            return finish(outcome)
+        if ended == "complete":
+            last_result = result
+            verdicts.update_state(manager)
+            outcome = _runtime_outcome(result, verdicts if phase == "final_check" else verdicts.lasting())
+            if outcome is not None:
+                return finish(outcome)
         if wait and phase == "soft_window":
-            wait.pause(max(0, poll_interval_seconds - summary.duration_seconds))
+            wait.pause(max(0, poll_interval_seconds - spent))
         elif phase == "soft_window":
             _sleep_until_next_runtime_attempt(
-                attempt_duration_seconds=summary.duration_seconds,
+                attempt_duration_seconds=spent,
                 poll_interval_seconds=poll_interval_seconds,
                 deadline=deadline,
             )
+        elif ended == "refused" and finals_left:
+            # The final passes run back to back; the device gets a moment too.
+            time.sleep(min(poll_interval_seconds, max(0.0, wait.limit())) if wait else poll_interval_seconds)
 
     if last_result is None and lost:
         raise lost
+    if last_result is None and refused:
+        # The process list the caller reads next says whether it still is so
+        # (device.held_up).
+        no_room = ReadinessProbeResult(
+            False, CANNOT_START_PROGRAMS_MESSAGE, (ProbeStepResult("runtime", "fail", CANNOT_START_PROGRAMS_MESSAGE),))
+        last_result = ManagedRuntimeProbeResult(False, CANNOT_START_PROGRAMS_MESSAGE, no_room, no_room)
     if last_result is None and wait:
         detail = "The device did not answer the service checks in time."
         silent = ReadinessProbeResult(False, detail, (ProbeStepResult("runtime", "timeout", detail),))
@@ -3023,7 +3064,7 @@ HANDOFF_LOG_SED = (
 )
 MANAGER_STARTUP_AGE_COMMAND = (
     PROCESS_SNAPSHOT_COMMAND
-    + ' 2>/dev/null | sed "s/^/ps=/"; '
+    + ' | sed "s/^/ps=/"; '
     'echo "now_ms=$("${RUNTIME_SERVICE_BIN:-/mnt/Flash/service}" --print-monotonic-ms 2>/dev/null)"; '
     + HANDOFF_LOG_SED + " " + RUNTIME_RAM_ROOT + "/var/runtime.log 2>/dev/null; true"
 )
@@ -3064,6 +3105,8 @@ class ManagerStartupAgeProbeResult:
     # The title's wait=: programs answering on one family while their
     # restart waits (doctor says why their listener is missing).
     listener_waits: tuple[ListenerWait, ...] = ()
+    # False when the device did not answer: everything above is then unknown.
+    answered: bool = True
 
 
 def probe_manager_startup_age_conn(connection: SshConnection) -> ManagerStartupAgeProbeResult:
@@ -3072,16 +3115,15 @@ def probe_manager_startup_age_conn(connection: SshConnection) -> ManagerStartupA
     # steps it, and ps's elapsed time (now minus a start recorded before the
     # step, both wall clock) showed a 55 s old manager as 86577 s old.
     try:
-        proc = run_ssh(
+        proc = _run_script(
             connection,
             MANAGER_STARTUP_AGE_COMMAND,
-            check=False,
             timeout=REMOTE_STATE_PROBE_TIMEOUT_SECONDS,
         )
     except SshCommandTimeout:
-        return ManagerStartupAgeProbeResult(None, "manager startup age probe timed out")
+        return ManagerStartupAgeProbeResult(None, "manager startup age probe timed out", answered=False)
     if proc.returncode != 0:
-        return ManagerStartupAgeProbeResult(None, f"manager startup age probe failed (rc={proc.returncode})")
+        return ManagerStartupAgeProbeResult(None, f"manager startup age probe failed (rc={proc.returncode})", answered=False)
     ps_rows: list[str] = []
     handoff_log: list[str] = []
     now_text = ""
@@ -3096,7 +3138,7 @@ def probe_manager_startup_age_conn(connection: SshConnection) -> ManagerStartupA
     # ps's status is lost in the pipe (NetBSD 4's sh has no pipefail); a
     # listing that always includes this shell's own processes came back empty.
     if not ps_rows:
-        return ManagerStartupAgeProbeResult(None, "process listing failed")
+        return ManagerStartupAgeProbeResult(None, "process listing failed", answered=False)
     listing = "\n".join(ps_rows)
     running = acpd_running(listing)
     acpd = {
@@ -3150,7 +3192,7 @@ def _manager_startup_age(title: list[str], now_text: str) -> ManagerStartupAgePr
 DEVICE_HOSTNAME_PROBE_COMMAND = (
     'echo "hostname=$(/bin/hostname 2>/dev/null)"; '
     + PROCESS_SNAPSHOT_COMMAND
-    + ' 2>/dev/null | sed "s/^/ps=/"; '
+    + ' | sed "s/^/ps=/"; '
     'sed "s/^/hosts=/" /etc/hosts 2>/dev/null; '
     "sed -n 's/.*manager: hostname found: [^ ]* after \\([0-9]*\\) ms.*/found=\\1/p' "
     + RUNTIME_RAM_ROOT
@@ -3240,7 +3282,7 @@ def parse_device_hostname_probe(stdout: str) -> DeviceHostnameProbeResult:
 
 def probe_device_hostname_conn(connection: SshConnection) -> DeviceHostnameProbeResult:
     try:
-        proc = run_ssh(connection, DEVICE_HOSTNAME_PROBE_COMMAND, check=False, timeout=REMOTE_STATE_PROBE_TIMEOUT_SECONDS)
+        proc = _run_script(connection, DEVICE_HOSTNAME_PROBE_COMMAND, timeout=REMOTE_STATE_PROBE_TIMEOUT_SECONDS)
     except SshCommandTimeout:
         return DeviceHostnameProbeResult("", error="device hostname probe timed out")
     if proc.returncode != 0:
@@ -3285,15 +3327,13 @@ def read_runtime_payload_dir_conn(
     *,
     timeout_seconds: int = REMOTE_STATE_PROBE_TIMEOUT_SECONDS,
 ) -> str | None:
-    try:
-        smb_conf = read_active_smb_conf_conn(connection, timeout_seconds=timeout_seconds)
-    except Exception:
-        return None
-    return parse_active_payload_dir(smb_conf)
+    return parse_active_payload_dir(read_active_smb_conf_conn(connection, timeout_seconds=timeout_seconds))
 
 
 def read_runtime_log_tails_conn(connection: SshConnection, *, skip_data_disk: str | None = None) -> dict[str, str]:
-    """Tail the runtime logs; skip_data_disk, when given, is why the data-disk logs are not read."""
+    """Tail the runtime logs; skip_data_disk, when given, is why the data-disk
+    logs are not read. The first of those that times out ends their reading: a
+    disk that did not answer one would hold a process for each of the rest."""
     logs: dict[str, str] = {}
     for key, path in REMOTE_RUNTIME_RAM_LOG_PATHS.items():
         try:
@@ -3312,12 +3352,18 @@ def read_runtime_log_tails_conn(connection: SshConnection, *, skip_data_disk: st
         logs["remote_payload_log_dir"] = f"(unavailable: {e})"
     if payload_dir:
         logs["remote_payload_log_dir"] = payload_dir
+        timed_out = None
         for key, filename in REMOTE_PAYLOAD_LOG_FILENAMES.items():
+            if timed_out is not None:
+                logs[key] = f"(skipped: reading {timed_out} timed out)"
+                continue
             path = f"{payload_dir.rstrip('/')}/logs/{filename}"
             try:
                 logs[key] = read_remote_log_tail_conn(connection, path)
             except Exception as e:
                 logs[key] = f"(unavailable: {e})"
+                if isinstance(e, SshCommandTimeout):
+                    timed_out = filename
     else:
         logs.setdefault("remote_payload_log_dir", f"(unavailable from active {RUNTIME_SMB_CONF})")
     return logs
@@ -3351,11 +3397,13 @@ done
 
 
 def read_process_snapshot_conn(connection: SshConnection) -> str:
-    """Run PROCESS_SNAPSHOT_COMMAND; raises SshCommandTimeout when ps does not answer."""
+    """Run PROCESS_SNAPSHOT_COMMAND; raises SshCommandTimeout when ps does not
+    answer. A refusal stays in the listing, as in acpd.read_processes."""
     proc = run_ssh(
         connection,
         PROCESS_SNAPSHOT_COMMAND,
         check=False,
+        raise_no_answer=False,
         timeout=PROCESS_SNAPSHOT_TIMEOUT_SECONDS,
     )
     return proc.stdout or ""
@@ -3409,9 +3457,25 @@ def read_remote_command_conn(connection: SshConnection, command: str) -> str:
     return proc.stdout or ""
 
 
+# What the device says about its own flash, for an error it answered a write
+# there with: how /mnt/Flash is mounted (read-only, or not at all), how full it
+# is, and the kernel's last messages, whose wording for this flash is unknown.
+FLASH_EVIDENCE_COMMANDS = {
+    "remote_flash_mount": "/sbin/mount | sed -n '/ on \\/mnt\\/Flash /p'",
+    "remote_flash_space": "/bin/df -k /mnt/Flash",
+    "remote_kernel_messages": "/sbin/dmesg | /usr/bin/tail -n 40",
+}
+
+
 def read_disk_evidence_conn(connection: SshConnection, *, stop_at_failure: bool = False) -> dict[str, object]:
     """DISK_EVIDENCE_COMMANDS' output as debug fields (_read_evidence_conn)."""
     return _read_evidence_conn(connection, DISK_EVIDENCE_COMMANDS, stop_at_failure=stop_at_failure)
+
+
+def read_flash_evidence_conn(connection: SshConnection) -> dict[str, object]:
+    """FLASH_EVIDENCE_COMMANDS' output as debug fields, for a command about
+    to report its own error (_read_evidence_conn)."""
+    return _read_evidence_conn(connection, FLASH_EVIDENCE_COMMANDS, stop_at_failure=True)
 
 
 def _read_evidence_conn(

@@ -23,7 +23,7 @@ from timecapsulesmb.device.processes import (
     describe_uninterruptible,
     parse_ps_rows,
     ps_rows_command,
-    render_process_present_by_ucomm,
+    render_process_present,
     smbd_running,
 )
 
@@ -216,7 +216,7 @@ def test_describe_uninterruptible_names_the_sleepers_but_not_kernel_threads():
 ])
 def test_process_present_by_ucomm_reads_no_command_lines(tmp_path, shell, rows, list_fails, present):
     fake = FakePs(tmp_path, [process(row) for row in rows], list_fails=list_fails)
-    result = subprocess.run([shell, "-c", fake.install(render_process_present_by_ucomm("smbd"))], capture_output=True)
+    result = subprocess.run([shell, "-c", fake.install(render_process_present("smbd"))], capture_output=True)
 
     assert (result.returncode == 0) == present
     assert fake.command_reads() == []

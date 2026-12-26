@@ -4,7 +4,7 @@ import ipaddress
 import re
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TypeVar
@@ -107,13 +107,8 @@ from timecapsulesmb.device.disk_errors import (
     disk_errors_explain,
     disk_errors_in,
     DISK_FAILING_WAY_OUT,
-    DISK_CHECK_STALL_WAIT,
-    DISK_NOT_RESPONDING_WAY_OUT,
-    KERNEL_MEMORY_LOW_WAY_OUT,
     disk_check_running_message,
     disk_failing_message,
-    disk_stall_code,
-    disk_stall_message,
     kernel_evidence,
     read_disk_errors_conn,
     read_disk_inventory_conn,
@@ -138,13 +133,16 @@ from timecapsulesmb.device.migration_jobs import find_legacy_databases, probe_mi
 from timecapsulesmb.device import acpd, dhcp6_release
 from timecapsulesmb.device.diskd import handoff_log_fields
 from timecapsulesmb.device.errors import DeviceRestartingError
+from timecapsulesmb.device.held_up import HeldUp, held_up
 from timecapsulesmb.device.processes import (
     LOCK_WAIT_READ_SECONDS,
     STUCK_SLEEP_SECONDS,
     StuckProcess,
+    cannot_fork_line,
     disk_io_stalls,
     disk_jobs_running,
-    kernel_memory_waits,
+    is_disk_format,
+    listing_complete,
     manager_unnamed_stuck_count,
     parse_ps_rows,
     read_lock_waits,
@@ -168,9 +166,12 @@ from timecapsulesmb.device.probe import (
     MDNS_REGISTRATION_STATE_UNAVAILABLE,
     MDNS_REGISTRATIONS_DEGRADED,
     MDNS_REGISTRATIONS_STILL_STARTING,
+    PROCESS_LIST_FAILED,
+    ProbedDeviceState,
     ReadinessProbeResult,
     RUNTIME_RAM_ROOT,
     RUNTIME_SMB_CONF,
+    SMBD_PROBE_TIMED_OUT,
     RuntimeNamingIdentityProbeResult,
     UsbPrinterProbeResult,
     apple_bonjour_host_label,
@@ -218,7 +219,7 @@ from timecapsulesmb.discovery.models import normalize_airport_mac
 
 from timecapsulesmb.integrations.acp import ACP_PORT
 from timecapsulesmb.transport.local import connect_answered, scoped_tcp_connect_errors
-from timecapsulesmb.transport.errors import TransportError, transport_error_code
+from timecapsulesmb.transport.errors import SshCannotForkError, SshConnectionLostError, TransportError, transport_error_code
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, ssh_local_forward
 
 
@@ -263,6 +264,7 @@ NATIVE_NBNS_NOT_READY = "not_ready"
 NATIVE_NBNS_OFF = "off"
 NATIVE_NBNS_OFF_STATES = frozenset({"none", "disabled", "waiting"})
 TRANSIENT_SMBD_READINESS_FAILURES = {
+    PROCESS_LIST_FAILED,
     "managed smbd parent process is not running",
     MANAGER_UNREADABLE,
     *SMBD_DUAL_STACK_FAILURES,
@@ -279,11 +281,12 @@ SMBD_NOT_STAGED_FAILURES = {
     "active smb.conf xattr_tdb:file is not persistent disk storage",
     "one or more managed share volumes are not mounted",
     "manager is not running for managed runtime",
-    "managed smbd readiness probe timed out",
+    SMBD_PROBE_TIMED_OUT,
     "device Samba version unavailable (managed runtime smbd binary missing)",
 }
 STARTING_SMBD_READINESS_FAILURES = TRANSIENT_SMBD_READINESS_FAILURES | SMBD_NOT_STAGED_FAILURES
 TRANSIENT_MDNS_READINESS_FAILURES = {
+    PROCESS_LIST_FAILED,
     "discovery process is not running",
     DISCOVERY_UNREADABLE,
     "discovery NBNS state is not available yet",
@@ -295,6 +298,7 @@ TRANSIENT_MDNS_READINESS_FAILURES = {
     MDNS_REGISTRATIONS_DEGRADED,
 }
 TRANSIENT_RSYNC_READINESS_FAILURES = {
+    PROCESS_LIST_FAILED,
     "persistent rsync binary is missing",
     "persistent rsync config is missing",
     "managed rsync binary is missing from RAM",
@@ -401,6 +405,12 @@ DOCTOR_PAYLOAD_MISSING_FROM_DISK_MESSAGE = "active smb.conf xattr_tdb:file paren
 DOCTOR_STARTUP_WINDOW_SECONDS = 180
 
 
+def cannot_start_programs_result(exc: SshCannotForkError) -> CheckResult:
+    """The verdict for a read refused twice (acpd.ask_twice), in the words the
+    process listing's own refusal gets."""
+    return _held_up_result(HeldUp(cannot_fork=exc.output.splitlines()[-1].strip()))
+
+
 def _run_doctor_retryable_check(
     run_attempt: Callable[[], T],
     should_retry: Callable[[T], bool],
@@ -408,14 +418,14 @@ def _run_doctor_retryable_check(
     retry_delays: tuple[int, ...] = DOCTOR_TRANSIENT_RETRY_DELAYS,
     before_retry: Callable[[T, int], None] | None = None,
 ) -> T:
-    result = run_attempt()
+    result = acpd.ask_twice(run_attempt)
     for retry_delay in retry_delays:
         if not should_retry(result):
             break
         if before_retry is not None:
             before_retry(result, retry_delay)
         _clock.sleep(retry_delay)
-        result = run_attempt()
+        result = acpd.ask_twice(run_attempt)
     return result
 
 
@@ -2554,6 +2564,8 @@ WIFI_CLIENT_NOTE = "the device reaches its network over Wi-Fi rather than an Eth
 # out, whose `wifi_client` detail picks the cause it names.
 DOCTOR_CODE_WIFI_CLIENT = "wifi_client"
 DOCTOR_CODE_PROCESS_LISTING_TIMED_OUT = "process_listing_timed_out"
+# The listing came back, but not all of it (ProcessSnapshotState.complete).
+DOCTOR_CODE_PROCESS_LIST_UNREADABLE = "process_list_unreadable"
 
 
 def _record_wifi_client(sink: DoctorSink, on_wifi: bool | None) -> None:
@@ -2564,11 +2576,22 @@ def _record_wifi_client(sink: DoctorSink, on_wifi: bool | None) -> None:
 
 
 def _doctor_check_stuck_processes(target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> ProcessSnapshotState:
-    """List the device's processes before any check touches the data disk."""
+    """List the device's processes before any check touches the data disk. A
+    device that cannot start one, asked twice (acpd.reread_after_cannot_fork),
+    is the whole verdict (ProcessSnapshotState.cannot_start_programs): every
+    later check starts more of them, and would call what it cannot read
+    missing or broken. A listing that lost its end is read again too; what it
+    does not show may still run (ProcessSnapshotState.complete)."""
     if not remote.remote_checks_enabled:
         return ProcessSnapshotState()
+
+    def read() -> str:
+        return acpd.reread_after_cannot_fork(lambda: read_process_snapshot_conn(target.connection))
+
     try:
-        snapshot = read_process_snapshot_conn(target.connection)
+        snapshot = read()
+        if not listing_complete(snapshot) and not cannot_fork_line(snapshot):
+            snapshot = read()
     except SshCommandTimeout as e:
         # The table alone never waits: it names a process the listing may
         # have waited for, asleep in the kernel holding its memory map.
@@ -2601,9 +2624,16 @@ def _doctor_check_stuck_processes(target: DoctorTarget, remote: RemoteAccess, si
     except Exception as e:
         if sink.debug_fields is not None:
             sink.debug_fields["remote_process_snapshot_error"] = f"{type(e).__name__}: {e}"
+        _add_process_list_unreadable(sink)
         return ProcessSnapshotState()
     if sink.debug_fields is not None:
         sink.debug_fields["remote_process_snapshot"] = limit_remote_log_tail(snapshot.rstrip() or "(empty)")
+    held = held_up(snapshot, preflight=True)
+    if held is not None and held.cannot_fork:
+        sink.add(_held_up_result(held))
+        return ProcessSnapshotState(snapshot=snapshot, cannot_start_programs=True)
+    if not listing_complete(snapshot):
+        _add_process_list_unreadable(sink)
     on_wifi = wifi_client(snapshot)
     _record_wifi_client(sink, on_wifi)
     if on_wifi:
@@ -2621,29 +2651,28 @@ def _doctor_check_stuck_processes(target: DoctorTarget, remote: RemoteAccess, si
         _doctor_list_file_locks(target, sink, disk=not stuck)
     if sink.debug_fields is not None:
         _doctor_record_kern_limits(target, sink)
+    # A disk check or a format still running explains a volume that is missing
+    # meanwhile; a stuck one is the disk verdict below.
+    stuck_pids = {process.pid for process in stuck}
+    jobs = [process for process in disk_jobs_running(snapshot) if process.pid not in stuck_pids]
     # The manager's title names the four longest and counts the rest.
     unnamed = manager_unnamed_stuck_count(snapshot)
-    disk_stalls = tuple(disk_io_stalls(snapshot))
     if stuck:
         details = _stuck_details(stuck)
         more = ""
         if unnamed:
             details["stuck_processes_unnamed"] = unnamed
             more = f"; and {unnamed} more the device's manager counts but does not name"
-        # One that waits for the disk itself explains the rest and the ACPd
-        # check's silence too (_doctor_check_apple_acpd). Without one, a wait
-        # for kernel memory says what is missing, as the preflight refuses it
-        # (processes.preflight_stalls); any other wait names no cause, and a
-        # disk is the likeliest.
-        stalls = disk_stalls or tuple(kernel_memory_waits(stuck))
-        if stalls:
-            sink.add(_stall_result(stuck, details, stalls=stalls, more=more))
+        # What the preflights refuse is named as they name it, and explains
+        # the rest; any other wait names no cause, and a disk is the likeliest.
+        if held is not None:
+            sink.add(_held_up_result(held, stuck, details, more=more, disk_work=bool(jobs)))
         else:
             sink.add(CheckResult(
                 "FAIL",
                 f"device processes are blocked in the kernel without making progress: {_stuck_list(stuck, more)}. "
-                "A disk operation is not completing (a failing disk or a kernel I/O stall); "
-                "if this does not clear, power-cycle the device",
+                "A disk operation is not completing (a failing disk or a kernel I/O stall). "
+                f"{AFTER_DISK_WORK + 'if' if jobs else 'If'} this does not clear, power-cycle the device",
                 details,
             ))
     # Nothing on the device ends a lock wait. The waiter's registers above say
@@ -2657,22 +2686,25 @@ def _doctor_check_stuck_processes(target: DoctorTarget, remote: RemoteAccess, si
                 f"Samba has waited at least {STUCK_SLEEP_SECONDS // 60} minutes for a file lock "
                 f"(PID{'s' if len(waiting) > 1 else ''} {', '.join(map(str, waiting))}); "
                 "the Mac it serves gets no answers, so its backups and open files hang, until the lock "
-                "is released. Restart the device to clear it",
+                f"is released. {AFTER_DISK_WORK + 'restart' if jobs else 'Restart'} the device to clear it",
                 {"smbd_lock_waits": waiting},
             )
         )
-    # A disk check still running explains a volume that is missing meanwhile;
-    # a stuck one is the disk verdict above.
-    stuck_pids = {process.pid for process in stuck}
-    running = [process for process in disk_jobs_running(snapshot) if process.pid not in stuck_pids]
+    formats = [process for process in jobs if is_disk_format(process.ucomm)]
+    running = [process for process in jobs if process not in formats]
+    if formats:
+        sink.add(CheckResult(
+            "INFO", f"{disk_check_running_message(formats)} Run Checkup again once it finishes",
+            {"code": ErrorCode.DISK_FORMAT_RUNNING, "disk_checks_running": [process.describe() for process in formats]},
+        ))
     if running:
         sink.add(CheckResult(
             "INFO",
-            disk_check_running_message(running),
+            f"{disk_check_running_message(running)} Run Checkup again once it finishes",
             {"code": DOCTOR_CODE_DISK_CHECK_RUNNING, "programs": ", ".join(sorted({p.ucomm for p in running})),
              "disk_checks_running": [process.describe() for process in running]},
         ))
-    return ProcessSnapshotState(stuck=stuck, snapshot=snapshot, disk_stalls=disk_stalls)
+    return ProcessSnapshotState(stuck=stuck, snapshot=snapshot, disk_stalls=tuple(disk_io_stalls(snapshot)))
 
 
 def _stuck_details(stuck: Iterable[StuckProcess]) -> dict[str, object]:
@@ -2685,38 +2717,42 @@ def _stuck_list(stuck: Iterable[StuckProcess], more: str = "") -> str:
     return "; ".join(process.describe() for process in stuck) + more
 
 
-# The codes of _stall_result: a verdict whose restart comes before the
-# disk-not-mounting and diskd handoff verdicts.
+# The codes of _held_up_result for stuck processes: a verdict whose restart
+# comes before the disk-not-mounting and diskd handoff verdicts.
 _STALL_RESULT_CODES = (ErrorCode.DISK_NOT_RESPONDING, ErrorCode.KERNEL_MEMORY_LOW)
+AFTER_DISK_WORK = "Once the device has finished its work on the disk, "
 
 
-def _stall_result(
-    stuck: Iterable[StuckProcess], details: dict[str, object], *, stalls: Iterable[StuckProcess] | None = None,
-    more: str = "",
+def _add_process_list_unreadable(sink: DoctorSink) -> None:
+    sink.add(CheckResult(
+        "WARN", "the device's process list could not be read in full, so a disk check or a stuck process may have been "
+        "missed; run Checkup again", {"code": DOCTOR_CODE_PROCESS_LIST_UNREADABLE},
+    ))
+
+
+def _held_up_result(
+    held: HeldUp, stuck: Iterable[StuckProcess] = (), details: Mapping[str, object] | None = None, *, more: str = "",
+    disk_work: bool = False,
 ) -> CheckResult:
-    """The verdict for the stuck processes that hold up work (`stalls`, all
-    of `stuck` unless given): processes.disk_io_stalls, or without one the
-    waits for kernel memory. Its words, way out and code follow the
-    preflight's rule (disk_stall_code). Stalls that all wait for kernel memory
-    are kernel_memory_low, as the commands' refusals are, so nothing counting
-    Checkup's codes counts them as a disk. A stuck disk checker keeps
-    disk_not_responding with `disk_check`, which gives a running repair a few
-    more minutes before the unplug in the app."""
-    stuck = tuple(stuck)
-    stalls = stuck if stalls is None else tuple(stalls)
-    code = disk_stall_code(stalls)
-    if code == ErrorCode.KERNEL_MEMORY_LOW:
-        way_out, fields = KERNEL_MEMORY_LOW_WAY_OUT, {"code": ErrorCode.KERNEL_MEMORY_LOW}
-    elif code == ErrorCode.DISK_CHECK_NOT_RESPONDING:
-        way_out = f"{DISK_CHECK_STALL_WAIT} {DISK_NOT_RESPONDING_WAY_OUT}"
+    """The verdict on what holds the device up (device.held_up), with the
+    words and code of the commands' refusals, so nothing counting Checkup's
+    codes counts a wait for kernel memory as a disk. `stuck` is every stuck
+    process, for the line. A stuck disk checker keeps disk_not_responding with
+    `disk_check`, which gives a running repair a few more minutes before the
+    unplug in the app. `disk_work`: a disk check or a format runs, which may be
+    what uses the memory up, and which a restart would cut off."""
+    fields: dict[str, object] = {"code": held.code}
+    if held.code == ErrorCode.DISK_CHECK_NOT_RESPONDING:
         fields = {"code": ErrorCode.DISK_NOT_RESPONDING, "disk_check": True}
-    else:
-        way_out, fields = DISK_NOT_RESPONDING_WAY_OUT, {"code": ErrorCode.DISK_NOT_RESPONDING}
-    return CheckResult(
-        "FAIL",
-        f"{disk_stall_message(stalls)} Stuck: {_stuck_list(stuck, more)}. {way_out}",
-        {**details, **fields},
-    )
+    stuck = tuple(stuck)
+    shown = f" Stuck: {_stuck_list(stuck, more)}." if stuck else ""
+    if held.cannot_fork:
+        fields.update(held.fields)
+    way_out = held.way_out
+    if disk_work and held.code == ErrorCode.KERNEL_MEMORY_LOW:
+        fields["disk_work"] = True
+        way_out = f"{AFTER_DISK_WORK}{way_out[:1].lower()}{way_out[1:]}"
+    return CheckResult("FAIL", f"{held.message}{shown} {way_out}", {**(details or {}), **fields})
 
 
 def _doctor_record_kern_limits(target: DoctorTarget, sink: DoctorSink) -> None:
@@ -2842,14 +2878,18 @@ def _doctor_check_apple_acpd(
     reads no disk and no setting, so every check after it would only restate
     it. With smbd still running, the checks after it say how sharing is. A
     stuck disk while Samba is off is the whole verdict the same way
-    (_disk_stall_stops). A restart under way,
+    (_disk_stall_stops), and so is a device that cannot start a process by the
+    second listing: its own acp could not be asked. A restart under way,
     such as another command's, is one FAIL that stops doctor: the device is
     about to go down."""
     if not remote.remote_checks_enabled or processes.timed_out or processes.snapshot is None:
         return StepDecision()
     disk_stalls, listing = processes.disk_stalls, processes.snapshot
     try:
-        problems = acpd.acpd_problems(target.connection, processes.snapshot, network_reading=network_reading)
+        problems = acpd.ask_twice(
+            lambda: acpd.acpd_problems(target.connection, processes.snapshot, network_reading=network_reading))
+    except SshCannotForkError:
+        raise
     except TransportError as exc:
         # No finding, but the debug log says why the ACPd checks did not finish.
         if sink.debug_fields is not None:
@@ -2865,11 +2905,15 @@ def _doctor_check_apple_acpd(
             sink.debug_fields.update(problem.details)
     if not disk_stalls and acpd.disk_stall_could_explain(problems):
         listing = acpd.read_processes(target.connection)
-        disk_stalls = tuple(disk_io_stalls(listing))
-        if disk_stalls:
+        held = held_up(listing)
+        if held is not None:
             if sink.debug_fields is not None:
                 sink.debug_fields["remote_process_snapshot_after_acpd"] = limit_remote_log_tail(listing.rstrip())
-            sink.add(_stall_result(disk_stalls, _stuck_details(disk_stalls)))
+            held = replace(held, disk_check=True)
+            sink.add(_held_up_result(held, held.stalls, _stuck_details(held.stalls) if held.stalls else None))
+            if held.cannot_fork:
+                return StepDecision(stop=True)
+            disk_stalls = held.stalls
     if disk_stalls:
         problems = [problem for problem in problems if problem.code not in acpd.DISK_STALL_PROBLEMS]
     for problem in problems:
@@ -2963,7 +3007,9 @@ def _doctor_check_deployed_config(target: DoctorTarget, remote: RemoteAccess, si
         return StepDecision()
 
     try:
-        config_present = flash_runtime_config_present_conn(target.connection)
+        config_present = acpd.ask_twice(lambda: flash_runtime_config_present_conn(target.connection))
+    except (SshCannotForkError, SshConnectionLostError):
+        raise
     except Exception as e:
         sink.add(CheckResult("FAIL", f"deployed payload config probe failed; reboot the device and rerun doctor: {e}"))
         return StepDecision(stop=True)
@@ -2991,7 +3037,9 @@ def _doctor_check_deployed_version(target: DoctorTarget, remote: RemoteAccess, s
         return DeployedVersionDecision()
 
     try:
-        deployed_version = read_deployed_version_conn(target.connection)
+        deployed_version = acpd.ask_twice(lambda: read_deployed_version_conn(target.connection))
+    except (SshCannotForkError, SshConnectionLostError):
+        raise
     except Exception as e:
         sink.add(CheckResult("FAIL", f"deployed payload version probe failed; reboot the device and rerun doctor: {e}"))
         return DeployedVersionDecision(stop=True)
@@ -3094,7 +3142,9 @@ def _doctor_check_runtime_ram_root(target: DoctorTarget, remote: RemoteAccess, s
         return StepDecision()
 
     try:
-        runtime_ram_root_present = runtime_ram_root_present_conn(target.connection)
+        runtime_ram_root_present = acpd.ask_twice(lambda: runtime_ram_root_present_conn(target.connection))
+    except (SshCannotForkError, SshConnectionLostError):
+        raise
     except Exception as e:
         sink.add(CheckResult("FAIL", f"managed runtime directory check failed: {e}"))
         return StepDecision(stop=True)
@@ -3118,11 +3168,17 @@ def _doctor_probe_startup_age(
 ) -> ManagerStartupAgeProbeResult | None:
     if not remote.remote_checks_enabled:
         return None
-    try:
-        probe = probe_manager_startup_age_conn(target.connection)
-    except Exception as e:
-        if sink.debug_fields is not None:
-            sink.debug_fields["manager_startup_age_error"] = f"{type(e).__name__}: {e}"
+    probe = None
+    # Twice: without the manager's age Checkup cannot tell a device that is
+    # still starting from one that is broken.
+    for _attempt in range(2):
+        try:
+            probe = probe_manager_startup_age_conn(target.connection)
+            break
+        except Exception as e:
+            if sink.debug_fields is not None:
+                sink.debug_fields["manager_startup_age_error"] = f"{type(e).__name__}: {e}"
+    if probe is None:
         return None
     if sink.debug_fields is not None:
         sink.debug_fields["manager_startup_age"] = {
@@ -3136,7 +3192,7 @@ def _doctor_probe_startup_age(
             "unmounted_since": probe.unmounted_since,
             "listener_waits": [f"{w.program}:{w.family}:{w.until}" for w in probe.listener_waits],
         }
-    return probe
+    return probe if probe.answered else None
 
 
 def _doctor_refresh_payload_problems(
@@ -3311,7 +3367,7 @@ def _doctor_check_disk_mounting(manager: ManagerStartupAgeProbeResult | None, si
     """A disk has not mounted for 10 minutes and no other holds the Samba
     files: file sharing is off until a restart, so this is the whole verdict;
     what follows only restates it. A disk already reported as not responding,
-    or a process waiting for kernel memory (_stall_result), comes first: this
+    or a process waiting for kernel memory (_held_up_result), comes first: this
     one's Disk Repair refuses to start beside either, and that verdict's
     restart is the way out to follow."""
     if manager is None or manager.unmounted_since is None:
@@ -3435,8 +3491,7 @@ def _doctor_check_legacy_metadata(
     sink.add(CheckResult(
         "INFO",
         f"older Samba metadata is not fully migrated yet ({', '.join(found)}): some Mac metadata may not be visible "
-        "over SMB. Install / Update Samba migrates it once every disk that held it is connected and the device "
-        "has enough free memory",
+        "over SMB. Install / Update Samba migrates it once every disk that held it is connected",
         details={"code": DOCTOR_CODE_LEGACY_METADATA_PENDING, "databases": len(found)},
     ))
 
@@ -3454,7 +3509,7 @@ def _doctor_check_in_memory_volumes(target: DoctorTarget, disks: tuple[MaStDiskS
     rejected (device.wipe.read_in_memory_volumes_conn): MaSt lists them, but
     the next restart takes them and everything on them. Reads the manager's
     log in RAM, and a disk only when the log flags it."""
-    check = read_in_memory_volumes_conn(target.connection, disks)
+    check = acpd.ask_twice(lambda: read_in_memory_volumes_conn(target.connection, disks))
     if sink.debug_fields is not None:
         sink.debug_fields["erase_log"] = check.debug()
     for disk, partition in check.flagged:
@@ -3510,7 +3565,7 @@ def _doctor_check_disks_without_hfs(target: DoctorTarget, disks: tuple[MaStDiskS
                 details={"code": ErrorCode.DISK_SIZE_MISREPORTED, **details, "size_mib": disk.size_mib},
             ))
             continue
-        verdict = read_gpt_verdict_conn(target.connection, disk.device)
+        verdict = acpd.ask_twice(lambda: read_gpt_verdict_conn(target.connection, disk.device))
         if verdict.kind == "apple_hfs":
             continue
         found = gpt_verdict_description(verdict)
@@ -3534,7 +3589,7 @@ def _doctor_check_runtime_naming_identity(target: DoctorTarget, remote: RemoteAc
         return RuntimeNamingState(identity=None)
 
     try:
-        identity = probe_remote_runtime_naming_identity_conn(target.connection)
+        identity = acpd.ask_twice(lambda: probe_remote_runtime_naming_identity_conn(target.connection))
         if sink.debug_fields is not None:
             sink.debug_fields["runtime_naming_identity"] = {
                 "system_name": identity.system_name,
@@ -3545,23 +3600,33 @@ def _doctor_check_runtime_naming_identity(target: DoctorTarget, remote: RemoteAc
                 "netbios_name": identity.netbios_name,
             }
         return RuntimeNamingState(identity=identity)
+    except (SshCannotForkError, SshConnectionLostError):
+        raise
     except Exception as e:
         sink.add(CheckResult("WARN", f"runtime naming identity probe skipped: {e}"))
         return RuntimeNamingState(identity=None)
 
 
 def _doctor_check_device_compatibility(inputs: DoctorInputs, target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> str | None:
-    """Report whether the device is supported; return the MAC the probe read."""
+    """Report whether the device is supported; return the MAC the probe read.
+    A device that could not start the probe's commands, or lost the session,
+    twice says nothing about its model: that is raised (run_doctor_checks)."""
     if not remote.remote_checks_enabled:
         return None
     if _acpd_silent(sink):
         sink.add(CheckResult("SKIP", f"device compatibility not checked: {ACPD_SILENT_REASON}"))
         return None
 
-    try:
+    def probe() -> ProbedDeviceState:
         # The login check got through, so this program's own look at port 22
         # has nothing to add; one that this Mac refuses would contradict it.
-        probed_state = inputs.precomputed_probe_state or probe_connection_state(target.connection, ssh_works=True)
+        state = probe_connection_state(target.connection, ssh_works=True)
+        if isinstance(state.probe_result.failure, (SshCannotForkError, SshConnectionLostError)):
+            raise state.probe_result.failure
+        return state
+
+    try:
+        probed_state = inputs.precomputed_probe_state or acpd.ask_twice(probe)
         probe_result = probed_state.probe_result
         compatibility = probed_state.compatibility
         if sink.debug_fields is not None and probe_result.ssh_authenticated:
@@ -3573,6 +3638,8 @@ def _doctor_check_device_compatibility(inputs: DoctorInputs, target: DoctorTarge
         else:
             sink.add(CheckResult("FAIL", render_compatibility_message(compatibility)))
         return probe_result.airport_mac if probe_result.ssh_authenticated else None
+    except (SshCannotForkError, SshConnectionLostError):
+        raise
     except Exception as e:
         sink.add(CheckResult("FAIL", f"device compatibility check failed: {e}"))
         return None
@@ -3678,7 +3745,7 @@ def _doctor_check_device_hostname(target: DoctorTarget, remote: RemoteAccess, si
     """
     if not remote.remote_checks_enabled:
         return
-    probe = probe_device_hostname_conn(target.connection)
+    probe = acpd.ask_twice(lambda: probe_device_hostname_conn(target.connection))
     if probe.error:
         sink.add(CheckResult("FAIL", f"could not read the device hostname: {probe.error}"))
         return
@@ -3754,7 +3821,11 @@ def _doctor_check_managed_smbd(
         fallback_pass_message="managed smbd is ready",
         fallback_fail_message=f"managed smbd is not ready ({smbd_probe.detail})",
     )
-    return not set(_readiness_failure_details(smbd_probe)) & TRANSIENT_SMBD_READINESS_FAILURES
+    failures = set(_readiness_failure_details(smbd_probe))
+    if failures & {PROCESS_LIST_FAILED, SMBD_PROBE_TIMED_OUT}:
+        return None
+    # The manager's line says nothing about smbd, which has lines of its own.
+    return not failures & (TRANSIENT_SMBD_READINESS_FAILURES - {MANAGER_UNREADABLE})
 
 
 @dataclass(frozen=True)
@@ -3834,8 +3905,11 @@ def _doctor_wait_for_startup(
                 or _readiness_probe_retryable(mdns, TRANSIENT_MDNS_READINESS_FAILURES)
                 or rsync_starting(rsync))
 
-    smbd, mdns = probe_managed_smbd_conn(target.connection), probe_managed_mdns_conn(target.connection)
-    rsync = None if verdicts.lasting().rsync else probe_managed_rsync_conn(target.connection)
+    def look(probe: Callable[[SshConnection], ReadinessProbeResult]) -> ReadinessProbeResult:
+        return acpd.ask_twice(lambda: probe(target.connection))
+
+    smbd, mdns = look(probe_managed_smbd_conn), look(probe_managed_mdns_conn)
+    rsync = None if verdicts.lasting().rsync else look(probe_managed_rsync_conn)
     rounds = 1
     waiting = verdict = False
     while settling(smbd, mdns, rsync):
@@ -3859,13 +3933,13 @@ def _doctor_wait_for_startup(
             verdict = True
             break
         if _readiness_probe_retryable(smbd, STARTING_SMBD_READINESS_FAILURES):
-            smbd = probe_managed_smbd_conn(target.connection)
+            smbd = look(probe_managed_smbd_conn)
         if _readiness_probe_retryable(mdns, TRANSIENT_MDNS_READINESS_FAILURES):
-            mdns = probe_managed_mdns_conn(target.connection)
+            mdns = look(probe_managed_mdns_conn)
         if verdicts.lasting().rsync:
             rsync = None
         elif rsync_starting(rsync):
-            rsync = probe_managed_rsync_conn(target.connection)
+            rsync = look(probe_managed_rsync_conn)
         rounds += 1
     if waiting:
         sink.stage(DOCTOR_STAGE_FINISH_CHECKS)
@@ -4128,7 +4202,7 @@ def _doctor_check_active_smb_conf(target: DoctorTarget, remote: RemoteAccess, si
         return SmbConfigState(text=None, reason=remote.active_smb_conf_reason)
 
     try:
-        active_smb_conf = read_active_smb_conf_conn(target.connection)
+        active_smb_conf = acpd.ask_twice(lambda: read_active_smb_conf_conn(target.connection))
         if not active_smb_conf.strip():
             reason = "active smb.conf unavailable"
         else:
@@ -4143,6 +4217,8 @@ def _doctor_check_active_smb_conf(target: DoctorTarget, remote: RemoteAccess, si
                 details={"code": DOCTOR_CODE_DEBUG_LOGGING_ON},
             ))
         return SmbConfigState(text=active_smb_conf, reason=reason)
+    except (SshCannotForkError, SshConnectionLostError):
+        raise
     except Exception as e:
         sink.add(CheckResult("WARN", f"xattr_tdb:file check skipped: {e}"))
         return SmbConfigState(text=None, reason=str(e))

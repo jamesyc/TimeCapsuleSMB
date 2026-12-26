@@ -15,17 +15,25 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.acp_replies import acp_key, acp_ran, failed_get, plist
+from tests.acp_replies import acp_key, acp_ran, ended_at_deadline, failed_get, plist, program_ran
 from tests.disk_lists import (
-    USB_BLANK, found_text, list_of, listed_disk, mast_text, read_of, read_text,
+    USB_BLANK,
+    found_text,
+    list_of,
+    listed_disk,
+    mast_text,
+    read_of,
+    read_text,
 )
 
 from tests.device_ps import ps_row, stuck_stop_output
 from timecapsulesmb.app.confirmations import build_confirmation
 from timecapsulesmb.app.ops import OPERATION_PARAMS
 from timecapsulesmb.app.recovery import recovery_for
+from timecapsulesmb.app.stage_policy import stage_policy
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device import wipe
+from timecapsulesmb.device.command import SSH_MARGIN_SECONDS, ProgramNotStarted
 from timecapsulesmb.device.storage import (
     DiskdRpcReply,
     MaStDiskSnapshot,
@@ -38,13 +46,22 @@ from timecapsulesmb.device.storage import (
     seagate_disk_failed,
 )
 from timecapsulesmb.device.errors import DeviceError
+from timecapsulesmb.device.probe import AirportIdentityProbeResult
+from timecapsulesmb.device.processes import PS_LISTING_END
 from timecapsulesmb.services import storage as storage_service
 from timecapsulesmb.services import wipe_disk
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.deploy import DeployDeviceError, mast_no_volume_error, select_deploy_payload_home
 from timecapsulesmb.services.maintenance import SharingRestart, reboot_and_restart_sharing
 from timecapsulesmb.services.reboot import RebootFlowError
-from timecapsulesmb.transport.errors import SshConnectTimeout, SshNetworkError
+from timecapsulesmb.transport import ssh as ssh_transport
+from timecapsulesmb.transport.errors import (
+    CANNOT_START_PROGRAMS_MESSAGE,
+    SshCannotForkError,
+    SshConnectionLostError,
+    SshConnectTimeout,
+    SshNetworkError,
+)
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection
 
 
@@ -209,12 +226,13 @@ class WipeScriptTests(unittest.TestCase):
     """The script runs in sh with fakes for drvctl and dd, so the target
     check, the record counts and the report are the real ones."""
 
-    def run_script(self, *, drvctl: str, dd_records: str | None = None, dd_exit: int = 0) -> str:
+    def run_script(self, *, drvctl: str, dd_records: str | None = None, dd: str = "exit 0", drvctl_end: str = "") -> str:
+        """`dd` ends each fake dd, and `drvctl_end` the fake drvctl."""
         offsets = wipe.wipe_offsets(TWO_TB)
         script = wipe.render_wipe_script("sd0", 2, TWO_TB, offsets)
         with tempfile.TemporaryDirectory() as tmp:
             fake_drvctl = Path(tmp) / "drvctl"
-            fake_drvctl.write_text(f"#!/bin/sh\ncat <<'EOF'\n{drvctl}EOF\n")
+            fake_drvctl.write_text(f"#!/bin/sh\ncat <<'EOF'\n{drvctl}EOF\n{drvctl_end}\n")
             fake_dd = Path(tmp) / "dd"
             log = Path(tmp) / "dd.log"
             records = dd_records or '"$count"'
@@ -223,7 +241,7 @@ class WipeScriptTests(unittest.TestCase):
                 f'echo "$*" >> {log}\n'
                 'for arg; do case "$arg" in count=*) count=${arg#count=} ;; esac; done\n'
                 f'echo "{records}+0 records in" >&2; echo "{records}+0 records out" >&2\n'
-                f"exit {dd_exit}\n"
+                f"{dd}\n"
             )
             for fake in (fake_drvctl, fake_dd):
                 fake.chmod(0o755)
@@ -257,9 +275,40 @@ class WipeScriptTests(unittest.TestCase):
         self.assertEqual(wipe.check_wipe_output(output, wipe.wipe_offsets(TWO_TB)).reason, "short_write")
 
     def test_a_failing_dd_stops_after_the_first_end(self) -> None:
-        output = self.run_script(drvctl=drvctl_output("0x200", "0xe8e088b0"), dd_exit=1)
+        output = self.run_script(drvctl=drvctl_output("0x200", "0xe8e088b0"), dd="exit 1")
         self.assertEqual(wipe.check_wipe_output(output, wipe.wipe_offsets(TWO_TB)).reason, "write_failed")
         self.assertEqual(len(self.dd_calls), 1)
+
+    def test_only_dd_s_own_failure_is_about_the_disk(self) -> None:
+        # At either end. sh's words for a program without memory come with
+        # status 2; the kernel kills a dd that it can give no more.
+        for dd, reason in (("echo 'sh: /bin/dd: not enough memory' >&2; exit 2", "cannot_start"),
+                           ("kill -KILL $$", "no_response"),
+                           ("echo 'dd: /dev/rsd0c: Input/output error' >&2; exit 1", "write_failed")):
+            for end, calls in (("head", 1), ("tail", 2)):
+                with self.subTest(dd=dd, end=end):
+                    output = self.run_script(drvctl=drvctl_output("0x200", "0xe8e088b0"),
+                                             dd=dd if end == "head" else f'case "$*" in *seek=*) {dd} ;; esac')
+                    self.assertEqual(wipe.check_wipe_output(output, wipe.wipe_offsets(TWO_TB)).reason, reason)
+                    self.assertEqual(len(self.dd_calls), calls)
+
+    def test_a_size_the_device_could_not_read_for_want_of_memory_is_no_changed_disk(self) -> None:
+        output = self.run_script(drvctl="", drvctl_end="echo 'sh: /sbin/drvctl: not enough memory' >&2; exit 2")
+        self.assertEqual(wipe.check_wipe_output(output, wipe.wipe_offsets(TWO_TB)).reason, "cannot_start")
+        self.assertEqual(self.dd_calls, [])
+
+    def test_sh_stops_the_script_where_it_cannot_fork(self) -> None:
+        # It says so in its last line, whatever the script was at.
+        offsets = wipe.wipe_offsets(TWO_TB)
+        whole = self.run_script(drvctl=drvctl_output("0x200", "0xe8e088b0"))
+        for at in ("tcapsule-wipe: head\n", "tcapsule-wipe: tail\n", "tcapsule-wipe: tail exit 0\n"):
+            stopped = whole[:whole.index(at) + len(at)]
+            with self.subTest(at=at):
+                self.assertEqual(wipe.check_wipe_output(f"{stopped}sh: Cannot fork\n", offsets).reason, "cannot_start")
+                self.assertEqual(wipe.check_wipe_output(stopped, offsets).reason, "no_response")
+        # One before the wipe, which the stop got past, explains nothing after it.
+        failed = self.run_script(drvctl=drvctl_output("0x200", "0xe8e088b0"), dd="exit 1")
+        self.assertEqual(wipe.check_wipe_output(f"sh: Cannot fork\n{failed}", offsets).reason, "write_failed")
 
     def test_no_report_at_all_is_no_response(self) -> None:
         self.assertEqual(wipe.check_wipe_output("", wipe.wipe_offsets(TWO_TB)).reason, "no_response")
@@ -295,6 +344,21 @@ class ReadbackTests(unittest.TestCase):
             calls = log.read_text().splitlines()
         self.assertEqual(proc.stdout, b"HHL")
         self.assertEqual(calls, ["if=/dev/rsd0c bs=512 count=2", "if=/dev/rsd0c bs=512 skip=3907029167 count=1"])
+
+    def test_the_read_back_says_why_either_read_failed(self) -> None:
+        for dd, why in (("echo 'sh: /bin/dd: not enough memory' >&2; exit 2", "cannot_start"),
+                        ("kill -KILL $$", "unfinished"),
+                        ("echo 'dd: /dev/rsd0c: Input/output error' >&2; exit 1", "failed")):
+            for read in ("count=2", "skip=*"):
+                with self.subTest(dd=dd, read=read), tempfile.TemporaryDirectory() as tmp:
+                    fake_dd = Path(tmp) / "dd"
+                    fake_dd.write_text(f'#!/bin/sh\necho "2+0 records in" >&2\ncase "$*" in *{read}*) {dd} ;; esac\nprintf 00\n')
+                    fake_dd.chmod(0o755)
+                    command = wipe.readback_command("sd0", 2, TWO_TB).replace("/bin/dd", str(fake_dd))
+                    # In a shell of its own, as over SSH: it reports the signal as a status.
+                    proc = subprocess.run(["/bin/sh", "-c", f"/bin/sh -c {shlex.quote(command)}; exit $?"], capture_output=True)
+                    self.assertEqual(wipe.dd_failure(proc.returncode, proc.stderr.decode()), why)
+                    self.assertEqual(proc.stdout, b"" if read == "count=2" else b"00")
 
 
 class DiskJobTests(unittest.TestCase):
@@ -349,16 +413,34 @@ class GptShowTests(unittest.TestCase):
                          "AirPort Utility cannot replace this disk's partition table.")
         self.assertIsNone(wipe.gpt_verdict_description(wipe.GptVerdict("unreadable")))
 
-    def test_a_hung_gpt_show_is_killed_on_the_device(self) -> None:
-        command = wipe.gpt_show_command("wd0")
-        self.assertIn(f"sleep {wipe.GPT_SHOW_KILL_SECONDS}; kill $gpt_pid", command)
-        with tempfile.TemporaryDirectory() as tmp:
-            fake = Path(tmp) / "gpt"
-            fake.write_text("#!/bin/sh\necho \"$@\"\n")
-            fake.chmod(0o755)
-            proc = subprocess.run(["/bin/sh", "-c", command.replace("/sbin/gpt", str(fake))],
-                                  capture_output=True, text=True, timeout=10)
-        self.assertEqual(proc.stdout.strip(), "show wd0")
+    def verdict(self, answer) -> wipe.GptVerdict:
+        with mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=[answer]) as run:
+            verdict = wipe.read_gpt_verdict_conn(CONNECTION, "wd0")
+        # The device ends one that hangs on a failing disk.
+        run.assert_called_once_with(CONNECTION, mock.ANY, check=False, raise_no_answer=False, name="/sbin/gpt show wd0",
+                                    timeout=wipe.GPT_SHOW_TIMEOUT_SECONDS + SSH_MARGIN_SECONDS)
+        return verdict
+
+    def test_a_listing_is_judged_whatever_gpt_s_status(self) -> None:
+        for status in (0, 1):
+            with self.subTest(status=status):
+                self.assertEqual(self.verdict(program_ran(APPLE_SHOW, status)).kind, "apple_hfs")
+
+    def test_a_listing_that_was_cut_short_is_not_judged(self) -> None:
+        # The rows that came would say the disk is another system's, or blank.
+        for part in (FOREIGN_SHOW, PMBR_SHOW):
+            crashed = f"{part}[1]   Segmentation fault      /bin/sh -c\n"
+            for name, answer in (("deadline", ended_at_deadline(part)), ("crash", program_ran(crashed, 139))):
+                with self.subTest(name, part=part[-30:]):
+                    self.assertEqual(self.verdict(answer), wipe.GptVerdict("unreadable"))
+
+    def test_a_gpt_that_never_ran_or_answered_says_nothing_of_the_disk(self) -> None:
+        for answer in (program_ran("", 127), SshCommandTimeout("gpt"), SshConnectionLostError("closed")):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.verdict(answer), wipe.GptVerdict("unreadable"))
+        # Nor does a device without memory for it, which names itself instead.
+        with self.assertRaises(SshCannotForkError):
+            self.verdict(program_ran("exec: /sbin/gpt: not enough memory\n", 2))
 
 
 class VolumeNameTests(unittest.TestCase):
@@ -530,10 +612,11 @@ class EraseLogTests(unittest.TestCase):
         self.assertEqual((log.formats, log.error), ((), "timed out"))
 
     def test_a_dropped_session_is_unknown_not_a_log_without_erases(self) -> None:
-        # The log's own lines must not be parsed out of an SSH error.
-        output = REJECTED_ERASE + "Connection to 10.0.0.2 closed by remote host.\n"
-        log = self.run_reader(return_value=subprocess.CompletedProcess([], 255, output, ""))
-        self.assertEqual((log.formats, log.error), ((), "exit 255: Connection to 10.0.0.2 closed by remote host."))
+        # The half of the log that arrived is neither parsed nor quoted.
+        ended = subprocess.CompletedProcess(["ssh"], 255, REJECTED_ERASE.encode(), None)
+        with mock.patch("timecapsulesmb.transport.ssh._run_ssh", return_value=ended):
+            log = wipe.read_erase_log_conn(CONNECTION)
+        self.assertEqual(log, wipe.EraseLog(error="The SSH connection to the device ended before the command finished."))
 
 
 # The internal disk wd0 (its data volume dk2) and a USB disk sd1 (dk5).
@@ -576,8 +659,8 @@ class InMemoryVolumeTests(unittest.TestCase):
         self.log = ""
         # What `gpt show` finds per disk: output, or an error to raise.
         self.tables: dict[str, object] = {"wd0": REJECTED, "sd1": REJECTED}
-        self.device_commands: list[str] = []
         self.mast = plist(MAST_DISKS)
+        self.device_commands: list[str] = []
         for module in ("wipe", "command"):
             patcher = mock.patch(f"timecapsulesmb.device.{module}.run_ssh", side_effect=self.device)
             patcher.start()
@@ -591,13 +674,13 @@ class InMemoryVolumeTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0, self.log, "")
         if acp_key(command) == "MaSt":
             return acp_ran(self.mast)
-        table = self.tables[re.search(r"/sbin/gpt show (\w+) ", command).group(1)]
+        table = self.tables[re.search(r"/sbin/gpt show (\w+)", command).group(1)]
         if isinstance(table, BaseException):
             raise table
-        return subprocess.CompletedProcess([], 0, table, "")
+        return program_ran(table)
 
     def disks_read(self) -> list[str]:
-        return [re.search(r"/sbin/gpt show (\w+) ", command).group(1)
+        return [re.search(r"/sbin/gpt show (\w+)", command).group(1)
                 for command in self.device_commands if "/sbin/gpt show" in command]
 
     def doctor(self, log: str, mast=MAST_DISKS):
@@ -879,7 +962,6 @@ def ps_listing(jobs: tuple[str, ...] | None, *, under: str = "diskd", first_pid:
     does not answer, for None."""
     if jobs is None:
         return ""
-    from timecapsulesmb.device.processes import PS_LISTING_END
     rows = [
         ps_row(1, "init", ppid=0, stat="Is"),
         ps_row(339, "diskd", stat="Ss"),
@@ -912,6 +994,7 @@ class FakeDevice:
         self.readback = bytes(3 * TWO_TB.sector_size)
         # The readback's exit status: dd's, or ssh's 255 for a dropped session.
         self.readback_returncode = 0
+        self.readback_stderr = b""
         self.mast_after_erase: list[object] = []
         self.calls: list[str] = []
         self.erased = False
@@ -967,7 +1050,7 @@ class FakeDevice:
             if self.wipe_output is None:
                 offsets = wipe.wipe_offsets(TWO_TB)
                 self.wipe_output = "".join(
-                    f"{wipe.WIPE_LINE_PREFIX}{end}: {count}+0 records out\n{wipe.WIPE_LINE_PREFIX}{end} exit 0\n"
+                    f"{wipe.WIPE_LINE_PREFIX}{end}\n{count}+0 records out\n{wipe.WIPE_LINE_PREFIX}{end} exit 0\n"
                     for end, count in (("head", offsets.head_count), ("tail", offsets.tail_count))
                 ) + wipe.WIPE_DONE_LINE + "\n"
             if isinstance(self.wipe_output, BaseException):
@@ -985,7 +1068,9 @@ class FakeDevice:
         self.calls.append("readback")
         if isinstance(self.readback, BaseException):
             raise self.readback
-        return subprocess.CompletedProcess(command, self.readback_returncode, self.readback, b"")
+        ran = subprocess.CompletedProcess(command, self.readback_returncode, self.readback, self.readback_stderr)
+        with mock.patch.object(ssh_transport, "_run_ssh", return_value=ran):
+            return ssh_transport.run_ssh_input(_connection, command, **_kwargs)
 
     def clock(self) -> float:
         return self.now
@@ -1118,7 +1203,7 @@ class RunWipeTests(unittest.TestCase):
         # The CLI's prompts can take minutes, and no preflight runs after
         # them: the disk is reported here, not left out as the preflight's
         # caller would report it.
-        from timecapsulesmb.device.disk_errors import DISK_NOT_RESPONDING_MESSAGE
+        from timecapsulesmb.device.held_up import DISK_NOT_RESPONDING_MESSAGE
         for job, code in (("newfs_hfs", ErrorCode.DISK_NOT_RESPONDING), ("fsck_hfs", ErrorCode.DISK_CHECK_NOT_RESPONDING)):
             with self.subTest(job=job):
                 device = FakeDevice()
@@ -1136,7 +1221,7 @@ class RunWipeTests(unittest.TestCase):
         # A format holds up the disk; an smbd holds up the stop of Samba,
         # which no signal ends while it waits. Either stops the wipe before
         # anything is written.
-        from timecapsulesmb.device.disk_errors import KERNEL_MEMORY_LOW_MESSAGE
+        from timecapsulesmb.device.held_up import KERNEL_MEMORY_LOW_MESSAGE
         for job in ("newfs_hfs", "smbd"):
             with self.subTest(job=job):
                 device = FakeDevice()
@@ -1189,7 +1274,7 @@ class RunWipeTests(unittest.TestCase):
         # ACPd waits behind a process stuck on the disk: the disk's verdict and
         # its stuck processes reach the user, not "Apple ACPd is broken".
         from timecapsulesmb.app.recovery import recovery_for
-        from timecapsulesmb.device.disk_errors import DISK_NOT_RESPONDING_MESSAGE
+        from timecapsulesmb.device.held_up import DISK_NOT_RESPONDING_MESSAGE
         from timecapsulesmb.device.storage import StorageDeviceError
         facts = "Waiting for the disk: newfs_hfs (pid 612) waiting on biowait for 127+ s."
         for jobs, still in (((), False), (("newfs_hfs",), True)):
@@ -1222,7 +1307,7 @@ class RunWipeTests(unittest.TestCase):
         # table is cleared and ACPd did not answer, so the unplug, with no
         # AirPort Utility restart, then the wipe again.
         from timecapsulesmb.app.recovery import recovery_for
-        from timecapsulesmb.device.disk_errors import KERNEL_MEMORY_LOW_MESSAGE
+        from timecapsulesmb.device.held_up import KERNEL_MEMORY_LOW_MESSAGE
         from timecapsulesmb.device.storage import StorageDeviceError
         facts = "Waiting for kernel memory: diskd (pid 339) waiting on vmmapva for 127+ s."
         device = FakeDevice()
@@ -1259,6 +1344,86 @@ class RunWipeTests(unittest.TestCase):
             outcome = device.run()
         self.assertEqual(outcome.new_volume_uuid, NEW_VOLUME_UUID)
 
+    def test_an_erase_that_never_started_says_so_and_restarts_the_device_at_once(self) -> None:
+        # diskd was asked nothing: there is no erase to wait for, and none that
+        # a restart could cut short.
+        for never_ran in (SshCannotForkError("sh: Cannot fork"), ProgramNotStarted("sh: /usr/bin/acp: permission denied")):
+            with self.subTest(type(never_ran).__name__):
+                device = FakeDevice()
+                device.erase = never_ran
+                fields: dict[str, object] = {}
+                with mock.patch.object(wipe_disk, "raise_if_acpd_silent") as asked, \
+                        self.assertRaises(wipe_disk.WipeDiskError) as raised:
+                    device.run(callbacks=OperationCallbacks(update_fields=fields.update))
+                error = raised.exception
+                self.assertEqual((error.code, error.reason), (ErrorCode.WIPE_DISK_ERASE_FAILED, "erase_not_started"))
+                self.assertEqual(error.message, f"{wipe_disk.ERASE_NOT_STARTED_MESSAGE} {wipe_disk.ERASE_TABLE_CLEARED}")
+                self.assertEqual(error.detail, str(never_ran))
+                self.assertEqual((fields["wipe_erase_error"], fields["wipe_reason"]), ("not_started", "erase_not_started"))
+                self.assertEqual((device.calls[-1], device.now), ("reboot autostart=None", 0.0))
+                asked.assert_not_called()
+
+    def unanswered(self, error: Exception, *, silent_for: float, then_back: bool = True) -> FakeDevice:
+        """A device that gave the erase request this error and nothing after it
+        for that long; diskd formats the disk meanwhile, unless it stays away."""
+        device = FakeDevice()
+        device.erase, device.erased_on_timeout = error, True
+        reads = int(silent_for / wipe_disk.ERASE_POLL_SECONDS)
+        device.wait_jobs = [None] * reads + [()]
+        device.mast_after_erase = [error] * reads + [mast_xml(device.after)] if then_back else [error]
+        if not then_back:
+            device.wait_jobs = [None]
+        return device
+
+    def test_a_connection_lost_at_the_erase_is_waited_for_like_the_erase(self) -> None:
+        # diskd may be formatting the disk, whatever became of the connection
+        # and of the reads that ask why.
+        for error in (SshConnectionLostError("closed by remote host"), SshCommandTimeout("acp rpc")):
+            with self.subTest(type(error).__name__):
+                device = self.unanswered(error, silent_for=wipe_disk.ERASE_UNREACHED_SECONDS - 60)
+                with mock.patch("timecapsulesmb.device.acpd.acpd_answers", side_effect=error):
+                    self.assertEqual(device.run().new_volume_uuid, NEW_VOLUME_UUID)
+
+    def test_a_device_that_stays_out_of_reach_ends_the_wait_and_says_the_table_is_cleared(self) -> None:
+        for error, message, code in (
+            (SshConnectionLostError("closed by remote host"), wipe_disk.CONNECTION_LOST_MESSAGE,
+             ErrorCode.WIPE_DISK_CONNECTION_LOST),
+            (SshCannotForkError("sh: Cannot fork"), CANNOT_START_PROGRAMS_MESSAGE,
+             ErrorCode.DEVICE_CANNOT_START_PROGRAMS),
+        ):
+            with self.subTest(type(error).__name__):
+                device = self.unanswered(error, silent_for=0, then_back=False)
+                # The request itself was sent.
+                device.erase = SshConnectionLostError("closed by remote host")
+                with mock.patch("timecapsulesmb.device.acpd.acpd_answers", side_effect=device.erase), \
+                        self.assertRaises(wipe_disk.WipeDiskError) as raised:
+                    device.run()
+                lost = raised.exception
+                self.assertEqual((lost.code, lost.reason), (code, "erase_unreached"))
+                card = recovery_for("wipe-disk", code, stage="wait_for_erase")
+                self.assertIn("partition table may already be cleared", card["message"])
+                # A restart meanwhile would cut the erase off.
+                self.assertEqual(card["actions"][:2], [
+                    "If the device is still formatting the disk, wait until it finishes.", "Restart the device."])
+                self.assertEqual(lost.message, f"{message} {wipe_disk.ERASE_TABLE_CLEARED} {wipe_disk.ERASE_SHARING_OFF}")
+                self.assertEqual(lost.detail, str(error))
+                self.assertGreaterEqual(device.now, wipe_disk.ERASE_UNREACHED_SECONDS)
+                self.assertLess(device.now, wipe_disk.ERASE_UNREACHED_SECONDS + 2 * wipe_disk.ERASE_POLL_SECONDS)
+                # The erase may still be running, and nothing can ask for a restart.
+                self.assertFalse(any(call.startswith("reboot") for call in device.calls))
+
+    def test_any_answer_starts_the_time_out_of_reach_again(self) -> None:
+        # Two gaps, together longer than the limit, with one read between them.
+        lost = SshConnectionLostError("closed by remote host")
+        gap = int(0.7 * wipe_disk.ERASE_UNREACHED_SECONDS / wipe_disk.ERASE_POLL_SECONDS)
+        for jobs, mast in ((("newfs_hfs",), lost), (None, mast_xml(FakeDevice().before)), (None, ended_at_deadline())):
+            with self.subTest(jobs=jobs, mast=str(mast)[:20]):
+                device = self.unanswered(lost, silent_for=0)
+                device.wait_jobs = [None] * gap + [jobs] + [None] * gap + [()]
+                device.mast_after_erase = [lost] * gap + [mast] + [lost] * gap + [mast_xml(device.after)]
+                with mock.patch("timecapsulesmb.device.acpd.acpd_answers", side_effect=lost):
+                    self.assertEqual(device.run().new_volume_uuid, NEW_VOLUME_UUID)
+
     def test_an_unregistered_erase_rpc_needs_a_restart_and_changes_nothing(self) -> None:
         device = FakeDevice()
         device.probe = DiskdRpcReply(22, None, "-6727")
@@ -1288,7 +1453,7 @@ class RunWipeTests(unittest.TestCase):
         # evidence: the disk is probably failing.
         from timecapsulesmb.app.recovery import recovery_for
         cases = {
-            "short write": ("tcapsule-wipe: head: 0+0 records out\ntcapsule-wipe: head exit 0\n", None, 0, "short_write"),
+            "short write": ("tcapsule-wipe: head\n0+0 records out\ntcapsule-wipe: head exit 0\n", None, 0, "short_write"),
             "read-back": (None, bytes(512) + b"EFI PART" + bytes(1016), 0, "readback"),
             # dd failed a read of the disk it just wrote.
             "read error": (None, bytes(512), 1, "readback_read_failed"),
@@ -1314,6 +1479,46 @@ class RunWipeTests(unittest.TestCase):
                 self.assertEqual(card["localization_key"], "wipe-disk.disk_failing.during_wipe")
                 self.assertEqual(card["actions"][0], "Restart the device.")
                 self.assertFalse(card["retryable"])
+
+    def test_a_wipe_the_device_could_not_run_for_want_of_memory_never_blames_the_disk(self) -> None:
+        # The zeroing and the read-back alike: the device could not start dd.
+        no_memory = "sh: /bin/dd: not enough memory\n"
+        zeroing, readback = FakeDevice(), FakeDevice()
+        zeroing.wipe_output = f"tcapsule-wipe: head\n{no_memory}tcapsule-wipe: head exit 2\n"
+        readback.readback, readback.readback_returncode, readback.readback_stderr = b"", 2, no_memory.encode()
+        for device, reason, stage in ((zeroing, "cannot_start", "wipe_disk"), (readback, "readback_cannot_start", "check_wipe")):
+            with self.subTest(reason):
+                stages: list[str] = []
+                with self.assertRaises(wipe_disk.WipeDiskError) as raised:
+                    device.run(callbacks=OperationCallbacks(set_stage=stages.append))
+                error = raised.exception
+                self.assertEqual((error.code, error.reason, stages[-1]),
+                                 (ErrorCode.DEVICE_CANNOT_START_PROGRAMS, reason, stage))
+                self.assertTrue(error.message.startswith(CANNOT_START_PROGRAMS_MESSAGE))
+                self.assertIn(wipe_disk.ERASE_SHARING_OFF, error.message)
+                self.assertIn(no_memory.strip(), error.detail)
+                self.assertNotIn("rpc eraseDisk method:i:0", device.calls)
+                self.assertFalse(any(call.startswith("reboot") for call in device.calls))
+                card = recovery_for("wipe-disk", error.code, stage=stage)
+                self.assertEqual(card["localization_key"], "wipe-disk.device_cannot_start_programs.during_wipe")
+                self.assertEqual(card["actions"], ["Restart the device.", "Then run “Wipe Internal Disk” again."])
+                self.assertIn("partition table may already be cleared", card["message"])
+                self.assertNotIn("failing", card["message"])
+        # Before the wipe touches anything, waiting is enough.
+        self.assertEqual(recovery_for("wipe-disk", ErrorCode.DEVICE_CANNOT_START_PROGRAMS, stage="check_disk_identity")
+                         ["localization_key"], "device_cannot_start_programs")
+
+    def test_a_dd_the_kernel_killed_only_did_not_finish(self) -> None:
+        zeroing, readback = FakeDevice(), FakeDevice()
+        zeroing.wipe_output = "tcapsule-wipe: head\n[1]   Killed\ntcapsule-wipe: head exit 137\n"
+        readback.readback, readback.readback_returncode, readback.readback_stderr = b"", 137, b"[1]   Killed\n"
+        for device, reason in ((zeroing, "no_response"), (readback, "readback_unfinished")):
+            with self.subTest(reason):
+                with self.assertRaises(wipe_disk.WipeDiskError) as raised:
+                    device.run()
+                self.assertEqual((raised.exception.code, raised.exception.reason), (ErrorCode.WIPE_DISK_NO_RESPONSE, reason))
+                self.assertIn("137", raised.exception.detail)
+                self.assertNotIn("rpc eraseDisk method:i:0", device.calls)
 
     def test_a_readback_that_gets_no_answer_proves_nothing_about_the_disk(self) -> None:
         # Nothing was read back: a timeout says the disk or the link did not
@@ -1352,7 +1557,7 @@ class RunWipeTests(unittest.TestCase):
         # disk: the card says "may", has the wipe run again before a new disk,
         # and still warns that the partition table may be gone.
         from timecapsulesmb.app.recovery import recovery_for
-        for name, output in (("timeout", SshCommandTimeout("dd")), ("cut short", "tcapsule-wipe: head: 1+0 records out\n")):
+        for name, output in (("timeout", SshCommandTimeout("dd")), ("cut short", "tcapsule-wipe: head\n1+0 records out\n")):
             with self.subTest(name):
                 device = FakeDevice()
                 device.wipe_output = output
@@ -1379,7 +1584,7 @@ class RunWipeTests(unittest.TestCase):
         # ssh exits 255: the output so far (none, or one end) says nothing of
         # the disk, and the stop may already have run.
         from timecapsulesmb.app.recovery import recovery_for
-        for name, output in (("before any output", ""), ("after one end", "tcapsule-wipe: head: 1+0 records out\n")):
+        for name, output in (("before any output", ""), ("after one end", "tcapsule-wipe: head\n1+0 records out\n")):
             with self.subTest(name):
                 device = FakeDevice()
                 device.wipe_output = output
@@ -1450,6 +1655,12 @@ class RunWipeTests(unittest.TestCase):
         self.assertEqual((raised.exception.code, raised.exception.reason), (ErrorCode.WIPE_DISK_ERASE_FAILED, "unknown_disk"))
         # afpserver is stopped, which only a reboot may follow; nothing starts.
         self.assertEqual(device.calls[-1], "reboot autostart=None")
+
+    def test_the_app_has_a_policy_for_every_stage_of_a_wipe(self) -> None:
+        stages: list[str] = []
+        FakeDevice().run(callbacks=OperationCallbacks(set_stage=stages.append))
+        self.assertIn("erase_disk", stages)
+        self.assertEqual([stage for stage in stages if stage_policy("wipe-disk", stage) is None], [])
 
     def test_an_erase_diskd_is_already_doing_after_the_zeroing_requests_no_reboot_and_says_sharing_is_off(self) -> None:
         # The zeroing has cleared the table, but a restart could cut the other
@@ -1537,22 +1748,54 @@ class RunWipeTests(unittest.TestCase):
     def test_a_volume_gone_after_the_reboot_did_not_persist(self) -> None:
         device = FakeDevice()
 
+        error = self.fail_after_the_reboot(device, (disk(partitions=()),))
+        self.assertEqual((error.code, error.reason), (ErrorCode.WIPE_DISK_ERASE_FAILED, "not_persisted"))
+
+    def fail_after_the_reboot(self, device, disks) -> wipe_disk.WipeDiskError:
+        """run_wipe's error when the restarted device lists `disks`."""
+        self.fields: dict[str, object] = {}
+        self.debug: dict[str, object] = {}
+
         def reboot(connection, **kwargs):
-            device.after = (disk(partitions=()),)
+            device.after = disks
             return FakeDevice.reboot(device, connection, **kwargs)
 
         patches = device.patches()
         for patch in patches:
             patch.start()
         try:
-            with mock.patch.object(wipe_disk, "reboot_and_restart_sharing", side_effect=reboot):
-                with self.assertRaises(wipe_disk.WipeDiskError) as raised:
-                    wipe_disk.run_wipe(CONNECTION, device.plan(), netbsd4_autostart=None, callbacks=OperationCallbacks(),
-                                       clock=device.clock, sleep=device.sleep)
+            with mock.patch.object(wipe_disk, "reboot_and_restart_sharing", side_effect=reboot), \
+                    mock.patch.object(wipe_disk, "read_disk_evidence_conn",
+                                      return_value={"remote_kernel_disknames": "md0"}) as self.evidence, \
+                    self.assertRaises(wipe_disk.WipeDiskError) as raised:
+                wipe_disk.run_wipe(CONNECTION, device.plan(), netbsd4_autostart=None,
+                                   callbacks=OperationCallbacks(update_fields=lambda **f: self.fields.update(f),
+                                                                add_debug_fields=lambda **f: self.debug.update(f)),
+                                   clock=device.clock, sleep=device.sleep)
         finally:
             for patch in patches:
                 patch.stop()
-        self.assertEqual((raised.exception.code, raised.exception.reason), (ErrorCode.WIPE_DISK_ERASE_FAILED, "not_persisted"))
+        return raised.exception
+
+    def test_a_disk_the_restarted_device_does_not_list_was_still_wiped(self) -> None:
+        # The kernel missed the disk while starting: nothing says the volume
+        # is gone, so no second wipe is offered, and nothing restarts again.
+        usb = disk(device="sd1", builtin=False, uuid=USB_UUID)
+        for name, disks in (("no disk", ()), ("only a USB disk", (usb,))):
+            with self.subTest(name):
+                device = FakeDevice()
+                error = self.fail_after_the_reboot(device, disks)
+                self.assertEqual((error.code, error.reason),
+                                 (ErrorCode.WIPE_DISK_MISSING_AFTER_RESTART, "missing_after_restart"))
+                self.assertEqual(sum(call.startswith("reboot") for call in device.calls), 1)
+                self.assertNotIn("wipe_persisted", self.fields)
+                self.assertEqual(len(self.debug["mast_disk_inventory"]), len(disks))
+                self.assertEqual(self.debug["remote_kernel_disknames"], "md0")
+                self.evidence.assert_called_once()
+                card = recovery_for("wipe-disk", error.code, stage="verify_new_volume")
+                self.assertFalse(card["retryable"])
+                self.assertEqual((card["suggested_operation"], card["action_ids"]), ("deploy", []))
+                self.assertNotIn("Wipe Internal Disk", " ".join(card["actions"]))
 
 
 class PrepareWipeTests(unittest.TestCase):
@@ -1609,6 +1852,12 @@ class PrepareWipeTests(unittest.TestCase):
                 self.assertNotIn("eraseDisk", command)
                 self.assertNotIn("/bin/dd", command)
 
+    def test_the_app_has_a_policy_for_every_stage_of_the_preflight(self) -> None:
+        self.prepare(disk(), payload="/Volumes/dk2 no\n")
+        stages = [call.args[0] for call in self.callbacks.stage.call_args_list]
+        self.assertIn("check_in_memory_volumes", stages)
+        self.assertEqual([stage for stage in stages if stage_policy("wipe-disk", stage) is None], [])
+
     def test_a_usb_volume_in_memory_stops_the_wipe_before_it_reads_the_disk(self) -> None:
         usb = disk(device="sd1", builtin=False, uuid=USB_UUID)
         self.prepare(disk(), payload="/Volumes/dk2 no\n", others=(usb,))
@@ -1660,21 +1909,71 @@ class PrepareWipeTests(unittest.TestCase):
         usb = disk(device="sd1", builtin=False, label="Disk 2", uuid=USB_UUID)
         plan = self.prepare(usb, others=(disk(),))
         self.assertEqual(plan.disk.device, "sd0")
-        # An AirPort Extreme has no internal disk to wipe.
-        with self.assertRaises(wipe_disk.WipeDiskError) as raised:
-            self.prepare(usb)
-        self.assertEqual((raised.exception.code, raised.exception.reason),
-                         (ErrorCode.WIPE_DISK_NO_INTERNAL_DISK, "no_internal_disk"))
-        self.assertEqual(self.commands, [])
+        # An AirPort Extreme has no internal disk to wipe, so there is nothing
+        # to look for in the kernel.
+        error = self.refuse_without_internal_disk((usb,), AirportIdentityProbeResult("AirPort7,120", "120", ""))
+        self.assertEqual((error.code, error.reason), (ErrorCode.WIPE_DISK_NO_INTERNAL_DISK, "no_internal_disk"))
+        self.evidence.assert_not_called()
+        self.assertEqual((self.fields["device_model"], self.fields["device_syap"]), ("AirPort7,120", "120"))
         # Its own card, whatever the stage: no retry, no wipe, and a USB disk
         # is erased on a Mac.
         from timecapsulesmb.app.recovery import recovery_for
 
-        card = recovery_for("wipe-disk", raised.exception.code)
+        card = recovery_for("wipe-disk", error.code)
         self.assertEqual(card["localization_key"], "wipe_disk_no_internal_disk")
         self.assertFalse(card["retryable"])
         self.assertEqual(card["action_ids"], [])
         self.assertIn("erase it on a Mac in Disk Utility", card["actions"][0])
+
+    def refuse_without_internal_disk(self, disks, identity) -> DeviceError:
+        """prepare_wipe's error for a disk list; `identity` is the model
+        read's result, or the error it raises."""
+        self.fields: dict[str, object] = {}
+        self.debug: dict[str, object] = {}
+        raw = disks if isinstance(disks, str) else mast_xml(disks)
+        with mock.patch.object(wipe_disk, "read_mast_list_conn", return_value=read_text(raw)), \
+                mock.patch.object(wipe_disk, "probe_remote_airport_identity_conn", side_effect=[identity]) as self.model, \
+                mock.patch.object(wipe_disk, "read_disk_evidence_conn",
+                                  return_value={"remote_kernel_disknames": "md0"}) as self.evidence, \
+                self.assertRaises(DeviceError) as raised:
+            wipe_disk.prepare_wipe(CONNECTION, callbacks=OperationCallbacks(
+                update_fields=lambda **f: self.fields.update(f), add_debug_fields=lambda **f: self.debug.update(f)))
+        return raised.exception
+
+    def test_a_time_capsule_that_lists_no_internal_disk_is_not_told_it_has_none(self) -> None:
+        usb = disk(device="sd1", builtin=False, uuid=USB_UUID)
+        capsule = AirportIdentityProbeResult("TimeCapsule8,119", "119", "")
+        unread = AirportIdentityProbeResult(None, None, "no model")
+        for name, disks, identity in (("no disk", (), capsule), ("only a USB disk", (usb,), capsule),
+                                      ("unknown model", (), unread)):
+            with self.subTest(name):
+                error = self.refuse_without_internal_disk(disks, identity)
+                self.assertEqual((error.code, error.reason, error.message),
+                                 (ErrorCode.WIPE_DISK_NOT_DETECTED, "not_detected", "No internal disk was detected."))
+                self.assertEqual([item["disk"] for item in self.debug["mast_disk_inventory"]],
+                                 [item.device for item in disks])
+                self.assertEqual(self.debug["remote_kernel_disknames"], "md0")
+                self.evidence.assert_called_once_with(CONNECTION, stop_at_failure=True)
+        card = recovery_for("wipe-disk", ErrorCode.WIPE_DISK_NOT_DETECTED)
+        self.assertTrue(card["retryable"])
+        # The kernel looks for the disk only while it starts: the power cycle
+        # comes before anyone opens the device.
+        self.assertTrue(card["actions"][0].startswith("Unplug the device"))
+        self.assertIn("connected and seated", card["actions"][2])
+
+    def test_a_model_read_that_does_not_answer_ends_the_reads(self) -> None:
+        # The refusal is still the disk's, and no more timeouts are added.
+        error = self.refuse_without_internal_disk((), SshCommandTimeout("Timed out"))
+        self.assertEqual(error.code, ErrorCode.WIPE_DISK_NOT_DETECTED)
+        self.evidence.assert_not_called()
+
+    def test_a_disk_list_that_cannot_be_read_says_nothing_about_the_internal_disk(self) -> None:
+        for raw in ("", failed_get("MaSt"), '<?xml version="1.0"?>\n<plist><array>'):
+            with self.subTest(raw=raw):
+                error = self.refuse_without_internal_disk(raw, AssertionError("not asked"))
+                self.assertEqual((error.code, error.reason), (ErrorCode.DISKS_UNREADABLE, "disks_unreadable"))
+                self.model.assert_not_called()
+                self.evidence.assert_not_called()
 
     def test_another_disk_with_apple_labels_refuses_the_wipe(self) -> None:
         # A USB disk with APconfig/APswap/APdata labels can hold those wedge
@@ -1801,8 +2100,8 @@ class DeployVerdictTests(unittest.TestCase):
         self.assertEqual(small.code, ErrorCode.DISK_SIZE_MISREPORTED)
         self.assertIn("reports the internal disk as only 1 GB", str(small))
         self.assertEqual(small.detail, "sd0: unknown model, 1000 MiB")
-        # A failed Seagate beside another small disk is named as the Seagate.
-        both = (disk(size=1000, partitions=()), disk(device="wd1", size=3950, partitions=()))
+        # Beside a small USB disk, which is nothing unusual, it is still named.
+        both = (disk(size=1000, builtin=False, partitions=()), disk(device="wd1", size=3950, partitions=()))
         self.assertEqual(self.error(both, wipe.GptVerdict("blank")).code, ErrorCode.DISK_SEAGATE_FAILED)
         # An Apple HFS partition MaSt does not list: not mounted, whose read_mast
         # card offers the wipe only after a wait and a restart (test_app_recovery).
@@ -1911,9 +2210,7 @@ class DoctorDiskVerdictTests(unittest.TestCase):
         self.assertEqual(self.gpt_disks, [])
 
     def test_a_failed_seagate_beside_a_serving_usb_disk_still_warns(self) -> None:
-        # Install puts Samba on the USB disk without a word about the
-        # internal one, so Checkup is what names it: a WARN, since file
-        # sharing works.
+        # File sharing works from the USB disk: a WARN.
         usb = disk(device="sd1", builtin=False, label="Disk 2", uuid=USB_UUID)
         [(status, code, message)] = self.results((disk(size=3950, partitions=()), usb))
         self.assertEqual((status, code), ("WARN", ErrorCode.DISK_SEAGATE_FAILED))
@@ -1978,9 +2275,7 @@ class WipeDiskOperationTests(unittest.TestCase):
         context.to_operation_callbacks.return_value = OperationCallbacks()
         target_plan = plan_obj or FakeDevice().plan(offer_install=True)
         with (
-            mock.patch.object(maintenance, "load_request_config"),
-            mock.patch.object(maintenance, "resolve_env_connection", return_value=CONNECTION),
-            mock.patch.object(maintenance, "require_request_acpd_ready") as acpd_ready,
+            mock.patch.object(maintenance, "open_request_device", return_value=CONNECTION) as opened,
             mock.patch.object(maintenance, "prepare_wipe", return_value=target_plan) as prepare,
             mock.patch.object(maintenance, "wipe_failing_evidence", return_value=evidence) as failing_evidence,
             mock.patch.object(maintenance, "run_wipe", side_effect=error,
@@ -1990,7 +2285,7 @@ class WipeDiskOperationTests(unittest.TestCase):
                 outcome = maintenance.wipe_disk_operation(params, context)
             except (AppConfirmationRequired, AppOperationError) as exc:
                 outcome = exc
-        self.mocks = {"acpd_ready": acpd_ready, "prepare": prepare, "run_wipe": run_wipe, "context": context,
+        self.mocks = {"opened": opened, "prepare": prepare, "run_wipe": run_wipe, "context": context,
                       "failing_evidence": failing_evidence}
         return outcome
 
@@ -2332,12 +2627,16 @@ if __name__ == "__main__":
     unittest.main()
 
 
+# Apple's diskd, asleep on the disk for minutes.
+STUCK_DISKD = f"  204 1 204 D 572 tstile 0:03.00 diskd\n{PS_LISTING_END}"
+
+
 class PersistenceAfterRestartTests(unittest.TestCase):
     """After the restart, only MaSt reads that answered can show the new
     volume gone; a run of reads that did not answer ends the wait unconfirmed,
     or with the verdict the read's fallback found."""
 
-    def check(self, reads: list[object]) -> list[object]:
+    def check(self, reads: list[object], listing: str = "") -> list[object]:
         answers = list(reads)
         asked: list[object] = []
 
@@ -2348,16 +2647,46 @@ class PersistenceAfterRestartTests(unittest.TestCase):
                 raise answer
             return read_text(answer if isinstance(answer, str) else mast_xml(answer))
 
-        check = wipe_disk._check_persisted(FakeDevice().plan(), NEW_VOLUME_UUID, lambda _seconds: None)
-        with mock.patch.object(wipe_disk, "read_mast_list_conn", side_effect=read):
+        check = wipe_disk._check_persisted(
+            FakeDevice().plan(), NEW_VOLUME_UUID, OperationCallbacks(), lambda _seconds: None)
+        with mock.patch.object(wipe_disk, "read_mast_list_conn", side_effect=read), \
+                mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing), \
+                mock.patch.object(wipe_disk, "read_disk_evidence_conn", return_value={}) as self.evidence:
             check(CONNECTION)
         return asked
+
+    def test_a_process_stuck_on_the_disk_is_named_before_the_disk_is_called_missing(self) -> None:
+        # diskd stuck on the disk lists nothing.
+        missing = [()] * wipe_disk.PERSIST_READS
+        with self.assertRaises(DeviceError) as raised:
+            self.check(missing, STUCK_DISKD)
+        self.assertEqual(raised.exception.code, ErrorCode.DISK_NOT_RESPONDING)
+        self.evidence.assert_not_called()
+        with self.assertRaises(wipe_disk.WipeDiskError) as raised:
+            self.check(missing)
+        self.assertEqual(raised.exception.code, ErrorCode.WIPE_DISK_MISSING_AFTER_RESTART)
+        self.evidence.assert_called_once_with(CONNECTION, stop_at_failure=True)
 
     TIMEOUT = SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp -q MaSt")
     WITH_VOLUME = (disk(partitions=(MaStPartitionSnapshot("dk2", "Data", "hfs", uuid=NEW_VOLUME_UUID),)),)
     WITHOUT_VOLUME = (disk(partitions=()),)
     NO_LIST = failed_get("MaSt")
     CUT_OFF = '<?xml version="1.0"?>\n<plist><array>'
+
+    def test_the_last_list_decides_between_a_lost_volume_and_a_missed_disk(self) -> None:
+        # diskd lists the disk late, or without the volume first: only what it
+        # still says at the end counts.
+        cases = (
+            ([()] * (wipe_disk.PERSIST_READS - 1) + [self.WITHOUT_VOLUME], ErrorCode.WIPE_DISK_ERASE_FAILED),
+            ([self.WITHOUT_VOLUME] + [()] * (wipe_disk.PERSIST_READS - 1), ErrorCode.WIPE_DISK_MISSING_AFTER_RESTART),
+            # An unread list at the very end is not an empty one.
+            ([self.WITHOUT_VOLUME] * (wipe_disk.PERSIST_READS - 1) + [self.NO_LIST], ErrorCode.WIPE_DISK_ERASE_FAILED),
+        )
+        for reads, code in cases:
+            with self.subTest(code=code, last=reads[-1]), self.assertRaises(wipe_disk.WipeDiskError) as raised:
+                self.check(reads)
+            self.assertEqual(raised.exception.code, code)
+        self.assertEqual(len(self.check([()] * 5 + [self.WITH_VOLUME])), 6)
 
     def test_reads_that_never_answer_leave_the_volume_unconfirmed_after_three(self) -> None:
         with self.assertRaises(wipe_disk.WipeDiskError) as raised:

@@ -336,7 +336,7 @@ class ACPTests(unittest.TestCase):
             set_ssh.disable_ssh_over_ssh(connection, log=messages.append)
 
         run_ssh_mock.assert_called_once_with(
-            connection, mock.ANY, check=False, name="/usr/bin/acp remove dbug", timeout=30)
+            connection, mock.ANY, check=False, raise_no_answer=False, name="/usr/bin/acp remove dbug", timeout=30)
         # Nothing on the device ends the request early.
         self.assertIn("; /usr/bin/acp remove dbug; status=$?;", run_ssh_mock.call_args.args[1])
         self.assertEqual(messages, ["Removed 'dbug' via: /usr/bin/acp remove dbug"])

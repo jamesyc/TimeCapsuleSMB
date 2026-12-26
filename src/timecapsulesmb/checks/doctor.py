@@ -11,6 +11,7 @@ from timecapsulesmb.checks.doctor_debug import (
 )
 from timecapsulesmb.checks.doctor_state import DoctorInputs, DoctorOptions, DoctorSink
 from timecapsulesmb.checks.doctor_steps import (
+    cannot_start_programs_result,
     DoctorNetworkProbe,
     _add_active_smb_conf_results,
     _add_bonjour_results,
@@ -62,12 +63,15 @@ from timecapsulesmb.checks.doctor_steps import (
     _doctor_wait_for_startup,
     _doctor_validate_config,
 )
+from timecapsulesmb.checks.connection import check_ssh_login
 from timecapsulesmb.checks.models import DOMAIN_COMPUTER, CheckResult
+from timecapsulesmb.checks.network import ssh_login_failure_code
 from timecapsulesmb.core.smb_config import parse_active_share_names
 from timecapsulesmb.core.config import AppConfig
 from timecapsulesmb.core.install import running_in_app
 from timecapsulesmb.core.runtime_settings import SettingsSource
 from timecapsulesmb.device.probe import AirportAcpReading, ManagerVerdicts, ProbedDeviceState
+from timecapsulesmb.transport.errors import SshCannotForkError, TransportError
 from timecapsulesmb.transport.ssh import SshConnection
 
 
@@ -108,12 +112,31 @@ def run_doctor_checks(
         on_stage=on_stage,
     )
 
+    try:
+        _run_checks(inputs, sink)
+    except SshCannotForkError as exc:
+        # The device ran out of processes or memory partway, and still had none
+        # when asked again (acpd.ask_twice). As at the start
+        # (_doctor_check_stuck_processes), nothing more is asked of it.
+        sink.add(cannot_start_programs_result(exc))
+    except TransportError as exc:
+        # A check that needs its answer got none. What was found before stays.
+        with sink.in_section(DOMAIN_COMPUTER):
+            sink.add(_no_answer_result(_build_doctor_target(inputs).connection, exc))
+    return sink.results, sink.fatal()
+
+
+def _run_checks(inputs: DoctorInputs, sink: DoctorSink) -> None:
+    """Every check in order, into `sink`; ends early at a verdict that leaves
+    the rest nothing to say, or by raising the TransportError of a read that
+    got no answer."""
+    options = inputs.options
     # This computer's own setup first: it decides whether anything else can run.
     with sink.in_section(DOMAIN_COMPUTER):
         config_decision = _doctor_validate_config(inputs, sink)
         _doctor_check_local_network_permission(inputs, sink)
         if config_decision.stop:
-            return sink.results, sink.fatal()
+            return
         target = _build_doctor_target(inputs)
         remote = _doctor_check_ssh_login(target, options, sink, inputs.device_reading)
         # Before anything else is read from the device: it can wait minutes.
@@ -124,44 +147,46 @@ def run_doctor_checks(
     _doctor_report_device_not_checked(remote, sink)
     if _doctor_check_restart_under_way(target, remote, sink).restarting:
         # Every later read would only wait on a device going down.
-        return sink.results, sink.fatal()
+        return
     processes = _doctor_check_stuck_processes(target, remote, sink)
+    if processes.cannot_start_programs:
+        return
     acpd_decision = _doctor_check_apple_acpd(target, remote, processes, sink, network_reading)
     if acpd_decision.restarting:
         # Every later read would only wait on a device going down.
-        return sink.results, sink.fatal()
+        return
     if acpd_decision.stop:
         # Kernel disk errors remain meaningful without ACPd. Its missing
         # inventory makes manager verdicts unreliable, so do not use them.
         _doctor_check_disk_errors_after_failure(target, remote, None, sink, samba_serving=False)
         # The manager's log shows what it could not read without ACPd.
         _doctor_add_fatal_runtime_log_tails(target, remote, sink, processes)
-        return sink.results, sink.fatal()
+        return
     # Apple's diskd reports the disks with or without our runtime, so ahead of
     # every check that can stop on it.
     disks = _doctor_check_disk_health(target, remote, sink)
 
     if _doctor_check_running_migration(target, remote, sink).stop:
-        return sink.results, sink.fatal()
+        return
     if _doctor_check_deployed_config(target, remote, sink).stop:
-        return sink.results, sink.fatal()
+        return
     deployed = _doctor_check_deployed_version(target, remote, sink)
     if deployed.stop:
-        return sink.results, sink.fatal()
+        return
     settings_state = _doctor_settings_state(inputs, deployed, sink)
     if _doctor_check_runtime_ram_root(target, remote, sink).stop:
-        return sink.results, sink.fatal()
+        return
 
     manager = _doctor_probe_startup_age(target, remote, sink)
     if (_doctor_check_disk_errors_under_verdict(target, remote, manager, sink).stop
             or _doctor_check_disk_payload(manager, sink, final=not _doctor_manager_starting(manager)).stop):
         # The manager's log shows what removed the payload, such as an Erase.
         _doctor_add_fatal_runtime_log_tails(target, remote, sink, processes)
-        return sink.results, sink.fatal()
+        return
     if _doctor_check_disk_mounting(manager, sink).stop:
         _doctor_add_disk_evidence_on_failure(target, remote, sink, always=True)
         _doctor_add_fatal_runtime_log_tails(target, remote, sink, processes)
-        return sink.results, sink.fatal()
+        return
     startup_age = manager.manager_started_seconds_ago if manager is not None else None
     verdicts = ManagerVerdicts(manager.payload_problems if manager is not None else ())
     readiness = _doctor_wait_for_startup(target, remote, sink, startup_age, verdicts)
@@ -169,7 +194,7 @@ def run_doctor_checks(
     if (_doctor_check_disk_errors_under_verdict(target, remote, manager, sink).stop
             or _doctor_check_disk_payload(manager, sink).stop):
         _doctor_add_fatal_runtime_log_tails(target, remote, sink, processes)
-        return sink.results, sink.fatal()
+        return
     _doctor_check_diskd_handoff(target, remote, manager, sink)
     _doctor_check_legacy_metadata(target, remote, disks, sink)
 
@@ -224,4 +249,12 @@ def run_doctor_checks(
     _doctor_check_disk_errors_after_failure(target, remote, manager, sink, samba_serving=smbd_serving is True)
     _doctor_check_disk_errors_while_serving(target, remote, sink, samba_serving=smbd_serving is True)
     _doctor_add_fatal_runtime_log_tails(target, remote, sink, processes)
-    return sink.results, sink.fatal()
+
+
+def _no_answer_result(connection: SshConnection, exc: TransportError) -> CheckResult:
+    """What the SSH login says now; the failed command's own error when the
+    login works."""
+    login = check_ssh_login(connection)
+    if login.status == "FAIL":
+        return login
+    return CheckResult("FAIL", f"SSH command failed for {connection.host}: {exc}", {"code": ssh_login_failure_code(exc)})

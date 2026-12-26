@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import itertools
+import re
 import unittest
+
+from tests.test_error_catalog import recovery_entries
 
 from timecapsulesmb.app import recovery, service
 from timecapsulesmb.app.context import AppOperationContext
@@ -97,6 +100,24 @@ class AppRecoveryTests(unittest.TestCase):
         self.assertEqual(len({card["title"] for card in cards}), 4)
         self.assertIn("may be failing", cards[0]["message"])
         self.assertNotIn("disk_repair", cards[2].get("action_ids", []))
+
+    def test_a_card_says_to_save_the_files_before_it_replaces_or_erases_the_disk(self) -> None:
+        saves = re.compile(r"[Cc]opy off|do not erase the disk|data recovery service")
+        loses = re.compile(r"^Replace the disk|^Erase|“Wipe Internal Disk”|erase it on a Mac")
+        saving = set()
+        for info in recovery_entries():
+            steps = info.actions
+            with self.subTest(key=info.localization_key):
+                save = next((n for n, step in enumerate(steps) if saves.search(step)), None)
+                if any(step.startswith("Replace the disk") for step in steps):
+                    self.assertIsNotNone(save)
+                    self.assertRegex(steps[-2], "^Replace the disk")
+                    self.assertRegex(steps[-1], "^Erase the new disk")
+                if save is not None:
+                    saving.add(info.localization_key)
+                    self.assertEqual([step for step in steps[:save] if loses.search(step)], [])
+        self.assertLessEqual({"disk_failing", "disk_seagate_failed", "disk_volumes_in_memory",
+                              "usb_disk_volumes_in_memory", "wipe-disk.disk_failing.during_wipe"}, saving)
 
     def test_a_full_disk_card_says_whether_anything_changed_and_what_frees_space(self) -> None:
         before = recovery_for("deploy", ErrorCode.DEPLOY_DISK_FULL, stage="check_disk_space")
@@ -967,6 +988,10 @@ class FieldSituationCardTests(unittest.TestCase):
          'disk_not_responding', [], True),
         ('a disk check stuck on the disk', 'deploy', 'disk_check_not_responding', None,
          'disk_check_not_responding', [], True),
+        ('no room for another process', 'deploy', 'device_cannot_start_programs', None,
+         'device_cannot_start_programs', [], True),
+        ('no room for another process, which Disk Repair may meet with file sharing stopped', 'fsck',
+         'device_cannot_start_programs', None, 'fsck.device_cannot_start_programs', [], True),
         ('a disk reporting a few GB', 'deploy', 'disk_size_misreported', None,
          'disk_size_misreported', [], True),
         ('a failed Seagate disk', 'deploy', 'disk_seagate_failed', None,
@@ -975,6 +1000,11 @@ class FieldSituationCardTests(unittest.TestCase):
          'deploy.deploy_no_usb_disk_detected', [], True, "airport_extreme"),
         ('Wipe Internal Disk on a device with no internal disk', 'wipe-disk', 'wipe_disk_no_internal_disk', None,
          'wipe_disk_no_internal_disk', [], False),
+        ('Wipe Internal Disk on a Time Capsule that lists no internal disk', 'wipe-disk', 'wipe_disk_not_detected', None,
+         'wipe_disk_not_detected', [], True),
+        ('a wiped disk the restarted device does not list', 'wipe-disk', 'wipe_disk_missing_after_restart', None,
+         'wipe_disk_missing_after_restart', [], False),
+        ('no list of disks', 'deploy', 'disks_unreadable', 'read_mast', 'disks_unreadable', [], True),
         ('a disk with no HFS partition', 'deploy', 'deploy_no_hfs_partition', None,
          'deploy.deploy_no_hfs_partition', ['wipe_disk'], True),
         ('an HFS volume Apple lists none of', 'deploy', 'deploy_disk_not_mounted', 'read_mast',
@@ -1003,6 +1033,11 @@ class FieldSituationCardTests(unittest.TestCase):
          'deploy_disk_io_error', None, 'deploy.deploy_disk_io_error', ['disk_repair'], True),
         ('a folder the volume would not create, or a read-only volume', 'deploy', 'deploy_disk_refused_folder', None,
          'deploy.deploy_disk_refused_folder', ['disk_repair'], True),
+        # Not the disk's error, so its card offers neither a repair nor a wipe.
+        ("an error of the device's own flash while the install writes", 'deploy', 'flash_write_failed', None,
+         'deploy.flash_write_failed', [], True),
+        ("an error of an AirPort Extreme's own flash", 'deploy', 'flash_write_failed', None,
+         'deploy.flash_write_failed', [], True, "airport_extreme"),
         ('kernel disk errors', 'deploy', 'disk_failing', None,
          'disk_failing', [], False),
         ('the test write does not finish', 'deploy', 'disk_write_test_unresponsive', None,
@@ -1070,7 +1105,7 @@ class FieldSituationCardTests(unittest.TestCase):
             context.update_fields(wifi_client=wifi)
         try:
             if raised == "ssh_timeout":
-                raise SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp MaSt")
+                raise SshCommandTimeout("Timed out waiting for ssh command to finish: /usr/bin/acp -q MaSt")
             raise AppOperationError(name, code=ErrorCode(code))
         except AppOperationError as exc:
             return service._failure_card(exc, context, operation, exc.code, exc.recovery)

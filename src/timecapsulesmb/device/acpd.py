@@ -17,25 +17,27 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import TypeVar
 
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.acp import AcpNoAnswer, read_acp_conn
 from timecapsulesmb.device.command import SSH_MARGIN_SECONDS
 from timecapsulesmb.device.diskd import stuck_diskd
 from timecapsulesmb.device.errors import DeviceRestartingError
-from timecapsulesmb.device.probe import AirportAcpReading, read_kern_limits_conn
+from timecapsulesmb.device.probe import AirportAcpReading, read_kern_limits_conn, read_process_snapshot_conn
 from timecapsulesmb.device.processes import (
-    PROCESS_SNAPSHOT_COMMAND,
     STUCK_PROCESS_PS_COMMAND,
     acpd_running,
+    cannot_fork_line,
     parse_ps_rows,
     smbd_running,
 )
 from timecapsulesmb.integrations import acp
 from timecapsulesmb.integrations.acp import ACP_PORT
-from timecapsulesmb.transport.errors import TransportError
+from timecapsulesmb.transport.errors import SshCannotForkError, SshConnectionLostError, TransportError
 from timecapsulesmb.transport import deadline
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh, ssh_local_forward
 
@@ -192,6 +194,9 @@ ACPD_QUIT_SERVING_NOTE = (
 # ACPd again, but on NetBSD 6 that is not known, so one listing could fall
 # between two ACPds. Only a device whose ACPd is already gone waits for it.
 ACPD_RECHECK_SECONDS = 5.0
+# reread_after_cannot_fork's wait: long enough for a burst of short processes,
+# such as a boot script's, to end.
+CANNOT_FORK_RECHECK_SECONDS = 5.0
 
 
 def pause(seconds: float) -> None:
@@ -429,10 +434,39 @@ def restarting_message(age_seconds: float | None) -> str:
     )
 
 
-def read_processes(connection: SshConnection) -> str:
-    """PROCESS_SNAPSHOT_COMMAND output; empty when ps does not answer."""
+T = TypeVar("T")
+
+
+def reread_after_cannot_fork(read: Callable[[], str]) -> str:
+    """The listing `read` gives, taken again CANNOT_FORK_RECHECK_SECONDS later
+    when the device could not start a process for it
+    (processes.cannot_fork_line): one refusal can be a burst of short
+    processes, two in a row are the device's state."""
+    listing = read()
+    if not cannot_fork_line(listing):
+        return listing
+    pause(CANNOT_FORK_RECHECK_SECONDS)
+    return read()
+
+
+def ask_twice(read: Callable[[], T]) -> T:
+    """The same for any other read, which raises the refusal
+    (transport.ssh.run_ssh). One whose SSH session was lost is repeated at
+    once, in a new session. What the repeat raises goes to the caller."""
     try:
-        return run_ssh(connection, PROCESS_SNAPSHOT_COMMAND, check=False, timeout=ACPD_SSH_TIMEOUT_SECONDS).stdout or ""
+        return read()
+    except SshCannotForkError:
+        pause(CANNOT_FORK_RECHECK_SECONDS)
+        return read()
+    except SshConnectionLostError:
+        return read()
+
+
+def read_processes(connection: SshConnection) -> str:
+    """The process listing (reread_after_cannot_fork); empty when ps does not
+    answer. A refusal stays in it as sh's own line, for device.held_up."""
+    try:
+        return reread_after_cannot_fork(lambda: read_process_snapshot_conn(connection))
     except TransportError:
         return ""
 

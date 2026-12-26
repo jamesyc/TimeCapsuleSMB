@@ -351,8 +351,10 @@ class ConfigureServiceTests(unittest.TestCase):
         connection, ready = self.make_connection(), self.make_probe_state()
         lost = replace(ready, probe_result=replace(ready.probe_result, ssh_status=SshAccessStatus.CLOSED, error="SSH is not reachable yet."))
         rejected = replace(ready, probe_result=replace(ready.probe_result, ssh_status=SshAccessStatus.AUTH_REJECTED))
+        refused = replace(ready, probe_result=replace(ready.probe_result, ssh_status=SshAccessStatus.CANNOT_START_PROGRAMS))
         for name, answers, result, tries in (
             ("it passed", [lost, lost, ready], ready, 3),
+            ("a busy start", [refused, ready], ready, 2),
             # What the device says is no lost connection.
             ("a rejected login", [rejected], rejected, 1),
         ):
@@ -2008,7 +2010,7 @@ class ConfigureServiceTests(unittest.TestCase):
         waiting = AcpNoAnswer("acp -q syAP got no answer from the device's AirPort service within 30 seconds")
         probed = ProbedDeviceState(probe_result=ProbeResult(
             ssh_status=SshAccessStatus.TRANSPORT_FAILED, error=str(waiting), os_name="", os_release="", arch="",
-            elf_endianness="unknown", timeout=waiting), compatibility=None)
+            elf_endianness="unknown", failure=waiting), compatibility=None)
         for answers, code in ((False, "acpd_broken"), (True, "remote_error")):
             with self.subTest(answers=answers), tempfile.TemporaryDirectory() as tmp, \
                     mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=answers), \

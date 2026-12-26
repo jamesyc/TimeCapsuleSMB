@@ -20,7 +20,7 @@ from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.identity import ensure_install_id
 from timecapsulesmb.services.maintenance import prepare_uninstall, reboot_after_uninstall
 from timecapsulesmb.services.reboot import RebootFlowError
-from timecapsulesmb.services.runtime import load_env_config, require_acpd_ready, require_ready_without_restart
+from timecapsulesmb.services.runtime import load_env_config
 from timecapsulesmb.telemetry import TelemetryClient
 
 
@@ -62,22 +62,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(message)
             command_context.fail_with_error(message)
             return 1
-        command_context.set_stage("resolve_connection")
-        # Key-only SSH can remove the files, but the reboot goes through AirPort
-        # ACP, which needs the password: ask before anything is removed.
-        connection = command_context.resolve_env_connection(allow_empty_password=args.no_reboot or args.dry_run)
-        if connection.password:
-            command_context.start_optional_airport_identity_probe(connection)
-        if not args.no_reboot and not args.dry_run:
-            # The reboot goes through ACP: check ACPd and the password before anything is removed.
-            require_acpd_ready(connection, command_context.to_operation_callbacks(),
-                               reading=command_context.reading_at(connection))
-        elif not args.dry_run:
-            # No ACP step looks at port 22 first; then a repair's volume is
-            # unmounted: the uninstall would report success with its files still there.
-            require_ready_without_restart(connection, command_context.to_operation_callbacks())
-
-        if not args.dry_run:
+        if args.dry_run:
+            # The plan is the same for every device: this one need not answer.
+            command_context.set_stage("resolve_connection")
+            connection = command_context.resolve_env_connection(allow_empty_password=True)
+        else:
+            # A running disk check refuses it with or without the restart: a
+            # repair's volume is unmounted, so the uninstall would report
+            # success with its files still there.
+            connection = command_context.open_device(restarts=not args.no_reboot)
             proceed = confirm_despite_failing_disk(
                 connection, "uninstall", yes=args.yes, command="uninstall", update_fields=command_context.update_fields,
             )
@@ -110,10 +103,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             print("No mounted HFS volumes found; removing flash hooks and runtime state only.")
         remote_uninstall_payload(connection, plan, callbacks=command_context.to_operation_callbacks())
-        if not plan.payload_dirs:
+        if len(plan.refused_dirs) == len(plan.payload_dirs):
             removed = "Removed the flash hooks and runtime state."
-        elif plan.unreached:
-            removed = "Removed the managed payload from the mounted disks, the flash hooks, and runtime state."
+        elif plan.refused_dirs or plan.unreached:
+            disks = "other" if plan.refused_dirs else "mounted"
+            removed = f"Removed the managed payload from the {disks} disks, the flash hooks, and runtime state."
         else:
             removed = "Removed managed payload, flash hooks, and runtime state."
         if plan.unreached:

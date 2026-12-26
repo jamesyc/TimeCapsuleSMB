@@ -5,11 +5,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import time
-from typing import TYPE_CHECKING, Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Sequence
 
-from timecapsulesmb.deploy.commands import RemoteAction, RemovePathsAction, render_remote_actions
+from timecapsulesmb.deploy.commands import REMOVAL_REFUSED_LINE, RemoteAction, RemovePathsAction, render_remote_actions
 from timecapsulesmb.deploy.planner import DeploymentPlan, FileTransfer, UninstallPlan
 from timecapsulesmb.core.error_codes import ErrorCode
+from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.device.processes import stop_failure
 from timecapsulesmb.device.storage import MaStVolume, StorageDeviceError, VolumeClaims, ensure_volume_root_mounted_conn
@@ -37,6 +38,17 @@ REMOVE_PATHS_TIMEOUT_SECONDS = 300
 UNINSTALL_STOP_TIMEOUT_MESSAGE = (
     "A service on the device is stuck and did not stop for the uninstall. It may be waiting on the disk."
 )
+
+
+def uninstall_files_left(disks: Sequence[str]) -> Summary:
+    """The warning after the removal, and the app's result."""
+    names = ", ".join(disks)
+    return Summary(
+        "uninstall_files_left",
+        f"TimeCapsuleSMB files remain on “{names}”: the disk refused to delete them. The device no "
+        "longer uses them.",
+        (names,),
+    )
 
 
 @contextmanager
@@ -163,13 +175,20 @@ def run_remote_actions(
     actions: Iterable[RemoteAction],
     *,
     on_action_done: Callable[[RemoteAction, int, int], None] | None = None,
+    on_refused: Callable[[RemovePathsAction, str], None] | None = None,
 ) -> None:
+    """`on_refused` gets each best-effort removal the device did not finish,
+    with what rm printed."""
     action_list = list(actions)
     commands = render_remote_actions(action_list)
     total = len(action_list)
     for index, (action, command) in enumerate(zip(action_list, commands), start=1):
         timeout = REMOVE_PATHS_TIMEOUT_SECONDS if isinstance(action, RemovePathsAction) else REMOTE_ACTION_TIMEOUT_SECONDS
-        run_ssh(connection, command, timeout=timeout)
+        proc = run_ssh(connection, command, timeout=timeout)
+        if on_refused is not None and isinstance(action, RemovePathsAction) and action.best_effort:
+            printed = proc.stdout.strip().splitlines()
+            if REMOVAL_REFUSED_LINE in printed:
+                on_refused(action, "\n".join(line for line in printed if line != REMOVAL_REFUSED_LINE))
         if on_action_done is not None:
             on_action_done(action, index, total)
 
@@ -184,10 +203,17 @@ def remote_uninstall_payload(
     *,
     callbacks: OperationCallbacks,
 ) -> None:
+    def refused(action: RemovePathsAction, error: str) -> None:
+        plan.refused_dirs.extend(action.paths)
+        callbacks.update(uninstall_refused_dirs=list(plan.refused_dirs))
+        callbacks.debug(uninstall_refused_error=error)
+
     # One SSH command per action: the stop commands chained with rm in one
     # command failed with rc=255 on NetBSD 4 Time Capsules.
     with stuck_stop_as(UNINSTALL_STOP_TIMEOUT_MESSAGE, callbacks=callbacks):
-        run_remote_actions(connection, plan.remote_actions)
+        run_remote_actions(connection, plan.remote_actions, on_refused=refused)
+    if plan.refused_dirs:
+        callbacks.message(uninstall_files_left(plan.refused_disks))
     # The sync is insurance for the removal on the HFS disks. Without a
     # restart, anything it fails to write out is inert payload with no boot
     # hook; ACPd's restart writes the disks out itself. So a sync that times
