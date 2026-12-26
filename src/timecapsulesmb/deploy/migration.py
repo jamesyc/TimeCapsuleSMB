@@ -472,9 +472,16 @@ def _read_receipt(connection: SshConnection, path: str) -> bytes | None:
                          timeout=receipt_timeout(int(size))).stdout
 
 
-def inventory_metadata(connection: SshConnection, plan, *, claims: VolumeClaims) -> MigrationInventory:
-    volumes = tuple(read_mast_volumes_conn(connection))
-    candidates, payload_dirs, unavailable = [], [], []
+def inventory_metadata(
+    connection: SshConnection, plan, *, claims: VolumeClaims, skip_internal: bool = False,
+) -> MigrationInventory:
+    """`skip_internal`: the internal disk counts as one that is not connected
+    (PayloadDiskChoice.leaves_internal_alone). Its databases wait for a deploy that
+    uses it."""
+    listed = read_mast_volumes_conn(connection)
+    volumes = tuple(volume for volume in listed if not (skip_internal and volume.builtin))
+    candidates, payload_dirs = [], []
+    unavailable = [volume.volume_root for volume in listed if volume not in volumes]
     old_config = _read(connection, FLASH_CONFIG_PATH).decode("utf-8", "replace")
     # Recognize incomplete installs as well as v2.2.9 and earlier directory
     # layouts. No executable/version-marker prerequisite and no recursive walk.

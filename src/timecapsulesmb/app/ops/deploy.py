@@ -6,10 +6,13 @@ from timecapsulesmb.app.context import AppOperationContext
 from timecapsulesmb.app.contracts import deploy_plan_payload, deploy_result_payload
 from timecapsulesmb.app.confirmations import (
     build_confirmation,
+    deploy_yes_names_usb_volume,
     disk_failing_confirmation_fields,
     disk_failing_context,
     disk_failing_telemetry_fields,
-    require_disk_failing_confirmation,
+    require_deploy_confirmation,
+    supplied_confirmation_id,
+    usb_disk_context,
 )
 from timecapsulesmb.core.config import (
     airport_family_display_name_from_identity,
@@ -47,6 +50,13 @@ from timecapsulesmb.services.deploy import (
     prepare_deploy_preflight,
     prepare_deployment_plan,
     upload_and_verify_deployment_payload,
+)
+from timecapsulesmb.services.payload_disk import (
+    USB_QUESTION_ACTION,
+    USB_QUESTION_TITLE,
+    PayloadDiskChoice,
+    internal_disk_out_key,
+    picked_disk_evidence,
 )
 from timecapsulesmb.services.reboot import RebootFlowError
 
@@ -131,6 +141,25 @@ def confirmation_presentation_for_startup_mode(
     )
 
 
+def _usb_disk_confirmation_fields(disk: PayloadDiskChoice, *, usb_errors: bool) -> dict[str, str]:
+    return {
+        "title": USB_QUESTION_TITLE,
+        "message": disk.question(usb_errors=usb_errors),
+        "action_title": USB_QUESTION_ACTION,
+        "presentation_id": "deploy.usb_disk",
+    }
+
+
+def _usb_disk_presentation_values(disk: PayloadDiskChoice, *, usb_errors: bool) -> dict[str, object]:
+    """What the app builds its own translation of the question from."""
+    assert disk.internal is not None
+    return {
+        "internal_disk_outcome": internal_disk_out_key(disk.internal),
+        "usb_disk": disk.disk_name,
+        "usb_disk_errors": usb_errors,
+    }
+
+
 def _deploy_completion_payload(result) -> object:
     return deploy_result_payload(
         payload_dir=result.payload_dir,
@@ -202,52 +231,18 @@ def deploy_operation(params: dict[str, object], context: AppOperationContext) ->
     is_netbsd4 = preflight.is_netbsd4
     startup_mode = preflight.startup_mode
     context.log(f"Using {payload_family_description(payload_family)} payload.")
-    if not dry_run:
-        device_name = airport_family_display_name_from_identity(
-            model=target.probe_state.probe_result.airport_model if target.probe_state else None,
-            syap=target.probe_state.probe_result.airport_syap if target.probe_state else None,
-        )
-        presentation = confirmation_presentation_for_startup_mode(
-            startup_mode=startup_mode,
-            no_wait=no_wait,
-            device_name=device_name,
-        )
-        disk_failing = read_disk_failing_evidence_conn(connection, update_fields=context.update_fields)
-        if disk_failing:
-            context.update_fields(**disk_failing_telemetry_fields(operation, disk_failing))
-            presentation = replace(presentation, **disk_failing_confirmation_fields(operation, disk_failing))
-        presentation_values = {
-            "device_name": device_name,
-            "netbsd4": is_netbsd4,
-            "requires_reboot": preflight.requires_reboot,
-            "no_wait": no_wait,
-            "startup_mode": startup_mode,
-            "rsync_enabled": rsync_enabled,
-            **({"disk_failing": True} if disk_failing else {}),
-        }
-        require_disk_failing_confirmation(
-            params,
-            build_confirmation(
-                operation=operation,
-                params=params,
-                title=presentation.title,
-                message=presentation.message,
-                action_title=presentation.action_title,
-                risk=presentation.risk,
-                summary=presentation.summary,
-                context={
-                    "host": connection.host,
-                    "payload_family": payload_family,
-                    "netbsd4": is_netbsd4,
-                    "requires_reboot": preflight.requires_reboot,
-                    "no_wait": no_wait,
-                    "startup_mode": startup_mode,
-                    **disk_failing_context(disk_failing),
-                },
-                presentation_id=presentation.presentation_id,
-                presentation_values=presentation_values,
-            ),
-        )
+    # Read before the disks are waited for and tried, which can fail on the
+    # disk that logged the errors.
+    disk_errors = None if dry_run else read_disk_failing_evidence_conn(connection, update_fields=context.update_fields)
+    # What the confirmation id covers besides the disk.
+    confirmation_context = {
+        "host": connection.host,
+        "payload_family": payload_family,
+        "netbsd4": is_netbsd4,
+        "requires_reboot": preflight.requires_reboot,
+        "no_wait": no_wait,
+        "startup_mode": startup_mode,
+    }
     try:
         prepared_plan = prepare_deployment_plan(
             connection,
@@ -260,6 +255,9 @@ def deploy_operation(params: dict[str, object], context: AppOperationContext) ->
             artifacts=preflight.artifacts,
             wait_after_reboot=not no_wait,
             rsync_enabled=rsync_enabled,
+            asking=not supplied_confirmation_id(params),
+            usb_agreed=lambda volume_uuid: deploy_yes_names_usb_volume(params, confirmation_context, volume_uuid),
+            disk_errors=disk_errors,
         )
     except DeviceError as exc:
         raise device_operation_error(context, exc) from exc
@@ -270,6 +268,59 @@ def deploy_operation(params: dict[str, object], context: AppOperationContext) ->
             payload_family=payload_family,
             netbsd4=is_netbsd4,
         ))
+
+    disk = prepared_plan.disk
+    device_name = airport_family_display_name_from_identity(
+        model=target.probe_state.probe_result.airport_model if target.probe_state else None,
+        syap=target.probe_state.probe_result.airport_syap if target.probe_state else None,
+    )
+    presentation = confirmation_presentation_for_startup_mode(
+        startup_mode=startup_mode,
+        no_wait=no_wait,
+        device_name=device_name,
+    )
+    disk_failing = picked_disk_evidence(connection, disk, disk_errors, update_fields=context.update_fields)
+    if disk_failing:
+        context.update_fields(**disk_failing_telemetry_fields(operation, disk_failing))
+        presentation = replace(presentation, **disk_failing_confirmation_fields(operation, disk_failing))
+    if disk.needs_question:
+        context.update_fields(usb_question="asked")
+        presentation = replace(presentation, **_usb_disk_confirmation_fields(disk, usb_errors=bool(disk_failing)))
+    presentation_values = {
+        "device_name": device_name,
+        "netbsd4": is_netbsd4,
+        "requires_reboot": preflight.requires_reboot,
+        "no_wait": no_wait,
+        "startup_mode": startup_mode,
+        "rsync_enabled": rsync_enabled,
+        **({"disk_failing": True} if disk_failing else {}),
+        **(_usb_disk_presentation_values(disk, usb_errors=bool(disk_failing)) if disk.needs_question else {}),
+    }
+    require_deploy_confirmation(
+        params,
+        build_confirmation(
+            operation=operation,
+            params=params,
+            title=presentation.title,
+            message=presentation.message,
+            action_title=presentation.action_title,
+            risk=presentation.risk,
+            summary=presentation.summary,
+            context={
+                **confirmation_context,
+                **disk_failing_context(disk_failing),
+                **(usb_disk_context(disk.volume.adisk_uuid, asked=disk.needs_question)
+                   if disk.beside_internal else {}),
+            },
+            presentation_id=presentation.presentation_id,
+            presentation_values=presentation_values,
+        ),
+        usb_volume_uuids=[volume.adisk_uuid for volume in disk.usb_volumes],
+    )
+    if disk.needs_question:
+        context.update_fields(usb_question="accepted")
+    if disk.summary is not None:
+        context.to_operation_callbacks().message(disk.summary)
 
     try:
         upload_and_verify_deployment_payload(

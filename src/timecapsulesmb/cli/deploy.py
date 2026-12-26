@@ -10,6 +10,7 @@ from timecapsulesmb.cli.runtime import (
     add_no_input_argument,
     confirm,
     confirm_despite_failing_disk,
+    confirm_usb_disk,
     no_input_enabled,
     print_json,
 )
@@ -19,6 +20,7 @@ from timecapsulesmb.core.config import (
 )
 from timecapsulesmb.core.paths import resolve_app_paths
 from timecapsulesmb.identity import ensure_install_id, load_install_identity
+from timecapsulesmb.device.disk_errors import disk_failing_fields, read_disk_failing_evidence_conn
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.telemetry import TelemetryClient
 from timecapsulesmb.cli.util import color_green
@@ -41,6 +43,7 @@ from timecapsulesmb.services.deploy import (
     upload_and_verify_deployment_payload,
 )
 from timecapsulesmb.services.context import message_with_exception_cause
+from timecapsulesmb.services.payload_disk import picked_disk_evidence
 from timecapsulesmb.services.reboot import RebootFlowError
 from timecapsulesmb.services.runtime import load_env_config
 
@@ -78,7 +81,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="store_true",
         help="Request reboot and return without waiting for SSH or runtime verification",
     )
-    parser.add_argument("--yes", action="store_true", help="Do not prompt before reboot")
+    parser.add_argument("--yes", action="store_true", help="Answer yes to every question, such as installing to a USB disk and the reboot")
     add_no_input_argument(parser)
     parser.add_argument("--dry-run", action="store_true", help="Print actions without making changes")
     parser.add_argument("--json", action="store_true", help="Output the dry-run deployment plan as JSON")
@@ -240,14 +243,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         startup_mode = preflight.startup_mode
         if not args.json:
             print(f"Using {payload_family_description(payload_family)} payload.", flush=True)
-        if not args.dry_run:
-            proceed = confirm_despite_failing_disk(
-                connection, "install", yes=args.yes, command="deploy", update_fields=command_context.update_fields,
-            )
-            if proceed is False:
-                print("Deployment cancelled.", flush=True)
-                command_context.cancel_with_error("Cancelled by user at the failing-disk warning.")
-                return 0
+
+        # Before the pick, which can fail on the disk that logged the errors;
+        # what to warn about depends on the disk picked.
+        disk_errors = None if args.dry_run else read_disk_failing_evidence_conn(
+            connection, update_fields=command_context.update_fields)
         if not args.dry_run and not args.json:
             print("Finding payload volume...", flush=True)
         try:
@@ -262,12 +262,36 @@ def main(argv: Optional[list[str]] = None) -> int:
                 artifacts=preflight.artifacts,
                 wait_after_reboot=not no_wait,
                 rsync_enabled=deploy_options.rsync_enabled,
+                disk_errors=disk_errors,
             )
         except DeviceError as exc:
             fail_device_error(command_context, exc)
             raise SystemExit(str(exc)) from exc
         payload_home = prepared_plan.payload_home
         plan = prepared_plan.plan
+        disk = prepared_plan.disk
+        disk_failing = picked_disk_evidence(
+            connection, disk, disk_errors, update_fields=command_context.update_fields)
+        if disk.needs_question:
+            # The question names a failing disk itself, either of the two.
+            if disk_failing is not None:
+                command_context.update_fields(**disk_failing_fields(disk_failing, "install"))
+            if not confirm_usb_disk(
+                    disk.question(usb_errors=disk_failing is not None, client="cli"), yes=args.yes, command="deploy"):
+                print("Deployment cancelled.", flush=True)
+                command_context.update_fields(usb_question="declined")
+                command_context.cancel_with_error("Cancelled by user at the USB disk question.")
+                return 0
+            command_context.update_fields(usb_question="accepted")
+        else:
+            if disk.summary is not None:
+                command_context.to_operation_callbacks().message(disk.summary)
+            if confirm_despite_failing_disk(
+                disk_failing, "install", yes=args.yes, command="deploy", update_fields=command_context.update_fields,
+            ) is False:
+                print("Deployment cancelled.", flush=True)
+                command_context.cancel_with_error("Cancelled by user at the failing-disk warning.")
+                return 0
         if not args.dry_run and not args.json:
             print(f"Using payload directory {payload_home.payload_dir}.", flush=True)
         # A deploy without --enable-rsync turns rsync off, so each one that

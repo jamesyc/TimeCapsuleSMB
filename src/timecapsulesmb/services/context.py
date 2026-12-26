@@ -203,6 +203,18 @@ class OperationContext:
                 device_family=compatibility.payload_family,
             )
 
+    def has_no_internal_disk(self) -> bool:
+        """Whether the next steps must not offer Wipe Internal Disk, which
+        would refuse: the probed device is an AirPort Extreme, or the disk
+        list this command read shows no internal disk (internal_disk_state,
+        device.disk_state). Unknown means False."""
+        return self.finish_fields.get("internal_disk_state") == "not_listed" or self._probed_an_extreme()
+
+    def _probed_an_extreme(self) -> bool:
+        from timecapsulesmb.device.compat import device_has_no_internal_disk
+
+        return self.probe_state is not None and device_has_no_internal_disk(self.probe_state.compatibility)
+
     def known_airport_display_name(self) -> str | None:
         from timecapsulesmb.core.config import airport_exact_display_name_from_identity
 

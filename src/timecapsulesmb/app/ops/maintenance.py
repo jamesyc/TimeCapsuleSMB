@@ -60,6 +60,7 @@ from timecapsulesmb.services.maintenance import (
     select_fsck_target,
 )
 from timecapsulesmb.services.deploy import require_supported_payload
+from timecapsulesmb.services.payload_disk import internal_disk_out_key
 from timecapsulesmb.services.wipe_disk import (
     WipeDiskError,
     WipePlan,
@@ -203,6 +204,7 @@ def uninstall_operation(params: dict[str, object], context: AppOperationContext)
         verified=verified,
         reboot_requested=plan.reboot_required,
         waited=verified,
+        # The first one unreached is the internal disk's; the log has all.
         left=uninstall_files_left(plan.refused_disks) if plan.refused_disks else next(iter(plan.unreached), None),
     ))
 
@@ -271,6 +273,9 @@ def fsck_operation(params: dict[str, object], context: AppOperationContext) -> O
         context.log(format_fsck_targets(targets))
         return OperationResult(True, fsck_volume_list_payload({
             "targets": [fsck_target_to_jsonable(target) for target in targets],
+            # Why no volume of the internal disk could be used, by what may
+            # help. The app says so, and picks no lone volume by itself.
+            "internal_disk_out": internal_disk_out_key(mounted.internal_out) if mounted.internal_out is not None else None,
         }))
 
     context.stage("select_fsck_volume")
@@ -278,6 +283,8 @@ def fsck_operation(params: dict[str, object], context: AppOperationContext) -> O
         target = select_fsck_target(
             targets,
             string_param(params, "volume") or None,
+            mounted.internal_out,
+            client="app",
         )
     except RuntimeError as exc:
         raise AppOperationError(str(exc), code=ErrorCode.VALIDATION_FAILED) from exc

@@ -273,11 +273,16 @@ ACPd does not start again by itself. Unplug the device, wait 10 seconds, plug it
 
 We use ACP `MaSt` to check what hard drives are connected to the device. If the error says **Apple ACPd is broken**, the disks were not the problem: ACPd itself did not answer. See the previous question.
 
-If you see the message `No internal disk was detected after 10 MaSt queries spaced 3 seconds apart`, ACPd answered, but no hard drive showed up in any of the 10 checks.
+If you see the message `No internal disk was detected after 10 MaSt queries spaced 3 seconds apart`, ACPd answered, but no hard drive showed up in any of the 10 checks. On a Time Capsule, `No internal disk was detected.` can also mean that only a USB drive showed up, and that the install cannot use that drive as it is now, because it is full or not formatted for a Mac, for example.
 
 - If you are using an AirPort Extreme with an external hard drive, make sure it is plugged in.
-- If you are using an external hard drive, make sure it's properly formatted with HFS+
-- If you have a Time Capsule with an internal hard drive, then Apple ACP cannot detect the hard drive for some reason. Try reformatting it or swapping to a different hard drive.
+- If you have a Time Capsule, the device did not find its internal hard drive. It looks for the drive only while it starts, so unplug the device, wait 10 seconds, plug it back in, wait 2 minutes and try again. If the drive still does not show up, check that it is connected and seated. Wipe Internal Disk cannot help here, because it needs a drive the device can see.
+
+If a USB drive is connected to that Time Capsule, Install / Update Samba asks whether to install on it instead. Choose this only if you want file sharing to depend on the USB drive: it stops when the drive is unplugged. Once the internal drive is back, the next Install / Update Samba moves the install to it. The files you saved stay on the drive they are on.
+
+If a drive is detected but is not formatted with HFS+, the message is `A disk was found, but no valid HFS partition was detected.` instead.
+
+`The AirPort service on the device did not return its list of disks` means the check itself failed, so it says nothing about your hard drives. Wait a minute and try again. If it keeps happening, restart the device. If it happened partway through an install, Samba is stopped, and file sharing stays off until you run the install again.
 
 #### I get "Error 22" or "Invalid Argument" errors
 

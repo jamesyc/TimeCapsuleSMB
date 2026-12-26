@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 import io
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -59,6 +60,9 @@ from tests import disk_lists
 from tests.acp_replies import failed_get
 from tests.reboot_support import DEVICE_AIRPORT_MAC, acp_reading, ssh_off_connect
 from tests.release_world import Release, ReleaseWorld
+from timecapsulesmb.services import deploy as deploy_service
+from timecapsulesmb.services.callbacks import OperationCallbacks
+from timecapsulesmb.services.deploy import DeployCompletionResult, PreparedDeployPlan
 from timecapsulesmb.services.acp_ssh import SshTurnedOn
 from timecapsulesmb.services.configure import ConfigureFlowError
 from timecapsulesmb.services.version_check import VersionCheckResult
@@ -69,14 +73,11 @@ from timecapsulesmb.device.compat import DeviceCompatibility
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.core.release import CLI_VERSION_CODE, RELEASE_TAG
 from timecapsulesmb.device.compat import compatibility_from_probe_result
-from timecapsulesmb.device.disk_errors import (
-    UNREADABLE_EVIDENCE,
-    disk_failing_warning,
-    kernel_evidence,
-)
+from timecapsulesmb.device.disk_errors import SMART_EVIDENCE, UNREADABLE_EVIDENCE, disk_failing_warning, kernel_evidence
 from timecapsulesmb.device.probe import (
     DISK_PAYLOAD_DAMAGED,
     DISK_PAYLOAD_PROBLEMS,
+    DISK_PAYLOAD_UNREADABLE,
     DISK_UNREADABLE_PROBLEMS,
     RSYNC_UNREADABLE,
     AirportAcpReading,
@@ -94,11 +95,14 @@ from timecapsulesmb.device.storage import (
     MaStPartitionSnapshot,
     MaStVolume,
     PayloadCandidateCheck,
+    PayloadCopies,
     PayloadHome,
     PayloadHomeSelection,
     StorageDeviceError,
     VolumeMountResult,
+    wait_for_mast_volumes_conn,
 )
+from timecapsulesmb.deploy.commands import REMOVAL_REFUSED_LINE
 from timecapsulesmb.deploy.executor import XattrMigrationResult
 from timecapsulesmb.deploy.planner import GENERATED_FLASH_CONFIG_SOURCE
 from timecapsulesmb.discovery.bonjour import (
@@ -152,7 +156,6 @@ from timecapsulesmb.transport.ssh import SshConnection
 from timecapsulesmb.device.acpd import RestartVerdict
 from timecapsulesmb.core.runtime_settings import SettingsSource
 from timecapsulesmb.device.storage import VolumeSpace
-from timecapsulesmb.deploy.commands import REMOVAL_REFUSED_LINE
 
 
 class SampleMode(Enum):
@@ -463,6 +466,15 @@ class AppApiTests(unittest.TestCase):
                 return_value=XattrMigrationResult("migration=complete", ()),
             )
         )
+
+        # Install picks its disk before it asks: a working internal disk, unless
+        # a test sets another list.
+        self._exit_stack.enter_context(mock.patch(
+            "timecapsulesmb.services.storage.wait_for_mast_volumes_conn",
+            return_value=disk_lists.list_with(INTERNAL_VOLUME)))
+        self._exit_stack.enter_context(mock.patch(
+            "timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn",
+            return_value=PayloadHomeSelection(PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"), ())))
 
         from tests.test_xattr_migration import fake_inventory
         self._exit_stack.enter_context(mock.patch("timecapsulesmb.services.deploy.inventory_metadata", side_effect=lambda *_a, **_k: fake_inventory()))
@@ -7707,6 +7719,9 @@ class AppApiTests(unittest.TestCase):
                         with mock.patch("timecapsulesmb.services.deploy.resolve_payload_artifacts", return_value=artifacts):
                             with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=mast_discovery):
                                 with ExitStack() as stack:
+                                    self.disk_evidence = stack.enter_context(mock.patch(
+                                        "timecapsulesmb.services.deploy.read_disk_evidence_conn",
+                                        return_value={"remote_kernel_disknames": "sd0"}))
                                     if select_payload_home_side_effect is not None:
                                         stack.enter_context(
                                             mock.patch(
@@ -7766,6 +7781,7 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(finished["reboot_was_attempted"], False)
         self.assertEqual(finished["device_came_back_after_reboot"], False)
         self.assertEqual(finished["deploy_startup_mode"], "reboot_then_verify")
+        self.assertEqual(finished["internal_disk_state"], "not_listed")
 
     def test_deploy_that_gets_no_disk_list_does_not_say_there_is_no_disk(self) -> None:
         # The failed get says nothing about the disks: no reseating, no wipe.
@@ -7779,6 +7795,9 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(error["recovery"]["action_ids"], [])
         self.assertTrue(error["recovery"]["retryable"])
         self.assertNotIn("detected", error["message"])
+        finished = self._telemetry_client.emit.call_args_list[-1].kwargs
+        self.assertNotIn("internal_disk_state", finished)
+        self.disk_evidence.assert_not_called()
 
     def airport_extreme_probed_state(self) -> ProbedDeviceState:
         state = probed_state()
@@ -7835,10 +7854,16 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(finished["stage"], "read_mast")
 
     def test_a_device_without_an_internal_disk_is_told_to_erase_its_usb_disk_on_a_mac(self) -> None:
-        # An AirPort Extreme's USB disk with no usable volume: Wipe Internal
-        # Disk would refuse it, so the card says to erase it on a Mac and has
-        # no wipe button. A Time Capsule's internal disk keeps the wipe.
-        usb_disk = disk_lists.list_of(disk_lists.listed_disk("sd0", False, None, ""))
+        # A USB disk with no usable volume, on an AirPort Extreme or on a Time
+        # Capsule that lists no internal disk: Wipe Internal Disk would refuse
+        # both, so the card says to erase the disk on a Mac and has no wipe
+        # button. The Time Capsule's card is about its missing disk, and
+        # erasing the USB disk comes last. An internal disk keeps the wipe.
+        devices = (
+            ("extreme", self.airport_extreme_probed_state(), False),
+            ("time capsule without its disk", None, False),
+            ("time capsule", None, True),
+        )
         erase_on_a_mac = [
             "If the USB disk holds nothing you need, erase it on a Mac in Disk Utility as "
             "“Mac OS Extended (Journaled)”. This deletes everything on it.",
@@ -7851,20 +7876,33 @@ class AppApiTests(unittest.TestCase):
             (GptVerdict("apple_hfs"), "deploy_disk_not_mounted", "deploy.deploy_disk_not_mounted.read_mast"),
         )
         for verdict, code, key in cases:
-            for name, probe_state in (("extreme", self.airport_extreme_probed_state()), ("time capsule", None)):
+            for name, probe_state, internal in devices:
                 with self.subTest(code=code, device=name):
                     self._telemetry_client.emit.reset_mock()
                     with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=verdict):
                         rc, collector = self.run_confirmed_deploy_with_mast(
-                            usb_disk, probe_state=probe_state,
+                            disk_lists.list_of(disk_lists.listed_disk("sd0", internal, None, "")), probe_state=probe_state,
                         )
 
                     self.assertEqual(rc, 1)
                     error = collector.events_of_type("error")[0]
-                    self.assertEqual(error["code"], code)
+                    missing = name == "time capsule without its disk"
+                    self.assertEqual(error["code"], "deploy_internal_disk_not_detected" if missing else code)
                     recovery = error["recovery"]
                     steps = " ".join(recovery["actions"])
-                    if name == "extreme":
+                    # Only the Time Capsule whose own disk is missing has
+                    # something to say about it, and evidence to collect.
+                    self.assertEqual("No internal disk was detected." in error["message"], missing)
+                    self.assertEqual(self.disk_evidence.called, missing)
+                    self.disk_evidence.reset_mock()
+                    if missing:
+                        self.assertEqual(recovery["localization_key"], "deploy.deploy_internal_disk_not_detected")
+                        self.assertIn("did not report any internal disk", recovery["message"])
+                        self.assertTrue(recovery["actions"][0].startswith("Unplug the device"))
+                        self.assertEqual(recovery["action_ids"], [])
+                        self.assertEqual(recovery["actions"][-2:], erase_on_a_mac)
+                        self.assertNotIn("Wipe Internal Disk", steps)
+                    elif not internal:
                         self.assertEqual(recovery["localization_key"], f"{key}.no_internal_disk")
                         self.assertEqual(recovery["action_ids"], [])
                         self.assertEqual(recovery["actions"][-2:], erase_on_a_mac)
@@ -7877,6 +7915,9 @@ class AppApiTests(unittest.TestCase):
                         self.assertNotIn("erase it on a Mac", steps)
                     finished = self._telemetry_client.emit.call_args_list[-1].kwargs
                     self.assertEqual(finished["stage"], "read_mast")
+                    found = {"foreign": "foreign", "apple_hfs": "volume_not_listed"}[verdict.kind]
+                    self.assertEqual(finished.get("internal_disk_state"),
+                                     found if internal else "not_listed" if missing else None)
 
     def test_deploy_reports_each_unusable_volume_cause_with_its_own_code(self) -> None:
         # The app shows its own text for each code, so the cause decides it:
@@ -8073,39 +8114,6 @@ class AppApiTests(unittest.TestCase):
                 self.assertEqual(error["recovery"]["localization_key"], f"deploy.{code}")
                 self.assertEqual(error["recovery"].get("action_ids", []),
                                  [] if code == "flash_write_failed" else ["disk_repair"])
-
-    def test_deploy_whose_write_the_disk_failed_or_refused_offers_disk_repair(self) -> None:
-        # An I/O error with no kernel disk errors, and a volume mounted
-        # read-only: the volume is mounted, so the card offers Disk Repair.
-        volume = MaStVolume("wd0", "dk2", "/Volumes/dk2", "Data", "f42bdb83-c265-5522-a087-25606a4d0abf", True, "hfs")
-        cases = (
-            ("dd: /Volumes/dk2/.samba4/smbd: Input/output error", "deploy_disk_io_error",
-             "The disk reported an input/output error", "Input/output error on the disk"),
-            ("dd: /Volumes/dk2/.samba4/smbd: Read-only file system", "deploy_disk_refused_folder",
-             "The disk's volume is mounted read-only", "The disk refused the installation folder"),
-        )
-        for text, code, lead, title in cases:
-            with self.subTest(code=code):
-                def failing_upload(plan, *, connection, source_resolver, claims, on_uploading=None, on_uploaded=None):
-                    if plan.uploads == [plan.migration_upload]:
-                        return
-                    raise SshError(text)
-
-                with mock.patch("timecapsulesmb.services.deploy.read_disk_errors_conn", return_value=()):
-                    rc, collector = self.run_confirmed_deploy_with_mast(
-                        disk_lists.list_with(volume),
-                        payload_home_selection=PayloadHomeSelection(PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"), ()),
-                        run_remote_actions_side_effect=lambda *args, **kwargs: None,
-                        upload_side_effect=failing_upload,
-                    )
-
-                self.assertEqual(rc, 1)
-                error = self.assert_single_terminal_event(collector, "error")
-                self.assertEqual(error["code"], code)
-                self.assertTrue(error["message"].startswith(lead))
-                self.assertEqual(error["recovery"]["title"], title)
-                self.assertEqual(error["recovery"]["localization_key"], f"deploy.{code}")
-                self.assertEqual(error["recovery"]["action_ids"], ["disk_repair"])
 
     def test_deploy_reports_payload_upload_timeout_code(self) -> None:
         volume = MaStVolume(
@@ -9283,6 +9291,476 @@ class AppApiTests(unittest.TestCase):
         self.assertIn("A disk repair may not fix this, and works the disk hard. Repair anyway?", details["message"])
         run_fsck.assert_not_called()
 
+    def install(self, *disks, confirmation_id: str | None = None, broken=(), errors=(), verdict="blank",
+                installed_on: str = "dk2", mounted=None, no_room=(), old_install=None, upload=None):
+        """Install from the app on a device listing `disks`, up to the first
+        step that changes something. The mount table shows the volumes that
+        are not `broken`, or the `mounted` ones; the config names the volume
+        `installed_on`, connected or not. The install does not fit on the
+        `no_room` ones, and on those of `old_install` only once the software
+        in that folder is deleted. Leaves the seconds waited for the disks,
+        and the volumes claimed or written to."""
+        volumes = disk_lists.read_of(*disks).volumes
+        shown = {f"/Volumes/{part}": True for part in (
+            mounted if mounted is not None else {v.partition_device for v in volumes} - set(broken))}
+        # A volume that refuses the test write is mounted; read-only shows.
+        shown.update({f"/Volumes/{part}": error != disk_lists.READ_ONLY
+                      for part, error in (broken.items() if isinstance(broken, dict) else ())})
+        self.touched: list[str] = []
+        connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
+        self.installed: list[object] = []
+
+        def copies(*_args, **_kwargs):
+            return PayloadCopies(disk_lists.UUIDS[installed_on], writable=dict(shown))
+
+        def room(_connection, root, removed):
+            part = root.rsplit("/", 1)[1]
+            folder = (old_install or {}).get(part)
+            if folder is not None:
+                return VolumeSpace(5_000_000, 40_000_000 if f"{root}/{folder}/smbd" in removed else 0)
+            return VolumeSpace(0 if part in no_room else 10**12, 0)
+
+        def record(*args, **kwargs):
+            prepared = next(value for value in (*args, *kwargs.values()) if isinstance(value, PreparedDeployPlan))
+            if upload is not None:
+                upload(connection, prepared)
+            self.installed.append(prepared.payload_home.volume_root)
+
+        def complete(*_args, **_kwargs):
+            return DeployCompletionResult(
+                payload_dir="/Volumes/x/.samba4", payload_family="netbsd6_samba4", is_netbsd4=False,
+                rebooted=True, reboot_requested=True, waited=True, verified=True)
+
+        params: dict[str, object] = {"dry_run": False}
+        if confirmation_id:
+            params["confirmation_id"] = confirmation_id
+        sink = CollectingSink()
+        self._telemetry_client.emit.reset_mock()
+        with ExitStack() as stack:
+            for target, kwargs in {
+                "app.ops.common.load_env_config": {"return_value": AppConfig.from_values(
+                    {"TC_HOST": "root@10.0.0.2", "TC_PASSWORD": "pw"})},
+                "app.ops.common.resolve_validated_managed_target": {
+                    "return_value": SimpleNamespace(connection=connection, probe_state=probed_state())},
+                "app.ops.deploy.resolve_app_paths": {"return_value": SimpleNamespace(distribution_root=REPO_ROOT)},
+                "services.deploy.validate_artifacts": {"return_value": [("smbd", True, "ok")]},
+                # The real wait, which setUp fakes for the other tests.
+                "services.storage.wait_for_mast_volumes_conn": {"new": wait_for_mast_volumes_conn},
+                "device.storage.read_mast_volumes_with_output_conn": {"return_value": disk_lists.read_of(*disks)},
+                "services.storage.require_no_in_memory_volumes": {},
+                "services.deploy.select_payload_home_with_diagnostics_conn": {
+                    "side_effect": disk_lists.first_that_works(broken, self.touched)},
+                "services.deploy.read_gpt_verdict_conn": {"return_value": GptVerdict(verdict)},
+                "device.disk_state.read_gpt_verdict_conn": {"return_value": GptVerdict(verdict)},
+                "services.deploy.read_disk_evidence_conn": {"return_value": {}},
+                "device.acpd.read_processes": {"return_value": disk_lists.IDLE_PS},
+                "services.deploy.read_volume_space_conn": {"side_effect": room},
+                "services.deploy.read_payload_copies_conn": {"side_effect": copies},
+                "device.probe.read_active_smb_conf_conn": {"return_value": ""},
+                "device.disk_errors.read_disk_errors_conn": {"return_value": errors},
+                "device.disk_errors.read_disk_inventory_conn": {
+                    "return_value": disk_lists.read_of(*disks).disks},
+                "app.ops.deploy.upload_and_verify_deployment_payload": {"side_effect": record},
+                "app.ops.deploy.complete_deployment_after_upload": {"side_effect": complete},
+            }.items():
+                stack.enter_context(mock.patch(f"timecapsulesmb.{target}", **kwargs))
+            sleep = stack.enter_context(mock.patch("timecapsulesmb.device.storage.time.sleep"))
+            service.run_api_request({"operation": "deploy", "params": params}, sink.sink)
+        self.waited = sum(call.args[0] for call in sleep.call_args_list)
+        self.finished = self._telemetry_client.emit.call_args_list[-1].kwargs
+        return sink
+
+    def asked(self, sink: CollectingSink) -> dict[str, object]:
+        self.assertEqual(self.installed, [])
+        error = self.assert_single_terminal_event(sink, "error")
+        self.assertEqual(error["code"], "confirmation_required", error)
+        return error["details"]
+
+    INTERNAL_DISK_ERROR = ("wd0a: error reading fsbn 8",)
+    USB_DISK_ERROR = ("sd1a: error reading fsbn 8",)
+
+    def test_install_asks_before_it_uses_a_usb_disk_in_place_of_the_internal_one(self) -> None:
+        cases = (
+            ("restart", (disk_lists.USB,), {}, "not_listed"),
+            ("restart", (disk_lists.INTERNAL, disk_lists.USB), {"broken": {"dk2"}}, "not_mounted"),
+            ("repair", (disk_lists.INTERNAL, disk_lists.USB), {"broken": {"dk2": disk_lists.READ_ONLY}}, "read_only"),
+            ("format", (disk_lists.INTERNAL_BLANK, disk_lists.USB), {}, "blank"),
+            ("replace", (disk_lists.INTERNAL_FAILED, disk_lists.USB), {}, "seagate_failed"),
+        )
+        for outcome, disks, device, reason in cases:
+            with self.subTest(reason):
+                details = self.asked(self.install(*disks, **device))
+                self.assertEqual((details["presentation_id"], details["title"], details["action_title"]),
+                                 ("deploy.usb_disk", "Install on a USB Disk?", "Install on USB Disk"))
+                values = details["presentation_values"]
+                self.assertEqual((values["internal_disk_outcome"], values["usb_disk"], values["usb_disk_errors"]),
+                                 (outcome, "Backups", False))
+                self.assertEqual((self.finished["usb_question"], self.finished["payload_disk"],
+                                  self.finished["internal_disk_state"]), ("asked", "usb", reason))
+                # Yes installs there, and the log names the disk.
+                sink = self.install(*disks, confirmation_id=details["confirmation_id"], **device)
+                self.assertEqual(self.installed, ["/Volumes/dk5"])
+                self.assertEqual(self.finished["usb_question"], "accepted")
+                self.assertEqual(self.said_of_the_disk(sink), [("deploy.usb_disk_instead", ["Backups"])])
+
+    def said_of_the_disk(self, sink: CollectingSink) -> list[tuple[str, list[str]]]:
+        """The log lines about the disk picked. The app keeps an install's
+        result and shows it later, when another disk may be in use, so the
+        result does not name one."""
+        self.assertEqual(self.assert_single_terminal_event(sink, "result")["payload"]["summary_key"], "deploy_completed")
+        return [(event["message_key"], event["message_args"]) for event in sink.events_of_type("log")
+                if str(event.get("message_key", "")).startswith("deploy.")]
+
+    def test_the_app_builds_the_same_usb_question_from_its_own_strings(self) -> None:
+        strings = (REPO_ROOT / "macos/TimeCapsuleSMB/Sources/TimeCapsuleSMBApp/Resources/en.lproj/Localizable.strings").read_text()
+        def text(key: str) -> str:
+            return re.search(rf'^"{re.escape(key)}" = "(.*)";$', strings, re.M).group(1)
+        cases = (((disk_lists.USB,), (), ()), ((disk_lists.INTERNAL_BLANK, disk_lists.USB), (), ()),
+                 ((disk_lists.INTERNAL, disk_lists.USB), (), {"dk2": disk_lists.READ_ONLY}),
+                 ((disk_lists.INTERNAL, disk_lists.USB), (), {"dk2": disk_lists.NO_SPACE}),
+                 ((disk_lists.INTERNAL_BLANK, disk_lists.USB), self.INTERNAL_DISK_ERROR, ()),
+                 ((disk_lists.INTERNAL_FAILED, disk_lists.USB), self.USB_DISK_ERROR, ()))
+        for disks, errors, broken in cases:
+            details = self.asked(self.install(*disks, errors=errors, broken=broken))
+            if disk_lists.NO_SPACE in dict(broken).values():
+                # The mount table does not show a full disk: the test write
+                # after the first yes finds it, and Install asks again.
+                self.assertEqual(details["presentation_id"], "deploy.reboot")
+                details = self.asked(self.install(
+                    *disks, errors=errors, broken=broken, confirmation_id=details["confirmation_id"]))
+            values = details["presentation_values"]
+            with self.subTest(values["internal_disk_outcome"]):
+                paragraphs = [text(f"internal_disk_out.{values['internal_disk_outcome']}"),
+                              text("confirm.deploy.usb_disk.message").replace("%@", values["usb_disk"])]
+                if values["usb_disk_errors"]:
+                    paragraphs.append(text("confirm.deploy.usb_disk.disk_errors"))
+                self.assertEqual(details["message"], "\n\n".join(paragraphs))
+                self.assertEqual((details["title"], details["action_title"]),
+                                 (text("confirm.deploy.usb_disk.title"), text("confirm.deploy.usb_disk.action")))
+
+    def test_install_goes_on_without_the_usb_question_where_nothing_new_is_decided(self) -> None:
+        cases = (
+            ("internal disk", (disk_lists.INTERNAL, disk_lists.USB), {}, "/Volumes/dk2", None),
+            ("already on that USB disk", (disk_lists.USB,), {"installed_on": "dk5"}, "/Volumes/dk5",
+             "deploy.usb_disk_instead"),
+            ("back to the internal disk", (disk_lists.INTERNAL, disk_lists.USB), {"installed_on": "dk5"}, "/Volumes/dk2",
+             "deploy.back_to_internal"),
+            ("its USB disk was asleep", (disk_lists.USB2, disk_lists.USB), {"installed_on": "dk5", "mounted": {"dk6"}},
+             "/Volumes/dk5", "deploy.usb_disk_instead"),
+        )
+        for name, disks, device, root, summary in cases:
+            with self.subTest(name):
+                details = self.asked(self.install(*disks, **device))
+                self.assertEqual(details["presentation_id"], "deploy.reboot")
+                self.assertEqual(self.finished["usb_question"], "not_needed")
+                sink = self.install(*disks, confirmation_id=details["confirmation_id"], **device)
+                self.assertEqual(self.installed, [root])
+                self.assertEqual([key for key, _args in self.said_of_the_disk(sink)], [summary] if summary else [])
+
+    def test_the_log_says_that_the_internal_disk_is_used_after_a_yes_to_the_usb_disk(self) -> None:
+        confirmation_id = self.asked(self.install(disk_lists.USB))["confirmation_id"]
+        sink = self.install(disk_lists.INTERNAL, disk_lists.USB, confirmation_id=confirmation_id)
+        self.assertEqual(self.installed, ["/Volumes/dk2"])
+        self.assertEqual(self.said_of_the_disk(sink), [("deploy.internal_disk_back", [])])
+
+    def test_a_yes_to_one_warning_about_the_internal_disk_does_not_cover_another(self) -> None:
+        smart, plain = (disk_lists.INTERNAL_SMART,), (disk_lists.INTERNAL,)
+        warned = self.asked(self.install(*smart))
+        self.assertEqual(warned["presentation_id"], "deploy.disk_failing_smart")
+        # The kernel has logged errors since the yes.
+        again = self.asked(self.install(*smart, errors=self.INTERNAL_DISK_ERROR, confirmation_id=warned["confirmation_id"]))
+        self.assertNotEqual(again["confirmation_id"], warned["confirmation_id"])
+        self.install(*smart, errors=self.INTERNAL_DISK_ERROR, confirmation_id=again["confirmation_id"])
+        self.assertEqual(self.installed, ["/Volumes/dk2"])
+        # Nor does a yes to the plain question cover either.
+        unwarned = self.asked(self.install(*plain))["confirmation_id"]
+        self.asked(self.install(*smart, confirmation_id=unwarned))
+        self.asked(self.install(*plain, errors=self.INTERNAL_DISK_ERROR, confirmation_id=unwarned))
+
+    def test_a_full_usb_disk_is_never_answered_with_a_wipe_of_the_internal_one(self) -> None:
+        cases = (
+            # name, disks, volumes without room, what the first run asks
+            ("the only disk of the install", (disk_lists.INTERNAL_BLANK, disk_lists.USB), {"dk5"}, "deploy.usb_disk"),
+            ("the internal disk", (disk_lists.INTERNAL,), {"dk2"}, "deploy.reboot"),
+        )
+        for name, disks, no_room, asked in cases:
+            with self.subTest(name):
+                details = self.asked(self.install(*disks, no_room=no_room))
+                self.assertEqual(details["presentation_id"], asked)
+                error = self.refused_for_room(*disks, no_room=no_room, confirmation_id=details["confirmation_id"])
+                self.assertEqual("wipe_disk" in error["recovery"]["action_ids"], disks == (disk_lists.INTERNAL,))
+
+    def test_the_room_an_old_install_makes_counts_before_a_usb_disk_is_offered(self) -> None:
+        both = (disk_lists.INTERNAL, disk_lists.USB)
+        for folder in (".samba4", "samba4", "tc-netbsd4", "tc-netbsd7"):
+            with self.subTest(folder):
+                details = self.asked(self.install(*both, old_install={"dk2": folder}))
+                self.assertEqual(details["presentation_id"], "deploy.reboot")
+                self.install(*both, old_install={"dk2": folder}, confirmation_id=details["confirmation_id"])
+                self.assertEqual(self.installed, ["/Volumes/dk2"])
+        # Someone's own folder is not the install's to delete.
+        details = self.asked(self.install(*both, old_install={"dk2": "Photos"}))
+        self.assertEqual(details["presentation_id"], "deploy.usb_disk")
+
+    def test_the_line_about_a_full_disk_is_logged_once_for_an_install(self) -> None:
+        def lines(sink):
+            return [event["message"] for event in sink.events_of_type("log") if event.get("message_key") == "deploy.disk_space"]
+        both, full = (disk_lists.INTERNAL, disk_lists.USB), {"no_room": {"dk2"}}
+        asked = self.install(*both, **full)
+        # Before the question, which it explains; not again after the yes.
+        self.assertEqual(len(lines(asked)), 1, asked.events)
+        self.assertIn("Data", lines(asked)[0])
+        confirmation_id = self.asked(asked)["confirmation_id"]
+        self.assertEqual(lines(self.install(*both, confirmation_id=confirmation_id, **full)), [])
+        self.assertEqual(self.installed, ["/Volumes/dk5"])
+        # The same for an install that is on USB already, whose question does
+        # not name the disk.
+        stays = self.install(*both, installed_on="dk5", **full)
+        self.assertEqual(len(lines(stays)), 1, stays.events)
+        confirmation_id = self.asked(stays)["confirmation_id"]
+        self.assertEqual(lines(self.install(*both, installed_on="dk5", confirmation_id=confirmation_id, **full)), [])
+        self.assertEqual(self.installed, ["/Volumes/dk5"])
+        # An error needs the numbers too.
+        refused = self.install(*both, broken={"dk5"}, **full)
+        self.assertEqual(len(lines(refused)), 1, refused.events)
+        self.assertEqual(self.assert_single_terminal_event(refused, "error")["code"], "deploy_disk_full")
+
+    def test_a_full_disk_that_logged_errors_is_told_both(self) -> None:
+        # Deleting files is the way out of a full disk, and the wrong start on
+        # one that is failing.
+        for name, errors, told in (("its own errors", self.INTERNAL_DISK_ERROR, 1), ("the USB disk's", self.USB_DISK_ERROR, 0),
+                                   ("none", (), 0)):
+            with self.subTest(name):
+                sink = self.install(disk_lists.INTERNAL, disk_lists.USB, no_room={"dk2"}, broken={"dk5"}, errors=errors)
+                self.assertEqual(self.assert_single_terminal_event(sink, "error")["code"], "deploy_disk_full")
+                lines = [event["message"] for event in sink.events_of_type("log") if event.get("message_key") == "deploy.disk_errors"]
+                self.assertEqual(len(lines), told, lines)
+                if told:
+                    self.assertIn("Copy off the files you need", lines[0])
+
+    def test_the_failing_disk_samba_goes_on_is_told_beside_another_ones_errors(self) -> None:
+        smart, usb = disk_lists.INTERNAL_SMART, disk_lists.USB
+        # A USB disk's errors say nothing of the internal disk, where it goes.
+        warned = self.asked(self.install(smart, usb, errors=self.USB_DISK_ERROR))
+        self.assertEqual(warned["presentation_id"], "deploy.disk_failing_smart")
+        # The internal disk's own come first: they are why it asks.
+        for disks, errors in (((smart, usb), self.INTERNAL_DISK_ERROR), ((disk_lists.INTERNAL, usb), self.INTERNAL_DISK_ERROR)):
+            with self.subTest(disks=len(disks)):
+                self.assertEqual(self.asked(self.install(*disks, errors=errors))["presentation_id"], "deploy.disk_failing_wipe")
+
+    def refused_for_room(self, *disks, **device):
+        """The error of an install that finds no room with the real check."""
+        uploads = mock.patch("timecapsulesmb.services.deploy.inventory_metadata", return_value=deploy_service.MigrationInventory(
+            disk_lists.read_of(*disks).volumes, [], [], [], ""))
+        real = deploy_service._check_payload_disk_capacity
+
+        def upload(connection, prepared, *_args, **_kwargs):
+            real(connection, prepared.plan, {}, deploy_service.inventory_metadata(connection), OperationCallbacks(),
+                 deploy_service.read_volume_space_conn)
+
+        with uploads:
+            sink = self.install(*disks, upload=upload, **device)
+        return self.assert_single_terminal_event(sink, "error")
+
+    def test_what_a_yes_covers_when_the_disks_changed_before_the_install(self) -> None:
+        usb_only = (disk_lists.USB,)
+        both = (disk_lists.INTERNAL, disk_lists.USB)
+        two_usb = (disk_lists.USB2, disk_lists.USB)
+        plain, question = "deploy.reboot", "deploy.usb_disk"
+        cases = (
+            # name, asked about, then found, where it installs or what it asks
+            ("the internal disk is back", (usb_only, {}), (both, {}), "/Volumes/dk2"),
+            ("the internal disk is listed but blank now", (usb_only, {}), ((disk_lists.INTERNAL_BLANK, disk_lists.USB), {}),
+             "/Volumes/dk5"),
+            ("another USB disk is there instead", (usb_only, {}), ((disk_lists.USB2,), {}), question),
+            ("another USB disk holds the install", (usb_only, {}), ((disk_lists.USB2,), {"installed_on": "dk6"}), plain),
+            ("a yes to the plain question, now on that USB disk", (both, {"installed_on": "dk5"}),
+             (usb_only, {"installed_on": "dk5"}), "/Volumes/dk5"),
+            ("on that USB disk, then a new install erased it", (usb_only, {"installed_on": "dk5"}), (usb_only, {}), question),
+            ("on that USB disk, the internal disk is back", (usb_only, {"installed_on": "dk5"}), (both, {}), "/Volumes/dk2"),
+            ("the internal disk does not take files after all", (both, {}), (both, {"broken": {"dk2"}}), question),
+            ("the internal disk is back, the USB disk gone", (usb_only, {}), ((disk_lists.INTERNAL,), {}), plain),
+            ("the internal disk is back, with errors", (usb_only, {}), (both, {"errors": self.INTERNAL_DISK_ERROR}),
+             "deploy.disk_failing_wipe"),
+            ("the internal disk is back, failing by SMART", (usb_only, {}), ((disk_lists.INTERNAL_SMART, disk_lists.USB), {}),
+             "deploy.disk_failing_smart"),
+            ("a yes to the plain question, the internal disk gone", (both, {}), (usb_only, {}), question),
+            ("a yes to the failing disk, then gone", (both, {"errors": self.INTERNAL_DISK_ERROR}), (usb_only, {}), question),
+            ("the USB disk has errors now", (usb_only, {}), (usb_only, {"errors": self.USB_DISK_ERROR}), question),
+            # The yes names a disk, so an earlier install on another one that
+            # is back does not take its place.
+            ("another USB disk beside the one agreed to", (usb_only, {}), (two_usb, {}), "/Volumes/dk5"),
+            ("the earlier install's USB disk is back", (usb_only, {}), (two_usb, {"installed_on": "dk6"}), "/Volumes/dk5"),
+            ("the earlier install's disk is back, the internal one too", (usb_only, {}),
+             ((disk_lists.INTERNAL, *two_usb), {"installed_on": "dk6"}), "/Volumes/dk2"),
+            ("the disk agreed to does not mount, another does", (usb_only, {}), (two_usb, {"broken": {"dk5"}}), question),
+            ("the disk agreed to does not mount, the install's does", (usb_only, {}),
+             (two_usb, {"broken": {"dk5"}, "installed_on": "dk6"}), plain),
+            ("the USB disk's errors were asked about, and are gone", (usb_only, {"errors": self.USB_DISK_ERROR}),
+             (usb_only, {}), "/Volumes/dk5"),
+            ("the internal disk filled up", (both, {}), (both, {"no_room": {"dk2"}}), question),
+            ("a yes to the USB disk, and the internal disk is still full", (both, {"no_room": {"dk2"}}),
+             (both, {"no_room": {"dk2"}}), "/Volumes/dk5"),
+            ("room again on the internal disk", (both, {"no_room": {"dk2"}}), (both, {}), "/Volumes/dk2"),
+            # Samba stays where it is, but the failing disk needs a word.
+            ("on that USB disk, the internal disk is back and failing", (usb_only, {"installed_on": "dk5"}),
+             ((disk_lists.INTERNAL_SMART, disk_lists.USB), {"installed_on": "dk5"}), "deploy.disk_failing_smart"),
+            ("told that the internal disk is failing, staying on USB",
+             (both, {"installed_on": "dk5", "errors": self.INTERNAL_DISK_ERROR}),
+             (both, {"installed_on": "dk5", "errors": self.INTERNAL_DISK_ERROR}), "/Volumes/dk5"),
+            # The errors are gone from the log after a restart, and the disk is
+            # no better: no move onto it on the strength of that yes.
+            ("told that the internal disk is failing, then the log is empty",
+             (both, {"installed_on": "dk5", "errors": self.INTERNAL_DISK_ERROR}), (both, {"installed_on": "dk5"}), plain),
+            ("told that by SMART, and it says so no more",
+             ((disk_lists.INTERNAL_SMART, disk_lists.USB), {"installed_on": "dk5"}), (both, {"installed_on": "dk5"}), plain),
+            ("told of the internal disk's errors, then they are gone",
+             (both, {"errors": self.INTERNAL_DISK_ERROR}), (both, {}), "/Volumes/dk2"),
+            # A yes covers one USB disk, in place of the internal one or beside
+            # one that is failing.
+            ("staying on USB beside a failing disk, another USB disk holds the install by then",
+             (both, {"installed_on": "dk5", "errors": self.INTERNAL_DISK_ERROR}),
+             ((disk_lists.INTERNAL, disk_lists.USB2), {"installed_on": "dk6", "errors": self.INTERNAL_DISK_ERROR}),
+             "deploy.disk_failing_wipe"),
+            ("the install's own USB disk is asleep", (two_usb, {"installed_on": "dk5", "mounted": {"dk6"}}),
+             (two_usb, {"installed_on": "dk5", "mounted": {"dk6"}}), "/Volumes/dk5"),
+        )
+        for name, (disks, device), (later, later_device), expected in cases:
+            with self.subTest(name):
+                confirmation_id = self.asked(self.install(*disks, **device))["confirmation_id"]
+                sink = self.install(*later, confirmation_id=confirmation_id, **later_device)
+                if expected.startswith("/"):
+                    self.assertEqual(self.installed, [expected], sink.events[-1])
+                else:
+                    self.assertEqual(self.asked(sink)["presentation_id"], expected)
+
+    def test_install_waits_for_the_internal_disk_once(self) -> None:
+        USB, USB2, BLANK = disk_lists.USB, disk_lists.USB2, disk_lists.INTERNAL_BLANK
+        here = {"installed_on": "dk5"}
+        cases = (
+            # name, asked about, then found, seconds waited before the question and after the yes
+            ("not listed", ((USB,), {}), ((USB,), {}), 27, 0),
+            ("blank", ((BLANK, USB), {}), ((BLANK, USB), {}), 57, 0),
+            ("already on that USB disk", ((USB,), here), ((USB,), here), 27, 0),
+            ("the USB disk's errors asked about", ((USB,), {"errors": self.USB_DISK_ERROR}), ((USB,), {}), 27, 0),
+            ("the internal disk is back", ((USB,), {}), ((disk_lists.INTERNAL, USB), {}), 27, 0),
+            ("another USB disk beside the one asked about", ((USB,), {}), ((USB2, USB), {}), 27, 0),
+            # The yes names no USB disk that is there, so nobody waited for this.
+            ("only another USB disk", ((USB,), {}), ((USB2,), {}), 27, 27),
+            ("a yes to the plain question", ((disk_lists.INTERNAL, USB), {}), ((USB,), {}), 0, 27),
+            ("no yes at all", ((disk_lists.INTERNAL,), {}), ((disk_lists.INTERNAL,), {}), 0, 0),
+        )
+        for name, (disks, device), (later, later_device), before, after in cases:
+            with self.subTest(name):
+                confirmation_id = self.asked(self.install(*disks, **device))["confirmation_id"]
+                self.assertEqual(self.waited, before)
+                self.install(*later, confirmation_id=confirmation_id, **later_device)
+                self.assertEqual(self.waited, after)
+
+    def test_install_touches_no_volume_before_the_yes_unless_the_question_depends_on_it(self) -> None:
+        INTERNAL, USB = disk_lists.INTERNAL, disk_lists.USB
+        plain, question = "deploy.reboot", "deploy.usb_disk"
+        cases = (
+            # name, disks, device, asked, volumes tried before the yes and after it
+            ("the internal disk works", (INTERNAL, USB), {}, plain, [], ["dk2"]),
+            ("no USB disk to turn to", (INTERNAL,), {"mounted": ()}, plain, [], ["dk2"]),
+            ("only the USB disk", (USB,), {}, question, [], ["dk5"]),
+            # Whether to ask about a disk depends on whether it mounts.
+            ("a USB disk nobody mounted", (USB,), {"mounted": ()}, question, ["dk5"], ["dk5"]),
+            ("a sleeping USB disk with the install", (USB,), {"mounted": (), "installed_on": "dk5"}, plain, ["dk5"], ["dk5"]),
+            ("the internal disk only slept", (INTERNAL, USB), {"mounted": {"dk5"}}, plain, ["dk2"], ["dk2"]),
+            ("the internal disk does not mount", (INTERNAL, USB), {"broken": {"dk2"}}, question,
+             ["dk2"], ["dk2", "dk5"]),
+            ("neither is mounted", (INTERNAL, USB), {"broken": {"dk2"}, "mounted": ()}, question,
+             ["dk2", "dk5"], ["dk2", "dk5"]),
+        )
+        for name, disks, device, asked, before, after in cases:
+            with self.subTest(name):
+                details = self.asked(self.install(*disks, **device))
+                self.assertEqual((details["presentation_id"], self.touched), (asked, before))
+                self.install(*disks, confirmation_id=details["confirmation_id"], **device)
+                self.assertEqual(self.touched, after)
+                self.assertEqual(len(self.installed), 1)
+
+    def test_an_internal_disk_nobody_tested_is_not_reported_as_usable(self) -> None:
+        details = self.asked(self.install(disk_lists.INTERNAL, mounted=()))
+        self.assertNotIn("internal_disk_state", self.finished)
+        self.install(disk_lists.INTERNAL, mounted=(), confirmation_id=details["confirmation_id"])
+        self.assertEqual(self.finished["internal_disk_state"], "usable")
+
+    def test_the_log_names_the_disk_once_and_only_after_the_yes(self) -> None:
+        cases = (
+            ((disk_lists.USB,), {}, "so the install uses the USB disk “Backups”"),
+            ((disk_lists.USB,), {"installed_on": "dk5"}, "so the install uses the USB disk “Backups”"),
+            ((disk_lists.INTERNAL, disk_lists.USB), {"installed_on": "dk5"}, "Samba moves from the USB disk back"),
+        )
+        for disks, device, line in cases:
+            with self.subTest(line=line, device=device):
+                def logged(sink):
+                    return sum(line in str(event.get("message", "")) for event in sink.events_of_type("log"))
+                sink = self.install(*disks, **device)
+                self.assertEqual(logged(sink), 0)
+                confirmation_id = self.asked(sink)["confirmation_id"]
+                self.assertEqual(logged(self.install(*disks, confirmation_id=confirmation_id, **device)), 1)
+
+    def test_the_usb_question_says_which_of_the_two_disks_logged_errors(self) -> None:
+        for disks, (errors, internal, mentioned) in itertools.product(
+                ((disk_lists.INTERNAL_BLANK, disk_lists.USB), (disk_lists.USB,)),
+                (((), False, False), (self.INTERNAL_DISK_ERROR, True, False), (self.USB_DISK_ERROR, False, True),
+                 (self.INTERNAL_DISK_ERROR + self.USB_DISK_ERROR, True, True))):
+            with self.subTest(errors=errors, disks=len(disks)):
+                details = self.asked(self.install(*disks, errors=errors))
+                self.assertEqual(details["presentation_id"], "deploy.usb_disk")
+                self.assertEqual(details["presentation_values"]["usb_disk_errors"], mentioned)
+                self.assertEqual("That USB disk may be failing" in details["message"], mentioned)
+                self.assertEqual(details["presentation_values"]["internal_disk_outcome"] == "failing", internal)
+                self.assertEqual("The internal disk reported errors" in details["message"], internal)
+                # That question answers both.
+                self.install(*disks, errors=errors, confirmation_id=details["confirmation_id"])
+                self.assertEqual(self.installed, ["/Volumes/dk5"])
+
+    def test_the_usb_question_does_not_blame_the_usb_disk_for_files_it_does_not_hold(self) -> None:
+        # The manager could not read the running install's files, which are on
+        # the disk that is out.
+        with mock.patch("timecapsulesmb.device.disk_errors.manager_payload_problems", return_value=(DISK_PAYLOAD_UNREADABLE,)), \
+                mock.patch("timecapsulesmb.device.disk_errors.payload_on_disk", return_value=True):
+            details = self.asked(self.install(disk_lists.USB))
+        self.assertEqual(details["presentation_id"], "deploy.usb_disk")
+        self.assertFalse(details["presentation_values"]["usb_disk_errors"])
+
+    def test_a_smart_verdict_on_the_internal_disk_asks_with_its_own_words(self) -> None:
+        details = self.asked(self.install(disk_lists.INTERNAL_SMART))
+        self.assertEqual((details["presentation_id"], details["title"]),
+                         ("deploy.disk_failing_smart", "The Disk Reports That It Is Failing"))
+        self.assertIn("(SMART) says it is failing", details["message"])
+        self.assertNotIn("errors", details["message"])
+        self.assertEqual(self.finished["disk_failing_cause"], "disk_failing_smart")
+        self.install(disk_lists.INTERNAL_SMART, confirmation_id=details["confirmation_id"])
+        self.assertEqual(self.installed, ["/Volumes/dk2"])
+        # The kernel's own errors say more, so they are the one warning.
+        details = self.asked(self.install(disk_lists.INTERNAL_SMART, errors=self.INTERNAL_DISK_ERROR))
+        self.assertEqual(details["presentation_id"], "deploy.disk_failing_wipe")
+
+    def test_a_choice_that_fails_on_a_failing_disk_reports_the_disk(self) -> None:
+        cases = (
+            # name, disks, device, the question before the disk is tried, the error
+            ("does not mount, errors logged", (disk_lists.INTERNAL,), {"broken": {"dk2"}, "errors": self.INTERNAL_DISK_ERROR},
+             "deploy.disk_failing_wipe", "disk_failing"),
+            ("does not mount, no errors", (disk_lists.INTERNAL,), {"broken": {"dk2"}}, "deploy.reboot",
+             "deploy_disk_not_mounted"),
+            ("missing, the USB disk's errors", (disk_lists.USB_BLANK,), {"errors": self.USB_DISK_ERROR}, None,
+             "deploy_internal_disk_not_detected"),
+        )
+        for name, disks, device, asked, code in cases:
+            with self.subTest(name):
+                sink = self.install(*disks, **device)
+                if asked is not None:
+                    details = self.asked(sink)
+                    self.assertEqual(details["presentation_id"], asked)
+                    sink = self.install(*disks, confirmation_id=details["confirmation_id"], **device)
+                self.assertEqual(self.assert_single_terminal_event(sink, "error")["code"], code)
+                self.assertEqual(self.installed, [])
+
     def test_disk_repair_warns_only_about_the_disk_it_repairs(self) -> None:
         # The internal volume dk2 is repaired; the errors are the USB disk's
         # (or the internal disk's). Only the repaired disk's own errors warn.
@@ -9320,6 +9798,7 @@ class AppApiTests(unittest.TestCase):
             yield operation, usb, f"{operation}.disk_failing_usb"
             yield operation, UNREADABLE_EVIDENCE, f"{operation}.disk_unreadable"
         # A wipe's warning always has its bad-sector sentence, under one id.
+        yield "deploy", SMART_EVIDENCE, "deploy.disk_failing_smart"
         yield "wipe-disk", internal, "wipe-disk.disk_failing"
         yield "wipe-disk", UNREADABLE_EVIDENCE, "wipe-disk.disk_unreadable"
 
@@ -9338,7 +9817,8 @@ class AppApiTests(unittest.TestCase):
             with self.subTest(presentation_id):
                 fields = disk_failing_confirmation_fields(operation, evidence)
                 self.assertEqual(fields["presentation_id"], presentation_id)
-                self.assertEqual(fields["title"], "The Disk May Be Failing")
+                self.assertEqual(fields["title"], "The Disk Reports That It Is Failing" if evidence is SMART_EVIDENCE
+                                 else "The Disk May Be Failing")
                 self.assertTrue(fields["message"].startswith(disk_failing_warning(evidence, kinds[operation])))
 
     def test_the_apps_english_for_each_failing_disk_confirmation_is_the_helpers_text(self) -> None:
@@ -9785,22 +10265,35 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(payload["counts"], {"targets": 1})
         self.assertEqual(payload["targets"][0]["device"], "/dev/dk2")
 
-    def test_fsck_list_volumes_tells_which_volumes_did_not_mount(self) -> None:
-        read = disk_lists.read_of(disk_lists.INTERNAL, disk_lists.USB)
-        mounted = tuple(volume for volume in read.volumes if not volume.builtin)
-        collector = CollectingSink()
+    def test_fsck_list_volumes_tells_the_app_what_may_bring_the_internal_disk_back(self) -> None:
         config = AppConfig.from_values({"TC_HOST": "root@10.0.0.2", "TC_PASSWORD": "pw"})
-        with mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config), \
-                mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection",
-                           return_value=SshConnection("root@10.0.0.2", "pw", "-o foo")), \
-                mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", return_value=read), \
-                mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn", return_value=mounted):
-            rc = service.run_api_request({"operation": "fsck", "params": {"list_volumes": True}}, collector.sink)
+        connection = SshConnection("root@10.0.0.2", "pw", "-o foo")
+        for name, disks, out in (("not detected", (disk_lists.USB,), "restart"),
+                                 ("blank", (disk_lists.INTERNAL_BLANK, disk_lists.USB), "format"),
+                                 ("a failed Seagate", (disk_lists.INTERNAL_FAILED, disk_lists.USB), "replace"),
+                                 ("mounted", (disk_lists.INTERNAL, disk_lists.USB), None),
+                                 # The app must not pick the USB disk.
+                                 ("did not mount", (disk_lists.INTERNAL, disk_lists.USB), "restart")):
+            read = disk_lists.read_of(*disks)
+            mounted = tuple(volume for volume in read.volumes if name != "did not mount" or not volume.builtin)
+            collector = CollectingSink()
+            with self.subTest(name), \
+                    mock.patch("timecapsulesmb.app.ops.common.load_env_config", return_value=config), \
+                    mock.patch("timecapsulesmb.app.ops.common.resolve_env_connection", return_value=connection), \
+                    mock.patch("timecapsulesmb.services.storage.read_mast_list_conn", return_value=read), \
+                    mock.patch("timecapsulesmb.services.storage.mounted_mast_volumes_conn", return_value=mounted), \
+                    mock.patch("timecapsulesmb.device.disk_state.read_gpt_verdict_conn", return_value=GptVerdict("blank")), \
+                    mock.patch("timecapsulesmb.device.disk_state.probe_remote_airport_identity_conn",
+                               return_value=mock.Mock(model="AirPortTimeCapsule8,119", syap=None)):
+                rc = service.run_api_request({"operation": "fsck", "params": {"list_volumes": True}}, collector.sink)
 
-        self.assertEqual(rc, 0)
-        targets = collector.events_of_type("result")[0]["payload"]["targets"]
-        self.assertEqual({target["device"]: target["mounted"] for target in targets},
-                         {volume.device_path: volume in mounted for volume in read.volumes})
+                self.assertEqual(rc, 0)
+                payload = collector.events_of_type("result")[0]["payload"]
+                self.assertEqual(payload["internal_disk_out"], out)
+                # One that did not mount is there to be repaired.
+                self.assertEqual({target["device"]: target["mounted"] for target in payload["targets"]},
+                                 {volume.device_path: volume in mounted for volume in read.volumes})
+                self.assertEqual(payload["summary"], f"Found {len(read.volumes)} HFS volume{'s' * (len(read.volumes) > 1)}.")
 
     def test_disk_repair_plans_the_repair_of_a_volume_that_does_not_mount(self) -> None:
         collector = CollectingSink()

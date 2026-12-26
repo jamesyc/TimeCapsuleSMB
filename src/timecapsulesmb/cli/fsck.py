@@ -29,9 +29,11 @@ from timecapsulesmb.services.maintenance import (
     format_fsck_targets,
     fsck_targets,
     FsckTarget,
+    lone_usb_target,
     run_fsck,
     select_fsck_target,
 )
+from timecapsulesmb.services.payload_disk import internal_disk_out_text
 from timecapsulesmb.services.reboot import RebootFlowError
 from timecapsulesmb.services.runtime import load_env_config
 from timecapsulesmb.telemetry import TelemetryClient
@@ -154,10 +156,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         command_context.set_stage("select_fsck_volume")
         targets = fsck_targets(mounted)
         try:
-            if not args.volume and len(targets) > 1 and not args.yes and not no_input_enabled(args):
+            choose = len(targets) > 1 or lone_usb_target(targets, mounted.internal_out)
+            if not args.volume and choose and not args.yes and not no_input_enabled(args):
+                if mounted.internal_out is not None:
+                    print(internal_disk_out_text(mounted.internal_out, "cli"))
                 target = prompt_fsck_target(targets)
             else:
-                target = select_fsck_target(targets, args.volume)
+                target = select_fsck_target(targets, args.volume, mounted.internal_out)
         except RuntimeError as exc:
             raise SystemExit(str(exc)) from exc
         command_context.update_fields(fsck_device=target.device, fsck_mountpoint=target.mountpoint)
@@ -167,11 +172,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         # A failing disk's warning asks instead of the usual question.
         proceed = confirm_despite_failing_disk(
-            connection, "repair", yes=args.yes, command="fsck", update_fields=command_context.update_fields,
             # Only the errors of the disk being repaired count.
-            read_evidence=lambda conn: read_disk_failing_evidence_conn(
-                conn, volume=target.device, update_fields=command_context.update_fields,
-            ),
+            read_disk_failing_evidence_conn(
+                connection, volume=target.device, update_fields=command_context.update_fields),
+            "repair", yes=args.yes, command="fsck", update_fields=command_context.update_fields,
         )
         if proceed is False:
             print("fsck cancelled.")

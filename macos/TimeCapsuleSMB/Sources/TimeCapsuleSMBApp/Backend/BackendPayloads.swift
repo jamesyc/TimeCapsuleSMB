@@ -529,6 +529,10 @@ struct DoctorCheckPayload: Decodable, Equatable {
 struct FsckVolumeListPayload: Decodable, Equatable {
     let schemaVersion: Int
     let targets: [FsckTargetPayload]
+    /// Why no volume of the internal disk could be used, as what may help (a
+    /// key of the helper's INTERNAL_DISK_OUT_TEXTS); nil when one could. One
+    /// that did not mount is among the targets all the same.
+    var internalDiskOut: String? = nil
     let counts: [String: Int]
     let summary: String
     var summaryKey: String? = nil
@@ -537,6 +541,7 @@ struct FsckVolumeListPayload: Decodable, Equatable {
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case targets
+        case internalDiskOut = "internal_disk_out"
         case counts
         case summary
         case summaryKey = "summary_key"

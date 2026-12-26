@@ -25,7 +25,7 @@ from timecapsulesmb.device.probe import (
     ReadinessProbeResult,
     SshAccessStatus,
 )
-from timecapsulesmb.device.storage import MaStVolume
+from timecapsulesmb.device.storage import MaStVolume, PayloadCopies
 from timecapsulesmb.transport.ssh import SshConnection
 from timecapsulesmb.services.version_check import VersionCheckResult
 from timecapsulesmb.device.storage import VolumeSpace
@@ -335,6 +335,10 @@ class CliTestCase(unittest.TestCase):
                 return_value=XattrMigrationResult("migration=complete", ()),
             )
         )
+
+        # No USB volume holds the install the device runs; a test about one says so.
+        self._payload_copies = self._exit_stack.enter_context(
+            mock.patch("timecapsulesmb.services.deploy.read_payload_copies_conn", return_value=PayloadCopies()))
 
         from tests.test_xattr_migration import fake_inventory
         self._exit_stack.enter_context(mock.patch("timecapsulesmb.services.deploy.inventory_metadata", side_effect=lambda *_a, **_k: fake_inventory()))

@@ -4,8 +4,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 
 from timecapsulesmb.app.context import AppOperationContext
-from timecapsulesmb.core.error_codes import CodedError, ErrorCode
-from timecapsulesmb.device.compat import device_has_no_internal_disk
+from timecapsulesmb.core.error_codes import CodedError, ErrorCode, about_usb_disk
 from timecapsulesmb.services.context import DEVICE_UPDATE_FIELDS
 from timecapsulesmb.app.events import ClientDisconnected, EventSink
 from timecapsulesmb.app.ops import KEEP_AWAKE_OPERATIONS, OPERATION_PARAMS, OPERATIONS, TELEMETRY_OPERATIONS, unknown_params
@@ -312,10 +311,10 @@ def _failure_card(
         return decision.code, recovery_for(operation, decision.code, stage=context.current_stage, no_unplug=True)
     if recovery is None and decision.slow_timeout:
         return code, ssh_timeout_slow_device_recovery(device_name=context.known_airport_display_name())
-    state = context.probe_state
-    no_internal_disk = state is not None and device_has_no_internal_disk(state.compatibility)
     return code, recovery or recovery_for(
-        operation, code, stage=context.current_stage, no_internal_disk=no_internal_disk, no_unplug=not decision.unplug,
+        operation, code, stage=context.current_stage,
+        no_internal_disk=about_usb_disk(exc) or context.diagnostics.has_no_internal_disk(),
+        no_unplug=not decision.unplug,
     )
 
 

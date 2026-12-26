@@ -151,6 +151,13 @@
 "confirm.deploy.disk_unreadable.action" = "Все равно установить";
 "confirm.deploy.disk_unreadable.message" = "Диск устройства не смог прочитать файлы TimeCapsuleSMB или читал их слишком медленно, поэтому он, возможно, неисправен. Сначала скопируйте нужные файлы. Затем попробуйте перезагрузить устройство в Утилите AirPort или отключите его от питания на 10 секунд и снова подключите. После этого запустите операцию «Проверка», чтобы узнать, появятся ли ошибки снова. Утилита AirPort может по-прежнему показывать диск как исправный. Установка этого не исправит. Все равно установить?";
 "confirm.deploy.disk_unreadable.title" = "Диск, возможно, неисправен";
+"confirm.deploy.disk_failing_smart.action" = "Все равно установить";
+"confirm.deploy.disk_failing_smart.message" = "По данным собственной проверки состояния (SMART), внутренний диск выходит из строя. Сначала скопируйте нужные файлы, затем замените диск. Установка этого не исправит. Все равно установить?";
+"confirm.deploy.disk_failing_smart.title" = "Диск сообщает о своей неисправности";
+"confirm.deploy.usb_disk.action" = "Установить на USB-диск";
+"confirm.deploy.usb_disk.disk_errors" = "Этот USB-диск, возможно, неисправен: устройство сообщило об ошибках на нем.";
+"confirm.deploy.usb_disk.message" = "Установить вместо этого на USB-диск «%@»? Общий доступ к файлам прекратится, если отключить этот диск. Во время установки устройство перезагрузится.";
+"confirm.deploy.usb_disk.title" = "Установить на USB-диск?";
 "confirm.fsck.no_reboot.action" = "Запустить fsck";
 "confirm.fsck.no_reboot.message" = "Запустить fsck на выбранном томе HFS? На большом диске это может занять час или больше. Не отключайте Time Capsule от питания до завершения.";
 "confirm.fsck.no_reboot.title" = "Запустить исправление диска?";
@@ -403,7 +410,12 @@
 "backend.summary.activation_completed" = "Активация NetBSD 4 завершена.";
 "backend.summary.configuration_saved" = "Конфигурация сохранена, аутентификация SSH проверена.";
 "backend.summary.deploy_completed" = "Установка или обновление Samba завершены.";
+"backend.summary.deploy.back_to_internal" = "Samba переносится с USB-диска обратно на внутренний диск.";
+"backend.summary.deploy.usb_disk_chosen" = "Для установки используется USB-диск «%@».";
+"backend.summary.deploy.usb_disk_instead" = "Не удалось использовать внутренний диск, поэтому для установки используется USB-диск «%@».";
+"backend.summary.deploy.internal_disk_back" = "Внутренний диск снова можно использовать, поэтому для установки используется он, а не USB-диск.";
 "backend.summary.deploy.old_copy_left" = "На «%@» остались файлы старой копии TimeCapsuleSMB. Устройство не будет использовать эту копию.";
+"backend.summary.deploy.internal_metadata_left" = "Установка не использует внутренний диск, поэтому метаданные Mac, которые могла сохранить на нем старая версия, не переносятся. Установка, которая использует этот диск, перенесет их.";
 "backend.summary.doctor_checks_passed" = "Диагностические проверки пройдены.";
 "backend.summary.doctor_found_fatal" = "Диагностика выявила одну или несколько серьезных проблем.";
 "backend.summary.flash_backup_saved" = "Резервная копия флеш-памяти сохранена в %@.";
@@ -422,6 +434,7 @@
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "Устройство не смогло прочитать эту папку: %@";
 "backend.summary.deploy.disk_space" = "На «%1$@» свободно %2$@ МБ, а установке нужно около %3$@ МБ.";
+"backend.summary.deploy.disk_errors" = "Диск устройства сообщил об ошибках, которые не удалось исправить, поэтому он, возможно, неисправен. Скопируйте нужные файлы.";
 "backend.summary.migration.waiting_for_previous" = "Ожидание завершения переноса метаданных от предыдущей установки...";
 "backend.summary.flash_write_not_needed" = "Запись во флеш-память не требовалась.";
 "backend.summary.fsck_completed" = "Исправление диска с помощью fsck завершено.";
@@ -439,6 +452,8 @@
 "backend.summary.uninstall_completed" = "Удаление завершено.";
 "backend.summary.uninstall_unverified" = "Удаление завершено без проверки после перезагрузки.";
 "backend.summary.uninstall_disks_unread" = "Устройство не вернуло список дисков, поэтому на диске, который не был смонтирован, могли остаться файлы TimeCapsuleSMB. Их удалит последующее удаление.";
+"backend.summary.uninstall_internal_disk_missing" = "Устройство не смогло использовать свой внутренний диск, поэтому на нем могли остаться файлы TimeCapsuleSMB. Их удалит последующее удаление, когда диск снова появится.";
+"backend.summary.uninstall_disks_not_mounted" = "На «%@», который не удалось смонтировать, могли остаться файлы TimeCapsuleSMB. Их удалит последующее удаление.";
 "backend.summary.uninstall_files_left" = "На «%@» остались файлы TimeCapsuleSMB: диск отказался их удалить. Устройство больше их не использует.";
 "backend.summary.update_required" = "Требуется обновление.";
 "backend.summary.version_metadata_unavailable" = "Метаданные версии недоступны.";
@@ -629,6 +644,13 @@
 "maintenance.completion.wipe_disk" = "Переформатирование завершено";
 "maintenance.fsck.no_volumes" = "Найдите тома перед планированием исправления диска.";
 "maintenance.fsck.not_mounted" = "Не смонтирован";
+"internal_disk_out.failing" = "Внутренний диск сообщил об ошибках, которые не удалось исправить, поэтому он, возможно, неисправен. Сначала скопируйте нужные файлы.";
+"internal_disk_out.failing_smart" = "По данным собственной проверки состояния (SMART), внутренний диск выходит из строя. Сначала скопируйте нужные файлы, затем замените диск.";
+"internal_disk_out.format" = "На внутреннем диске устройства нет тома, который может использовать TimeCapsuleSMB. Сначала перезагрузите устройство и попробуйте снова. Если это не поможет и на диске нет ничего нужного, его отформатирует операция «Переформатировать внутренний диск».";
+"internal_disk_out.full" = "Внутренний диск устройства заполнен. Удалите с диска ненужные файлы или старые резервные копии Time Machine, затем снова запустите «Установить/обновить Samba».";
+"internal_disk_out.repair" = "Устройство смонтировало свой внутренний диск только для чтения, поэтому TimeCapsuleSMB не может его использовать. Операция «Исправление диска» может снова сделать его пригодным для использования.";
+"internal_disk_out.replace" = "Внутренний диск устройства вышел из строя, его нужно заменить.";
+"internal_disk_out.restart" = "Сейчас TimeCapsuleSMB не может использовать внутренний диск устройства. Если отключить устройство от питания на 10 секунд и снова подключить, диск может снова появиться.";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT или NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -774,7 +796,6 @@
 "backend.recovery.step.Check available free space." = "Проверьте свободное место.";
 "backend.recovery.step.Check boot logs from the CLI if the checkup still fails." = "Если проверка по-прежнему завершается с ошибкой, просмотрите журналы загрузки в командной строке.";
 "backend.recovery.step.Check that the IP address is the Time Capsule or AirPort address." = "Проверьте, что IP-адрес является адресом Time Capsule или AirPort.";
-"backend.recovery.step.Check that the disk is connected and seated." = "Проверьте, что диск подключен и установлен правильно.";
 "backend.recovery.step.Check that the name matches the one AirPort Utility shows, spaces and punctuation included." = "Проверьте, что имя точно совпадает с тем, что показывает Утилита AirPort, включая пробелы и знаки препинания.";
 "backend.recovery.step.Check the detected model and OS." = "Проверьте обнаруженную модель и ОС.";
 "backend.recovery.step.Check the disk is installed and formatted HFS." = "Проверьте, что диск установлен и отформатирован в HFS.";
@@ -856,6 +877,7 @@
 "backend.recovery.step.If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter." = "Если диск снова перестанет отвечать, он, возможно, неисправен: скопируйте нужные файлы. Подключите USB-диск к Mac; если общий доступ к файлам остановлен, извлеките внутренний диск и подключите его к Mac через переходник SATA–USB.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: replace the disk." = "Если диск снова перестанет отвечать, он, возможно, неисправен: замените диск.";
 "backend.recovery.step.If the files are damaged again after reinstalling, the disk may be failing." = "Если после переустановки файлы снова повреждены, возможно, диск неисправен.";
+"backend.recovery.step.If the internal disk does not come back, free up space on the USB disk if it is full, or run “Disk Repair” on it, then run “Install / Update Samba” again." = "Если внутренний диск не появится, освободите место на USB-диске, если он заполнен, или запустите для него «Исправление диска», затем снова запустите «Установить/обновить Samba».";
 "backend.recovery.step.If the primary bank could not be read, install the firmware again with AirPort Utility." = "Если не удалось прочитать основной банк, переустановите прошивку в Утилите AirPort.";
 "backend.recovery.step.If the primary bank still fails its checksum after the restart, install the firmware again with AirPort Utility." = "Если после перезагрузки основной банк по-прежнему не проходит проверку контрольной суммы, переустановите прошивку в Утилите AirPort.";
 "backend.recovery.step.If the reads keep disagreeing, leave the firmware as it is: this device's flash may be failing." = "Если результаты чтения по-прежнему расходятся, оставьте прошивку как есть: флеш-память этого устройства может выходить из строя.";
@@ -865,6 +887,7 @@
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again." = "Если этот Mac или устройство подключены по Wi-Fi, подключите их по Ethernet, затем снова запустите «Установить/обновить Samba».";
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again." = "Если этот Mac или устройство подключены по Wi-Fi, подключите их по Ethernet, затем повторите попытку.";
 "backend.recovery.step.If this keeps happening, restart the device." = "Если это повторяется, перезагрузите устройство.";
+"backend.recovery.step.If this keeps happening, the disk may be failing. Copy off the files you need before you try anything else." = "Если это повторяется, диск, возможно, неисправен. Скопируйте нужные файлы, прежде чем пробовать что-либо еще.";
 "backend.recovery.step.If you disconnected a USB disk, connect it to the device again." = "Если вы отключили USB-диск, снова подключите его к устройству.";
 "backend.recovery.step.If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog." = "Если вы указали путь к шаблону прошивки, укажите файл для этой модели или оставьте путь пустым, чтобы использовать каталог Apple.";
 "backend.recovery.step.If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again." = "Если у вас есть файл прошивки, в которую был установлен хук, выберите его в разделе «Параметры прошивки Apple», затем снова выберите «Спланировать восстановление».";
@@ -901,7 +924,6 @@
 "backend.recovery.step.Otherwise, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues." = "Иначе нажмите «Скопировать диагностику» и сообщите о проблеме на https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.step.Otherwise, install Apple's firmware again with AirPort Utility." = "Иначе переустановите прошивку Apple в Утилите AirPort.";
 "backend.recovery.step.Otherwise, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Иначе попробуйте отключить устройство от питания на 10 секунд, снова подключить и подождать 2 минуты.";
-"backend.recovery.step.Power-cycle the device and retry after the disk spins up." = "Отключите устройство от питания и снова подключите его; повторите попытку, когда диск раскрутится.";
 "backend.recovery.step.Power-cycle the device if AirPort Utility also cannot manage it." = "Если Утилита AirPort тоже не может управлять устройством, отключите его от питания и снова подключите.";
 "backend.recovery.step.Power-cycle the device." = "Отключите устройство от питания и снова подключите его.";
 "backend.recovery.step.Quit and reopen TimeCapsuleSMB, then try again." = "Завершите и снова откройте TimeCapsuleSMB, затем повторите попытку.";
@@ -1122,6 +1144,10 @@
 "backend.recovery.deploy.unsupported_device.message" = "Эта модель AirPort не может запускать TimeCapsuleSMB.";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "Внутренний диск не обнаружен";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "Устройство не сообщило ни об одном внутреннем диске.";
+"backend.recovery.deploy.deploy_internal_disk_not_detected.title" = "Внутренний диск не обнаружен";
+"backend.recovery.deploy.deploy_internal_disk_not_detected.message" = "Устройство не сообщило ни об одном внутреннем диске, а подключенный USB-диск TimeCapsuleSMB не может использовать в его нынешнем виде.";
+"backend.recovery.deploy.deploy_disk_not_usable.title" = "Не удалось прочитать диск";
+"backend.recovery.deploy.deploy_disk_not_usable.message" = "Устройство обнаружило диск, но не смогло его прочитать.";
 "backend.recovery.deploy.deploy_disks_unreadable.title" = "Не удалось прочитать список дисков";
 "backend.recovery.deploy.deploy_disks_unreadable.message" = "Служба AirPort от Apple на устройстве не вернула список дисков во время установки. Samba остановлен на время установки и сейчас не работает.";
 "backend.recovery.deploy.deploy_cannot_start_programs.title" = "Устройство не может запускать программы";
@@ -1140,6 +1166,8 @@
 "backend.recovery.disk_format_running.message" = "Устройство форматирует диск. Если сейчас перезагрузить устройство или отключить его от питания, диск может стать непригодным для использования.";
 "backend.recovery.deploy.deploy_disk_not_writable.title" = "Нет тома для записи файлов установки";
 "backend.recovery.deploy.deploy_disk_not_writable.message" = "Устройство нашло тома HFS, но ни на одном из них не удалось разместить папку установки TimeCapsuleSMB.";
+"backend.recovery.deploy.deploy_disk_read_only.title" = "Диск смонтирован только для чтения";
+"backend.recovery.deploy.deploy_disk_read_only.message" = "Устройство не разрешает ничего записывать на диск, поэтому установить на него Samba нельзя. Возможно, том поврежден. Ничего не изменено.";
 "backend.recovery.deploy.deploy_disk_full.title" = "Диск заполнен";
 "backend.recovery.deploy.deploy_disk_full.message" = "На диске недостаточно свободного места для файлов установки. Ничего не изменено.";
 "backend.recovery.deploy.deploy_disk_full.no_internal_disk.title" = "Диск заполнен";
@@ -1322,6 +1350,8 @@
 "backend.recovery.rsync_not_running.message" = "Общий доступ к файлам и Time Machine работают, но rsync не запустился.";
 "backend.recovery.disk_failing.title" = "Диск неисправен";
 "backend.recovery.disk_failing.message" = "Диск устройства сообщил об ошибках, которые не удалось исправить, поэтому он, вероятно, неисправен. Общий доступ к файлам и Time Machine не будут на нем надежно работать, а переустановка не исправит диск. Утилита AirPort может по-прежнему показывать диск как исправный: ее собственная проверка не замечает таких ошибок.";
+"backend.recovery.internal_disk_failing.title" = "Диск неисправен";
+"backend.recovery.internal_disk_failing.message" = "По данным собственной проверки состояния (SMART), внутренний диск выходит из строя, и устройство не может его использовать.";
 "backend.recovery.disk_not_responding.title" = "Диск не отвечает";
 "backend.recovery.disk_not_responding.message" = "Операция с диском на устройстве уже несколько минут ждет и не завершается. Служба AirPort от Apple тоже ждет диск, поэтому устройство нельзя обновить или перезагрузить по сети.";
 "backend.recovery.kernel_memory_low.title" = "На устройстве не хватает памяти";

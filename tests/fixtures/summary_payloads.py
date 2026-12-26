@@ -25,6 +25,8 @@ from timecapsulesmb.app.ops.configure import SETTINGS_SYNCHRONIZED
 from timecapsulesmb.app.service import OPERATION_EXITED
 from timecapsulesmb.checks.models import CheckResult
 from timecapsulesmb.core.config import AppConfig
+from timecapsulesmb.device.disk_state import DiskState
+from timecapsulesmb.device.storage import MaStVolume, PayloadHome
 from timecapsulesmb.core.messages import netbsd4_activation_summary
 from timecapsulesmb.core.summaries import Summary
 from timecapsulesmb.deploy.executor import uninstall_files_left
@@ -53,13 +55,17 @@ from timecapsulesmb.services.flash import (
 from timecapsulesmb.device.dhcp6_release import STOPPED_STUCK_RELEASE, WAITING_FOR_AIRPORT_SERVICE
 from timecapsulesmb.services.maintenance import (
     UNINSTALL_DISKS_UNREAD,
+    UNINSTALL_INTERNAL_DISK_MISSING,
     FsckTarget,
     fsck_failure_message,
     fsck_plan_to_jsonable,
     fsck_target_to_jsonable,
+    uninstall_disks_not_mounted,
 )
 from timecapsulesmb.services.reachability import ReachabilityCheck, ReachabilityResult, result_from_checks, run_reachability
 from timecapsulesmb.services.deploy import (
+    FULL_DISK_HAS_ERRORS,
+    INTERNAL_METADATA_LEFT,
     WAITING_FOR_PREVIOUS_MIGRATION,
     _oversized_summaries,
     _skipped_summaries,
@@ -69,6 +75,7 @@ from timecapsulesmb.services.deploy import (
     old_copy_left_summary,
     unreadable_folder_summary,
 )
+from timecapsulesmb.services.payload_disk import PayloadDiskChoice
 from timecapsulesmb.services.set_ssh import SetSshResult, SetSshStatusResult, disable_set_ssh, enable_set_ssh
 from timecapsulesmb.services.version_check import VersionCheckResult
 from timecapsulesmb.transport.ssh import SshConnection
@@ -80,6 +87,19 @@ FIXTURE_PATH = (
 )
 
 FSCK_TARGET = FsckTarget(device="/dev/dk2", mountpoint="/Volumes/dk2", name="Data", builtin=True)
+
+
+def _disk_choice_summary(*, internal: str | None = None, builtin: bool = False, usb_agreed: bool = False) -> Summary:
+    """What Install says about the disk it picked, from the choice itself."""
+    name, device = ("Data", "dk2") if builtin else ("Backups", "dk3")
+    volume = MaStVolume("sd0", device, f"/Volumes/{device}", name, "", builtin, "hfs")
+    summary = PayloadDiskChoice(
+        PayloadHome(volume.volume_root, volume.device_path, ".samba4"), volume,
+        DiskState(internal) if internal else None,
+        usb_volumes=(volume, volume), installed_roots=frozenset({"/Volumes/dk3"}), usb_agreed=usb_agreed,
+    ).summary
+    assert summary is not None
+    return summary
 
 
 def _set_ssh_results() -> list[tuple[str, SetSshResult]]:
@@ -486,6 +506,10 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
         ("uninstall_unverified", result, "uninstall", True, contracts.uninstall_result_payload(rebooted=True, verified=False)),
         ("uninstall_disks_unread", result, "uninstall", True, contracts.uninstall_result_payload(
             rebooted=True, verified=True, left=UNINSTALL_DISKS_UNREAD)),
+        ("uninstall_internal_disk_missing", result, "uninstall", True, contracts.uninstall_result_payload(
+            rebooted=True, verified=True, left=UNINSTALL_INTERNAL_DISK_MISSING)),
+        ("uninstall_disks_not_mounted", result, "uninstall", True, contracts.uninstall_result_payload(
+            rebooted=True, verified=True, left=uninstall_disks_not_mounted(("Backup",)))),
         ("uninstall_files_left", result, "uninstall", True, contracts.uninstall_result_payload(
             rebooted=True, verified=True, left=uninstall_files_left(("Data",)))),
         ("fsck_volumes", result, "fsck", True, contracts.fsck_volume_list_payload({"targets": [fsck_target_to_jsonable(FSCK_TARGET)]})),
@@ -597,7 +621,16 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
     rows.append(("log_unreadable_folder", "log", "deploy", True,
                  unreadable_folder_summary("Data/MacBook Pro.incomplete/bands")))
     rows.append(("log_disk_space", "log", "deploy", True, disk_space_summary("Data", 0, 13)))
+    rows.append(("log_disk_errors", "log", "deploy", True, FULL_DISK_HAS_ERRORS))
     rows.append(("log_old_copy_left", "log", "deploy", True, old_copy_left_summary("Data")))
+    rows.append(("log_internal_metadata_left", "log", "deploy", True, INTERNAL_METADATA_LEFT))
+    for name, summary in (
+        ("usb_disk_instead", _disk_choice_summary(internal="not_listed")),
+        ("usb_disk_chosen", _disk_choice_summary()),
+        ("back_to_internal", _disk_choice_summary(internal="usable", builtin=True)),
+        ("internal_disk_back", _disk_choice_summary(internal="usable", builtin=True, usb_agreed=True)),
+    ):
+        rows.append((f"log_{name}", "log", "deploy", True, summary))
     return rows
 
 

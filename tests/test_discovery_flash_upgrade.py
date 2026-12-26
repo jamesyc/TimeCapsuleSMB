@@ -10,7 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.disk_lists import INTERNAL, INTERNAL_BLANK, read_of
 from tests.test_xattr_migration import INSTALL_VOLUME, fake_inventory
+from timecapsulesmb.device.disk_state import DiskState
 from timecapsulesmb.device.migration_jobs import MigrationActivity
 from timecapsulesmb.core.config import AppConfig
 from timecapsulesmb.deploy import executor
@@ -21,6 +23,7 @@ from timecapsulesmb.deploy.commands import (
 )
 from timecapsulesmb.deploy.planner import build_deployment_plan
 from timecapsulesmb.device.storage import PayloadHome, PayloadVerificationResult, VolumeClaims
+from timecapsulesmb.services.payload_disk import PayloadDiskChoice
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.deploy import (
@@ -87,7 +90,7 @@ class Device:
             rsync_path=self.binary, service_path=self.binary,
         )
         self.prepared = SimpleNamespace(
-            plan=self.plan, payload_home=self.home, volume_claims=VolumeClaims(),
+            plan=self.plan, payload_home=self.home, volume_claims=VolumeClaims(), disk=PayloadDiskChoice(self.home, volume),
             payload_context=SimpleNamespace(payload_family="netbsd6_samba4", is_netbsd4=False,
                                             startup_mode="reboot_then_verify"),
         )
@@ -452,6 +455,43 @@ def test_a_lost_connection_or_a_hang_on_the_old_disk_stops_the_install(tmp_path,
     with pytest.raises(type(error)):
         device.install()
     assert not device.path('/mnt/Flash/rc.local').exists()
+
+
+[INTERNAL_DISK] = read_of(INTERNAL).disks
+[BLANK_DISK] = read_of(INTERNAL_BLANK).disks
+
+
+@pytest.mark.parametrize('builtin, state, skipped, said', [
+    (False, DiskState('usable', INTERNAL_DISK), False, False),
+    (False, DiskState('read_only', INTERNAL_DISK), True, True),
+    (False, DiskState('usable', INTERNAL_DISK, failing='errors'), True, True),
+    (False, DiskState('usable', INTERNAL_DISK, failing='smart'), True, True),
+    # No volume, so no metadata to speak of.
+    (False, DiskState('blank', BLANK_DISK), True, False),
+    (False, DiskState('not_listed'), True, False),
+    (False, None, False, False),  # an AirPort Extreme, or a device that said nothing
+    # The install goes on the failing disk itself: its files must go.
+    (True, DiskState('usable', INTERNAL_DISK, failing='errors'), False, False),
+])
+def test_an_install_on_usb_leaves_an_internal_disk_that_is_out_or_failing_alone(
+        tmp_path, monkeypatch, builtin, state, skipped, said):
+    # A read-only database or a delete that hangs would stop an install that
+    # needs nothing of that disk. The user hears once that metadata may wait
+    # there.
+    device = Device(tmp_path, monkeypatch)
+    device.prepared.disk = replace(device.prepared.disk, volume=replace(INSTALL_VOLUME, builtin=builtin), internal=state)
+    asked = []
+
+    def inventory(*_args, skip_internal, **_kwargs):
+        asked.append(skip_internal)
+        return fake_inventory()
+
+    monkeypatch.setattr('timecapsulesmb.services.deploy.inventory_metadata', inventory)
+    device.install()
+    device.assert_installed()
+    # Before the stop and after it.
+    assert asked == [skipped, skipped]
+    assert [message.key for message in device.messages].count('deploy.internal_metadata_left') == said
 
 
 def _payload_record(device):

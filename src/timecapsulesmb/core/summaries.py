@@ -48,13 +48,20 @@ SUMMARY_KEYS: dict[str, tuple[str, ...]] = {
     "ssh.disable_requested": (),
     "ssh.disabled": (),
     "deploy_completed": (),
+    "deploy.usb_disk_instead": ("str",),
+    "deploy.usb_disk_chosen": ("str",),
+    "deploy.back_to_internal": (),
+    "deploy.internal_disk_back": (),
     "deploy.old_copy_left": ("str",),
+    "deploy.internal_metadata_left": (),
     "activation_already_active": (),
     "activation_completed": (),
     "activation_completed_followup": (),
     "uninstall_completed": (),
     "uninstall_unverified": (),
     "uninstall_disks_unread": (),
+    "uninstall_internal_disk_missing": (),
+    "uninstall_disks_not_mounted": ("str",),
     "uninstall_files_left": ("str",),
     "hfs_volumes_found": ("int",),
     "fsck_plan_generated": (),
@@ -143,6 +150,8 @@ SUMMARY_KEYS: dict[str, tuple[str, ...]] = {
     # whole MB as text (a size, not a count), when deploy refuses an install it
     # has no room for.
     "deploy.disk_space": ("str", "str", "str"),
+    # Beside a full disk that also logged errors this boot.
+    "deploy.disk_errors": (),
 }
 
 

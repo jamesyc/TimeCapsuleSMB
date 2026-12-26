@@ -40,6 +40,7 @@ final class MaintenanceStore: ObservableObject {
     var activationResult: ActivationResultPayload? { activationStore.result }
     var uninstallResult: MaintenanceResultPayload? { uninstallStore.result }
     var fsckTargets: [FsckTargetViewModel] { fsckStore.targets }
+    var fsckInternalDiskOut: String? { fsckStore.internalDiskOut }
     var fsckPlan: FsckPlanPayload? { fsckStore.plan }
     var fsckResult: FsckResultPayload? { fsckStore.result }
     var wipeDiskResult: WipeDiskResultPayload? { wipeDiskStore.result }

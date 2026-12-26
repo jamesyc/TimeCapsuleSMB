@@ -163,14 +163,16 @@ _PREFLIGHT_EFFECTS = {
 _WIPE_BAD_SECTOR = "If a bad sector is the cause, wiping sometimes gets the disk working again, but the new volume may fail too."
 _OTHER_BAD_SECTOR = "If a bad sector is the cause, {wipe} sometimes gets the disk working again, but it deletes everything on it."
 # The app's names for the steps the warning gives, and the CLI's.
-_PREFLIGHT_WORDS = {
-    "app": {"wipe": "“Wipe Internal Disk”", "checkup": "“Checkup”"},
-    "cli": {"wipe": "`tcapsule wipe-internal-disk`", "checkup": "`tcapsule doctor`"},
+PREFLIGHT_WORDS = {
+    "app": {"wipe": "“Wipe Internal Disk”", "checkup": "“Checkup”", "repair": "“Disk Repair”",
+            "install": "“Install / Update Samba”"},
+    "cli": {"wipe": "`tcapsule wipe-internal-disk`", "checkup": "`tcapsule doctor`", "repair": "`tcapsule fsck`",
+            "install": "`tcapsule deploy`"},
 }
 
 
 DiskFailingDisk = Literal["internal", "usb", "unknown"]
-DiskFailingCause = Literal["disk_failing", "disk_unreadable"]
+DiskFailingCause = Literal["disk_failing", "disk_unreadable", "disk_failing_smart"]
 
 
 @dataclass(frozen=True)
@@ -178,8 +180,10 @@ class DiskFailingEvidence:
     """What says the disk may be failing, for a preflight's warning.
     cause names its confirmation (confirm.<operation>.<cause> in the app),
     one for each cause: this boot's kernel disk errors (disk_failing, as
-    their error code), or the manager's title saying the disk could not read
-    its files (disk_unreadable). text is how the warning words it.
+    their error code), the manager's title saying the disk could not read
+    its files (disk_unreadable), or the internal disk's own SMART verdict
+    (disk_failing_smart, Install only). text is how the warning words it, and
+    line the kernel's line it quotes.
 
     disk: whose kernel lines they are, from MaSt's built-in disk: the
     internal disk's (any line of it counts), only other disks' ("usb": a USB
@@ -193,10 +197,20 @@ class DiskFailingEvidence:
     text: str
     disk: DiskFailingDisk = "unknown"
     wipeable: bool = False
+    line: str = ""
+
+    @property
+    def internal_disk_errors(self) -> bool:
+        """The kernel logged errors on the internal disk, which MaSt may not
+        list any more."""
+        return self.cause == "disk_failing" and (
+            self.disk == "internal" or _INTERNAL_ONLY_LINE.match(self.line) is not None)
 
 
-def _kernel_text(line: str) -> str:
-    return f"reported errors it could not recover from ({line})"
+def _kernel_line_evidence(line: str, *, disk: DiskFailingDisk = "unknown", wipeable: bool = False) -> DiskFailingEvidence:
+    return DiskFailingEvidence(
+        "disk_failing", f"reported errors it could not recover from ({line})", disk=disk, wipeable=wipeable, line=line,
+    )
 
 
 def kernel_evidence(errors: tuple[str, ...], *, disks: tuple[MaStDiskSnapshot, ...] | None = None) -> DiskFailingEvidence:
@@ -205,23 +219,20 @@ def kernel_evidence(errors: tuple[str, ...], *, disks: tuple[MaStDiskSnapshot, .
     when there is one, as the warning's wipe sentence is about it; else the
     last line."""
     if disks is None:
-        return DiskFailingEvidence("disk_failing", _kernel_text(errors[-1]))
+        return _kernel_line_evidence(errors[-1])
     builtin = next((disk for disk in disks if disk.builtin), None)
-    if builtin is None:
-        # A wd or Marvell line is an internal disk's (_INTERNAL_ONLY_LINE): a
-        # device that lists none has lost it, which MaSt cannot confirm, so
-        # no disk is named and one of those lines is quoted. Only sd lines
-        # are a USB disk's, such as an AirPort Extreme's only disk.
-        internal = tuple(line for line in errors if _INTERNAL_ONLY_LINE.match(line))
-        if internal:
-            return DiskFailingEvidence("disk_failing", _kernel_text(internal[-1]))
-        return DiskFailingEvidence("disk_failing", _kernel_text(errors[-1]), disk="usb")
-    own = internal_disk_errors(errors, builtin.device)
-    if not own:
-        return DiskFailingEvidence("disk_failing", _kernel_text(errors[-1]), disk="usb")
-    return DiskFailingEvidence(
-        "disk_failing", _kernel_text(own[-1]), disk="internal", wipeable=wipe_refusal(builtin) is None,
-    )
+    if own := internal_disk_logged_errors(errors, disks):
+        # Also of a device that lists no internal disk: it has lost it.
+        return _kernel_line_evidence(own[-1], disk="internal",
+                                     wipeable=builtin is not None and wipe_refusal(builtin) is None)
+    if builtin is not None:
+        return _kernel_line_evidence(errors[-1], disk="usb")
+    # An sd line is a USB disk's, such as an AirPort Extreme's only disk, when
+    # MaSt lists that disk. One it does not list may be the lost internal disk
+    # of a NetBSD 4 model whose Marvell driver attaches it as sd, so it names
+    # no disk either.
+    usb = tuple(line for line in errors if any(disk_errors_for((line,), disk.device, builtin=False) for disk in disks))
+    return _kernel_line_evidence(usb[-1], disk="usb") if usb else _kernel_line_evidence(errors[-1])
 
 
 # The manager's title saying it could not read its files from the disk
@@ -231,16 +242,27 @@ UNREADABLE_EVIDENCE = DiskFailingEvidence(
 )
 
 
+def internal_disk_logged_errors(
+    errors: tuple[str, ...] | None, disks: tuple[MaStDiskSnapshot, ...] | None,
+) -> tuple[str, ...]:
+    """This boot's lines about the internal disk, listed or lost: a wd or
+    Marvell line is its own (_INTERNAL_ONLY_LINE) even when MaSt lists none."""
+    builtin = next((disk for disk in disks or () if disk.builtin), None)
+    if builtin is not None:
+        return disk_errors_for(errors or (), builtin.device, builtin=True)
+    return tuple(line for line in errors or () if _INTERNAL_ONLY_LINE.match(line))
+
+
+# diskd's SMART verdict on the internal disk (MaSt's smartStatus). The drive's
+# own answer, so the warning needs no restart to see whether it comes back.
+SMART_EVIDENCE = DiskFailingEvidence("disk_failing_smart", "says it is failing", disk="internal")
+
+
 def disk_errors_for(errors: tuple[str, ...], device: str, *, builtin: bool) -> tuple[str, ...]:
     """The lines about the disk `device`: its own `wd`/`sd` lines, and for the
     internal disk (`builtin`) the Marvell driver's, which only it prints."""
     own = re.compile(rf"^{re.escape(device)}[a-p]?: ")
     return tuple(line for line in errors if own.match(line) or (builtin and _MARVELL_DEVICE_ERROR.match(line)))
-
-
-def internal_disk_errors(errors: tuple[str, ...], device: str) -> tuple[str, ...]:
-    """The lines about the internal disk `device` (disk_errors_for)."""
-    return disk_errors_for(errors, device, builtin=True)
 
 
 def disk_of_volume(disks: tuple[MaStDiskSnapshot, ...], volume: str) -> MaStDiskSnapshot | None:
@@ -328,7 +350,7 @@ def read_disk_failing_evidence_conn(
 
     With `internal_device`, only about the internal disk (Wipe Internal
     Disk's, which it has already checked it accepts): its own kernel lines
-    (internal_disk_errors), and the manager's title only when the disk
+    (disk_errors_for), and the manager's title only when the disk
     holds, or may hold, the files (`holds_payload`). Without it, any disk's
     lines count, and MaSt says whose they are (read only when there are
     lines). With `volume` (Disk Repair's), only the lines of the disk that
@@ -350,9 +372,9 @@ def read_disk_failing_evidence_conn(
     if errors is None and update_fields is not None:
         update_fields(disk_failing_kernel_log="unread")
     if errors and internal_device is not None:
-        errors = internal_disk_errors(errors, internal_device)
+        errors = disk_errors_for(errors, internal_device, builtin=True)
         if errors:
-            return DiskFailingEvidence("disk_failing", _kernel_text(errors[-1]), disk="internal", wipeable=True)
+            return _kernel_line_evidence(errors[-1], disk="internal", wipeable=True)
     disks: tuple[MaStDiskSnapshot, ...] | None = None
     mast_read = False
     if errors:
@@ -424,10 +446,14 @@ def disk_failing_warning(evidence: DiskFailingEvidence, operation: str, *, clien
     kernel lines, and only a read of the bad sector brings them back, so a
     quiet Checkup after one proves little); AirPort Utility's own check
     missing these errors; the wipe that sometimes gets past a bad sector;
-    and what the operation will not do. `client` names the steps the app's
+    and what the operation will not do. A SMART verdict stays until the disk
+    is replaced, so its warning says that instead. `client` names the steps the app's
     way or the CLI's (`tcapsule ...`). The app shows its own translation of
     each confirmation, not this text."""
-    words = _PREFLIGHT_WORDS[client]
+    if evidence.cause == "disk_failing_smart":
+        return (f"The internal disk's own health check (SMART) {evidence.text}. Copy off the files you need first, then "
+                f"replace the disk. {_PREFLIGHT_EFFECTS[operation]}")
+    words = PREFLIGHT_WORDS[client]
     variant = disk_failing_variant(evidence, operation)
     subject = "This disk" if operation == "wipe" else _SUBJECTS[variant]
     sentences = [

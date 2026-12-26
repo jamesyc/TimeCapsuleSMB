@@ -519,6 +519,52 @@ final class PendingConfirmationTests: XCTestCase {
         XCTAssertEqual(confirmation.actionTitle, "Write Firmware")
     }
 
+    func testInstallingOnAUSBDiskSaysWhyThenWhereThenThatDisksErrors() throws {
+        func confirmation(_ values: [String: JSONValue]) throws -> PendingConfirmation {
+            try XCTUnwrap(PendingConfirmation(confirmationEvent: BackendEvent(
+                type: "error", operation: "deploy", code: "confirmation_required", message: "English",
+                details: .object([
+                    "title": .string("Helper title"), "message": .string("Helper message"),
+                    "action_title": .string("Helper action"), "confirmation_id": .string("confirm-1"),
+                    "presentation_id": .string("deploy.usb_disk"), "presentation_values": .object(values),
+                ])
+            ), originalParams: [:]))
+        }
+        let question = "Install on the USB disk “100% Backups” instead? File sharing stops when that disk is unplugged. "
+            + "The device restarts during the install."
+        let reasons = [
+            "restart": "TimeCapsuleSMB cannot use the device's internal disk right now.",
+            "repair": "The device mounted its internal disk read-only, so TimeCapsuleSMB cannot use it. “Disk Repair” may",
+            "full": "The device's internal disk is full. Delete files you no longer need from the disk,",
+            "format": "The device's internal disk has no volume TimeCapsuleSMB can use.",
+            "replace": "The device's internal disk has failed and needs to be replaced.",
+            "failing": "The internal disk reported errors it could not recover from, so it may be failing. Copy off",
+            "failing_smart": "The internal disk's own health check (SMART) says it is failing. Copy off the files",
+        ]
+        for (outcome, reason) in reasons {
+            for errors in [false, true] {
+                let shown = try confirmation(["internal_disk_outcome": .string(outcome), "usb_disk": .string("100% Backups"),
+                                              "usb_disk_errors": .bool(errors)])
+                let paragraphs = shown.message.components(separatedBy: "\n\n")
+                XCTAssertEqual(paragraphs.count, errors ? 3 : 2, outcome)
+                XCTAssertTrue(paragraphs[0].hasPrefix(reason), paragraphs[0])
+                XCTAssertEqual(paragraphs[1], question)
+                if errors {
+                    XCTAssertEqual(paragraphs[2], "That USB disk may be failing: the device reported errors on it.")
+                }
+                XCTAssertEqual(shown.title, "Install on a USB Disk?")
+                XCTAssertEqual(shown.actionTitle, "Install on USB Disk")
+                XCTAssertTrue(shown.prefersCancel)
+            }
+        }
+        // A helper that sends an outcome this app does not know: its own text,
+        // still with Cancel as the default.
+        let unknown = try confirmation(["internal_disk_outcome": .string("later"), "usb_disk": .string("Backups")])
+        XCTAssertEqual(unknown.message, "Helper message")
+        XCTAssertEqual(unknown.title, "Helper title")
+        XCTAssertTrue(unknown.prefersCancel)
+    }
+
     func testPendingConfirmationFallsBackToBackendTextForUnknownPresentationKey() throws {
         let event = BackendEvent(
             type: "error",

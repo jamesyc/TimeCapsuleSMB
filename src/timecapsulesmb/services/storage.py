@@ -4,12 +4,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from timecapsulesmb.core.error_codes import ErrorCode
+from timecapsulesmb.device.disk_state import DiskEvidence, DiskState, settle_internal_disk_conn
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.device.storage import (
     MAST_DISCOVERY_ATTEMPTS,
     MAST_DISCOVERY_DELAY_SECONDS,
     MaStDiscoveryResult,
     MaStDiskSnapshot,
+    MaStReadResult,
     MaStVolume,
     VolumeClaims,
     disks_unreadable_error,
@@ -20,6 +22,7 @@ from timecapsulesmb.device.storage import (
 )
 from timecapsulesmb.device.wipe import in_memory_volume_message, read_in_memory_volumes_conn
 from timecapsulesmb.services.callbacks import OperationCallbacks
+from timecapsulesmb.transport.errors import TransportError
 from timecapsulesmb.transport.ssh import SshConnection
 
 
@@ -44,13 +47,39 @@ def _best_effort_mast_debug_summary(volumes: object) -> object | None:
 
 @dataclass(frozen=True)
 class MountedVolumes:
-    """What Uninstall and Disk Repair can reach, and what they cannot."""
+    """What Uninstall and Disk Repair can reach, and what they must say they
+    cannot."""
 
     volumes: tuple[MaStVolume, ...]
     # Listed, but did not mount. Disk Repair offers these too: fsck_hfs needs
     # the volume unmounted anyway. One the device failed to mount as it started
     # is not listed at all (build/native/README.md, F17), so not offered.
     unmounted: tuple[MaStVolume, ...] = ()
+    # Why no volume of the internal disk is among `volumes`; None when one is,
+    # on an AirPort Extreme, and when the device gave no answer.
+    internal_out: DiskState | None = None
+
+
+def _internal_disk_out(
+    connection: SshConnection, read: MaStReadResult, mounted: tuple[MaStVolume, ...], callbacks: OperationCallbacks,
+) -> DiskState | None:
+    state: DiskState | None
+    if any(volume.builtin for volume in mounted):
+        state = DiskState("usable")
+    else:
+        # Nothing of it mounted. The list says why (a disk that is missing,
+        # holds no volume, reports the wrong size or fails its SMART check),
+        # and an Extreme has none.
+        try:
+            state = settle_internal_disk_conn(connection, DiskEvidence(
+                read.disks, volumes={volume.volume_root: "not_mounted" for volume in read.volumes if volume not in mounted}))
+        except TransportError:
+            # A side note to what the command does; it goes on without it.
+            state = None
+    if state is None:
+        return None
+    callbacks.update(internal_disk_state=state.reason)
+    return None if state.usable else state
 
 
 def mount_mast_volumes_with_diagnostics(
@@ -78,6 +107,7 @@ def mount_mast_volumes_with_diagnostics(
     return MountedVolumes(
         mounted_volumes,
         unmounted=tuple(volume for volume in read.volumes if volume not in mounted_volumes),
+        internal_out=_internal_disk_out(connection, read, mounted_volumes, callbacks),
     )
 
 
@@ -88,19 +118,22 @@ def wait_for_mast_volumes_with_diagnostics(
     attempts: int = MAST_DISCOVERY_ATTEMPTS,
     delay_seconds: int = MAST_DISCOVERY_DELAY_SECONDS,
     stage: str = "read_mast",
-    wait_for_mast_volumes: Callable[..., MaStDiscoveryResult] | None = None,
+    expect_internal: bool = False,
+    usb_agreed: Callable[[str], bool] | None = None,
 ) -> MaStDiscoveryResult:
     callbacks.stage(stage)
-    if wait_for_mast_volumes is None:
-        wait_for_mast_volumes = wait_for_mast_volumes_conn
-    mast_discovery = wait_for_mast_volumes(
+    mast_discovery = wait_for_mast_volumes_conn(
         connection,
         attempts=attempts,
         delay_seconds=delay_seconds,
+        expect_internal=expect_internal,
+        usb_agreed=usb_agreed,
     )
     mast_volumes = mast_discovery.volumes
+    # On the finished event: how often the wait was needed, on installs that
+    # went on too.
+    callbacks.update(mast_read_attempts=mast_discovery.attempts)
     fields: dict[str, object] = {
-        "mast_read_attempts": mast_discovery.attempts,
         "mast_reads_without_a_list": mast_discovery.unread,
         "mast_volume_count": len(mast_volumes),
         "mast_candidates": _best_effort_mast_debug_summary(mast_volumes),

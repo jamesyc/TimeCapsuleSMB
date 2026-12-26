@@ -4,6 +4,7 @@ Apple owns the HFS mounts; failed or missing mounts are partial migration, never
 proof that their TDB records are orphans. Completed volumes must not be walked.
 """
 import copy
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -208,6 +209,27 @@ def test_a_copy_that_runs_again_reports_each_value_once(device):
     device.phase(inv, "copy")
     assert (inv.oversized["copy"].tdb, len(inv.oversized["copy"].values)) == (1, 1)
     assert sum(inv.skipped["copy"].counts.values()) == 2
+
+
+def test_an_internal_disk_the_install_keeps_off_counts_as_not_connected(device):
+    # Mounted read-only, its database could not even get a receipt.
+    device.volumes[1] = replace(device.volumes[1], builtin=False)
+    device.source.parent.chmod(0o555)
+    try:
+        with pytest.raises(subprocess.CalledProcessError):
+            device.inspect(device.inventory())
+        inv = m.inventory_metadata(device.connection, device.plan, claims=device.claims, skip_internal=True)
+        device.inspect(inv)
+        assert "no_legacy_tdb" in device.phase(inv, "copy")
+    finally:
+        device.source.parent.chmod(0o755)
+    assert ([v.partition_device for v in inv.volumes], inv.candidates, inv.payload_dirs) == (["dk3"], [], [])
+    assert inv.unavailable == [device.volumes[0].volume_root]
+    # The next install that uses the disk finds it.
+    assert device.source.read_bytes() == b"legacy metadata"
+    assert [c["path"] for c in device.inventory().candidates] == [str(device.source)]
+    # An uninstall would not have looked at it either.
+    assert not m.uninstall_removes_sources(inv)
 
 
 def test_no_tdb_never_invokes_native_scanner(device):

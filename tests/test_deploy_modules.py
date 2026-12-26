@@ -92,9 +92,8 @@ from timecapsulesmb.deploy.verify import (
 )
 from timecapsulesmb.core.config import AppConfig
 from tests.acp_replies import device_acp, failed_get
-from timecapsulesmb.device.wipe import GptVerdict
 from tests.disk_lists import (
-    INTERNAL, INTERNAL_BLANK, INTERNAL_FAILED, USB_BLANK, found_text, list_of,
+    INTERNAL, INTERNAL_BLANK, INTERNAL_FAILED, USB, USB2, USB_BLANK, UUIDS, found_text, list_of, listed_disk,
 )
 from tests.device_ps import FakePs, process, stop_stuck_line, stuck_stop_output
 from timecapsulesmb.device.processes import (
@@ -155,6 +154,7 @@ from timecapsulesmb.services.activation import activate_runtime, decide_manual_a
 from timecapsulesmb.device.disk_errors import DiskFailingError
 from timecapsulesmb.device.errors import AcpdQuitError, DeviceError, DiskPayloadError, RsyncNotRunningError
 from timecapsulesmb.device.compat import DeviceCompatibility
+from timecapsulesmb.device.wipe import GptVerdict
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.services import deploy as deploy_service
@@ -176,6 +176,7 @@ from timecapsulesmb.services.deploy import (
     prepare_deployment_plan,
     upload_and_verify_deployment_payload,
 )
+from timecapsulesmb.services.payload_disk import PayloadDiskChoice
 from timecapsulesmb.services.runtime_verification import (
     recheck_cached_adisk,
     verify_managed_runtime_ready,
@@ -328,6 +329,7 @@ class DeployModuleTests(unittest.TestCase):
             payload_home=payload_home,
             plan=plan,
             volume_claims=VolumeClaims(),
+            disk=PayloadDiskChoice(payload_home, INSTALL_VOLUME),
         )
 
     def _operation_callbacks(self):
@@ -2634,20 +2636,34 @@ class DeployModuleTests(unittest.TestCase):
         remote.assert_not_called()
         upload.assert_not_called()
 
-    def test_a_chosen_volume_that_is_gone_stops_before_anything_changes(self) -> None:
-        # The question may stay open for minutes. The config names the volume
-        # by its UUID, so one that is not listed any more cannot take the install.
-        for name, volumes, code in (("still there", (INSTALL_VOLUME,), ErrorCode.DEPLOY_DISK_FULL),
-                                    ("unplugged", (), ErrorCode.DEPLOY_DISK_CHANGED)):
+    def test_a_chosen_volume_that_is_gone_or_replaced_stops_before_anything_changes(self) -> None:
+        # The question may stay open for minutes. The volume must be the one
+        # picked, by UUID and by name: an internal disk that comes back can
+        # take a USB disk's dkN.
+
+        chosen = next(volume for volume in list_of(USB).volumes)
+        moved = listed_disk("sd1", False, "dk6", "Backups", uuid=UUIDS["dk5"])
+        taken = listed_disk("wd0", True, "dk5", "Data", uuid=UUIDS["dk2"])
+        cases = (
+            ("still there", [USB], True),
+            ("still there beside the internal disk", [INTERNAL, USB], True),
+            ("unplugged", [], False),
+            ("another USB disk instead", [USB2], False),
+            ("under another name", [moved], False),
+            ("its name taken by the internal disk", [taken, moved], False),
+        )
+        for name, disks, goes_on in cases:
             with self.subTest(name):
+                prepared = self._prepared_deploy_plan()
+                prepared = replace(prepared, disk=PayloadDiskChoice(prepared.payload_home, chosen))
+                inventory = MigrationInventory(list_of(*disks).volumes, [], [], [], "")
                 remote = mock.Mock()
                 stages: list[str] = []
-                with mock.patch("timecapsulesmb.services.deploy.inventory_metadata",
-                                return_value=MigrationInventory(volumes, [], [], [], "")), \
+                with mock.patch("timecapsulesmb.services.deploy.inventory_metadata", return_value=inventory), \
                         self.assertRaises(DeviceError) as raised:
                     upload_and_verify_deployment_payload(
-                        AppConfig.from_values({}), SshConnection("host", "pw", ""), self._prepared_deploy_plan(),
-                        DeployRuntimeConfig(), callbacks=OperationCallbacks(set_stage=stages.append),
+                        AppConfig.from_values({}), SshConnection("host", "pw", ""), prepared, DeployRuntimeConfig(),
+                        callbacks=OperationCallbacks(set_stage=stages.append),
                         run_remote_actions_func=remote, upload_payload_func=mock.Mock(),
                         migrate_xattrs_func=mock.Mock(),
                         probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
@@ -2655,13 +2671,44 @@ class DeployModuleTests(unittest.TestCase):
                         read_volume_space_func=lambda *_args: VolumeSpace(0, 0),
                     )
                 remote.assert_not_called()
-                self.assertEqual(raised.exception.code, code)
-                if not volumes:
-                    self.assertEqual(stages[-1], "inventory_legacy_metadata")
+                self.assertEqual(raised.exception.code, ErrorCode.DEPLOY_DISK_FULL if goes_on
+                                 else ErrorCode.DEPLOY_DISK_CHANGED)
+                self.assertEqual(stages[-1], "check_disk_space" if goes_on else "inventory_legacy_metadata")
+                if not goes_on:
+                    self.assertIn("Nothing was changed.", str(raised.exception))
                     # Its card says that, and never that a volume did not mount.
                     card = recovery_for("deploy", raised.exception.code, stage=stages[-1])
                     self.assertEqual(card["message"], str(raised.exception).splitlines()[0])
                     self.assertEqual((card["retryable"], card["suggested_operation"]), (True, "deploy"))
+
+    def test_a_chosen_volume_replaced_while_samba_stops_gets_nothing_written(self) -> None:
+        # Stopping Samba can take minutes, and another disk may have the
+        # volume's name by then. Its files are gone from the device by now,
+        # so the error never says that nothing was changed.
+        chosen = next(volume for volume in list_of(USB).volumes)
+        taken = listed_disk("sd1", False, "dk5", "Photos", uuid=UUIDS["dk6"])
+        for name, disks, goes_on in (("still there", [USB], True), ("unplugged", [], False),
+                                     ("another disk under its name", [taken], False)):
+            with self.subTest(name):
+                prepared = self._prepared_deploy_plan()
+                prepared = replace(prepared, disk=PayloadDiskChoice(prepared.payload_home, chosen))
+                looks = [MigrationInventory(list_of(*listed).volumes, [], [], [], "") for listed in ([USB], disks)]
+                upload = mock.Mock()
+                with mock.patch("timecapsulesmb.services.deploy.inventory_metadata", side_effect=looks), \
+                        self.assertRaises(Exception) if not goes_on else mock.MagicMock() as raised:
+                    upload_and_verify_deployment_payload(
+                        AppConfig.from_values({}), SshConnection("host", "pw", ""), prepared, DeployRuntimeConfig(),
+                        run_remote_actions_func=mock.Mock(), upload_payload_func=upload,
+                        migrate_xattrs_func=mock.Mock(),
+                        probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
+                        read_volume_space_func=roomy_payload_disk,
+                        flush_remote_writes=mock.Mock(),
+                        verify_payload_home=mock.Mock(return_value=PayloadVerificationResult(True, "ok")),
+                    )
+                self.assertEqual(upload.called, goes_on)
+                if not goes_on:
+                    self.assertEqual(raised.exception.code, ErrorCode.DEPLOY_DISK_NOT_MOUNTED)
+                    self.assertNotIn("Nothing was changed", str(raised.exception))
 
     def test_a_write_the_disk_refused_names_the_disk_whatever_step_wrote_it(self) -> None:
         # The disk's own answer, wherever the install wrote: a disk that filled
@@ -5776,7 +5823,9 @@ describe_managed_smbd_status "" ""
                 claims.record(home.volume_root)
             return PayloadHomeSelection(home, ())
 
-        with mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"):
+        with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=list_of(INTERNAL)), \
+                mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
+                mock.patch("timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn", side_effect=select):
             return prepare_deployment_plan(
                 SshConnection("host", "pw", ""),
                 None,
@@ -5784,8 +5833,6 @@ describe_managed_smbd_status "" ""
                 dry_run=False,
                 payload_dir_name=".samba4",
                 mount_wait_seconds=30,
-                wait_for_mast_volumes=mock.Mock(return_value=list_of(INTERNAL)),
-                select_payload_home=select,
                 artifacts=DeployArtifactPaths(
                     Path("bin/smbd"), Path("bin/xattr-hfs-migrate"), Path("bin/rsync"), Path("bin/service")),
             )
@@ -5952,11 +5999,17 @@ class NoDiskErrorTests(unittest.TestCase):
 
     def no_volume_error(self, found, *, listing="", gpt="blank", no_internal_disk=False):
         """mast_no_volume_error on a device with these processes, where `gpt
-        show` finds `gpt` on each disk (self.gpt)."""
+        show` finds `gpt` on each disk. What it read is in self.gpt and
+        self.evidence, and what it recorded in self.debug."""
+        self.debug: dict[str, object] = {}
         with mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=listing), \
                 mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn",
-                           return_value=GptVerdict(gpt)) as self.gpt:
-            return mast_no_volume_error(found, connection=self.CONNECTION, no_internal_disk=no_internal_disk)
+                           return_value=GptVerdict(gpt)) as self.gpt, \
+                mock.patch("timecapsulesmb.services.deploy.read_disk_evidence_conn",
+                           return_value={"remote_kernel_disknames": "md0"}) as self.evidence:
+            return mast_no_volume_error(
+                found, connection=self.CONNECTION, no_internal_disk=no_internal_disk,
+                callbacks=OperationCallbacks(add_debug_fields=lambda **fields: self.debug.update(fields)))
 
     def compatibility(self, syaps: tuple[str, ...] = (), models: tuple[str, ...] = ()) -> DeviceCompatibility:
         return DeviceCompatibility(
@@ -6003,6 +6056,33 @@ class NoDiskErrorTests(unittest.TestCase):
                 with self.subTest(text=text, no_internal_disk=no_internal_disk):
                     error = self.no_volume_error(found_text(text, attempts=10), no_internal_disk=no_internal_disk)
                     self.assertEqual(error.code, "disks_unreadable")
+                    self.evidence.assert_not_called()
+
+    def test_the_kernels_side_is_read_when_a_disk_that_belongs_there_is_missing(self) -> None:
+        from timecapsulesmb.device.processes import PS_LISTING_END
+
+        def mast(*builtin):
+            return list_of(*(listed_disk(f"sd{index}", value, None, "") for index, value in enumerate(builtin)))
+
+        idle = PS_LISTING_END
+        stuck = f"  204 1 204 D 572 tstile 0:03.00 diskd\n{PS_LISTING_END}"
+        cases = (
+            # name, the list, an Extreme, the processes, read, the code
+            ("a Time Capsule with no disk", mast(), False, idle, True, "deploy_no_disk_detected"),
+            ("a Time Capsule with only a USB disk", mast(False), False, idle, True, "deploy_internal_disk_not_detected"),
+            ("a Time Capsule's own disk", mast(True, False), False, idle, False, "deploy_no_hfs_partition"),
+            ("an Extreme with no disk", mast(), True, idle, True, "deploy_no_usb_disk_detected"),
+            ("an Extreme's USB disk", mast(False), True, idle, False, "deploy_no_hfs_partition"),
+            # A process stuck on the disk is the answer already.
+            ("a stuck diskd", mast(), False, stuck, False, "disk_not_responding"),
+        )
+        for name, discovery, extreme, listing, read, code in cases:
+            with self.subTest(name):
+                error = self.no_volume_error(discovery, listing=listing, no_internal_disk=extreme)
+                self.assertEqual(error.code, code)
+                # One timeout on a dead link, not one per command.
+                self.assertEqual(self.evidence.call_args_list, [mock.call(self.CONNECTION, stop_at_failure=True)] * read)
+                self.assertEqual(self.debug.get("remote_kernel_disknames"), "md0" if read else None)
 
     def test_an_empty_mast_behind_a_stuck_diskd_is_a_disk_that_stopped_responding(self) -> None:
         # Apple's diskd stuck on the disk lists nothing: that is not "no

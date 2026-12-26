@@ -5,6 +5,9 @@ import Foundation
 final class FsckStore: ObservableObject {
     @Published private(set) var state: MaintenanceOperationState = .idle
     @Published private(set) var targets: [FsckTargetViewModel] = []
+    /// What may bring back an internal disk the device could not use when the
+    /// volumes were listed (FsckVolumeListPayload).
+    @Published private(set) var internalDiskOut: String?
     @Published private(set) var selectedTargetID: FsckTargetViewModel.ID?
     @Published private(set) var plan: FsckPlanPayload?
     @Published private(set) var result: FsckResultPayload?
@@ -91,6 +94,7 @@ final class FsckStore: ObservableObject {
         }
         state = .loading
         targets = []
+        internalDiskOut = nil
         selectedTargetID = nil
         plan = nil
         result = nil
@@ -241,7 +245,11 @@ final class FsckStore: ObservableObject {
         do {
             let payload = try event.decodePayload(FsckVolumeListPayload.self)
             targets = payload.targets.map(FsckTargetViewModel.init)
-            selectedTargetID = targets.count == 1 ? targets[0].id : nil
+            internalDiskOut = payload.internalDiskOut
+            // With the internal disk out, a lone USB volume is probably not
+            // the one to repair: the user picks it, never the app.
+            selectedTargetID = targets.count == 1 && (internalDiskOut == nil || targets[0].builtin == true)
+                ? targets[0].id : nil
             state = .listReady
             error = nil
             operation.finishObserver()

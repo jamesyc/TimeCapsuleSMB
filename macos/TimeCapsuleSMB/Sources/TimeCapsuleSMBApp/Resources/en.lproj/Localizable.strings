@@ -140,7 +140,7 @@
 "confirm.deploy.reboot_no_wait.message" = "Install or update Samba on this %@, request reboot, and return immediately?";
 "confirm.deploy.reboot_no_wait.title" = "Install / Update Samba and Request Reboot?";
 // The failing-disk preflight (confirm.{deploy,uninstall,fsck}.disk_failing, .disk_failing_wipe,
-// .disk_failing_usb and .disk_unreadable, and confirm.wipe-disk.disk_failing and .disk_unreadable;
+// .disk_failing_usb and .disk_unreadable, confirm.deploy.disk_failing_smart, and confirm.wipe-disk.disk_failing and .disk_unreadable;
 // the helper lists them in confirmations.DISK_FAILING_PRESENTATION_IDS), shown before an operation
 // that may not fix the disk. The helper builds the same English (disk_errors.disk_failing_warning),
 // with the kernel's line in brackets. Sentences in this order: which disk and what was seen,
@@ -154,7 +154,9 @@
 // the device” in .disk_failing_usb, otherwise “The device's disk”. The bad-sector sentence names
 // “Wipe Internal Disk” only in .disk_failing_wipe and says “sometimes”: the wipe does not rewrite
 // the sector, the new volume just stops needing it. A wipe's own warning has its bad-sector
-// sentence instead of a “will not fix” one.
+// sentence instead of a “will not fix” one. .disk_failing_smart is the disk's own SMART verdict,
+// which stays until the disk is replaced: it says so plainly, under its own title, with no restart
+// and no Checkup.
 "confirm.deploy.disk_failing.action" = "Install Anyway";
 "confirm.deploy.disk_failing.message" = "The device's disk reported errors it could not recover from, so it may be failing. Copy off the files you need first. Then try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in. Run “Checkup” afterwards to see whether the errors come back. AirPort Utility may still show the disk as OK. Installing will not fix this. Install anyway?";
 "confirm.deploy.disk_failing.title" = "The Disk May Be Failing";
@@ -167,6 +169,16 @@
 "confirm.deploy.disk_unreadable.action" = "Install Anyway";
 "confirm.deploy.disk_unreadable.message" = "The device's disk could not read the TimeCapsuleSMB files, or only too slowly, so it may be failing. Copy off the files you need first. Then try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in. Run “Checkup” afterwards to see whether the errors come back. AirPort Utility may still show the disk as OK. Installing will not fix this. Install anyway?";
 "confirm.deploy.disk_unreadable.title" = "The Disk May Be Failing";
+"confirm.deploy.disk_failing_smart.action" = "Install Anyway";
+"confirm.deploy.disk_failing_smart.message" = "The internal disk's own health check (SMART) says it is failing. Copy off the files you need first, then replace the disk. Installing will not fix this. Install anyway?";
+"confirm.deploy.disk_failing_smart.title" = "The Disk Reports That It Is Failing";
+// Install asks this when the internal disk cannot be used and a USB disk can (services/payload_disk.py).
+// The message is one of internal_disk_out.*, a blank line, .message with the USB disk's name, and,
+// when the device logged errors on that USB disk, a blank line and .disk_errors.
+"confirm.deploy.usb_disk.action" = "Install on USB Disk";
+"confirm.deploy.usb_disk.disk_errors" = "That USB disk may be failing: the device reported errors on it.";
+"confirm.deploy.usb_disk.message" = "Install on the USB disk “%@” instead? File sharing stops when that disk is unplugged. The device restarts during the install.";
+"confirm.deploy.usb_disk.title" = "Install on a USB Disk?";
 "confirm.fsck.no_reboot.action" = "Run fsck";
 "confirm.fsck.no_reboot.message" = "Run fsck on the selected HFS volume? This can take an hour or more on a large disk. Keep the Time Capsule plugged in until it finishes.";
 "confirm.fsck.no_reboot.title" = "Run Disk Repair?";
@@ -445,7 +457,13 @@
 "backend.summary.activation_completed" = "NetBSD 4 activation completed.";
 "backend.summary.configuration_saved" = "Configuration saved and SSH authentication verified.";
 "backend.summary.deploy_completed" = "Samba installation or update completed.";
+"backend.summary.deploy.back_to_internal" = "Samba moves from the USB disk back to the internal disk.";
+"backend.summary.deploy.usb_disk_chosen" = "The install uses the USB disk “%@”.";
+"backend.summary.deploy.usb_disk_instead" = "The internal disk could not be used, so the install uses the USB disk “%@”.";
+"backend.summary.deploy.internal_disk_back" = "The internal disk can be used again, so the install uses it instead of the USB disk.";
 "backend.summary.deploy.old_copy_left" = "Files of an older TimeCapsuleSMB copy were left on “%@”. The device will not use that copy.";
+// backend.summary.deploy.internal_metadata_left: nobody looked at the disk, so the sentence does not say that there is any metadata.
+"backend.summary.deploy.internal_metadata_left" = "The install does not use the internal disk, so any Mac metadata an older version saved there is not migrated. An install that uses that disk migrates it.";
 "backend.summary.doctor_checks_passed" = "Doctor checks passed.";
 "backend.summary.doctor_found_fatal" = "Doctor found one or more fatal problems.";
 "backend.summary.flash_backup_saved" = "Flash backup saved to %@.";
@@ -466,6 +484,8 @@
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "The device could not read this folder: %@";
 "backend.summary.deploy.disk_space" = "“%1$@” has %2$@ MB free, and the install needs about %3$@ MB.";
+// backend.summary.deploy.disk_errors: a line in the log when the disk is too full for the install and also reported errors since the device started.
+"backend.summary.deploy.disk_errors" = "The device's disk reported errors it could not recover from, so it may be failing. Copy off the files you need.";
 "backend.summary.migration.waiting_for_previous" = "Waiting for the metadata migration from an earlier installation to finish...";
 "backend.summary.flash_write_not_needed" = "Flash write was not needed.";
 "backend.summary.fsck_completed" = "Disk repair completed with fsck.";
@@ -483,6 +503,8 @@
 "backend.summary.uninstall_completed" = "Uninstall completed.";
 "backend.summary.uninstall_unverified" = "Uninstall completed without post-reboot verification.";
 "backend.summary.uninstall_disks_unread" = "The device did not return its list of disks, so TimeCapsuleSMB files may remain on a disk that was not mounted. A later uninstall removes them.";
+"backend.summary.uninstall_internal_disk_missing" = "The device could not use its internal disk, so TimeCapsuleSMB files may remain on it. A later uninstall removes them once the disk is back.";
+"backend.summary.uninstall_disks_not_mounted" = "TimeCapsuleSMB files may remain on “%@”, which did not mount. A later uninstall removes them.";
 "backend.summary.uninstall_files_left" = "TimeCapsuleSMB files remain on “%@”: the disk refused to delete them. The device no longer uses them.";
 "backend.summary.update_required" = "Update required.";
 "backend.summary.version_metadata_unavailable" = "Version metadata is unavailable.";
@@ -684,6 +706,18 @@
 "maintenance.completion.wipe_disk" = "Wipe Internal Disk Complete";
 "maintenance.fsck.no_volumes" = "Find volumes before planning disk repair.";
 "maintenance.fsck.not_mounted" = "Not mounted";
+// Why the internal disk is not used, by what may help: Install's question (confirm.deploy.usb_disk)
+// starts with one, and Disk Repair shows one above its volumes, never .repair, since it lists a
+// read-only disk like any other (services/payload_disk.py). Several causes share each of the other
+// texts, so they name what may help and do not guess at the cause. .failing is Install's only: it
+// replaces the others when the device logged errors on the internal disk.
+"internal_disk_out.failing" = "The internal disk reported errors it could not recover from, so it may be failing. Copy off the files you need first.";
+"internal_disk_out.failing_smart" = "The internal disk's own health check (SMART) says it is failing. Copy off the files you need first, then replace the disk.";
+"internal_disk_out.format" = "The device's internal disk has no volume TimeCapsuleSMB can use. Restart the device and try again first. If that does not help and the disk holds nothing you need, “Wipe Internal Disk” formats it.";
+"internal_disk_out.full" = "The device's internal disk is full. Delete files you no longer need from the disk, or older Time Machine backups, then run “Install / Update Samba” again.";
+"internal_disk_out.repair" = "The device mounted its internal disk read-only, so TimeCapsuleSMB cannot use it. “Disk Repair” may make it usable again.";
+"internal_disk_out.replace" = "The device's internal disk has failed and needs to be replaced.";
+"internal_disk_out.restart" = "TimeCapsuleSMB cannot use the device's internal disk right now. Unplugging the device for 10 seconds and plugging it back in may bring the disk back.";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT or NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -831,7 +865,6 @@
 "backend.recovery.step.Check available free space." = "Check available free space.";
 "backend.recovery.step.Check boot logs from the CLI if the checkup still fails." = "Check boot logs from the CLI if the checkup still fails.";
 "backend.recovery.step.Check that the IP address is the Time Capsule or AirPort address." = "Check that the IP address is the Time Capsule or AirPort address.";
-"backend.recovery.step.Check that the disk is connected and seated." = "Check that the disk is connected and seated.";
 "backend.recovery.step.Check that the name matches the one AirPort Utility shows, spaces and punctuation included." = "Check that the name matches the one AirPort Utility shows, spaces and punctuation included.";
 "backend.recovery.step.Check the detected model and OS." = "Check the detected model and OS.";
 "backend.recovery.step.Check the disk is installed and formatted HFS." = "Check the disk is installed and formatted HFS.";
@@ -914,6 +947,7 @@
 "backend.recovery.step.If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter." = "If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: replace the disk." = "If the disk stops responding again, it may be failing: replace the disk.";
 "backend.recovery.step.If the files are damaged again after reinstalling, the disk may be failing." = "If the files are damaged again after reinstalling, the disk may be failing.";
+"backend.recovery.step.If the internal disk does not come back, free up space on the USB disk if it is full, or run “Disk Repair” on it, then run “Install / Update Samba” again." = "If the internal disk does not come back, free up space on the USB disk if it is full, or run “Disk Repair” on it, then run “Install / Update Samba” again.";
 "backend.recovery.step.If the primary bank could not be read, install the firmware again with AirPort Utility." = "If the primary bank could not be read, install the firmware again with AirPort Utility.";
 "backend.recovery.step.If the primary bank still fails its checksum after the restart, install the firmware again with AirPort Utility." = "If the primary bank still fails its checksum after the restart, install the firmware again with AirPort Utility.";
 "backend.recovery.step.If the reads keep disagreeing, leave the firmware as it is: this device's flash may be failing." = "If the reads keep disagreeing, leave the firmware as it is: this device's flash may be failing.";
@@ -923,6 +957,7 @@
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again." = "If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again.";
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again." = "If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again.";
 "backend.recovery.step.If this keeps happening, restart the device." = "If this keeps happening, restart the device.";
+"backend.recovery.step.If this keeps happening, the disk may be failing. Copy off the files you need before you try anything else." = "If this keeps happening, the disk may be failing. Copy off the files you need before you try anything else.";
 "backend.recovery.step.If you disconnected a USB disk, connect it to the device again." = "If you disconnected a USB disk, connect it to the device again.";
 "backend.recovery.step.If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog." = "If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog.";
 "backend.recovery.step.If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again." = "If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again.";
@@ -960,7 +995,6 @@
 "backend.recovery.step.Otherwise, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues." = "Otherwise, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.step.Otherwise, install Apple's firmware again with AirPort Utility." = "Otherwise, install Apple's firmware again with AirPort Utility.";
 "backend.recovery.step.Otherwise, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Otherwise, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes.";
-"backend.recovery.step.Power-cycle the device and retry after the disk spins up." = "Power-cycle the device and retry after the disk spins up.";
 "backend.recovery.step.Power-cycle the device if AirPort Utility also cannot manage it." = "Power-cycle the device if AirPort Utility also cannot manage it.";
 "backend.recovery.step.Power-cycle the device." = "Power-cycle the device.";
 "backend.recovery.step.Quit and reopen TimeCapsuleSMB, then try again." = "Quit and reopen TimeCapsuleSMB, then try again.";
@@ -1212,6 +1246,10 @@
 "backend.recovery.deploy.unsupported_device.message" = "This AirPort model cannot run TimeCapsuleSMB.";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "No internal disk detected";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "The device did not report any internal disk.";
+"backend.recovery.deploy.deploy_internal_disk_not_detected.title" = "No internal disk detected";
+"backend.recovery.deploy.deploy_internal_disk_not_detected.message" = "The device did not report any internal disk, and TimeCapsuleSMB cannot use the connected USB disk as it is.";
+"backend.recovery.deploy.deploy_disk_not_usable.title" = "The disk could not be read";
+"backend.recovery.deploy.deploy_disk_not_usable.message" = "The device found the disk but could not read it.";
 "backend.recovery.deploy.deploy_disks_unreadable.title" = "Could not read the list of disks";
 "backend.recovery.deploy.deploy_disks_unreadable.message" = "Apple's AirPort service on the device did not return its list of disks during the install. Samba was stopped for the install and is not running now.";
 // deploy.deploy_cannot_start_programs: device_cannot_start_programs during the install. Its title and message, then
@@ -1232,6 +1270,8 @@
 "backend.recovery.disk_format_running.message" = "The device is formatting a disk. Restarting or unplugging it now could leave the disk unusable.";
 "backend.recovery.deploy.deploy_disk_not_writable.title" = "No writable volume for the installation files";
 "backend.recovery.deploy.deploy_disk_not_writable.message" = "The device found HFS volumes, but none accepted the TimeCapsuleSMB installation folder.";
+"backend.recovery.deploy.deploy_disk_read_only.title" = "The disk is read-only";
+"backend.recovery.deploy.deploy_disk_read_only.message" = "The device does not let anything be written to the disk, so Samba cannot be installed on it. The volume may be damaged. Nothing was changed.";
 "backend.recovery.deploy.deploy_disk_full.title" = "The disk is full";
 "backend.recovery.deploy.deploy_disk_full.message" = "The disk does not have enough free space for the installation files. Nothing was changed.";
 "backend.recovery.deploy.deploy_disk_full.no_internal_disk.title" = "The disk is full";
@@ -1431,6 +1471,10 @@
 "backend.recovery.rsync_not_running.message" = "File sharing and Time Machine are running, but rsync did not start.";
 "backend.recovery.disk_failing.title" = "The disk is failing";
 "backend.recovery.disk_failing.message" = "The device's disk reported errors it could not recover from, so it is probably failing. File sharing and Time Machine will not work reliably on it, and reinstalling will not fix the disk. AirPort Utility may still show the disk as OK: its own check does not catch these errors.";
+// internal_disk_failing: the internal disk fails its SMART check, the device cannot use it, and no other disk takes
+// the install. The message is doctor.check.internal_disk_failing's first sentence, the rest disk_failing's, word for word.
+"backend.recovery.internal_disk_failing.title" = "The disk is failing";
+"backend.recovery.internal_disk_failing.message" = "The internal disk's own health check (SMART) says it is failing, and the device cannot use it.";
 // disk_not_responding: the first fix is a restart, the ACPd-broken unplug steps word for word; a
 // stall that comes back makes the disk only “may be failing”.
 "backend.recovery.disk_not_responding.title" = "The disk is not responding";

@@ -31,14 +31,16 @@ struct PendingConfirmation: Identifiable {
         let presentation = ConfirmationPresentation(details: details)
         // A warning that the disk may be failing, from the kernel's errors
         // (every disk_failing wording: plain, _wipe, _usb) or from files it
-        // could not read, and every Wipe Internal Disk confirmation (it
-        // deletes everything on the disk): Cancel is the default. The id's
+        // could not read, every Wipe Internal Disk confirmation (it deletes
+        // everything on the disk), and an install on a USB disk in place of
+        // the internal one: Cancel is the default. The id's
         // last part is matched, so a new disk_failing wording keeps it.
         let presentationID = Self.detailString(details, "presentation_id") ?? ""
         let presentationKind = presentationID.split(separator: ".").last.map(String.init) ?? ""
         self.prefersCancel = presentationKind.hasPrefix("disk_failing")
             || presentationKind == "disk_unreadable"
             || presentationID.hasPrefix("wipe-disk.")
+            || presentationID == "deploy.usb_disk"
         self.title = presentation?.title
             ?? Self.detailString(details, "title")
             ?? L10n.string("confirm.backend.title")
@@ -115,6 +117,8 @@ private struct ConfirmationPresentation {
                 return nil
             }
             return format(template, firmware, host)
+        case "deploy.usb_disk":
+            return usbDiskMessage(template: template, values: values)
         case "wipe-disk.confirm":
             return wipeDiskMessage(template: template, values: values)
         case "wipe-disk.disk_failing", "wipe-disk.disk_unreadable":
@@ -127,6 +131,22 @@ private struct ConfirmationPresentation {
         default:
             return template
         }
+    }
+
+    /// Installing on a USB disk in place of the internal one: why the internal
+    /// disk is not used, what is offered, then that disk's own errors.
+    private static func usbDiskMessage(template: String, values: [String: JSONValue]) -> String? {
+        guard let disk = stringValue(values, "usb_disk"),
+              let outcome = stringValue(values, "internal_disk_outcome"),
+              let reason = L10n.stringIfPresent("internal_disk_out.\(outcome)") else {
+            return nil
+        }
+        var paragraphs = [reason, format(template, disk)]
+        if case .bool(true)? = values["usb_disk_errors"],
+           let errors = L10n.stringIfPresent("confirm.deploy.usb_disk.disk_errors") {
+            paragraphs.append(errors)
+        }
+        return paragraphs.joined(separator: "\n\n")
     }
 
     /// Wipe Internal Disk's confirmation: the disk by Apple's label and size,

@@ -151,6 +151,13 @@
 "confirm.deploy.disk_unreadable.action" = "Instalar mesmo assim";
 "confirm.deploy.disk_unreadable.message" = "O disco do dispositivo não conseguiu ler os arquivos do TimeCapsuleSMB, ou só muito devagar, então pode estar falhando. Primeiro copie os arquivos de que você precisa. Depois tente reiniciar o dispositivo no Utilitário AirPort, ou desconecte-o da tomada por 10 segundos e conecte-o de novo. Em seguida, execute “Verificação” para ver se os erros voltam. O Utilitário AirPort ainda pode mostrar o disco como OK. Instalar não resolve isso. Instalar mesmo assim?";
 "confirm.deploy.disk_unreadable.title" = "O disco pode estar falhando";
+"confirm.deploy.disk_failing_smart.action" = "Instalar mesmo assim";
+"confirm.deploy.disk_failing_smart.message" = "Segundo a própria verificação de integridade (SMART), o disco interno está falhando. Primeiro copie os arquivos de que você precisa e depois substitua o disco. Instalar não resolve isso. Instalar mesmo assim?";
+"confirm.deploy.disk_failing_smart.title" = "O disco informa que está falhando";
+"confirm.deploy.usb_disk.action" = "Instalar no disco USB";
+"confirm.deploy.usb_disk.disk_errors" = "Esse disco USB pode estar falhando: o dispositivo relatou erros nele.";
+"confirm.deploy.usb_disk.message" = "Instalar no disco USB “%@” em vez disso? O compartilhamento de arquivos para quando esse disco é desconectado. O dispositivo é reiniciado durante a instalação.";
+"confirm.deploy.usb_disk.title" = "Instalar em um disco USB?";
 "confirm.fsck.no_reboot.action" = "Executar fsck";
 "confirm.fsck.no_reboot.message" = "Executar fsck no volume HFS selecionado? Isso pode levar uma hora ou mais em um disco grande. Mantenha o Time Capsule ligado na tomada até terminar.";
 "confirm.fsck.no_reboot.title" = "Executar reparo de disco?";
@@ -403,7 +410,12 @@
 "backend.summary.activation_completed" = "Ativação do NetBSD 4 concluída.";
 "backend.summary.configuration_saved" = "Configuração salva e autenticação SSH verificada.";
 "backend.summary.deploy_completed" = "Instalação ou atualização do Samba concluída.";
+"backend.summary.deploy.back_to_internal" = "O Samba volta do disco USB para o disco interno.";
+"backend.summary.deploy.usb_disk_chosen" = "A instalação usa o disco USB “%@”.";
+"backend.summary.deploy.usb_disk_instead" = "Não foi possível usar o disco interno, então a instalação usa o disco USB “%@”.";
+"backend.summary.deploy.internal_disk_back" = "O disco interno pode ser usado novamente, então a instalação o usa em vez do disco USB.";
 "backend.summary.deploy.old_copy_left" = "Arquivos de uma cópia mais antiga do TimeCapsuleSMB permaneceram em “%@”. O dispositivo não usará essa cópia.";
+"backend.summary.deploy.internal_metadata_left" = "A instalação não usa o disco interno, então os metadados do Mac que uma versão mais antiga possa ter salvo nele não são migrados. Uma instalação que use esse disco os migra.";
 "backend.summary.doctor_checks_passed" = "Verificações de diagnóstico aprovadas.";
 "backend.summary.doctor_found_fatal" = "O diagnóstico encontrou um ou mais problemas graves.";
 "backend.summary.flash_backup_saved" = "Backup da memória flash salvo em %@.";
@@ -422,6 +434,7 @@
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "O dispositivo não conseguiu ler esta pasta: %@";
 "backend.summary.deploy.disk_space" = "“%1$@” tem %2$@ MB livres, e a instalação precisa de cerca de %3$@ MB.";
+"backend.summary.deploy.disk_errors" = "O disco do dispositivo relatou erros que não conseguiu corrigir, então pode estar falhando. Copie os arquivos de que você precisa.";
 "backend.summary.migration.waiting_for_previous" = "Aguardando a conclusão da migração de metadados de uma instalação anterior...";
 "backend.summary.flash_write_not_needed" = "A gravação na memória flash não foi necessária.";
 "backend.summary.fsck_completed" = "Reparo de disco concluído com fsck.";
@@ -439,6 +452,8 @@
 "backend.summary.uninstall_completed" = "Desinstalação concluída.";
 "backend.summary.uninstall_unverified" = "Desinstalação concluída sem verificação pós-reinicialização.";
 "backend.summary.uninstall_disks_unread" = "O dispositivo não retornou sua lista de discos, então talvez ainda haja arquivos do TimeCapsuleSMB em um disco que não estava montado. Uma desinstalação posterior os remove.";
+"backend.summary.uninstall_internal_disk_missing" = "O dispositivo não conseguiu usar seu disco interno, então talvez ainda haja arquivos do TimeCapsuleSMB nele. Uma desinstalação posterior os remove quando o disco voltar.";
+"backend.summary.uninstall_disks_not_mounted" = "Talvez ainda haja arquivos do TimeCapsuleSMB em “%@”, que não foi montado. Uma desinstalação posterior os remove.";
 "backend.summary.uninstall_files_left" = "Ainda há arquivos do TimeCapsuleSMB em “%@”: o disco se recusou a apagá-los. O dispositivo não os usa mais.";
 "backend.summary.update_required" = "Atualização necessária.";
 "backend.summary.version_metadata_unavailable" = "Os metadados de versão não estão disponíveis.";
@@ -629,6 +644,13 @@
 "maintenance.completion.wipe_disk" = "Reformatação concluída";
 "maintenance.fsck.no_volumes" = "Encontre os volumes antes de planejar o reparo do disco.";
 "maintenance.fsck.not_mounted" = "Não montado";
+"internal_disk_out.failing" = "O disco interno relatou erros que não conseguiu corrigir, então pode estar falhando. Primeiro copie os arquivos de que você precisa.";
+"internal_disk_out.failing_smart" = "Segundo a própria verificação de integridade (SMART), o disco interno está falhando. Primeiro copie os arquivos de que você precisa e depois substitua o disco.";
+"internal_disk_out.format" = "O disco interno do dispositivo não tem nenhum volume que o TimeCapsuleSMB possa usar. Primeiro reinicie o dispositivo e tente novamente. Se isso não ajudar e o disco não tiver nada de que você precise, “Reformatar disco interno” o formata.";
+"internal_disk_out.full" = "O disco interno do dispositivo está cheio. Apague do disco os arquivos de que você não precisa mais, ou backups antigos do Time Machine, e depois execute “Instalar/atualizar Samba” novamente.";
+"internal_disk_out.repair" = "O dispositivo montou seu disco interno somente para leitura, então o TimeCapsuleSMB não pode usá-lo. “Reparo de disco” pode torná-lo utilizável de novo.";
+"internal_disk_out.replace" = "O disco interno do dispositivo falhou e precisa ser substituído.";
+"internal_disk_out.restart" = "O TimeCapsuleSMB não consegue usar o disco interno do dispositivo no momento. Desconectar o dispositivo da tomada por 10 segundos e conectá-lo de novo pode trazer o disco de volta.";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT ou NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -774,7 +796,6 @@
 "backend.recovery.step.Check available free space." = "Confira o espaço livre disponível.";
 "backend.recovery.step.Check boot logs from the CLI if the checkup still fails." = "Consulte os registros de inicialização pela CLI se a verificação continuar falhando.";
 "backend.recovery.step.Check that the IP address is the Time Capsule or AirPort address." = "Verifique se o endereço IP é o endereço do Time Capsule ou AirPort.";
-"backend.recovery.step.Check that the disk is connected and seated." = "Verifique se o disco está conectado e encaixado.";
 "backend.recovery.step.Check that the name matches the one AirPort Utility shows, spaces and punctuation included." = "Verifique se o nome corresponde exatamente ao que o Utilitário AirPort mostra, incluindo espaços e pontuação.";
 "backend.recovery.step.Check the detected model and OS." = "Verifique o modelo e o sistema operacional detectados.";
 "backend.recovery.step.Check the disk is installed and formatted HFS." = "Verifique se o disco está instalado e formatado como HFS.";
@@ -856,6 +877,7 @@
 "backend.recovery.step.If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter." = "Se o disco parar de responder de novo, ele pode estar falhando: copie os arquivos de que você precisa. Conecte um disco USB a um Mac; se o compartilhamento de arquivos estiver desativado, retire um disco interno e conecte-o a um Mac com um adaptador SATA para USB.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: replace the disk." = "Se o disco parar de responder de novo, ele pode estar falhando: substitua o disco.";
 "backend.recovery.step.If the files are damaged again after reinstalling, the disk may be failing." = "Se os arquivos estiverem danificados de novo após reinstalar, o disco pode estar falhando.";
+"backend.recovery.step.If the internal disk does not come back, free up space on the USB disk if it is full, or run “Disk Repair” on it, then run “Install / Update Samba” again." = "Se o disco interno não voltar, libere espaço no disco USB se ele estiver cheio, ou execute “Reparo de disco” nele, e depois execute “Instalar/atualizar Samba” novamente.";
 "backend.recovery.step.If the primary bank could not be read, install the firmware again with AirPort Utility." = "Se não foi possível ler o banco principal, reinstale o firmware com o Utilitário AirPort.";
 "backend.recovery.step.If the primary bank still fails its checksum after the restart, install the firmware again with AirPort Utility." = "Se o banco principal continuar não passando na soma de verificação depois de reiniciar, reinstale o firmware com o Utilitário AirPort.";
 "backend.recovery.step.If the reads keep disagreeing, leave the firmware as it is: this device's flash may be failing." = "Se as leituras continuarem divergindo, deixe o firmware como está: a memória flash deste dispositivo pode estar falhando.";
@@ -865,6 +887,7 @@
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again." = "Se este Mac ou o dispositivo usar Wi-Fi, conecte-o por Ethernet e execute “Instalar/atualizar Samba” novamente.";
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again." = "Se este Mac ou o dispositivo usar Wi-Fi, conecte-o por Ethernet e tente novamente.";
 "backend.recovery.step.If this keeps happening, restart the device." = "Se isso continuar acontecendo, reinicie o dispositivo.";
+"backend.recovery.step.If this keeps happening, the disk may be failing. Copy off the files you need before you try anything else." = "Se isso continuar acontecendo, o disco pode estar falhando. Copie os arquivos de que você precisa antes de tentar qualquer outra coisa.";
 "backend.recovery.step.If you disconnected a USB disk, connect it to the device again." = "Se você desconectou um disco USB, conecte-o novamente ao dispositivo.";
 "backend.recovery.step.If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog." = "Se você informou um caminho de modelo de firmware, informe o arquivo para este modelo ou deixe o caminho vazio para usar o catálogo da Apple.";
 "backend.recovery.step.If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again." = "Se você tiver o arquivo de firmware a partir do qual ele recebeu o patch, escolha-o em “Opções do firmware da Apple” e depois escolha “Planejar restauração” novamente.";
@@ -901,7 +924,6 @@
 "backend.recovery.step.Otherwise, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues." = "Caso contrário, clique em “Copiar diagnóstico” e relate o problema em https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.step.Otherwise, install Apple's firmware again with AirPort Utility." = "Caso contrário, reinstale o firmware da Apple com o Utilitário AirPort.";
 "backend.recovery.step.Otherwise, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Caso contrário, tente desconectar o dispositivo da tomada por 10 segundos, conectá-lo de novo e aguardar 2 minutos.";
-"backend.recovery.step.Power-cycle the device and retry after the disk spins up." = "Desconecte e reconecte a alimentação do dispositivo e tente novamente depois que o disco começar a girar.";
 "backend.recovery.step.Power-cycle the device if AirPort Utility also cannot manage it." = "Desconecte e reconecte a alimentação do dispositivo se o Utilitário AirPort também não conseguir gerenciá-lo.";
 "backend.recovery.step.Power-cycle the device." = "Desconecte e reconecte a alimentação do dispositivo.";
 "backend.recovery.step.Quit and reopen TimeCapsuleSMB, then try again." = "Encerre e reabra o TimeCapsuleSMB e tente novamente.";
@@ -1122,6 +1144,10 @@
 "backend.recovery.deploy.unsupported_device.message" = "Este modelo de AirPort não pode executar o TimeCapsuleSMB.";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "Nenhum disco interno detectado";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "O dispositivo não informou nenhum disco interno.";
+"backend.recovery.deploy.deploy_internal_disk_not_detected.title" = "Nenhum disco interno detectado";
+"backend.recovery.deploy.deploy_internal_disk_not_detected.message" = "O dispositivo não informou nenhum disco interno, e o TimeCapsuleSMB não pode usar o disco USB conectado como ele está.";
+"backend.recovery.deploy.deploy_disk_not_usable.title" = "Não foi possível ler o disco";
+"backend.recovery.deploy.deploy_disk_not_usable.message" = "O dispositivo encontrou o disco, mas não conseguiu lê-lo.";
 "backend.recovery.deploy.deploy_disks_unreadable.title" = "Não foi possível ler a lista de discos";
 "backend.recovery.deploy.deploy_disks_unreadable.message" = "O serviço AirPort da Apple no dispositivo não retornou sua lista de discos durante a instalação. O Samba foi interrompido para a instalação e agora não está em execução.";
 "backend.recovery.deploy.deploy_cannot_start_programs.title" = "O dispositivo não consegue iniciar programas";
@@ -1140,6 +1166,8 @@
 "backend.recovery.disk_format_running.message" = "O dispositivo está formatando um disco. Reiniciar ou desconectar o dispositivo da tomada agora pode deixar o disco inutilizável.";
 "backend.recovery.deploy.deploy_disk_not_writable.title" = "Nenhum volume gravável para os arquivos de instalação";
 "backend.recovery.deploy.deploy_disk_not_writable.message" = "O dispositivo encontrou volumes HFS, mas nenhum aceitou a pasta de instalação do TimeCapsuleSMB.";
+"backend.recovery.deploy.deploy_disk_read_only.title" = "O disco está somente para leitura";
+"backend.recovery.deploy.deploy_disk_read_only.message" = "O dispositivo não permite gravar nada no disco, então o Samba não pode ser instalado nele. Talvez o volume esteja danificado. Nada foi alterado.";
 "backend.recovery.deploy.deploy_disk_full.title" = "O disco está cheio";
 "backend.recovery.deploy.deploy_disk_full.message" = "O disco não tem espaço livre suficiente para os arquivos de instalação. Nada foi alterado.";
 "backend.recovery.deploy.deploy_disk_full.no_internal_disk.title" = "O disco está cheio";
@@ -1322,6 +1350,8 @@
 "backend.recovery.rsync_not_running.message" = "O compartilhamento de arquivos e o Time Machine estão funcionando, mas o rsync não iniciou.";
 "backend.recovery.disk_failing.title" = "O disco está falhando";
 "backend.recovery.disk_failing.message" = "O disco do dispositivo relatou erros que não conseguiu corrigir, então provavelmente está falhando. O compartilhamento de arquivos e o Time Machine não vão funcionar de forma confiável nele, e reinstalar não vai consertar o disco. O Utilitário AirPort ainda pode mostrar o disco como OK: a verificação dele não detecta esses erros.";
+"backend.recovery.internal_disk_failing.title" = "O disco está falhando";
+"backend.recovery.internal_disk_failing.message" = "Segundo a própria verificação de integridade (SMART), o disco interno está falhando, e o dispositivo não consegue usá-lo.";
 "backend.recovery.disk_not_responding.title" = "O disco não está respondendo";
 "backend.recovery.disk_not_responding.message" = "Uma operação de disco no dispositivo está esperando há minutos sem terminar. O serviço AirPort da Apple também espera pelo disco, então o dispositivo não pode ser atualizado nem reiniciado pela rede.";
 "backend.recovery.kernel_memory_low.title" = "O dispositivo está com pouca memória";

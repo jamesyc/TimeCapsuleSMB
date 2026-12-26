@@ -417,6 +417,37 @@ final class MaintenanceStoreTests: XCTestCase {
         XCTAssertEqual(plan?.rows.first { $0.label == "Mountpoint" }?.value, "Not mounted")
     }
 
+    func testDiskRepairLeavesTheChoiceToTheUserWhenTheInternalDiskIsOut() async throws {
+        let usb = testFsckTargetPayload(name: "Backups", builtin: false)
+        // One that did not mount is out, and the one to repair.
+        let builtIn = testFsckTargetPayload(name: "Data", mounted: false)
+        func list(_ target: JSONValue, out: String?) -> StoreTestRunner.Response {
+            guard case .object(var payload) = testFsckListPayload(targets: [target]) else { fatalError("not an object") }
+            payload["internal_disk_out"] = out.map(JSONValue.string) ?? .null
+            return .init(events: [BackendEvent(type: "result", operation: "fsck", ok: true, payload: .object(payload))])
+        }
+        let store = MaintenanceStore(backend: BackendClient(runner: StoreTestRunner(responses: [
+            list(usb, out: "format"), list(usb, out: nil), list(builtIn, out: "restart")
+        ])))
+
+        store.refreshFsckTargets(password: "")
+        try await waitUntilStoreState { store.fsckState == .listReady && !store.isRunning }
+        XCTAssertEqual(store.fsckInternalDiskOut, "format")
+        XCTAssertNil(store.selectedFsckTarget)
+        // Choosing the USB volume is still possible.
+        store.selectedFsckTargetID = store.fsckTargets[0].id
+        XCTAssertEqual(store.selectedFsckTarget?.name, "Backups")
+
+        store.refreshFsckTargets(password: "")
+        try await waitUntilStoreState { !store.isRunning && store.fsckState == .listReady }
+        XCTAssertNil(store.fsckInternalDiskOut)
+        XCTAssertEqual(store.selectedFsckTarget?.name, "Backups")
+
+        store.refreshFsckTargets(password: "")
+        try await waitUntilStoreState { !store.isRunning && store.fsckInternalDiskOut == "restart" }
+        XCTAssertEqual(store.selectedFsckTarget?.name, "Data")
+    }
+
     func testFsckEmptyListPlanValidationAndFalseResult() async throws {
         let runner = StoreTestRunner(responses: [
             .init(events: [

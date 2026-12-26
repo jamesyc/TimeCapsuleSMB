@@ -223,6 +223,8 @@ class PayloadCandidateCheck:
     volume: MaStVolume
     mount: VolumeMountResult
     writable: bool | None
+    # The device's own words when the test write failed.
+    write_error: str = ""
 
     @property
     def mounted(self) -> bool:
@@ -458,11 +460,21 @@ def wait_for_mast_volumes_conn(
     attempts: int = MAST_DISCOVERY_ATTEMPTS,
     delay_seconds: int = MAST_DISCOVERY_DELAY_SECONDS,
     partitionless_attempts: int = MAST_PARTITIONLESS_ATTEMPTS,
+    expect_internal: bool = False,
+    usb_agreed: Callable[[str], bool] | None = None,
 ) -> MaStDiscoveryResult:
     """Read MaSt until it lists an HFS volume, or a disk with partitions.
 
-    No disk at all is waited out for `attempts` reads. Disks that all show no
-    partitions are waited out for `partitionless_attempts`: healthy disks show
+    With `expect_internal` (every device not known to be an AirPort Extreme)
+    only the internal disk's count: a USB disk can be listed first, and
+    ending there would install on it while the internal disk is starting.
+    `usb_agreed` says whether the user agreed to use a USB volume, by its
+    UUID, after the internal disk was waited for: its being listed ends the
+    wait too.
+
+    No disk at all, or only usable USB disks where an internal one is
+    expected, is waited out for `attempts` reads. A disk that shows no
+    partitions is waited out for `partitionless_attempts`: healthy disks show
     `partitions: []` for a while after they appear, and the internal disk that
     reports the wrong size sometimes recovers. A read without a list counts as
     a read, and says nothing of the disks: the last list, if there was one,
@@ -481,8 +493,15 @@ def wait_for_mast_volumes_conn(
             listed = read
         last = listed or read
         disks = last.disks or ()
-        limit = max(partitionless_attempts, attempts) if disks else attempts
-        if any(disk.partitions for disk in disks) or attempt >= limit:
+        internal = tuple(disk for disk in disks if disk.builtin)
+        awaited = internal if expect_internal else disks
+        settled = (any(disk.partitions for disk in awaited)
+                   or usb_agreed is not None and any(usb_agreed(volume.adisk_uuid) for volume in last.volumes))
+        # The disks that may still show partitions: the internal one, else any
+        # while nothing is usable yet.
+        starting = internal or (() if last.volumes else disks)
+        limit = max(partitionless_attempts, attempts) if any(not disk.partitions for disk in starting) else attempts
+        if settled or attempt >= limit:
             return MaStDiscoveryResult(last.disks, last.reply, attempts=attempt, unread=unread)
         time.sleep(delay_seconds)
 
@@ -732,14 +751,16 @@ def mounted_mast_volumes_conn(
     return tuple(mounted)
 
 
-def volume_root_is_writable_conn(connection: SshConnection, volume_root: str) -> bool:
+def volume_write_error_conn(connection: SshConnection, volume_root: str) -> str | None:
+    """None when a folder can be made on the volume. Otherwise mkdir's error, which
+    tells a read-only volume (Disk Repair's case) from a full one."""
     quoted_root = shlex.quote(volume_root)
     script = (
         f"test_dir={quoted_root}/.tcapsulesmb-write-test.$$; "
-        'if mkdir "$test_dir" >/dev/null 2>&1; then '
+        'if error=$(mkdir "$test_dir" 2>&1); then '
         'rmdir "$test_dir" >/dev/null 2>&1 || true; '
         "exit 0; "
-        "fi; "
+        'fi; echo "$error"; '
         "exit 1"
     )
     try:
@@ -749,7 +770,7 @@ def volume_root_is_writable_conn(connection: SshConnection, volume_root: str) ->
             DISK_WRITE_TEST_UNRESPONSIVE_MESSAGE,
             code=ErrorCode.DISK_WRITE_TEST_UNRESPONSIVE,
         ) from exc
-    return proc.returncode == 0
+    return None if proc.returncode == 0 else (proc.stdout or "").strip()
 
 
 @dataclass(frozen=True)
@@ -941,6 +962,8 @@ def payload_candidate_checks_debug_summary(checks: Sequence[PayloadCandidateChec
         summary = mast_volume_debug_summary(check.volume)
         summary["mounted"] = check.mounted
         summary["writable"] = check.writable
+        if check.write_error:
+            summary["write_error"] = check.write_error
         if check.mount.detail:
             summary["mount"] = check.mount.detail
         summaries.append(summary)
@@ -964,8 +987,9 @@ def select_payload_home_with_diagnostics_conn(
             claims=claims,
         )
         mounted = bool(mount)
-        writable = volume_root_is_writable_conn(connection, volume.volume_root) if mounted else None
-        checks.append(PayloadCandidateCheck(volume, mount, writable))
+        error = volume_write_error_conn(connection, volume.volume_root) if mounted else None
+        writable = error is None if mounted else None
+        checks.append(PayloadCandidateCheck(volume, mount, writable, error or ""))
         if mounted and writable:
             return PayloadHomeSelection(
                 PayloadHome(

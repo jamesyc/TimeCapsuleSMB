@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
-from typing import Mapping, get_args
+from typing import Iterable, Mapping, get_args
 
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.disk_errors import (
@@ -134,6 +134,7 @@ def disk_failing_presentation_id(operation: str, evidence: DiskFailingEvidence) 
 DISK_FAILING_PRESENTATION_IDS = (
     *(f"{operation}.{suffix}" for operation in ("deploy", "uninstall", "fsck")
       for suffix in ("disk_failing", "disk_failing_wipe", "disk_failing_usb", "disk_unreadable")),
+    "deploy.disk_failing_smart",
     "wipe-disk.disk_failing",
     "wipe-disk.disk_unreadable",
 )
@@ -144,7 +145,8 @@ def disk_failing_confirmation_fields(operation: str, evidence: DiskFailingEviden
     for what says the disk may be failing (device.disk_errors.read_disk_failing_evidence_conn)."""
     kind, action_title, question = _DISK_FAILING_KINDS[operation]
     return {
-        "title": "The Disk May Be Failing",
+        "title": ("The Disk Reports That It Is Failing" if evidence.cause == "disk_failing_smart"
+                  else "The Disk May Be Failing"),
         "message": f"{disk_failing_warning(evidence, kind)} {question}",
         "action_title": action_title,
         "presentation_id": disk_failing_presentation_id(operation, evidence),
@@ -160,6 +162,45 @@ def disk_failing_context(evidence: DiskFailingEvidence | None) -> dict[str, str]
 
 
 _DISK_FAILING_CONTEXT_KEY = "disk_failing"
+
+
+_USB_VOLUME_CONTEXT_KEY = "usb_volume"
+_USB_ASKED_CONTEXT_KEY = "usb_asked"
+
+
+def usb_disk_context(volume_uuid: str, *, asked: bool) -> dict[str, object]:
+    """What the confirmation id covers about installing on a USB disk because
+    the internal one cannot be used: which volume, so a yes to one USB disk
+    does not confirm another, and whether the user was `asked` about that, so
+    a yes to the plain question does not count as one. Not why the internal
+    disk is not used: one that goes from missing to unreadable would ask again
+    for nothing."""
+    return {_USB_VOLUME_CONTEXT_KEY: volume_uuid, **({_USB_ASKED_CONTEXT_KEY: True} if asked else {})}
+
+
+def _deploy_confirmation_ids(
+    params: Mapping[str, object], context: Mapping[str, object], volume_uuid: str | None, *, moves: bool = False,
+) -> set[str]:
+    """The ids of every question Install can ask about this USB volume, or
+    (None) about no USB volume, with a failing-disk warning or without.
+    `context`: what the id covers besides the disk. `moves`: without those
+    whose warning came with staying on this volume, which kept Samba off a
+    failing internal disk."""
+    usb = ({},) if volume_uuid is None else tuple(usb_disk_context(volume_uuid, asked=asked) for asked in (False, True))
+    warnings = ({}, *({_DISK_FAILING_CONTEXT_KEY: cause} for cause in get_args(DiskFailingCause)))
+    return {
+        _confirmation_id("deploy", params, {**context, **disk, **warning}) for disk in usb for warning in warnings
+        if not (moves and warning and disk and _USB_ASKED_CONTEXT_KEY not in disk)
+    }
+
+
+def deploy_yes_names_usb_volume(
+    params: Mapping[str, object], context: Mapping[str, object], volume_uuid: str,
+) -> bool:
+    """Whether the yes sent with this Install answers a question asked when it
+    was going to use this USB volume because the internal disk was out."""
+    supplied = supplied_confirmation_id(params)
+    return bool(supplied) and supplied in _deploy_confirmation_ids(params, context, volume_uuid)
 
 
 def disk_failing_telemetry_fields(operation: str, evidence: DiskFailingEvidence) -> dict[str, object]:
@@ -221,3 +262,29 @@ def require_disk_failing_confirmation(
         if supplied in warned:
             return
     require_confirmation(params, confirmation)
+
+
+def require_deploy_confirmation(
+    params: Mapping[str, object],
+    confirmation: ConfirmationRequest,
+    *,
+    usb_volume_uuids: Iterable[str],
+) -> None:
+    """require_disk_failing_confirmation for Install, whose plain question an
+    earlier yes covers. An install on the internal disk, once that works
+    again, is covered by any yes: to no USB disk, or to one that is still
+    attached (`usb_volume_uuids`). Not by one to staying on USB beside a
+    failing internal disk: the kernel log that showed the errors is empty
+    after a restart, which makes the disk no better. One that stays on the USB
+    disk it is on is covered by a yes to no USB disk or to that one, not to
+    another. A yes to the plain question never covers the USB question, nor
+    any yes a failing-disk warning it did not have."""
+    supplied = supplied_confirmation_id(params)
+    if supplied and not {_USB_ASKED_CONTEXT_KEY, _DISK_FAILING_CONTEXT_KEY} & confirmation.context.keys():
+        context = dict(confirmation.context)
+        stays_on = context.pop(_USB_VOLUME_CONTEXT_KEY, None)
+        named = usb_volume_uuids if stays_on is None else (str(stays_on),)
+        if any(supplied in _deploy_confirmation_ids(params, context, volume_uuid, moves=stays_on is None)
+               for volume_uuid in (None, *named)):
+            return
+    require_disk_failing_confirmation(params, confirmation)

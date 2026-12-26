@@ -12,7 +12,7 @@ from timecapsulesmb.app.recovery import cli_steps
 from timecapsulesmb.cli import runtime as cli_runtime
 from timecapsulesmb.cli.util import color_red
 from timecapsulesmb.core.config import ConfigError, airport_exact_display_name_from_identity
-from timecapsulesmb.core.error_codes import ErrorCode, coded_error_in, exception_chain, unplug_may_help
+from timecapsulesmb.core.error_codes import ErrorCode, about_usb_disk, coded_error_in, exception_chain, unplug_may_help
 from timecapsulesmb.core.errors import system_exit_message
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.device.probe import probe_remote_airport_identity_conn
@@ -22,7 +22,6 @@ from timecapsulesmb.services.context import (
     OperationContext,
 )
 from timecapsulesmb.services import runtime as service_runtime
-from timecapsulesmb.device.compat import device_has_no_internal_disk
 from timecapsulesmb.telemetry.operation import (
     OperationTelemetrySession,
     client_from_environment,
@@ -85,7 +84,8 @@ def error_with_next_steps(
     `code` is the one the app reports when the command decides it, as
     set-ssh's does (services.set_ssh.enable_failure_code), or an outcome's.
     `no_internal_disk` says the device has no internal disk (an AirPort
-    Extreme), so its steps never offer Wipe Internal Disk."""
+    Extreme) or lists none; then, and for an error about a USB disk, the steps
+    never offer Wipe Internal Disk."""
     code = code or (cli_error_code(exc) if exc is not None else None)
     if code is None:
         return message
@@ -94,7 +94,8 @@ def error_with_next_steps(
         # a command has depends on how it was started, so it lists them.
         return f"{message}\n\n{CLI_NO_ROUTE_CHECKS}"
     steps = list(cli_steps(
-        command, code, stage=stage, no_internal_disk=no_internal_disk, no_unplug=not (unplug_may_help(exc) if unplug is None else unplug),
+        command, code, stage=stage, no_internal_disk=no_internal_disk or about_usb_disk(exc),
+        no_unplug=not (unplug_may_help(exc) if unplug is None else unplug),
     ))
     if (
         code in (ErrorCode.DEVICE_UNREACHABLE, ErrorCode.DEVICE_SILENT)
@@ -289,15 +290,14 @@ class CommandContext:
     def with_next_steps(self, message: str, exc: BaseException | None = None, *, code: ErrorCode | None = None) -> str:
         """The message, then the next steps for the code of the error behind it
         (or `code`, error_with_next_steps), for the device the command probed:
-        a command that has not probed it gets the steps for a device with an
-        internal disk."""
-        state = self.probe_state
+        a command that has not probed it, nor read its disks, gets the steps
+        for a device with an internal disk."""
         decision = self._decision(exc) if exc else None
         if decision and decision.code:
             code = decision.code
         return error_with_next_steps(
             message, exc, command=self.command_name, stage=self.debug_stage, config=self.config, code=code,
-            no_internal_disk=state is not None and device_has_no_internal_disk(state.compatibility),
+            no_internal_disk=self.operation_context.has_no_internal_disk(),
             unplug=decision.unplug if decision else None,
         )
 

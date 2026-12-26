@@ -190,7 +190,10 @@ class ErrorCodeCatalogTests(unittest.TestCase):
     VOLUME = MaStVolume("wd0", "dk2", "/Volumes/dk2", "Data", "f42bdb83-c265-5522-a087-25606a4d0abf", True, "hfs")
 
     def deploy_error(self, check: PayloadCandidateCheck) -> DeployDeviceError:
-        with mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
+        with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=list_with(self.VOLUME)), \
+                mock.patch("timecapsulesmb.services.storage.require_no_in_memory_volumes"), \
+                mock.patch("timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn",
+                           return_value=PayloadHomeSelection(None, (check,))), \
                 self.assertRaises(DeployDeviceError) as raised:
             select_deploy_payload_home(
                 mock.Mock(),
@@ -199,19 +202,20 @@ class ErrorCodeCatalogTests(unittest.TestCase):
                 mount_wait_seconds=1,
                 callbacks=OperationCallbacks(),
                 claims=VolumeClaims(),
-                wait_for_mast_volumes=mock.Mock(return_value=list_with(self.VOLUME)),
-                select_payload_home=mock.Mock(return_value=PayloadHomeSelection(None, (check,))),
             )
         return raised.exception
 
     def test_each_unusable_deploy_volume_cause_has_its_own_app_text(self) -> None:
         checks = (
             PayloadCandidateCheck(self.VOLUME, VolumeMountResult(True, "use_volume_rcs=0 mounted=yes"), False),
+            PayloadCandidateCheck(self.VOLUME, VolumeMountResult(True, "use_volume_rcs=0 mounted=yes"), False,
+                                  "mkdir: /Volumes/dk2/.x: Read-only file system"),
             PayloadCandidateCheck(self.VOLUME, VolumeMountResult(False, "use_volume_rcs=1,1 mounted=yes"), None),
             PayloadCandidateCheck(self.VOLUME, VolumeMountResult(False, "use_volume_rcs=1,1 mounted=no"), None),
         )
         codes = [self.deploy_error(check).code for check in checks]
-        self.assertEqual(codes, ["deploy_disk_not_writable", "deploy_disk_not_confirmed", "deploy_disk_not_mounted"])
+        self.assertEqual(codes, ["deploy_disk_not_writable", "deploy_disk_read_only", "deploy_disk_not_confirmed",
+                                 "deploy_disk_not_mounted"])
         for language in LANGUAGES:
             strings = catalog(language)
             texts = [app_error_line(strings, "deploy", code) for code in codes]

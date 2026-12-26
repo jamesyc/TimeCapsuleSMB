@@ -151,6 +151,13 @@
 "confirm.deploy.disk_unreadable.action" = "仍然安装";
 "confirm.deploy.disk_unreadable.message" = "设备的磁盘无法读取 TimeCapsuleSMB 文件，或读取过慢，因此磁盘可能出现故障。请先复制出你需要的文件。然后尝试在 AirPort 实用工具中重启设备，或拔掉电源 10 秒钟后再插回。之后运行“检查”，看看错误是否再次出现。AirPort 实用工具可能仍显示磁盘正常。安装无法解决这个问题。仍然安装？";
 "confirm.deploy.disk_unreadable.title" = "磁盘可能出现故障";
+"confirm.deploy.disk_failing_smart.action" = "仍然安装";
+"confirm.deploy.disk_failing_smart.message" = "内部磁盘自身的健康检查（SMART）显示它正在出现故障。请先复制出你需要的文件，然后更换磁盘。安装无法解决这个问题。仍然安装？";
+"confirm.deploy.disk_failing_smart.title" = "磁盘报告自身出现故障";
+"confirm.deploy.usb_disk.action" = "安装到 USB 磁盘";
+"confirm.deploy.usb_disk.disk_errors" = "该 USB 磁盘可能出现故障：设备报告了它的错误。";
+"confirm.deploy.usb_disk.message" = "改为安装到 USB 磁盘“%@”吗？拔下该磁盘后，文件共享会停止。安装过程中设备会重启。";
+"confirm.deploy.usb_disk.title" = "安装到 USB 磁盘？";
 "confirm.fsck.no_reboot.action" = "运行 fsck";
 "confirm.fsck.no_reboot.message" = "在选定的 HFS 卷上运行 fsck？大容量磁盘可能需要一小时或更长时间。完成前请保持 Time Capsule 接通电源。";
 "confirm.fsck.no_reboot.title" = "运行“磁盘修复”？";
@@ -403,7 +410,12 @@
 "backend.summary.activation_completed" = "NetBSD 4 服务启动已完成。";
 "backend.summary.configuration_saved" = "配置已保存，SSH 身份验证已通过。";
 "backend.summary.deploy_completed" = "Samba 安装或更新已完成。";
+"backend.summary.deploy.back_to_internal" = "Samba 从 USB 磁盘移回内部磁盘。";
+"backend.summary.deploy.usb_disk_chosen" = "安装使用 USB 磁盘“%@”。";
+"backend.summary.deploy.usb_disk_instead" = "无法使用内部磁盘，因此安装使用 USB 磁盘“%@”。";
+"backend.summary.deploy.internal_disk_back" = "内部磁盘已可重新使用，因此安装会使用它，而不是 USB 磁盘。";
 "backend.summary.deploy.old_copy_left" = "“%@”上仍留有旧版 TimeCapsuleSMB 副本的文件。设备不会使用该副本。";
+"backend.summary.deploy.internal_metadata_left" = "安装不使用内部磁盘，因此旧版本可能保存在其中的 Mac 元数据不会迁移。使用该磁盘的安装会迁移它们。";
 "backend.summary.doctor_checks_passed" = "诊断检查通过。";
 "backend.summary.doctor_found_fatal" = "诊断发现一个或多个严重问题。";
 "backend.summary.flash_backup_saved" = "闪存备份已保存到 %@。";
@@ -422,6 +434,7 @@
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "设备无法读取此文件夹：%@";
 "backend.summary.deploy.disk_space" = "“%1$@”有 %2$@ MB 可用空间，安装大约需要 %3$@ MB。";
+"backend.summary.deploy.disk_errors" = "设备的磁盘报告了无法恢复的错误，因此磁盘可能出现故障。请复制出你需要的文件。";
 "backend.summary.migration.waiting_for_previous" = "正在等待之前一次安装的元数据迁移完成…";
 "backend.summary.flash_write_not_needed" = "无需闪存写入。";
 "backend.summary.fsck_completed" = "已使用 fsck 完成磁盘修复。";
@@ -439,6 +452,8 @@
 "backend.summary.uninstall_completed" = "卸载已完成。";
 "backend.summary.uninstall_unverified" = "卸载已完成，但未在重启后验证。";
 "backend.summary.uninstall_disks_unread" = "设备没有返回磁盘列表，因此未挂载的磁盘上可能仍有 TimeCapsuleSMB 文件。以后再次卸载时会将其移除。";
+"backend.summary.uninstall_internal_disk_missing" = "设备无法使用其内部磁盘，因此上面可能仍有 TimeCapsuleSMB 文件。磁盘恢复后，以后再次卸载时会将其移除。";
+"backend.summary.uninstall_disks_not_mounted" = "“%@”未能挂载，上面可能仍有 TimeCapsuleSMB 文件。以后再次卸载时会将其移除。";
 "backend.summary.uninstall_files_left" = "“%@”上仍有 TimeCapsuleSMB 文件：磁盘拒绝将其删除。设备不再使用这些文件。";
 "backend.summary.update_required" = "需要更新。";
 "backend.summary.version_metadata_unavailable" = "版本元数据不可用。";
@@ -629,6 +644,13 @@
 "maintenance.completion.wipe_disk" = "重新格式化完成";
 "maintenance.fsck.no_volumes" = "规划磁盘修复前请先查找卷。";
 "maintenance.fsck.not_mounted" = "未挂载";
+"internal_disk_out.failing" = "内部磁盘报告了无法恢复的错误，因此可能出现故障。请先复制出你需要的文件。";
+"internal_disk_out.failing_smart" = "内部磁盘自身的健康检查（SMART）显示它正在出现故障。请先复制出你需要的文件，然后更换磁盘。";
+"internal_disk_out.format" = "设备的内部磁盘上没有 TimeCapsuleSMB 可以使用的卷。请先重启设备并重试。如果没有帮助，并且磁盘上没有你需要的内容，可以用“重新格式化内部磁盘”将其格式化。";
+"internal_disk_out.full" = "设备的内部磁盘已满。从磁盘上删除不再需要的文件或较早的时间机器备份，然后重新运行“安装 / 更新 Samba”。";
+"internal_disk_out.repair" = "设备以只读方式挂载了其内部磁盘，因此 TimeCapsuleSMB 无法使用它。“磁盘修复”可能会使其恢复可用。";
+"internal_disk_out.replace" = "设备的内部磁盘已损坏，需要更换。";
+"internal_disk_out.restart" = "TimeCapsuleSMB 目前无法使用设备的内部磁盘。拔掉设备电源 10 秒钟后再插回，磁盘可能会恢复。";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT 或 NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -774,7 +796,6 @@
 "backend.recovery.step.Check available free space." = "检查可用空间。";
 "backend.recovery.step.Check boot logs from the CLI if the checkup still fails." = "如果检查仍然失败，请通过命令行查看启动日志。";
 "backend.recovery.step.Check that the IP address is the Time Capsule or AirPort address." = "检查 IP 地址是否为 Time Capsule 或 AirPort 地址。";
-"backend.recovery.step.Check that the disk is connected and seated." = "检查磁盘是否已连接并正确安装。";
 "backend.recovery.step.Check that the name matches the one AirPort Utility shows, spaces and punctuation included." = "请检查名称是否与 AirPort 实用工具中显示的完全一致，包括空格和标点。";
 "backend.recovery.step.Check the detected model and OS." = "检查检测到的型号和操作系统。";
 "backend.recovery.step.Check the disk is installed and formatted HFS." = "检查磁盘是否已安装并格式化为 HFS。";
@@ -856,6 +877,7 @@
 "backend.recovery.step.If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter." = "如果磁盘再次停止响应，它可能出现故障：请复制出你需要的文件。将 USB 磁盘连接到 Mac；如果文件共享已停止，请取出内部磁盘，并用 SATA 转 USB 转接器将其连接到 Mac。";
 "backend.recovery.step.If the disk stops responding again, it may be failing: replace the disk." = "如果磁盘再次停止响应，它可能出现故障：请更换磁盘。";
 "backend.recovery.step.If the files are damaged again after reinstalling, the disk may be failing." = "如果重新安装后文件再次损坏，磁盘可能出现故障。";
+"backend.recovery.step.If the internal disk does not come back, free up space on the USB disk if it is full, or run “Disk Repair” on it, then run “Install / Update Samba” again." = "如果内部磁盘没有恢复，请在 USB 磁盘已满时释放其空间，或对其运行“磁盘修复”，然后重新运行“安装 / 更新 Samba”。";
 "backend.recovery.step.If the primary bank could not be read, install the firmware again with AirPort Utility." = "如果无法读取的是主固件区，请用 AirPort 实用工具重新安装固件。";
 "backend.recovery.step.If the primary bank still fails its checksum after the restart, install the firmware again with AirPort Utility." = "如果重启后主固件区仍未通过校验和验证，请用 AirPort 实用工具重新安装固件。";
 "backend.recovery.step.If the reads keep disagreeing, leave the firmware as it is: this device's flash may be failing." = "如果读取结果仍不一致，请保持固件不变：此设备的闪存可能出现故障。";
@@ -865,6 +887,7 @@
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again." = "如果此 Mac 或设备使用 Wi-Fi，请改用以太网连接，然后再次运行“安装 / 更新 Samba”。";
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again." = "如果此 Mac 或设备使用 Wi-Fi，请改用以太网连接，然后重试。";
 "backend.recovery.step.If this keeps happening, restart the device." = "如果问题持续出现，请重启设备。";
+"backend.recovery.step.If this keeps happening, the disk may be failing. Copy off the files you need before you try anything else." = "如果问题持续发生，磁盘可能出现故障。在尝试其他操作之前，请先复制出你需要的文件。";
 "backend.recovery.step.If you disconnected a USB disk, connect it to the device again." = "如果你断开了 USB 磁盘，请将其重新连接到设备。";
 "backend.recovery.step.If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog." = "如果你填写了固件模板路径，请改为此型号的文件，或留空该路径以使用苹果的固件列表。";
 "backend.recovery.step.If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again." = "如果你有打补丁前的固件文件，请在“苹果固件选项”中选择它，然后再次选择“规划恢复”。";
@@ -901,7 +924,6 @@
 "backend.recovery.step.Otherwise, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues." = "否则，请点击“复制诊断信息”，然后在 https://github.com/jamesyc/TimeCapsuleSMB/issues 报告此问题。";
 "backend.recovery.step.Otherwise, install Apple's firmware again with AirPort Utility." = "否则，请用 AirPort 实用工具重新安装苹果固件。";
 "backend.recovery.step.Otherwise, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "否则，请尝试拔掉设备电源 10 秒钟，再插回并等待 2 分钟。";
-"backend.recovery.step.Power-cycle the device and retry after the disk spins up." = "将设备断电重启，等磁盘转动起来后重试。";
 "backend.recovery.step.Power-cycle the device if AirPort Utility also cannot manage it." = "如果 AirPort 实用工具也无法管理该设备，请将设备断电重启。";
 "backend.recovery.step.Power-cycle the device." = "将设备断电重启。";
 "backend.recovery.step.Quit and reopen TimeCapsuleSMB, then try again." = "退出并重新打开 TimeCapsuleSMB，然后重试。";
@@ -1122,6 +1144,10 @@
 "backend.recovery.deploy.unsupported_device.message" = "此 AirPort 型号无法运行 TimeCapsuleSMB。";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "未检测到内部磁盘";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "设备未报告任何内部磁盘。";
+"backend.recovery.deploy.deploy_internal_disk_not_detected.title" = "未检测到内部磁盘";
+"backend.recovery.deploy.deploy_internal_disk_not_detected.message" = "设备未报告任何内部磁盘，而 TimeCapsuleSMB 无法按现状使用已连接的 USB 磁盘。";
+"backend.recovery.deploy.deploy_disk_not_usable.title" = "无法读取磁盘";
+"backend.recovery.deploy.deploy_disk_not_usable.message" = "设备找到了磁盘，但无法读取它。";
 "backend.recovery.deploy.deploy_disks_unreadable.title" = "无法读取磁盘列表";
 "backend.recovery.deploy.deploy_disks_unreadable.message" = "安装期间，设备上的苹果 AirPort 服务没有返回磁盘列表。Samba 已为安装而停止，目前未运行。";
 "backend.recovery.deploy.deploy_cannot_start_programs.title" = "设备无法启动程序";
@@ -1140,6 +1166,8 @@
 "backend.recovery.disk_format_running.message" = "设备正在格式化磁盘。现在重启设备或拔掉电源可能会使磁盘无法使用。";
 "backend.recovery.deploy.deploy_disk_not_writable.title" = "没有可写入安装文件的卷";
 "backend.recovery.deploy.deploy_disk_not_writable.message" = "设备找到了 HFS 卷，但没有任何卷能够写入 TimeCapsuleSMB 安装文件夹。";
+"backend.recovery.deploy.deploy_disk_read_only.title" = "磁盘为只读";
+"backend.recovery.deploy.deploy_disk_read_only.message" = "设备不允许向磁盘写入任何内容，因此无法在其上安装 Samba。卷可能已损坏。没有进行任何更改。";
 "backend.recovery.deploy.deploy_disk_full.title" = "磁盘已满";
 "backend.recovery.deploy.deploy_disk_full.message" = "磁盘没有足够的可用空间来存放安装文件。没有进行任何更改。";
 "backend.recovery.deploy.deploy_disk_full.no_internal_disk.title" = "磁盘已满";
@@ -1322,6 +1350,8 @@
 "backend.recovery.rsync_not_running.message" = "文件共享和时间机器正在运行，但 rsync 未启动。";
 "backend.recovery.disk_failing.title" = "磁盘出现故障";
 "backend.recovery.disk_failing.message" = "设备的磁盘报告了无法恢复的错误，因此磁盘很可能出现故障。文件共享和时间机器在该磁盘上无法可靠工作，重新安装也无法修复磁盘。AirPort 实用工具可能仍显示磁盘正常：它自身的检查无法发现这些错误。";
+"backend.recovery.internal_disk_failing.title" = "磁盘出现故障";
+"backend.recovery.internal_disk_failing.message" = "内部磁盘自身的健康检查（SMART）显示它正在出现故障，设备无法使用它。";
 "backend.recovery.disk_not_responding.title" = "磁盘没有响应";
 "backend.recovery.disk_not_responding.message" = "设备上的一项磁盘操作已等待数分钟仍未完成。苹果 AirPort 服务也在等待该磁盘，因此无法通过网络更新或重启设备。";
 "backend.recovery.kernel_memory_low.title" = "设备内存不足";

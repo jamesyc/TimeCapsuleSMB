@@ -244,6 +244,9 @@ private struct FsckTargetListView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let outcome = store.fsckInternalDiskOut {
+                MaintenanceWarningLabel(text: L10n.string("internal_disk_out.\(outcome)"))
+            }
             if store.fsckTargets.isEmpty {
                 Text(L10n.string("maintenance.fsck.no_volumes"))
                     .font(.caption)

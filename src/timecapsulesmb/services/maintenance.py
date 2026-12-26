@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 import re
 import shlex
 import time
+from typing import Literal
 
 from timecapsulesmb.core.config import MANAGED_PAYLOAD_DIR_NAME
 from timecapsulesmb.core.error_codes import ErrorCode
@@ -14,6 +15,7 @@ from timecapsulesmb.deploy.commands import managed_stop_actions, render_remote_a
 from timecapsulesmb.deploy.planner import UninstallPlan, build_runtime_start_actions, build_uninstall_plan
 from timecapsulesmb.deploy.verify import render_post_uninstall_verification, verify_post_uninstall
 from timecapsulesmb.device.disk_errors import PROCESS_LIST_UNREADABLE_MESSAGE, DiskFailingError
+from timecapsulesmb.device.disk_state import DiskState
 from timecapsulesmb.device.errors import AcpdQuitError, DeviceError, DiskPayloadError, RsyncNotRunningError
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.held_up import DeviceHeldUpError
@@ -27,6 +29,7 @@ from timecapsulesmb.services.activation import (
     start_netbsd4_runtime_after_reboot,
 )
 from timecapsulesmb.services.callbacks import OperationCallbacks
+from timecapsulesmb.services.payload_disk import internal_disk_out_text
 from timecapsulesmb.services.reboot import RebootFlowError, followed, reboot_device
 from timecapsulesmb.services.runtime import require_not_held_up
 from timecapsulesmb.transport.errors import CANNOT_START_PROGRAMS_MESSAGE, TransportError, ends_cannot_fork
@@ -45,6 +48,38 @@ UNINSTALL_DISKS_UNREAD = Summary(
     "The device did not return its list of disks, so TimeCapsuleSMB files may remain on a disk that was not mounted. "
     "A later uninstall removes them.",
 )
+UNINSTALL_INTERNAL_DISK_MISSING = Summary(
+    "uninstall_internal_disk_missing",
+    "The device could not use its internal disk, so TimeCapsuleSMB files may remain on it. A later uninstall removes "
+    "them once the disk is back.",
+)
+
+
+def uninstall_disks_not_mounted(names: tuple[str, ...]) -> Summary:
+    text = ", ".join(names)
+    return Summary(
+        "uninstall_disks_not_mounted",
+        f"TimeCapsuleSMB files may remain on “{text}”, which did not mount. A later uninstall removes them.",
+        (text,),
+    )
+
+
+def unreached_disks(mounted: storage_service.MountedVolumes) -> tuple[Summary, ...]:
+    """What the uninstall leaves unchecked. A disk without a volume (outcome
+    format) holds no files of ours, and a failed Seagate gives none back; a
+    disk that is failing besides may hold some all the same. An
+    internal volume that did not mount is named with the others."""
+    found = []
+    internal = mounted.internal_out
+    if (internal is not None and internal.remedy == "restart"
+            and not any(volume.builtin for volume in mounted.unmounted)):
+        found.append(UNINSTALL_INTERNAL_DISK_MISSING)
+    if mounted.unmounted:
+        found.append(uninstall_disks_not_mounted(
+            tuple(volume.name or volume.volume_root for volume in mounted.unmounted)))
+    return tuple(found)
+
+
 FSCK_STATUS_PREFIX = "tcapsule-fsck: fsck_hfs exit status "
 FSCK_DID_NOT_RUN_MESSAGE = (
     "fsck did not run: file sharing could not be stopped, or the connection "
@@ -153,18 +188,35 @@ def normalize_volume_selector(selector: str) -> str:
     return selector
 
 
-def select_fsck_target(targets: tuple[FsckTarget, ...], selector: str | None) -> FsckTarget:
+def lone_usb_target(targets: tuple[FsckTarget, ...], internal_out: DiskState | None) -> bool:
+    """Whether the only volume to repair is on USB because the internal disk
+    is out: the disk to repair is probably the other one, so the user picks."""
+    return internal_out is not None and len(targets) == 1 and not targets[0].builtin
+
+
+def select_fsck_target(
+    targets: tuple[FsckTarget, ...], selector: str | None, internal_out: DiskState | None = None, *,
+    client: Literal["app", "cli"] = "cli",
+) -> FsckTarget:
     if not targets:
-        raise RuntimeError(NO_HFS_VOLUMES_MESSAGE)
+        why = "" if internal_out is None else f". {internal_disk_out_text(internal_out, client)}"
+        raise RuntimeError(NO_HFS_VOLUMES_MESSAGE + why)
     if selector:
         selected_device = normalize_volume_selector(selector)
         for target in targets:
             if target.device == selector or target.device.removeprefix("/dev/") == selected_device:
                 return target
         raise RuntimeError(f"HFS volume not found: {selector}")
+    if internal_out is not None and lone_usb_target(targets, internal_out):
+        raise RuntimeError(f"{internal_disk_out_text(internal_out, client)} {_only_usb(targets[0])}")
     if len(targets) == 1:
         return targets[0]
     raise RuntimeError(MULTIPLE_HFS_VOLUMES_MESSAGE)
+
+
+def _only_usb(target: FsckTarget) -> str:
+    device = target.device.removeprefix("/dev/")
+    return f"To repair the USB volume “{target.name or device}” instead, choose it: tcapsule fsck --volume {device}"
 
 
 def fsck_target_to_jsonable(target: FsckTarget) -> dict[str, object]:
@@ -642,8 +694,10 @@ def prepare_uninstall(
 ) -> UninstallPlan:
     """Mount the HFS volumes (placeholders for a dry run) and plan the removal.
 
-    A device that does not return its list of disks is still uninstalled, with
-    a warning: the volumes mounted now stand in for the list."""
+    A disk that is missing or does not mount gets a warning, and the rest is
+    uninstalled: an old copy that comes back never runs. A device that does not
+    return its list of disks is still uninstalled, with a warning: the volumes
+    mounted now stand in for the list."""
     unreached: tuple[Summary, ...] = ()
     if dry_run:
         volume_roots = [UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER]
@@ -653,12 +707,16 @@ def prepare_uninstall(
             callbacks.stage("check_in_memory_volumes")
             storage_service.require_no_in_memory_volumes(connection, callbacks)
         try:
-            mounted_volumes = storage_service.mount_mast_volumes_with_diagnostics(
+            mounted = storage_service.mount_mast_volumes_with_diagnostics(
                 connection,
                 callbacks=callbacks,
                 wait_seconds=mount_wait,
                 claims=VolumeClaims(),
-            ).volumes
+            )
+            mounted_volumes = mounted.volumes
+            unreached = unreached_disks(mounted)
+            for warning in unreached:
+                callbacks.message(warning)
         except DeviceError as exc:
             if exc.code != ErrorCode.DISKS_UNREADABLE:
                 raise

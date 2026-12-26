@@ -1,4 +1,5 @@
-"""MaSt lists as Apple's acp prints them, read the way the product reads them."""
+"""MaSt lists as Apple's acp prints them, read the way the product reads them,
+and a payload-home choice that says which volumes work."""
 from __future__ import annotations
 
 import uuid as uuids
@@ -14,7 +15,12 @@ from timecapsulesmb.device.storage import (
     MaStPartitionSnapshot,
     MaStReadResult,
     MaStVolume,
+    PayloadCandidateCheck,
+    PayloadHome,
+    PayloadHomeSelection,
+    VolumeMountResult,
     disks_from_mast,
+    ordered_payload_candidate_volumes,
 )
 
 UUIDS = {
@@ -102,6 +108,34 @@ def list_with(*volumes: MaStVolume) -> MaStDiscoveryResult:
         MaStPartitionSnapshot(volume.partition_device, volume.name, volume.format, uuid=volume.adisk_uuid)
         for volume in on_disk)) for device, on_disk in by_disk.items())
     return MaStDiscoveryResult(disks, AcpReply(None, "no output", "", 0), attempts=1)
+
+
+READ_ONLY = "mkdir: /Volumes/dk2/.x: Read-only file system"
+NO_SPACE = "mkdir: /Volumes/dk2/.x: No space left on device"
+OTHER_REFUSAL = "mkdir: /Volumes/dk2/.x: Input/output error"
+
+
+def first_that_works(broken: Collection[str] = (), touched: list[str] | None = None):
+    """select_payload_home_with_diagnostics_conn, for a device where the
+    volumes in `broken` do not mount, or with a dict, refuse the test write
+    with the error it names. `touched` gets those it tried."""
+    errors = broken if isinstance(broken, dict) else {}
+
+    def select(_connection, volumes, payload_dir_name, **_kwargs):
+        checks = []
+        for volume in ordered_payload_candidate_volumes(volumes):
+            if touched is not None:
+                touched.append(volume.partition_device)
+            error = errors.get(volume.partition_device)
+            works = volume.partition_device not in broken
+            mounted = works or error is not None
+            checks.append(PayloadCandidateCheck(
+                volume, VolumeMountResult(mounted), works if mounted else None, error or ""))
+            if works:
+                return PayloadHomeSelection(
+                    PayloadHome(volume.volume_root, volume.device_path, payload_dir_name), tuple(checks))
+        return PayloadHomeSelection(None, tuple(checks))
+    return select
 
 
 def copies_output(named: str = "", *, mounted: Collection[str] = (), copies: Collection[str] = ()) -> str:

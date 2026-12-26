@@ -705,7 +705,7 @@ Use `configure` for first-time setup, and `set-ssh` to turn SSH on or off by its
 Arguments:
 - `--config PATH`: use another config
 - `--no-wait`: request the reboot and return without waiting for SSH or checking the runtime
-- `--yes`: do not ask before rebooting
+- `--yes`: answer yes to every question, such as the reboot and installing to a USB disk
 - `--no-input`: fail instead of asking; a real deploy then needs `--yes`
 - `--dry-run`: print the plan without changing the device
 - `--json`: print the dry-run plan as JSON; requires `--dry-run`
@@ -798,7 +798,7 @@ Run `doctor` after a deploy or a reboot. Its SMB checks create, change and remov
 
 `tcapsule fsck` runs `fsck_hfs` on the device against one HFS volume. It mounts and wakes Apple's volumes, picks a volume or asks for one, stops TimeCapsuleSMB and Apple's file sharing (and gives up if anything will not stop, with `manager_stop_timeout` when the manager is still running or a process left running has waited minutes on the disk), unmounts the disk, runs `fsck_hfs`, and reboots. Unless `--no-reboot` is given, it refuses to start while a volume exists only in memory, because the reboot would take it (see [Volumes that exist only in memory](#volumes-that-exist-only-in-memory)). With or without `--no-reboot`, it refuses before stopping anything when a process has waited minutes on the disk (`disk_not_responding`), because that process would not stop and file sharing would be left half off. It refuses the same way, with `kernel_memory_low`, when a process has waited minutes for kernel memory (see [A disk can stop responding behind ACPd](#a-disk-can-stop-responding-behind-acpd)). With `--no-reboot` there is no ACP step whose preflight looks at port 22, so fsck looks there first: an address on an interface this computer no longer has, SSH turned off, or a device that does not answer each gets its own error. A port that only times out while ACP answers may be a slow link, so fsck goes on.
 
-- `fsck` lists every HFS volume the device knows, including one that is not mounted now. A volume the device could not mount when it started or when the disk was connected is missing from that list, so `fsck` cannot repair it: connect the disk to a Mac and run First Aid in Disk Utility. When there is more than one, it asks, and with `--yes` it stops until you name the volume with `--volume`.
+- `fsck` lists every HFS volume the device knows, including one that is not mounted now. A volume the device could not mount when it started or when the disk was connected is missing from that list, so `fsck` cannot repair it: connect the disk to a Mac and run First Aid in Disk Utility. When there is more than one, or only a USB volume on a Time Capsule whose internal disk is out, it does not pick a volume by itself. It asks, and with `--yes` it stops until you name the volume with `--volume`.
 - A repair can take an hour or more on a large disk, and then checks the volume again. Progress shows each `fsck_hfs` step as it starts.
 - If the SSH session drops, `fsck_hfs` keeps running on the device and file sharing stays off until it ends; the command reports `fsck_session_dropped`. A second repair is refused while one is running.
 - If `fsck_hfs` crashes (for example with SIGBUS, exit status 138), running it again on the device will stop at the same place. Connect the disk to a Mac (an internal disk through a SATA-to-USB adapter) and run First Aid in Disk Utility.
@@ -1013,18 +1013,19 @@ Run it after setup, after a deploy, and after a reboot.
 - checks the binaries against the artifact manifest
 - checks the device is compatible, before uploading anything
 - refuses a device whose ACPd is unhealthy or whose disk is not responding (see [Firmware problems](#firmware-problems))
-- reads Apple's `MaSt` disk list from the device. When it lists no usable volume, deploy first reads the process list: Apple's disk service stuck on the disk lists nothing, or a disk with no partitions, and that gives `disk_not_responding` instead of a missing or unformatted disk. When the disk service waits for kernel memory instead, the code is `kernel_memory_low`
+- reads Apple's `MaSt` disk list from the device. When it lists no usable volume, deploy first reads the process list: Apple's disk service stuck on the disk lists nothing, or a disk with no partitions, and that gives `disk_not_responding` instead of a missing or unformatted disk. When the disk service waits for kernel memory instead, the code is `kernel_memory_low`. A Time Capsule that lists only a USB disk deploy cannot use gives `deploy_internal_disk_not_detected`
 - picks one writable HFS volume for the payload:
-  - the first writable internal (`builtin=true`) HFS volume
-  - else the first writable external HFS volume
-  - else it fails with `Deploy could not write to any deployable HFS volume.` (`deploy_disk_not_writable`)
+  - the USB volume the device runs Samba from now, when the internal disk works but shows signs of failing (SMART, or kernel errors this boot)
+  - else the first writable internal (`builtin=true`) HFS volume. When a USB disk is connected too, an internal disk without room for the install counts as unusable
+  - else the first writable external HFS volume, starting with the one the device runs Samba from now. On a Time Capsule, deploy says why the internal disk cannot be used and asks before it moves the install to the USB disk. If the kernel logged errors on the internal disk this boot, it says that instead, and to copy the files off first. `--yes` prints the same warning and goes on. An install the device already runs from that USB disk is updated without the question
+  - else it fails, and the code is the reason: `deploy_disk_read_only` for a volume mounted read-only, which Disk Repair may fix, `deploy_disk_full` for one with no room for a folder, `deploy_disk_not_writable` for one that refused the test write for another reason, `deploy_disk_not_confirmed` for one the device would not keep mounted, and `deploy_disk_not_mounted` for one that did not mount. A disk the device lists but cannot read gives `deploy_disk_not_usable`. On a Time Capsule the code is about the internal disk, or about the USB disk when the internal one has failed. The kernel's disk errors replace it with `disk_failing` only when they are about the same disk. A bad SMART status on an internal disk that cannot be used gives `internal_disk_failing`
 - stops before changing anything while a volume exists only in memory (see [Volumes that exist only in memory](#volumes-that-exist-only-in-memory))
 - builds the plan and the configuration on this computer before stopping anything
 - asks before stopping or replacing anything, unless `--yes` is given; answering no leaves the device as it was
-- reads the disk list again after the questions. If the chosen volume is gone, or another disk has taken its name, it stops with `deploy_disk_changed` before changing anything.
+- reads the disk list again after the questions. If the chosen volume is gone, or another disk has taken its name, it stops with `deploy_disk_changed` before changing anything. It looks once more after stopping Samba, and a volume gone by then gives `deploy_disk_not_mounted`
 - checks with `df` that the payload volume has room for `smbd`, `rsync` and their files, plus 1 MiB, counting the old software and Samba's logs it is about to delete from every payload folder on that volume, a v2 `samba4` included. If not, it stops before changing anything with `deploy_disk_full`. When `df` can't be read, the deploy carries on. A Time Machine backup still writing until Samba stops can fill a disk that just passed, which gives `deploy_disk_filled_up` below
 - stops the current and older TimeCapsuleSMB processes and Apple's file servers, disables `rc.local`, deletes Samba's logs, and runs `sync`. If the manager is still running 20 seconds after it was asked to stop, or a process left running has waited minutes on the disk, the deploy stops with `manager_stop_timeout`. Otherwise the deploy fails with the error the stop printed: run it again once that process has finished its work. A `sync` that times out while a process is stuck on the disk gives `disk_not_responding`
-- migrates old metadata (see [Migrating older metadata](#migrating-older-metadata))
+- migrates old metadata (see [Migrating older metadata](#migrating-older-metadata)). An install on a USB disk leaves an internal disk that cannot be used or is failing alone: it migrates and deletes nothing there
 - removes known obsolete programs, keeping data, metadata, quarantined databases, other logs, SSH keys and Apple's settings
 - checks the free space on flash, with a small margin
 - uploads `smbd`, `rsync` and `rsyncd.conf` to the payload, and the `service` image, `boot.sh` and `dfree.sh` to flash
@@ -1086,6 +1087,7 @@ Uninstall:
 - stops the manager first, so it cannot restart `smbd` during removal
 - mounts the current `MaSt` HFS volumes and removes `.samba4` from each
 - if the device does not return its disk list, warns and removes `.samba4` from the volumes that are already mounted. Files may remain on a disk that was not mounted, and running uninstall again later removes them. If ACPd does not answer at all or a disk has stopped responding, uninstall still refuses
+- if a Time Capsule's internal disk is not detected, or a listed volume does not mount, says so and removes the rest. Running uninstall again once the disk is back removes what stayed on it
 - with no HFS volume mounted, still removes the loader files and runtime state, and reports that only flash and RAM were cleaned
 - removes the loader files under `/mnt/Flash`, the RAM runtime, and compatibility symlinks, but not a firmware bank changed by `flash --patch`
 - asks before rebooting

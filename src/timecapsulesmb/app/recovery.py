@@ -849,6 +849,14 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         _DISK_FAILING_STEPS,
         retryable=False,
     ),
+    # The internal disk's own SMART verdict, on a disk no install can use
+    # (device.disk_state). No restart, Disk Repair or wipe: the files first.
+    ErrorCode.INTERNAL_DISK_FAILING: RecoveryInfo(
+        "The disk is failing",
+        "The internal disk's own health check (SMART) says it is failing, and the device cannot use it.",
+        _DISK_FAILING_STEPS,
+        retryable=False,
+    ),
     # The manager has not taken over the disks from Apple's diskd
     # (device.diskd.DiskdHandoff.verdict): still under way, or stuck on
     # something only a restart clears.
@@ -1265,7 +1273,7 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         ),
         retryable=True,
     ),
-    # An SSH command timed out (device.storage.volume_root_is_writable_conn):
+    # An SSH command timed out (device.storage.volume_write_error_conn):
     # a slow link or a slow disk, so the cheaper step comes first.
     ErrorCode.DISK_WRITE_TEST_UNRESPONSIVE: RecoveryInfo(
         "The test write did not finish",
@@ -1318,7 +1326,7 @@ _UNREADABLE_FOLDER_MESSAGE = (
     "The device could not list the contents of a folder the Samba metadata migration must read. "
     "Samba was stopped for the install and is not running now."
 )
-_UNREADABLE_FOLDER_REPAIR = "Run “Disk Repair” on the disk, then run “Install / Update Samba” again."
+_REPAIR_THEN_INSTALL = "Run “Disk Repair” on the disk, then run “Install / Update Samba” again."
 _DISK_FULL_TITLE = "The disk is full"
 # A write the disk's volume refused or failed (deploy_disk_io_error,
 # deploy_disk_refused_folder).
@@ -1661,9 +1669,30 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
     ("deploy", ErrorCode.DEPLOY_NO_DISK_DETECTED): RecoveryInfo(
         "No internal disk detected",
         "The device did not report any internal disk.",
+        _POWER_CYCLE_THEN_INSTALL_STEPS,
+        retryable=True,
+        suggested_operation="deploy",
+    ),
+    # The same finding on a Time Capsule that does list a USB disk, which the
+    # install cannot use as it is. Erasing that disk comes last: the internal
+    # one may come back, and the USB disk may hold files.
+    ("deploy", ErrorCode.DEPLOY_INTERNAL_DISK_NOT_DETECTED): RecoveryInfo(
+        "No internal disk detected",
+        "The device did not report any internal disk, and TimeCapsuleSMB cannot use the connected USB disk as it is.",
+        (*_POWER_CYCLE_THEN_INSTALL_STEPS, *_ERASE_USB_DISK_ON_A_MAC_STEPS),
+        retryable=True,
+        suggested_operation="deploy",
+    ),
+    # The firmware disconnected the disk, or its partition table did not read
+    # (services.deploy.DISK_NOT_READABLE_MESSAGE): the disk may hold files, so
+    # no step erases it. Its kernel looks for the internal disk only while it
+    # starts, hence the power cycle.
+    ("deploy", ErrorCode.DEPLOY_DISK_NOT_USABLE): RecoveryInfo(
+        "The disk could not be read",
+        "The device found the disk but could not read it.",
         (
-            "Check that the disk is connected and seated.",
-            "Power-cycle the device and retry after the disk spins up.",
+            *_POWER_CYCLE_THEN_INSTALL_STEPS[:2],
+            "If this keeps happening, the disk may be failing. Copy off the files you need before you try anything else.",
         ),
         retryable=True,
         suggested_operation="deploy",
@@ -1722,6 +1751,17 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         ),
         retryable=True,
         suggested_operation="deploy",
+    ),
+    # The volume is mounted read-only, found by the test write before anything
+    # was stopped. A write refused later has deploy_disk_refused_folder.
+    ("deploy", ErrorCode.DEPLOY_DISK_READ_ONLY): RecoveryInfo(
+        "The disk is read-only",
+        "The device does not let anything be written to the disk, so Samba cannot be installed on it. The volume may "
+        "be damaged. Nothing was changed.",
+        (_REPAIR_THEN_INSTALL,),
+        retryable=True,
+        suggested_operation="deploy",
+        action_ids=("disk_repair",),
     ),
     # Too little room, found before anything was stopped (services.deploy
     # _check_payload_disk_capacity). Deleting files comes first: file sharing
@@ -1823,7 +1863,7 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         _UNREADABLE_FOLDER_TITLE,
         _UNREADABLE_FOLDER_MESSAGE,
         (
-            _UNREADABLE_FOLDER_REPAIR,
+            _REPAIR_THEN_INSTALL,
             "If it still fails, run “Uninstall”, then “Install / Update Samba”. Uninstall also deletes any Samba "
             "metadata from an earlier version that is not migrated yet, such as Finder tags; your files stay on "
             "the disk.",
@@ -1840,7 +1880,7 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         _UNREADABLE_FOLDER_TITLE,
         _UNREADABLE_FOLDER_MESSAGE,
         (
-            _UNREADABLE_FOLDER_REPAIR,
+            _REPAIR_THEN_INSTALL,
             "If it still fails, the disk may be failing. Click “Copy Diagnostics” and report it at "
             "https://github.com/jamesyc/TimeCapsuleSMB/issues. Reports there are public, so remove any names you "
             "do not want to share.",
@@ -2247,6 +2287,19 @@ _ERASE_UNANSWERED_STEPS = (
 
 
 _STAGE_RECOVERY: dict[tuple[str, str, str], RecoveryInfo] = {
+    # The USB disk has a volume, which was tried and cannot be used either
+    # (full, read-only, or not mounting): deleting files or Disk Repair may fix
+    # that without erasing anything. The internal disk still comes first.
+    ("deploy", ErrorCode.DEPLOY_INTERNAL_DISK_NOT_DETECTED, "select_payload_home"): RecoveryInfo(
+        "No internal disk detected",
+        "The device did not report any internal disk, and TimeCapsuleSMB cannot use the connected USB disk as it is.",
+        (*_POWER_CYCLE_THEN_INSTALL_STEPS, "If the internal disk does not come back, free up space on the USB disk if it is "
+         "full, or run “Disk Repair” on it, then run “Install / Update Samba” again."),
+        retryable=True,
+        suggested_operation="deploy",
+        action_ids=("disk_repair",),
+        localization_key="deploy.deploy_internal_disk_not_detected",
+    ),
     # Apple's disk service lists no volume of a disk whose partition table is
     # Apple's own (services.deploy.mast_no_volume_error, read before any
     # payload home is chosen), so Disk Repair, which repairs mounted volumes,
@@ -2442,7 +2495,8 @@ _STAGE_RECOVERY: dict[tuple[str, str, str], RecoveryInfo] = {
 
 # The app shows each entry from its catalogs as backend.recovery.<key>.title
 # and .message, keyed by where the entry sits in these tables: "<code>",
-# "<operation>.<code>" or "<operation>.<code>.<stage>". A step, which many
+# "<operation>.<code>" or "<operation>.<code>.<stage>", unless an entry of
+# _STAGE_RECOVERY names the key whose title and message it shares. A step, which many
 # entries share, is backend.recovery.step.<its English here>. The English
 # catalog repeats this text (tests/test_error_catalog.py checks both).
 _DEFAULTS = {code: replace(info, localization_key=code) for code, info in _DEFAULTS.items()}
@@ -2459,7 +2513,7 @@ _OPERATION_CODE_RECOVERY[("discover", ErrorCode.LOCAL_NETWORK_PERMISSION_DENIED)
     suggested_operation="discover", localization_key="discover.local_network_permission_denied",
 )
 _STAGE_RECOVERY = {
-    (operation, code, stage): replace(info, localization_key=f"{operation}.{code}.{stage}")
+    (operation, code, stage): replace(info, localization_key=info.localization_key or f"{operation}.{code}.{stage}")
     for (operation, code, stage), info in _STAGE_RECOVERY.items()
 }
 # fsck and Wipe Internal Disk start file sharing after their restart the way
@@ -2564,10 +2618,10 @@ _STAGE_RECOVERY[("wipe-disk", ErrorCode.WIPE_DISK_BUSY, "erase_disk")] = Recover
     localization_key="wipe-disk.wipe_disk_busy.erase_disk",
 )
 
-# A device with no internal disk (an AirPort Extreme,
-# device.compat.device_has_no_internal_disk) gets these cards in place of
-# the ones offering Wipe Internal Disk, which refuses it: its disk is a USB
-# disk, erased on a Mac instead. Keyed by the card each replaces; the app shows
+# A device with no internal disk (an AirPort Extreme), or a Time Capsule that
+# lists none (OperationContext.has_no_internal_disk), gets these cards in
+# place of the ones offering Wipe Internal Disk, which refuses it: its disk is
+# a USB disk, erased on a Mac instead. Keyed by the card each replaces; the app shows
 # each from "<that card's key>.no_internal_disk".
 _NO_INTERNAL_DISK_RECOVERY: dict[str, RecoveryInfo] = {
     card.localization_key: replace(

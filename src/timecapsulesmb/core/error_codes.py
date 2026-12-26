@@ -160,6 +160,9 @@ class ErrorCode(str, Enum):
     FSCK_VOLUME_NOT_UNMOUNTED = "fsck_volume_not_unmounted"
     # A Seagate internal disk running from its ROM (storage.seagate_disk_failed).
     DISK_SEAGATE_FAILED = "disk_seagate_failed"
+    # The internal disk's SMART check says that it is failing, and the device
+    # cannot use it (device.disk_state's outcome "failing").
+    INTERNAL_DISK_FAILING = "internal_disk_failing"
     # Any other internal disk reporting under 15 GB (storage.disk_size_misreported).
     DISK_SIZE_MISREPORTED = "disk_size_misreported"
     WIPE_DISK_RESTART_NEEDED = "wipe_disk_restart_needed"
@@ -195,6 +198,8 @@ class ErrorCode(str, Enum):
 
     # Installing.
     DEPLOY_NO_DISK_DETECTED = "deploy_no_disk_detected"
+    # A Time Capsule that lists only a USB disk the install cannot use.
+    DEPLOY_INTERNAL_DISK_NOT_DETECTED = "deploy_internal_disk_not_detected"
     # disks_unreadable after the install stopped Samba and removed the boot
     # hook (services.deploy._install_window).
     DEPLOY_DISKS_UNREADABLE = "deploy_disks_unreadable"
@@ -202,12 +207,19 @@ class ErrorCode(str, Enum):
     DEPLOY_CANNOT_START_PROGRAMS = "deploy_cannot_start_programs"
     DEPLOY_NO_USB_DISK_DETECTED = "deploy_no_usb_disk_detected"
     DEPLOY_NO_HFS_PARTITION = "deploy_no_hfs_partition"
+    # The device lists the disk but could not read it: the firmware
+    # disconnected it, or its partition table did not read. Nothing is known
+    # about what it holds, so the card offers no erase.
+    DEPLOY_DISK_NOT_USABLE = "deploy_disk_not_usable"
     # A volume exists only until the next restart (AirPort Utility's erase
     # formatted it on a partition table Apple's gpt rejected), and the command
     # would restart the device.
     DISK_VOLUMES_IN_MEMORY = "disk_volumes_in_memory"
     USB_DISK_VOLUMES_IN_MEMORY = "usb_disk_volumes_in_memory"
     DEPLOY_DISK_NOT_WRITABLE = "deploy_disk_not_writable"
+    # Every volume the install could use is mounted read-only or worse, found
+    # before anything was stopped (services.deploy.select_deploy_payload_home).
+    DEPLOY_DISK_READ_ONLY = "deploy_disk_read_only"
     # The payload volume has no room for the install, found before anything
     # was stopped (services.deploy._check_payload_disk_capacity).
     DEPLOY_DISK_FULL = "deploy_disk_full"
@@ -350,6 +362,13 @@ def exception_chain(exc: BaseException | None) -> Iterator[BaseException]:
 def unplug_may_help(exc: BaseException | None) -> bool:
     """CodedError.unplug_may_help for the error and its chain of causes."""
     return all(getattr(error, "unplug_may_help", True) for error in exception_chain(exc))
+
+
+def about_usb_disk(exc: BaseException | None) -> bool:
+    """Whether the error or one in its chain of causes is known to be about a
+    USB disk (services.deploy.DeployDeviceError.disk), which Wipe Internal
+    Disk does not take."""
+    return any(getattr(error, "disk", None) == "usb" for error in exception_chain(exc))
 
 
 def coded_error_in(exc: BaseException | None) -> CodedError | None:

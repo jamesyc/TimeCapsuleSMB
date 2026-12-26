@@ -172,9 +172,7 @@ class CliWipeDiskTests(CliTestCase):
 
     def test_the_failing_disk_warning_reads_only_the_wiped_disk(self) -> None:
         self.run_cli(["--yes"])
-        read_evidence = self.failing_preflight.call_args.kwargs["read_evidence"]
-        with mock.patch.object(cli, "wipe_failing_evidence", return_value=None) as scoped:
-            read_evidence("connection")
-        scoped.assert_called_once_with("connection", self.prepare.return_value, update_fields=mock.ANY)
+        self.evidence.assert_called_once_with(mock.ANY, self.prepare.return_value, update_fields=mock.ANY)
+        self.assertIs(self.failing_preflight.call_args.args[0], self.evidence.return_value)
         # It records an unread kernel log in the command's telemetry.
-        self.assertTrue(callable(scoped.call_args.kwargs["update_fields"]))
+        self.assertTrue(callable(self.evidence.call_args.kwargs["update_fields"]))

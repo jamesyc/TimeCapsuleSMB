@@ -772,6 +772,46 @@
         "rebooted": true,
         "requires_reboot": true,
         "schema_version": 1,
+        "summary": "The device could not use its internal disk, so TimeCapsuleSMB files may remain on it. A later uninstall removes them once the disk is back.",
+        "summary_args": [],
+        "summary_key": "uninstall_internal_disk_missing",
+        "verified": true
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "uninstall_internal_disk_missing"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "uninstall",
+      "payload": {
+        "rebooted": true,
+        "requires_reboot": true,
+        "schema_version": 1,
+        "summary": "TimeCapsuleSMB files may remain on “Backup”, which did not mount. A later uninstall removes them.",
+        "summary_args": [
+          "Backup"
+        ],
+        "summary_key": "uninstall_disks_not_mounted",
+        "verified": true
+      },
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "result"
+    },
+    "name": "uninstall_disks_not_mounted"
+  },
+  {
+    "event": {
+      "ok": true,
+      "operation": "uninstall",
+      "payload": {
+        "rebooted": true,
+        "requires_reboot": true,
+        "schema_version": 1,
         "summary": "TimeCapsuleSMB files remain on “Data”: the disk refused to delete them. The device no longer uses them.",
         "summary_args": [
           "Data"
@@ -6762,6 +6802,19 @@
   {
     "event": {
       "level": "info",
+      "message": "The device's disk reported errors it could not recover from, so it may be failing. Copy off the files you need.",
+      "message_args": [],
+      "message_key": "deploy.disk_errors",
+      "operation": "deploy",
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "log"
+    },
+    "name": "log_disk_errors"
+  },
+  {
+    "event": {
+      "level": "info",
       "message": "Files of an older TimeCapsuleSMB copy were left on “Data”. The device will not use that copy.",
       "message_args": [
         "Data"
@@ -6773,5 +6826,74 @@
       "type": "log"
     },
     "name": "log_old_copy_left"
+  },
+  {
+    "event": {
+      "level": "info",
+      "message": "The install does not use the internal disk, so any Mac metadata an older version saved there is not migrated. An install that uses that disk migrates it.",
+      "message_args": [],
+      "message_key": "deploy.internal_metadata_left",
+      "operation": "deploy",
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "log"
+    },
+    "name": "log_internal_metadata_left"
+  },
+  {
+    "event": {
+      "level": "info",
+      "message": "The internal disk could not be used, so the install uses the USB disk “Backups”.",
+      "message_args": [
+        "Backups"
+      ],
+      "message_key": "deploy.usb_disk_instead",
+      "operation": "deploy",
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "log"
+    },
+    "name": "log_usb_disk_instead"
+  },
+  {
+    "event": {
+      "level": "info",
+      "message": "The install uses the USB disk “Backups”.",
+      "message_args": [
+        "Backups"
+      ],
+      "message_key": "deploy.usb_disk_chosen",
+      "operation": "deploy",
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "log"
+    },
+    "name": "log_usb_disk_chosen"
+  },
+  {
+    "event": {
+      "level": "info",
+      "message": "Samba moves from the USB disk back to the internal disk.",
+      "message_args": [],
+      "message_key": "deploy.back_to_internal",
+      "operation": "deploy",
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "log"
+    },
+    "name": "log_back_to_internal"
+  },
+  {
+    "event": {
+      "level": "info",
+      "message": "The internal disk can be used again, so the install uses it instead of the USB disk.",
+      "message_args": [],
+      "message_key": "deploy.internal_disk_back",
+      "operation": "deploy",
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "log"
+    },
+    "name": "log_internal_disk_back"
   }
 ]

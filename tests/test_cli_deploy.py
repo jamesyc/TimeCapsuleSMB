@@ -27,6 +27,7 @@ from timecapsulesmb.device.storage import (
     MaStDiscoveryResult,
     MaStVolume,
     PayloadCandidateCheck,
+    PayloadCopies,
     PayloadHome,
     PayloadHomeSelection,
     PayloadVerificationResult,
@@ -85,6 +86,7 @@ class CliDeployTests(CliTestCase):
         device: FakeAcpDevice | None = None,
         input_side_effect=None,
         raises=None,
+        disk_evidence: dict[str, object] | None = None,
     ):
         output = io.StringIO()
         mocks = SimpleNamespace()
@@ -101,6 +103,9 @@ class CliDeployTests(CliTestCase):
             checks = (PayloadCandidateCheck(mast_volumes[0], VolumeMountResult(True), True),) if mast_volumes else ()
             payload_home_selection = PayloadHomeSelection(payload_home, checks)
         with ExitStack() as stack:
+            if disk_evidence is not None:
+                stack.enter_context(mock.patch("timecapsulesmb.services.deploy.read_disk_evidence_conn",
+                                               return_value=disk_evidence))
             if ensure_install_id:
                 mocks.ensure_install_id = stack.enter_context(mock.patch("timecapsulesmb.cli.deploy.ensure_install_id"))
             mocks.load_install_identity = stack.enter_context(
@@ -326,7 +331,7 @@ class CliDeployTests(CliTestCase):
         from tests.test_xattr_migration import fake_inventory
         inventory_claims = []
 
-        def inventory(_connection, _plan, *, claims):
+        def inventory(_connection, _plan, *, claims, **_kwargs):
             inventory_claims.append(claims)
             return fake_inventory()
 
@@ -345,7 +350,8 @@ class CliDeployTests(CliTestCase):
         self.assertEqual(result.mocks.wait_for_mast_volumes_conn.call_args.kwargs["delay_seconds"], 3)
         result.mocks.select_payload_home_with_diagnostics_conn.assert_called_once_with(
             result.mocks.wait_for_mast_volumes_conn.call_args.args[0],
-            volumes,
+            # Only the internal disk's: the USB disk is not touched while it works.
+            (volumes[1],),
             ".samba4",
             wait_seconds=7,
             claims=mock.ANY,
@@ -361,7 +367,8 @@ class CliDeployTests(CliTestCase):
         self.assertTrue(all(inventory_claim is claims for inventory_claim in inventory_claims))
         payload_home =PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4")
         result.mocks.verify_payload_home_conn.assert_called_once_with(
-            result.mocks.wait_for_mast_volumes_conn.call_args.args[0], payload_home, wait_seconds=7, claims=claims,
+            result.mocks.wait_for_mast_volumes_conn.call_args.args[0], payload_home,
+            wait_seconds=7, claims=claims,
         )
         self.assertEqual(result.mocks.flush_remote_filesystem_writes.call_count, 3)
         self.assertTrue(all(
@@ -893,14 +900,16 @@ class CliDeployTests(CliTestCase):
             patch_actions=True,
             patch_upload=True,
             raises=SystemExit,
+            disk_evidence={"remote_kernel_disknames": "md0 dk0"},
         )
 
         self.assertEqual(
             str(result.exception),
             "No internal disk was detected.\nAfter 10 MaSt queries spaced 3 seconds apart.\n\n"
             "Next steps:\n"
-            "  1. Check that the disk is connected and seated.\n"
-            "  2. Power-cycle the device and retry after the disk spins up.",
+            "  1. Unplug the device, wait 10 seconds and plug it back in.\n"
+            "  2. Wait 2 minutes for the device to start up, then run `tcapsule deploy`.\n"
+            "  3. If the disk is still not detected, check that it is connected and seated.",
         )
         result.mocks.wait_for_mast_volumes_conn.assert_called_once()
         result.mocks.select_payload_home_with_diagnostics_conn.assert_not_called()
@@ -914,6 +923,8 @@ class CliDeployTests(CliTestCase):
         self.assertIn(f"mast_acp_output_chars={len(disk_lists.mast_text())}", telemetry_error)
         self.assertIn("mast_acp_output=<?xml", telemetry_error)
         self.assertIn("mast_disk_inventory=[]", telemetry_error)
+        # Whether the kernel saw the disk the list lacks.
+        self.assertIn("remote_kernel_disknames=md0 dk0", telemetry_error)
 
     def test_deploy_exits_when_mast_finds_disk_without_hfs_partition(self) -> None:
         fat_disk = {
@@ -957,10 +968,12 @@ class CliDeployTests(CliTestCase):
         self.assertIn("size:8000000000000", telemetry_error)
 
     def test_deploy_on_a_device_without_an_internal_disk_says_to_erase_the_usb_disk_on_a_mac(self) -> None:
-        # An AirPort Extreme's USB disk with no usable volume: wipe-internal-disk
-        # refuses an Extreme, so the steps say to erase the disk on a Mac. The
-        # same disk on a Time Capsule keeps the wipe.
-        usb_disk = disk_lists.list_of(disk_lists.listed_disk("sd0", False, None, ""))
+        # A USB disk with no usable volume, on an AirPort Extreme or a Time
+        # Capsule that lists no internal disk: wipe-internal-disk refuses both,
+        # so the steps say to erase the disk on a Mac, after trying to get a
+        # Time Capsule's own disk back. An internal disk keeps the wipe.
+        def mast(builtin):
+            return disk_lists.list_of(disk_lists.listed_disk("sd0", builtin, None, ""))
         supported = self.make_supported_compatibility()
         extreme = replace(supported, syap_candidates=("120",), model_candidates=("AirPort7,120",))
         extreme_values = self.make_valid_env(TC_AIRPORT_SYAP="120", TC_MDNS_DEVICE_MODEL="AirPort7,120")
@@ -972,27 +985,34 @@ class CliDeployTests(CliTestCase):
              "  1. Wait a minute, then run `tcapsule deploy` again.\n"
              "  2. If the disk still does not mount, try restarting the device.\n"),
         )
-        for verdict, first_steps in cases:
+        power_cycle = (
+            "  1. Unplug the device, wait 10 seconds and plug it back in.\n"
+            "  2. Wait 2 minutes for the device to start up, then run `tcapsule deploy`.\n"
+            "  3. If the disk is still not detected, check that it is connected and seated.\n"
+        )
+        for verdict, extreme_steps in cases:
             with self.subTest(verdict=verdict.kind):
-                with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=verdict):
-                    result = self.run_deploy_cli(
-                        ["--yes"], values=extreme_values, compatibility=extreme, mast_volumes=(),
-                        mast_discovery=usb_disk, patch_actions=True,
-                        patch_upload=True, raises=SystemExit,
-                    )
-                text = str(result.exception)
-                self.assertTrue(text.endswith(
-                    "Next steps:\n" + first_steps
-                    + "  3. If the USB disk holds nothing you need, erase it on a Mac in Disk Utility as "
-                    "Mac OS Extended (Journaled). This deletes everything on it.\n"
-                    "  4. Connect it to the device, then run `tcapsule deploy`."
-                ), text)
-                self.assertNotIn("wipe", text)
-                result.mocks.upload_deployment_payload.assert_not_called()
+                for device in ({"values": extreme_values, "compatibility": extreme}, {}):
+                    with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=verdict):
+                        result = self.run_deploy_cli(
+                            ["--yes"], **device, mast_volumes=(), mast_discovery=mast(False), patch_actions=True,
+                            patch_upload=True, raises=SystemExit, disk_evidence={"remote_kernel_disknames": "sd0"},
+                        )
+                    text = str(result.exception)
+                    first_steps, number = (extreme_steps, 3) if device else (power_cycle, 4)
+                    self.assertTrue(text.endswith(
+                        "Next steps:\n" + first_steps
+                        + f"  {number}. If the USB disk holds nothing you need, erase it on a Mac in Disk Utility as "
+                        "Mac OS Extended (Journaled). This deletes everything on it.\n"
+                        f"  {number + 1}. Connect it to the device, then run `tcapsule deploy`."
+                    ), text)
+                    self.assertNotIn("wipe", text)
+                    self.assertEqual(text.startswith("No internal disk was detected."), not device)
+                    result.mocks.upload_deployment_payload.assert_not_called()
 
                 with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=verdict):
                     result = self.run_deploy_cli(
-                        ["--yes"], mast_volumes=(), mast_discovery=usb_disk,
+                        ["--yes"], mast_volumes=(), mast_discovery=mast(True),
                         patch_actions=True, patch_upload=True, raises=SystemExit,
                     )
                 self.assertIn("`tcapsule wipe-internal-disk`", str(result.exception))
@@ -1117,7 +1137,8 @@ class CliDeployTests(CliTestCase):
         result.mocks.upload_deployment_payload.assert_not_called()
 
     def test_deploy_on_a_failing_disk_warns_and_stops_unless_told_to_go_on(self) -> None:
-        # Asked before the payload volume is chosen; no is the default.
+        # Asked once the payload volume is chosen, which decides whose errors
+        # matter, and before anything changes; no is the default.
         errors = ("NetBSD IAL (ERROR)  [0 0] device error occured",)
         prompts: list[str] = []
         with mock.patch("timecapsulesmb.device.disk_errors.read_disk_errors_conn", return_value=errors), \
@@ -1133,7 +1154,7 @@ class CliDeployTests(CliTestCase):
         self.assertEqual(result.rc, 0)
         self.assertEqual(prompts, ["Install anyway? [y/N]: "])
         self.assertIn("Deployment cancelled.", result.text)
-        result.mocks.select_payload_home_with_diagnostics_conn.assert_not_called()
+        result.mocks.run_remote_actions.assert_not_called()
         result.mocks.upload_deployment_payload.assert_not_called()
         self.assertNotIn("request", result.mocks.device.calls)
         # What the warning was based on: kernel errors, and MaSt did not
@@ -1146,6 +1167,143 @@ class CliDeployTests(CliTestCase):
              "disk_failing_disk": "unknown", "disk_failing_wipe_suggested": False},
         )
         self.assertNotIn("wipe-internal-disk", result.text)
+
+    def deploy_onto(self, *disks, argv=(), answers=(), broken=(), errors=(), verdict="blank", installed_on="dk2", **kwargs):
+        """`tcapsule deploy` on a device listing `disks`; `answers` for its
+        prompts in turn. Returns the result, the prompts and stderr."""
+        from timecapsulesmb.device.wipe import GptVerdict
+
+        self._payload_copies.return_value = PayloadCopies(disk_lists.UUIDS[installed_on])
+        prompts: list[str] = []
+        left = iter(answers)
+        stderr = io.StringIO()
+        with mock.patch("timecapsulesmb.device.disk_errors.read_disk_errors_conn", return_value=errors), \
+                mock.patch("timecapsulesmb.device.disk_errors.read_disk_inventory_conn",
+                           return_value=disk_lists.read_of(*disks).disks), \
+                mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=GptVerdict(verdict)), \
+                mock.patch("timecapsulesmb.device.disk_state.read_gpt_verdict_conn", return_value=GptVerdict(verdict)), \
+                redirect_stderr(stderr):
+            result = self.run_deploy_cli(
+                list(argv), mast_discovery=disk_lists.list_of(*disks),
+                select_payload_home_side_effect=disk_lists.first_that_works(broken),
+                patch_actions=True, patch_upload=True,
+                input_side_effect=lambda prompt="": prompts.append(prompt) or next(left), **kwargs)
+        return result, prompts, stderr.getvalue()
+
+    USB_PROMPT = "Install on the USB disk? [y/N]: "
+    FAILING_PROMPT = "Install anyway? [y/N]: "
+
+    def test_deploy_asks_before_it_uses_a_usb_disk_and_no_changes_nothing(self) -> None:
+        from tests.disk_lists import INTERNAL_BLANK, USB
+
+        for answer in ("", "n"):
+            with self.subTest(answer=answer):
+                result, prompts, stderr = self.deploy_onto(INTERNAL_BLANK, USB, answers=[answer])
+                self.assertEqual(result.rc, 0)
+                self.assertEqual(prompts, [self.USB_PROMPT])
+                self.assertIn("Warning: The device's internal disk has no volume TimeCapsuleSMB can use.", stderr)
+                self.assertIn("wipe-internal-disk", stderr)
+                self.assertIn("Install on the USB disk “Backups” instead?", stderr)
+                self.assertIn("Deployment cancelled.", result.text)
+                result.mocks.run_remote_actions.assert_not_called()
+                result.mocks.upload_deployment_payload.assert_not_called()
+                finished = self.telemetry_payload("deploy_finished")
+                self.assertEqual((finished["usb_question"], finished["payload_disk"], finished["internal_disk_state"]),
+                                 ("declined", "usb", "blank"))
+
+    def test_deploy_goes_to_the_usb_disk_on_a_yes_or_with_yes_given(self) -> None:
+        from tests.disk_lists import USB
+
+        # The reboot's own question comes after it.
+        result, prompts, _stderr = self.deploy_onto(USB, answers=["y", "n"])
+        self.assertEqual(prompts[0], self.USB_PROMPT)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Using payload directory /Volumes/dk5/.samba4.", result.text)
+
+        result, prompts, stderr = self.deploy_onto(USB, argv=["--yes"])
+        self.assertEqual((result.rc, prompts), (0, []))
+        self.assertIn("Install on the USB disk “Backups” instead?", stderr)
+        result.mocks.upload_deployment_payload.assert_called()
+        self.assertEqual(self.telemetry_payload("deploy_finished")["usb_question"], "accepted")
+
+    def test_deploy_already_on_the_usb_disk_says_so_without_asking(self) -> None:
+        from tests.disk_lists import USB
+
+        result, prompts, stderr = self.deploy_onto(USB, argv=["--yes"], installed_on="dk5")
+        self.assertEqual((result.rc, prompts), (0, []))
+        self.assertNotIn("instead?", stderr)
+        self.assertIn("so the install uses the USB disk “Backups”.", result.text)
+        self.assertEqual(self.telemetry_payload("deploy_finished")["usb_question"], "not_needed")
+
+    def test_deploy_warns_about_a_failing_disk_once(self) -> None:
+        from tests.disk_lists import INTERNAL, INTERNAL_SMART, USB
+
+        errors, usb_errors = ("wd0a: error reading fsbn 8",), ("sd1a: error reading fsbn 8",)
+        cases = (
+            # name, disks, kernel errors, volumes that do not mount, the prompt, words, whether SMART is named
+            ("SMART alone", (INTERNAL_SMART,), (), (), self.FAILING_PROMPT, "health check (SMART)", True),
+            ("SMART and kernel errors", (INTERNAL_SMART,), errors, (), self.FAILING_PROMPT, "may be failing", False),
+            ("errors on a disk not used", (INTERNAL_SMART, USB), errors, ("dk2",), self.USB_PROMPT, "instead?", True),
+            ("SMART on a disk not used", (INTERNAL_SMART, USB), (), ("dk2",), self.USB_PROMPT, "instead?", True),
+            # Samba goes on the internal disk, so its verdict is the one told.
+            ("SMART, and a USB disk's errors", (INTERNAL_SMART, USB), usb_errors, (),
+             self.FAILING_PROMPT, "health check (SMART)", True),
+            ("only a USB disk's errors", (INTERNAL, USB), usb_errors, (), self.FAILING_PROMPT, usb_errors[0], False),
+        )
+        for name, disks, kernel, broken, expected, words, smart in cases:
+            with self.subTest(name):
+                result, prompts, stderr = self.deploy_onto(*disks, errors=kernel, broken=broken, answers=["y", "n"])
+                self.assertEqual(prompts[:-1], [expected])
+                self.assertEqual(stderr.count("Warning: "), 1)
+                self.assertIn(words, stderr)
+                self.assertEqual(stderr.count("(SMART)"), smart)
+                result.mocks.upload_deployment_payload.assert_not_called()
+                self.assertEqual("disk_failing_warned" in self.telemetry_payload("deploy_finished"),
+                                 expected == self.FAILING_PROMPT)
+        # Samba stays on its USB disk: that disk's errors come first, and
+        # without any the user still hears about the internal one.
+        for kernel, named in (((), "(SMART)"), (errors, errors[0]), (usb_errors, usb_errors[0]),
+                              (errors + usb_errors, usb_errors[0]), (usb_errors + errors, usb_errors[0])):
+            with self.subTest("stays on USB", kernel=kernel):
+                result, prompts, stderr = self.deploy_onto(
+                    INTERNAL_SMART, USB, errors=kernel, installed_on="dk5", answers=["y", "n"])
+                self.assertEqual(prompts[:-1], [self.FAILING_PROMPT])
+                self.assertEqual(stderr.count("Warning: "), 1)
+                self.assertIn(named, stderr)
+                self.assertIn("The install uses the USB disk “Backups”.", result.text)
+                self.assertIn("Using payload directory /Volumes/dk5/.samba4.", result.text)
+        result, prompts, _stderr = self.deploy_onto(INTERNAL_SMART, answers=[""])
+        self.assertEqual((result.rc, prompts), (0, [self.FAILING_PROMPT]))
+        self.assertIn("Deployment cancelled.", result.text)
+
+    def test_a_deploy_with_no_disk_to_use_names_the_kernel_errors_that_explain_it(self) -> None:
+        from tests.disk_lists import INTERNAL, USB
+        from timecapsulesmb.cli.context import cli_error_code
+
+        internal, usb = ("wd0a: error reading fsbn 8",), ("sd1a: error reading fsbn 8",)
+        cases = (((), "deploy_disk_not_mounted"), (internal, "disk_failing"), (usb, "deploy_disk_not_mounted"))
+        for errors, code in cases:
+            with self.subTest(errors=errors):
+                result, _prompts, _stderr = self.deploy_onto(
+                    INTERNAL, USB, errors=errors, broken={"dk2", "dk5"}, argv=["--yes"], raises=SystemExit)
+                self.assertEqual(cli_error_code(result.exception), code)
+                self.assertEqual("reported errors it could not recover from" in str(result.exception.code), code == "disk_failing")
+                result.mocks.upload_deployment_payload.assert_not_called()
+
+    def test_deploys_usb_question_says_which_of_the_two_disks_logged_errors(self) -> None:
+        from tests.disk_lists import INTERNAL_BLANK, USB
+
+        internal, usb = ("wd0a: error reading fsbn 8",), ("sd1a: error reading fsbn 8",)
+        for errors, internal_named, usb_named in (((), False, False), (internal, True, False), (usb, False, True),
+                                                  (internal + usb, True, True)):
+            with self.subTest(errors=errors):
+                _result, prompts, stderr = self.deploy_onto(INTERNAL_BLANK, USB, errors=errors, answers=["y", "n"])
+                # One question names both disks; the reboot's own comes next.
+                self.assertEqual(prompts, [self.USB_PROMPT, mock.ANY])
+                [question] = [f"Warning: {part}" for part in stderr.split("Warning: ")[1:]]
+                self.assertIn("Install on the USB disk “Backups” instead?", question)
+                self.assertEqual(question.startswith("Warning: The internal disk reported errors"), internal_named)
+                self.assertEqual("That USB disk may be failing" in question, usb_named)
 
     def test_deploy_without_input_at_the_reboot_prompt_stops_before_mutation(self) -> None:
         result = self.run_deploy_cli(

@@ -231,6 +231,7 @@ final class BackendClientTests: XCTestCase {
                                                 ("fsck.disk_failing_usb", true),
                                                 ("deploy.disk_unreadable", true),
                                                 ("uninstall.disk_unreadable", true), ("fsck.disk_unreadable", true),
+                                                ("deploy.disk_failing_smart", true),
                                                 ("wipe-disk.disk_failing", true), ("wipe-disk.disk_unreadable", true),
                                                 ("uninstall.no_reboot", false)] {
             let event = BackendEvent(

@@ -12,12 +12,12 @@ from unittest import mock
 from tests import disk_lists
 from tests.acp_replies import acp_key, acp_ran, ended_at_deadline, failed_get
 from tests.disk_lists import INTERNAL, copies_output, mast_text
-
 from timecapsulesmb.cli.runtime import confirm_despite_failing_disk
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.disk_errors import (
     DISK_FAILING_MESSAGE,
     KERNEL_DISK_MESSAGES_COMMAND,
+    SMART_EVIDENCE,
     UNREADABLE_EVIDENCE,
     DiskFailingError,
     disk_errors_explain,
@@ -231,18 +231,22 @@ class DiskFailingEvidenceTests(unittest.TestCase):
             ("failed Seagate", (FINAL,), (mast_disk("wd0", size=3950, partitions=()),), "internal", False, FINAL),
             ("misreported size", (FINAL,), (mast_disk("wd0", size=4000, partitions=()),), "internal", False, FINAL),
             ("soft-disconnected", (FINAL,), (mast_disk("wd0", soft_disconnected=True),), "internal", False, FINAL),
-            # The Marvell lines are the internal disk's, but MaSt lists none:
-            # it cannot tell, so it names no disk.
-            ("Marvell, no built-in disk", (marvell,), (usb,), "unknown", False, marvell),
+            # The Marvell lines are the internal disk's, also when MaSt does
+            # not list it any more.
+            ("Marvell, no built-in disk", (marvell,), (usb,), "internal", False, marvell),
             # A USB disk's line after it: the Marvell line is still quoted,
             # as it is what says the internal disk may be gone.
-            ("Marvell then USB, no built-in disk", (marvell, sd1), (usb,), "unknown", False, marvell),
+            ("Marvell then USB, no built-in disk", (marvell, sd1), (usb,), "internal", False, marvell),
             # wd is NetBSD 6's internal SATA disk, never a USB one (those
             # attach as sd): its lines with no built-in disk listed are a lost
             # internal disk's, not a USB disk's.
-            ("wd, no built-in disk", (FINAL,), (usb,), "unknown", False, FINAL),
-            ("wd then USB, no built-in disk", (FINAL, sd1), (usb,), "unknown", False, FINAL),
-            ("wd, no disk at all", (FINAL,), (), "unknown", False, FINAL),
+            ("wd, no built-in disk", (FINAL,), (usb,), "internal", False, FINAL),
+            ("wd then USB, no built-in disk", (FINAL, sd1), (usb,), "internal", False, FINAL),
+            ("wd, no disk at all", (FINAL,), (), "internal", False, FINAL),
+            # An sd disk MaSt does not list may be NetBSD 4's lost internal one.
+            ("sd0 unlisted, no built-in disk", (sd0,), (usb,), "unknown", False, sd0),
+            ("sd0 unlisted, no disk at all", (sd0,), (), "unknown", False, sd0),
+            ("a USB disk, then sd0 unlisted", (sd1, sd0), (usb,), "usb", False, sd1),
             # MaSt did not answer.
             ("MaSt unread", (FINAL,), None, "unknown", False, FINAL),
         )
@@ -584,6 +588,21 @@ class DiskFailingWarningTests(unittest.TestCase):
             f"{self.STEPS} If a bad sector is the cause, “Wipe Internal Disk” sometimes gets the disk working "
             "again, but it deletes everything on it. Installing will not fix this.",
         )
+
+    def test_errors_count_as_the_internal_disks_by_the_list_or_by_the_line(self) -> None:
+        # A NetBSD 4 model's internal disk is an sd like any USB disk, so only
+        # the list of disks tells its line apart; a wd line is the internal
+        # disk's even without a list.
+        sd0 = ("sd0a: error reading fsbn 8",)
+        for name, evidence, internal in (
+            ("listed as the internal disk", kernel_evidence(sd0, disks=(mast_disk("sd0"),)), True),
+            ("listed as a USB disk", kernel_evidence(sd0, disks=(mast_disk("sd0", builtin=False),)), False),
+            ("an sd without a list", kernel_evidence(sd0), False),
+            ("a wd without a list", self.UNKNOWN, True),
+            ("the drive's own verdict is no kernel error", SMART_EVIDENCE, False),
+        ):
+            with self.subTest(name):
+                self.assertEqual(evidence.internal_disk_errors, internal)
 
     def test_the_subject_names_the_disk_only_when_mast_did(self) -> None:
         # An internal disk Wipe refuses gets the plain wording, as the app
@@ -1133,8 +1152,11 @@ class CommandLinePreflightTests(unittest.TestCase):
                 with mock.patch("timecapsulesmb.device.disk_errors.read_disk_inventory_conn",
                                 return_value=disks):
                     with mock.patch("builtins.input", side_effect=ask), redirect_stderr(stderr):
-                        result = confirm_despite_failing_disk(self.CONNECTION, operation, yes=yes, command="deploy",
-                                                              update_fields=lambda **f: fields.update(f))
+                        def record(**recorded):
+                            fields.update(recorded)
+                        result = confirm_despite_failing_disk(
+                            read_disk_failing_evidence_conn(self.CONNECTION, update_fields=record), operation, yes=yes,
+                            command="deploy", update_fields=record)
         return result, stderr.getvalue(), prompts, fields
 
     def test_a_healthy_disk_asks_nothing(self) -> None:

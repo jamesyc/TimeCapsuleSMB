@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 from tests.cli_support import app_config
@@ -33,6 +34,32 @@ def contexts():
     app = AppOperationContext("deploy", EventSink(mock.Mock()))
     cli = CommandContext(mock.Mock(), "deploy", "deploy_started", "deploy_finished")
     return {"shared": OperationContext("deploy"), "app": app.diagnostics, "cli": cli.operation_context}
+
+
+class NoInternalDiskTests(unittest.TestCase):
+    """What decides the next steps without Wipe Internal Disk."""
+
+    def test_the_disk_list_or_the_model_can_say_so_and_nothing_else_does(self) -> None:
+        extreme = replace(probed_state(), compatibility=replace(
+            probed_state().compatibility, syap_candidates=("120",), model_candidates=("AirPort7,120",)))
+        cases = (
+            # probed device, the internal disk's state, no internal disk
+            (None, None, False),
+            (None, "usable", False),
+            (None, "blank", False),
+            (None, "not_listed", True),
+            (probed_state(), None, False),
+            (probed_state(), "not_listed", True),
+            # An Extreme never had one, so it records no state.
+            (extreme, None, True),
+        )
+        for state, listed, expected in cases:
+            for entrypoint, context in contexts().items():
+                with self.subTest(entrypoint, listed=listed, probed=state is not None):
+                    context.probe_state = state
+                    if listed is not None:
+                        context.update_fields(internal_disk_state=listed)
+                    self.assertIs(context.has_no_internal_disk(), expected)
 
 
 class FollowSavedDeviceTests(unittest.TestCase):

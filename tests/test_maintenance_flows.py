@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-
 import subprocess
 import unittest
 from dataclasses import replace
@@ -12,12 +11,9 @@ from unittest import mock
 from timecapsulesmb.services.reboot import unplug_if_on_network_note
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.deploy.commands import REMOVAL_REFUSED_LINE
-from timecapsulesmb.deploy.executor import (
-    FLUSH_REMOTE_FILESYSTEMS_COMMAND,
-    remote_uninstall_payload,
-    uninstall_files_left,
-)
+from timecapsulesmb.deploy.executor import FLUSH_REMOTE_FILESYSTEMS_COMMAND, remote_uninstall_payload, uninstall_files_left
 from timecapsulesmb.deploy.verify import VerificationResult
+from timecapsulesmb.device.disk_state import DiskState
 from timecapsulesmb.device.errors import DeviceError, RsyncNotRunningError
 from timecapsulesmb.device.storage import UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER
 from timecapsulesmb.app.recovery import cli_steps
@@ -59,6 +55,7 @@ from timecapsulesmb.services.maintenance import (
     fsck_failure_message,
     fsck_phase,
     run_fsck,
+    select_fsck_target,
 )
 from timecapsulesmb.integrations.acp import ACPConnectionError
 from timecapsulesmb.services.reboot import REBOOT_NO_DOWN_MESSAGE, REBOOT_UP_TIMEOUT_MESSAGE, REBOOT_UP_TIMEOUT_SECONDS, RebootFlowError
@@ -958,11 +955,11 @@ class InstalledNetbsd4AutostartTests(unittest.TestCase):
 
 class UninstallTests(unittest.TestCase):
     def prepare(self, *, dry_run: bool = False, reboot: bool = True, wait: bool = True, volume_roots=("/Volumes/dk2",),
-                guard: BaseException | None = None):
+                guard: BaseException | None = None, unmounted=(), internal_out=None):
         recorder = RecordingCallbacks()
         volumes = [SimpleNamespace(volume_root=root, name="") for root in volume_roots]
         calls = mock.Mock()
-        calls.mount.return_value = MountedVolumes(tuple(volumes))
+        calls.mount.return_value = MountedVolumes(tuple(volumes), unmounted, internal_out)
         calls.guard.side_effect = guard
         self.calls = calls
         with mock.patch("timecapsulesmb.services.storage.mount_mast_volumes_with_diagnostics", calls.mount) as mount, \
@@ -1005,6 +1002,76 @@ class UninstallTests(unittest.TestCase):
 
         mount.assert_not_called()
         self.assertEqual(plan.volume_roots, [UNINSTALL_DRY_RUN_VOLUME_ROOT_PLACEHOLDER])
+
+    def test_disks_the_uninstall_could_not_reach_are_named_and_it_goes_on(self) -> None:
+        missing, blank = DiskState("not_listed"), DiskState("blank")
+        dk2, dk5, dk6 = (SimpleNamespace(volume_root=f"/Volumes/{part}", name=name, builtin=part == "dk2")
+                         for part, name in (("dk2", "Data"), ("dk5", ""), ("dk6", "Media")))
+        cases = (
+            ("internal disk not detected", missing, (), ["uninstall_internal_disk_missing"], ()),
+            ("a volume did not mount", None, (dk5,), ["uninstall_disks_not_mounted"], ("/Volumes/dk5",)),
+            # The volume's line names the disk already.
+            ("the internal volume did not mount", DiskState("not_mounted"), (dk2,), ["uninstall_disks_not_mounted"], ("Data",)),
+            ("an internal and a USB volume did not mount", DiskState("not_mounted"), (dk2, dk5),
+             ["uninstall_disks_not_mounted"], ("Data, /Volumes/dk5",)),
+            ("both", missing, (dk5, dk6), ["uninstall_internal_disk_missing", "uninstall_disks_not_mounted"],
+             ("/Volumes/dk5, Media",)),
+            # Listed only after the volumes were mounted: nothing else names it.
+            ("the internal volume came too late", DiskState("not_mounted"), (), ["uninstall_internal_disk_missing"], ()),
+            # Failing besides, or with a volume a restart would destroy, it
+            # may hold them all the same.
+            ("a failing internal disk", replace(missing, failing="smart"), (), ["uninstall_internal_disk_missing"], ()),
+            ("a disk busy with a check", replace(missing, hold="busy"), (), ["uninstall_internal_disk_missing"], ()),
+            # A disk without a volume holds no files of ours.
+            ("a blank internal disk", blank, (), [], ()),
+            ("a failed Seagate", DiskState("seagate_failed"), (), [], ()),
+            ("everything mounted", None, (), [], ()),
+        )
+        for name, internal_out, unmounted, keys, args in cases:
+            with self.subTest(name):
+                plan, recorder, _mount = self.prepare(unmounted=unmounted, internal_out=internal_out)
+                self.assertEqual([line.key for line in plan.unreached], keys)
+                self.assertEqual([str(line) for line in recorder.messages], [line.text for line in plan.unreached])
+                if args:
+                    self.assertEqual(plan.unreached[-1].args, args)
+                # What did mount is still uninstalled.
+                self.assertEqual(plan.payload_dirs, ["/Volumes/dk2/.samba4"])
+
+    def test_disk_repair_never_picks_a_lone_usb_volume_for_an_internal_disk_that_is_out(self) -> None:
+        usb = FsckTarget("/dev/dk5", "/Volumes/dk5", "Backups", False)
+        other = FsckTarget("/dev/dk6", "/Volumes/dk6", "Media", False)
+        out = DiskState("not_listed")
+        # What may help fits why it is out: unplugging does nothing for a blank
+        # or a failed disk.
+        for reason, advice in (("not_listed", "Unplugging the device for 10 seconds"),
+                               ("blank", "`tcapsule wipe-internal-disk` formats it"),
+                               ("seagate_failed", "needs to be replaced")):
+            with self.subTest(reason), self.assertRaises(RuntimeError) as refused:
+                select_fsck_target((usb,), None, DiskState(reason))
+            self.assertIn(advice, str(refused.exception))
+            self.assertEqual("Unplugging" in str(refused.exception), reason == "not_listed")
+            self.assertIn("tcapsule fsck --volume dk5", str(refused.exception))
+        # Naming it is the user's choice, and a device whose internal disk is
+        # fine, or that has none, has nothing else to repair.
+        self.assertIs(select_fsck_target((usb,), "dk5", out), usb)
+        self.assertIs(select_fsck_target((usb,), None, None), usb)
+        with self.assertRaisesRegex(RuntimeError, "--volume"):
+            select_fsck_target((usb, other), None, out)
+
+    def test_disk_repair_with_no_volume_says_why_the_internal_disk_has_none(self) -> None:
+        for internal_out, client, message in (
+            (None, "cli", "no HFS volumes found"),
+            (DiskState("not_mounted"), "cli", "no HFS volumes found. TimeCapsuleSMB cannot use the device's "
+             "internal disk right now. Unplugging the device for 10 seconds and plugging it back in may bring the disk back."),
+            # The way out by its name in each client.
+            (DiskState("blank"), "cli", "`tcapsule wipe-internal-disk` formats it."),
+            (DiskState("blank"), "app", "“Wipe Internal Disk” formats it."),
+        ):
+            for selector in (None, "dk2"):
+                with self.subTest(internal_out, client=client, selector=selector), self.assertRaises(RuntimeError) as failed:
+                    select_fsck_target((), selector, internal_out, client=client)
+                self.assertTrue(str(failed.exception).startswith("no HFS volumes found"))
+                self.assertTrue(str(failed.exception).endswith(message), str(failed.exception))
 
     def test_an_unread_disk_list_warns_and_the_mounted_volumes_are_uninstalled(self) -> None:
         unread = DeviceError("no list", code=ErrorCode.DISKS_UNREADABLE)

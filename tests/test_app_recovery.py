@@ -5,15 +5,16 @@ import re
 import unittest
 
 from tests.test_error_catalog import recovery_entries
-
 from timecapsulesmb.app import recovery, service
 from timecapsulesmb.app.context import AppOperationContext
 from timecapsulesmb.app.events import EventSink
 from timecapsulesmb.app.recovery import cli_steps, recovery_for, ssh_timeout_slow_device_recovery
+from timecapsulesmb.cli.context import error_with_next_steps
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.compat import DeviceCompatibility
 from timecapsulesmb.device.probe import ProbedDeviceState, ProbeResult, SshAccessStatus
 from timecapsulesmb.services.app import AppOperationError
+from timecapsulesmb.services.deploy import DeployDeviceError
 from timecapsulesmb.transport.errors import TransportError, transport_error_code
 from timecapsulesmb.transport.ssh import SshCommandTimeout
 
@@ -118,6 +119,32 @@ class AppRecoveryTests(unittest.TestCase):
                     self.assertEqual([step for step in steps[:save] if loses.search(step)], [])
         self.assertLessEqual({"disk_failing", "disk_seagate_failed", "disk_volumes_in_memory",
                               "usb_disk_volumes_in_memory", "wipe-disk.disk_failing.during_wipe"}, saving)
+
+    def test_a_read_only_disk_found_before_the_install_goes_straight_to_disk_repair(self) -> None:
+        # Running the install again cannot help, and Samba was not stopped.
+        card = recovery_for("deploy", ErrorCode.DEPLOY_DISK_READ_ONLY, stage="select_payload_home")
+        self.assertEqual(card["actions"], ["Run “Disk Repair” on the disk, then run “Install / Update Samba” again."])
+        self.assertIn("Nothing was changed", card["message"])
+        self.assertNotIn("not running", card["message"])
+        self.assertEqual(cli_steps("deploy", ErrorCode.DEPLOY_DISK_READ_ONLY),
+                         ("Run `tcapsule fsck` on the disk, then run `tcapsule deploy` again.",))
+
+    def test_a_usb_disk_beside_a_missing_internal_one_is_erased_only_when_it_has_no_volume(self) -> None:
+        # Read-only or not mounting, it may hold the user's files, which Disk
+        # Repair keeps. The internal disk comes first on both cards.
+        no_volume = recovery_for("deploy", ErrorCode.DEPLOY_INTERNAL_DISK_NOT_DETECTED, stage="read_mast")
+        tried = recovery_for("deploy", ErrorCode.DEPLOY_INTERNAL_DISK_NOT_DETECTED, stage="select_payload_home")
+        for shared in ("title", "message", "localization_key"):
+            self.assertEqual(tried[shared], no_volume[shared])
+        self.assertEqual(tried["actions"][:3], no_volume["actions"][:3])
+        self.assertTrue(any("erase it on a Mac" in step for step in no_volume["actions"]))
+        self.assertEqual(tried["actions"][3:], [
+            "If the internal disk does not come back, free up space on the USB disk if it is full, or run “Disk Repair” on "
+            "it, then run “Install / Update Samba” again.",
+        ])
+        self.assertEqual((no_volume["action_ids"], tried["action_ids"]), ([], ["disk_repair"]))
+        self.assertIn("or run `tcapsule fsck` on it, then run `tcapsule deploy` again",
+                      cli_steps("deploy", ErrorCode.DEPLOY_INTERNAL_DISK_NOT_DETECTED, stage="select_payload_home")[-1])
 
     def test_a_full_disk_card_says_whether_anything_changed_and_what_frees_space(self) -> None:
         before = recovery_for("deploy", ErrorCode.DEPLOY_DISK_FULL, stage="check_disk_space")
@@ -665,6 +692,14 @@ class AppRecoveryTests(unittest.TestCase):
                 self.assertEqual(recovery_for("deploy", code, stage=stage, no_internal_disk=True),
                                  recovery_for("deploy", code, stage=stage))
 
+    def test_an_error_about_a_usb_disk_never_offers_the_wipe_on_the_command_line(self) -> None:
+        for disk, offered in (("internal", True), ("usb", False)):
+            for code in (ErrorCode.DEPLOY_DISK_FULL, ErrorCode.DEPLOY_NO_HFS_PARTITION):
+                error = DeployDeviceError("The disk", code=code, disk=disk)
+                with self.subTest(code, disk=disk):
+                    text = error_with_next_steps(str(error), error, command="deploy", stage="select_payload_home")
+                    self.assertEqual("wipe-internal-disk" in text, offered, text)
+
     def test_no_card_offers_a_device_with_no_internal_disk_the_wipe(self) -> None:
         # disk_volumes_in_memory names a built-in disk (a USB disk gets
         # usb_disk_volumes_in_memory), which a device without one never has.
@@ -996,6 +1031,8 @@ class FieldSituationCardTests(unittest.TestCase):
          'disk_size_misreported', [], True),
         ('a failed Seagate disk', 'deploy', 'disk_seagate_failed', None,
          'disk_seagate_failed', [], False),
+        ('an internal disk out that fails its SMART check', 'deploy', 'internal_disk_failing', 'select_payload_home',
+         'internal_disk_failing', [], False),
         ('an AirPort Extreme with no USB disk', 'deploy', 'deploy_no_usb_disk_detected', None,
          'deploy.deploy_no_usb_disk_detected', [], True, "airport_extreme"),
         ('Wipe Internal Disk on a device with no internal disk', 'wipe-disk', 'wipe_disk_no_internal_disk', None,
@@ -1021,6 +1058,8 @@ class FieldSituationCardTests(unittest.TestCase):
          None, 'deploy.deploy_disk_not_mounted', [], True, "airport_extreme"),
         ('no volume passes the test write', 'deploy', 'deploy_disk_not_writable', None,
          'deploy.deploy_disk_not_writable', [], True),
+        ('the test write finds the volume mounted read-only', 'deploy', 'deploy_disk_read_only', None,
+         'deploy.deploy_disk_read_only', ['disk_repair'], True),
         # A full payload volume: found before anything was stopped (on an
         # AirPort Extreme, the USB disk's erase on a Mac in place of the
         # wipe), or by a write that ran out of space after Samba was stopped.

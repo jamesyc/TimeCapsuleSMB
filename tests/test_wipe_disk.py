@@ -40,6 +40,7 @@ from timecapsulesmb.device.storage import (
     MaStDiskSnapshot,
     MaStPartitionSnapshot,
     MaStVolume,
+    PayloadCopies,
     PayloadHome,
     PayloadHomeSelection,
     VolumeClaims,
@@ -777,18 +778,24 @@ class InMemoryVolumeTests(unittest.TestCase):
         fields: dict[str, object] = {}
         self.fields = fields
         self.select = mock.Mock(return_value=PayloadHomeSelection(home, ()))
+        for no_install in (
+            mock.patch("timecapsulesmb.services.deploy.read_payload_copies_conn", return_value=PayloadCopies()),
+            mock.patch("timecapsulesmb.device.probe.read_active_smb_conf_conn", return_value=""),
+        ):
+            no_install.start()
+            self.addCleanup(no_install.stop)
         disks = MAST_DISKS if mounted else [
             {**item, "partitions": [{**part, "uuid": b""} for part in item["partitions"]]} for item in MAST_DISKS]
-        return select_deploy_payload_home(
-            CONNECTION,
-            dry_run=False,
-            payload_dir_name=".samba4",
-            mount_wait_seconds=1,
-            callbacks=OperationCallbacks(update_fields=fields.update),
-            claims=VolumeClaims(),
-            wait_for_mast_volumes=mock.Mock(return_value=list_of(*disks)),
-            select_payload_home=self.select,
-        )
+        with mock.patch("timecapsulesmb.services.storage.wait_for_mast_volumes_conn", return_value=list_of(*disks)), \
+                mock.patch("timecapsulesmb.services.deploy.select_payload_home_with_diagnostics_conn", self.select):
+            return select_deploy_payload_home(
+                CONNECTION,
+                dry_run=False,
+                payload_dir_name=".samba4",
+                mount_wait_seconds=1,
+                callbacks=OperationCallbacks(update_fields=fields.update),
+                claims=VolumeClaims(),
+            ).payload_home
 
     def test_deploy_stops_before_choosing_a_volume_while_any_volume_is_in_memory(self) -> None:
         # Deploy ends with a restart, which would take the volume and what is
@@ -2075,8 +2082,10 @@ class ConfirmationTests(unittest.TestCase):
 class DeployVerdictTests(unittest.TestCase):
     def error(self, disks: tuple[MaStDiskSnapshot, ...], verdict: wipe.GptVerdict) -> DeployDeviceError:
         with mock.patch("timecapsulesmb.services.deploy.read_gpt_verdict_conn", return_value=verdict), \
-                mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=ps_listing(())):
-            return mast_no_volume_error(found_text(mast_xml(disks), attempts=20), connection=CONNECTION)
+                mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=ps_listing(())), \
+                mock.patch("timecapsulesmb.services.deploy.read_disk_evidence_conn", return_value={}):
+            return mast_no_volume_error(
+                found_text(mast_xml(disks), attempts=20), connection=CONNECTION, callbacks=OperationCallbacks())
 
     def test_the_verdict_picks_the_code_whose_guidance_fits(self) -> None:
         blank = disk(partitions=())

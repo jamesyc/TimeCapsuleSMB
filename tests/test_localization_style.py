@@ -12,6 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from timecapsulesmb.app.confirmations import DISK_FAILING_PRESENTATION_IDS
+from timecapsulesmb.device.disk_state import DISK_OUTCOMES
 from tests.test_summaries import LANGUAGES, RESOURCES, STRING_LINE, check_translation
 
 
@@ -274,9 +275,27 @@ class FailingDiskConfirmationTests(unittest.TestCase):
                     # Only the _wipe wording suggests Wipe Internal Disk, by
                     # the language's own label.
                     self.assertEqual(wipe_label in message, presentation_id.endswith("_wipe"))
-                    titles.add(texts[f"{key}.title"])
+                    # A SMART verdict is no "may": it has a title of its own.
+                    if presentation_id != "deploy.disk_failing_smart":
+                        titles.add(texts[f"{key}.title"])
             with self.subTest(language=language, check="one title"):
                 self.assertEqual(len(titles), 1)
+                self.assertNotIn(texts["confirm.deploy.disk_failing_smart.title"], titles)
+
+    def test_the_usb_disk_question_names_an_operation_only_where_it_may_help(self) -> None:
+        english = dict(catalog_texts("en"))
+        for language in LANGUAGES:
+            texts = dict(catalog_texts(language))
+            question = [f"confirm.deploy.usb_disk.{part}" for part in ("title", "action", "message", "disk_errors")]
+            outcomes = sorted({*DISK_OUTCOMES.values(), "failing"} - {"use"})
+            for key in (*question, *(f"internal_disk_out.{outcome}" for outcome in outcomes)):
+                with self.subTest(language=language, key=key):
+                    self.assertTrue(texts.get(key))
+                    if language != "en":
+                        self.assertNotEqual(texts[key], english[key])
+                    self.assertEqual(texts[key].count("%@"), 1 if key.endswith(".message") else 0)
+                    self.assertEqual(texts["maintenance.action.wipe_disk"] in texts[key], key == "internal_disk_out.format")
+                    self.assertEqual(texts["maintenance.presentation.fsck.title"] in texts[key], key == "internal_disk_out.repair")
 
 
 

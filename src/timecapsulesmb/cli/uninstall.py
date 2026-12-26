@@ -16,6 +16,7 @@ from timecapsulesmb.cli.runtime import (
 )
 from timecapsulesmb.deploy.dry_run import format_uninstall_plan, uninstall_plan_to_jsonable
 from timecapsulesmb.deploy.executor import remote_uninstall_payload
+from timecapsulesmb.device.disk_errors import read_disk_failing_evidence_conn
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.identity import ensure_install_id
 from timecapsulesmb.services.maintenance import prepare_uninstall, reboot_after_uninstall
@@ -72,7 +73,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             # success with its files still there.
             connection = command_context.open_device(restarts=not args.no_reboot)
             proceed = confirm_despite_failing_disk(
-                connection, "uninstall", yes=args.yes, command="uninstall", update_fields=command_context.update_fields,
+                read_disk_failing_evidence_conn(connection, update_fields=command_context.update_fields),
+                "uninstall", yes=args.yes, command="uninstall", update_fields=command_context.update_fields,
             )
             if proceed is False:
                 print("Uninstall cancelled.")

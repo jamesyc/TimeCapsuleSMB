@@ -244,6 +244,7 @@ class DeviceReadTests(unittest.TestCase):
         "disk_errors.read_disk_failing_evidence_conn": None,
         "disk_errors.read_disk_inventory_conn": None,
         "disk_errors.read_install_disk_errors_conn": None,
+        "disk_state.read_internal_disk_model_conn": None,
         "probe.manager_payload_problems": None,
         "probe.read_manager_state": None,
         "probe.read_process_snapshot_conn": REFUSED,

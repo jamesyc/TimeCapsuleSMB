@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import functools
 import getpass
 import io
 import json
@@ -20,9 +19,9 @@ from timecapsulesmb.device.compat import (
 )
 from timecapsulesmb.deploy.planner import DEFAULT_APPLE_MOUNT_WAIT_SECONDS
 from timecapsulesmb.device.disk_errors import (
+    DiskFailingEvidence,
     disk_failing_fields,
     disk_failing_warning,
-    read_disk_failing_evidence_conn,
 )
 
 
@@ -267,16 +266,13 @@ _ANYWAY_PROMPTS = {
 
 
 def confirm_despite_failing_disk(
-    connection, operation: str, *, yes: bool, command: str, update_fields, read_evidence=None,
+    evidence: DiskFailingEvidence | None, operation: str, *, yes: bool, command: str, update_fields,
 ) -> bool | None:
     """The preflight before an operation that may not fix a failing disk
     ("install", "uninstall", "repair" or "wipe"): None when nothing says the disk may
-    be failing (`read_evidence`, device.disk_errors.read_disk_failing_evidence_conn
-    unless the operation narrows it to one disk); else whether to go on, which
-    --yes answers after printing the warning. update_fields records that it
-    warned, and on what, for telemetry."""
-    evidence = (read_evidence or functools.partial(read_disk_failing_evidence_conn, update_fields=update_fields))(connection)
-    if not evidence:
+    be failing; else whether to go on, which --yes answers after printing the
+    warning. update_fields records that it warned, and on what, for telemetry."""
+    if evidence is None:
         return None
     update_fields(**disk_failing_fields(evidence, operation))
     # stderr, so a --json run's output stays JSON.
@@ -287,6 +283,20 @@ def confirm_despite_failing_disk(
         _ANYWAY_PROMPTS[operation],
         default=False,
         noninteractive_message=f"No answer was read for the failing-disk warning. Use `{command} --yes` to go on anyway.",
+    )
+
+
+def confirm_usb_disk(question: str, *, yes: bool, command: str) -> bool:
+    """Whether to install on a USB disk in place of the internal one, which
+    --yes answers after printing why (PayloadDiskChoice.question)."""
+    # stderr, as for the failing-disk warning.
+    print(f"Warning: {question}", file=sys.stderr, flush=True)
+    if yes:
+        return True
+    return confirm(
+        "Install on the USB disk?",
+        default=False,
+        noninteractive_message=f"No answer was read for the USB disk question. Use `{command} --yes` to go on anyway.",
     )
 
 

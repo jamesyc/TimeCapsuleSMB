@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import re
 import shlex
 import time
 import tempfile
-from typing import NoReturn
+from typing import Any, NoReturn
 import zlib
 
 from timecapsulesmb.core.install import running_in_app
@@ -57,6 +57,7 @@ from timecapsulesmb.deploy.dry_run import (
     format_deployment_plan as _format_deployment_plan,
 )
 from timecapsulesmb.deploy.executor import (
+    PAYLOAD_VOLUME_UNMOUNTED_MESSAGE,
     flush_remote_filesystem_writes,
     migrate_xattr_tdb_to_hfs,
     run_remote_actions,
@@ -95,16 +96,30 @@ from timecapsulesmb.device.compat import (
     render_compatibility_message,
 )
 from timecapsulesmb.device.disk_errors import (
+    DiskFailingDisk,
     DiskFailingError,
+    DiskFailingEvidence,
     disk_errors_of_volume,
     read_disk_errors_conn,
     read_disk_inventory_conn,
+)
+from timecapsulesmb.device.disk_state import (
+    DiskEvidence,
+    DiskState,
+    VolumeState,
+    best_volume,
+    internal_disk_failing,
+    internal_disk_model,
+    internal_disk_step,
+    settle_internal_disk_conn,
+    volume_after_test,
 )
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.device.migration_jobs import (
     MigrationActivity,
     MigrationProgress,
     MigrationProgressPoller,
+    legacy_payload_names,
     probe_migration_activity,
 )
 from timecapsulesmb.device.storage import (
@@ -112,37 +127,52 @@ from timecapsulesmb.device.storage import (
     MAST_DISCOVERY_DELAY_SECONDS,
     MaStDiscoveryResult,
     MaStVolume,
+    PayloadCandidateCheck,
     PayloadHome,
-    PayloadHomeSelection,
     PayloadVerificationResult,
     VolumeClaims,
     VolumeSpace,
     build_dry_run_payload_home,
-    disk_size_misreported,
     disks_unreadable_error,
     mast_disk_inventory_debug_summary,
     PAYLOAD_DISK_KEY,
     PAYLOAD_VOLUME_KEY,
+    PayloadCopies,
     payload_candidate_checks_debug_summary,
+    read_payload_copies_conn,
     read_volume_space_conn,
-    seagate_disk_failed,
     select_payload_home_with_diagnostics_conn,
     verify_payload_home_conn,
+    usable_partitions,
 )
 from timecapsulesmb.device.wipe import (
     SEAGATE_FAILED_MESSAGE,
     gpt_verdict_description,
+    GptVerdict,
     read_gpt_verdict_conn,
     size_misreported_message,
 )
 from timecapsulesmb.services import storage as storage_service
+from timecapsulesmb.services.payload_disk import PayloadDiskChoice
 from timecapsulesmb.services.activation import Netbsd4StartMessages, start_netbsd4_runtime_after_reboot
 from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.reboot import followed, reboot_device
-from timecapsulesmb.device.probe import AirportAcpReading, read_flash_evidence_conn
+from timecapsulesmb.device.probe import (
+    AirportAcpReading,
+    read_disk_evidence_conn,
+    read_flash_evidence_conn,
+    read_runtime_payload_dir_conn,
+)
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.held_up import DeviceHeldUpError, held_up
-from timecapsulesmb.services.runtime import ManagedTargetState, held_up_error, probe_failure_error, require_acpd_ready
+from timecapsulesmb.device.processes import disk_jobs_running
+from timecapsulesmb.services.runtime import (
+    ManagedTargetState,
+    held_up_error,
+    probe_failure_error,
+    require_acpd_ready,
+    require_no_disk_check,
+)
 from timecapsulesmb.services.runtime_verification import (
     RUNTIME_REBOOT_WAIT_SECONDS,
     verify_managed_runtime_ready,
@@ -250,6 +280,15 @@ PREVIOUS_MIGRATION_PROBE_ATTEMPTS = 3
 WAITING_FOR_PREVIOUS_MIGRATION = Summary(
     "migration.waiting_for_previous",
     "Waiting for the metadata migration from an earlier installation to finish...",
+)
+
+
+# Said without looking: reading that disk is what the install avoids
+# (PayloadDiskChoice.leaves_internal_alone).
+INTERNAL_METADATA_LEFT = Summary(
+    "deploy.internal_metadata_left",
+    "The install does not use the internal disk, so any Mac metadata an older version saved there is not migrated. "
+    "An install that uses that disk migrates it.",
 )
 
 
@@ -486,6 +525,8 @@ class PreparedDeployPlan:
     # home through the upload and verification; the plan's mount actions skip
     # their claim when payload_home's volume is among them.
     volume_claims: VolumeClaims
+    # What was read about the disks when payload_home was picked.
+    disk: PayloadDiskChoice
 
 
 @dataclass(frozen=True)
@@ -588,7 +629,17 @@ class DeployArtifactValidationError(ValueError):
 
 
 class DeployDeviceError(DeviceError):
+    """`disk`: whose problem an error of the disk choice is, so that only that
+    disk's kernel errors explain it (explained_by_disk_errors), and its card
+    offers Wipe Internal Disk for no USB disk (error_codes.about_usb_disk)."""
+
     code: ErrorCode
+
+    def __init__(
+        self, message: str, *, code: ErrorCode, detail: str | None = None, disk: DiskFailingDisk = "unknown",
+    ) -> None:
+        super().__init__(message, code=code, detail=detail)
+        self.disk = disk
 
 
 FLASH_CAPACITY_MARGIN_BYTES = 16 * 1024
@@ -632,6 +683,53 @@ DISK_FULL_PRECHECK_MESSAGE = (
 )
 
 
+def _payload_room(
+    connection: SshConnection,
+    plan: DeploymentPlan,
+    folders: Iterable[str],
+    sources: Mapping[str, Path],
+    read_space: Callable[[SshConnection, str, Sequence[str]], VolumeSpace | str],
+) -> tuple[int, int] | str:
+    """The free bytes on the payload volume and those the install needs there,
+    or why the volume's space could not be read. Reads only.
+
+    The room deploy makes first counts: the old software and Samba's logs in
+    each of the payload `folders` on this volume, a v2 `samba4` included."""
+    root = plan.volume_root.rstrip("/")
+    removed = [
+        path
+        for folder in folders if folder.startswith(root + "/")
+        for action in plan.payload_removals(folder)
+        for path in action.paths
+    ]
+    space = read_space(connection, plan.volume_root, removed)
+    if isinstance(space, str):
+        return space
+    new_bytes = sum(
+        sources[transfer.source_id].stat().st_size
+        for transfer in plan.uploads
+        if transfer.source_id in sources and _upload_destination_kind(transfer, plan) == "payload"
+    )
+    return space.available_bytes, max(0, new_bytes + PAYLOAD_DISK_MARGIN_BYTES - space.freed_bytes)
+
+
+def _no_room(room: tuple[int, int] | str, disk: str, callbacks: OperationCallbacks) -> Summary | None:
+    """The line that gives the numbers when the disk is too full for the
+    install. A disk whose space could not be read is not: the install goes on,
+    and one that fills up during the upload still stops it
+    (deploy_disk_filled_up)."""
+    if isinstance(room, str):
+        callbacks.debug(payload_disk_check=f"skipped:{room}")
+        return None
+    available, required = room
+    callbacks.debug(payload_disk_available_bytes=available, payload_disk_required_bytes=required)
+    if available >= required:
+        return None
+    # Free space rounded down and the need rounded up, so the line never
+    # shows a disk with room.
+    return disk_space_summary(disk, available // 1_000_000, -(-required // 1_000_000))
+
+
 def _check_payload_disk_capacity(
     connection: SshConnection,
     plan: DeploymentPlan,
@@ -641,41 +739,18 @@ def _check_payload_disk_capacity(
     read_space: Callable[[SshConnection, str, Sequence[str]], VolumeSpace | str],
 ) -> None:
     """Refuse an install the payload volume has no room for, while nothing has
-    been stopped yet.
-
-    The room deploy makes first counts: the old software and Samba's logs in
-    every payload folder on this volume, a v2 `samba4` included. When the
-    volume's space cannot be read, the install goes on as before, and a disk
-    that fills up during the upload still stops it (deploy_disk_filled_up)."""
+    been stopped yet. The disk choice asks the same of an internal disk that
+    has a USB disk to turn to (select_deploy_payload_home)."""
     callbacks.stage("check_disk_space")
-    root = plan.volume_root.rstrip("/")
-    removed = [
-        path
-        for folder in inventory.payload_dirs if folder.startswith(root + "/")
-        for action in plan.payload_removals(folder)
-        for path in action.paths
-    ]
-    space = read_space(connection, plan.volume_root, removed)
-    if isinstance(space, str):
-        callbacks.debug(payload_disk_check=f"skipped:{space}")
-        return
-    new_bytes = sum(
-        source_resolver[transfer.source_id].stat().st_size
-        for transfer in plan.uploads
-        if _upload_destination_kind(transfer, plan) == "payload"
-    )
-    required = max(0, new_bytes + PAYLOAD_DISK_MARGIN_BYTES - space.freed_bytes)
-    callbacks.debug(
-        payload_disk_available_bytes=space.available_bytes,
-        payload_disk_required_bytes=required,
-    )
-    if space.available_bytes >= required:
-        return
-    disk = next((v.name for v in inventory.volumes if v.volume_root == plan.volume_root and v.name), plan.volume_root)
-    # Free space rounded down and the need rounded up, so the line never
-    # shows a disk with room.
-    callbacks.message(disk_space_summary(disk, space.available_bytes // 1_000_000, -(-required // 1_000_000)))
-    raise DeployDeviceError(DISK_FULL_PRECHECK_MESSAGE, code=ErrorCode.DEPLOY_DISK_FULL)
+    room = _payload_room(connection, plan, inventory.payload_dirs, source_resolver, read_space)
+    volume = next((v for v in inventory.volumes if v.volume_root == plan.volume_root), None)
+    full = _no_room(room, volume.name if volume and volume.name else plan.volume_root, callbacks)
+    if full is not None:
+        callbacks.message(full)
+        raise DeployDeviceError(
+            DISK_FULL_PRECHECK_MESSAGE, code=ErrorCode.DEPLOY_DISK_FULL,
+            disk="unknown" if volume is None else "internal" if volume.builtin else "usb",
+        )
 
 
 def old_copy_left_summary(disk: str) -> Summary:
@@ -742,11 +817,9 @@ def mast_queries_detail(*, attempts: int, delay_seconds: int) -> str:
     return f"After {attempts} MaSt queries spaced {delay_seconds} seconds apart."
 
 
-def no_hfs_partition_message() -> str:
-    return "A disk was found, but no valid HFS partition was detected."
-
-
+NO_HFS_PARTITION_MESSAGE = "A disk was found, but no valid HFS partition was detected."
 NO_WRITABLE_VOLUME_MESSAGE = "Deploy could not write to any deployable HFS volume."
+READ_ONLY_VOLUME_MESSAGE = "The disk's volume is mounted read-only, so Samba cannot be installed on it."
 NO_MOUNTED_VOLUME_MESSAGE = (
     "No deployable HFS volume was mounted, and the device did not mount one when asked."
 )
@@ -761,6 +834,16 @@ CHOSEN_VOLUME_GONE_MESSAGE = (
 )
 
 
+# One code per cause: the app shows its own text for each code.
+VOLUME_PROBLEM_ERRORS: Mapping[str, tuple[str, ErrorCode]] = {
+    "full": (DISK_FULL_PRECHECK_MESSAGE, ErrorCode.DEPLOY_DISK_FULL),
+    "not_writable": (NO_WRITABLE_VOLUME_MESSAGE, ErrorCode.DEPLOY_DISK_NOT_WRITABLE),
+    "read_only": (READ_ONLY_VOLUME_MESSAGE, ErrorCode.DEPLOY_DISK_READ_ONLY),
+    "not_held": (UNCONFIRMED_VOLUME_MESSAGE, ErrorCode.DEPLOY_DISK_NOT_CONFIRMED),
+    "not_mounted": (NO_MOUNTED_VOLUME_MESSAGE, ErrorCode.DEPLOY_DISK_NOT_MOUNTED),
+}
+
+
 def mast_volumes_detail(volume_count: int) -> str:
     return f"MaSt found {volume_count} deployable HFS volume(s)."
 
@@ -770,15 +853,96 @@ HFS_ON_DISK_NOT_MOUNTED_MESSAGE = (
 )
 
 
+DISK_NOT_READABLE_MESSAGE = "The device found the disk but could not read it."
+
+
+def _no_volume_listed_error(verdicts: Iterable[GptVerdict]) -> tuple[str, ErrorCode]:
+    """For disks MaSt lists without an HFS volume, by what `gpt show` found on
+    each. A table nobody could read says nothing about what the disk holds, so
+    its card offers no erase."""
+    verdicts = tuple(verdicts)
+    if verdicts and all(verdict.kind == "unreadable" for verdict in verdicts):
+        return DISK_NOT_READABLE_MESSAGE, ErrorCode.DEPLOY_DISK_NOT_USABLE
+    if any(verdict.kind == "apple_hfs" for verdict in verdicts):
+        return HFS_ON_DISK_NOT_MOUNTED_MESSAGE, ErrorCode.DEPLOY_DISK_NOT_MOUNTED
+    found = [text for text in (gpt_verdict_description(verdict) for verdict in verdicts) if text]
+    return " ".join([NO_HFS_PARTITION_MESSAGE, *dict.fromkeys(found)]), ErrorCode.DEPLOY_NO_HFS_PARTITION
+
+
+INTERNAL_DISK_FAILING_MESSAGE = (
+    "The internal disk's own health check (SMART) says it is failing, and the device cannot use it."
+)
+
+
+def internal_disk_error(state: DiskState) -> tuple[str, ErrorCode]:
+    """What an install that finds no usable disk says of the internal one."""
+    if state.reason == "not_listed" or state.disk is None:
+        return NO_INTERNAL_DISK_MESSAGE, ErrorCode.DEPLOY_INTERNAL_DISK_NOT_DETECTED
+    # Before the reason's own error, whose steps include a restart, Disk
+    # Repair or a wipe: the files come first on a disk that is failing.
+    if state.outcome == "failing" and state.failing == "smart":
+        return INTERNAL_DISK_FAILING_MESSAGE, ErrorCode.INTERNAL_DISK_FAILING
+    if state.reason == "seagate_failed":
+        return SEAGATE_FAILED_MESSAGE, ErrorCode.DISK_SEAGATE_FAILED
+    # Not "no HFS volume": its card would offer Wipe Internal Disk, which
+    # refuses this disk.
+    if state.reason == "size_misreported":
+        return size_misreported_message(state.disk.size_mib), ErrorCode.DISK_SIZE_MISREPORTED
+    if state.verdict is not None:
+        return _no_volume_listed_error([state.verdict])
+    if state.reason == "soft_disconnected":
+        return DISK_NOT_READABLE_MESSAGE, ErrorCode.DEPLOY_DISK_NOT_USABLE
+    return VOLUME_PROBLEM_ERRORS[state.reason]
+
+
+# What finding no usable volume says when the kernel's own errors explain it.
+_EXPLAINED_BY_DISK_ERRORS = frozenset({
+    ErrorCode.DEPLOY_NO_DISK_DETECTED,
+    ErrorCode.DEPLOY_NO_USB_DISK_DETECTED,
+    ErrorCode.DEPLOY_INTERNAL_DISK_NOT_DETECTED,
+    ErrorCode.DEPLOY_NO_HFS_PARTITION,
+    ErrorCode.DEPLOY_DISK_NOT_USABLE,
+    ErrorCode.DEPLOY_DISK_NOT_MOUNTED,
+    ErrorCode.DEPLOY_DISK_NOT_CONFIRMED,
+    ErrorCode.DEPLOY_DISK_NOT_WRITABLE,
+    ErrorCode.DEPLOY_DISK_READ_ONLY,
+})
+
+
+# Said of a full disk that also logged errors: they do not explain why it is
+# full, and the files on it come before making room.
+FULL_DISK_HAS_ERRORS = Summary(
+    "deploy.disk_errors",
+    "The device's disk reported errors it could not recover from, so it may be failing. Copy off the files you need.",
+)
+
+
+def _errors_of_its_disk(exc: DeviceError, evidence: DiskFailingEvidence) -> bool:
+    about = exc.disk if isinstance(exc, DeployDeviceError) else "unknown"
+    return bool(evidence.line) and (about == evidence.disk or "unknown" in (about, evidence.disk))
+
+
+def explained_by_disk_errors(exc: DeviceError, evidence: DiskFailingEvidence | None) -> DeviceError:
+    """The error of a disk choice that failed: the failing disk's own when
+    this boot's kernel errors explain it. The app asks about a failing disk
+    only once it has a disk to install on, so without this the errors would
+    go unsaid. One disk's errors do not explain another's problem."""
+    if evidence is None or exc.code not in _EXPLAINED_BY_DISK_ERRORS or not _errors_of_its_disk(exc, evidence):
+        return exc
+    failing = DiskFailingError((evidence.line,))
+    failing.__cause__ = exc
+    return failing
+
+
 def mast_no_volume_error(
     mast_discovery: MaStDiscoveryResult,
     *,
+    connection: SshConnection,
+    callbacks: OperationCallbacks,
     no_internal_disk: bool = False,
-    connection: SshConnection | None = None,
-    callbacks: OperationCallbacks | None = None,
 ) -> DeviceError:
-    """Why MaSt lists no HFS volume, as the code whose guidance fits. With the
-    SSH connection, `gpt show` (read-only) says what is on each disk itself:
+    """Why MaSt lists no HFS volume, as the code whose guidance fits.
+    `gpt show` (read-only) says what is on each disk itself:
     an Apple HFS partition MaSt does not list is deploy_disk_not_mounted, whose
     card at this stage (read_mast) says to wait and restart first and only
     then offers Wipe Internal Disk; the same code later in the install (a
@@ -788,41 +952,48 @@ def mast_no_volume_error(
     disk; the process list shows both (device.held_up), so it is read
     before any verdict whose card could offer the wipe. A failed or misreported disk keeps its own verdict,
     which offers none. A read that gave no list at all says nothing about any
-    disk (disks_unreadable)."""
+    disk (disks_unreadable). When a disk that belongs there is not listed, a
+    Time Capsule's internal disk or an Extreme's USB disk, the kernel's side
+    of it goes to telemetry (probe.read_disk_evidence_conn).
+
+    With an internal disk and a USB disk the finding is the internal one's
+    (internal_disk_error), the USB disk's verdict in its detail: a missing one
+    may be back after another start, and erasing the USB disk comes last."""
     disks = mast_discovery.disks
-    if disks:
-        failed = next((disk for disk in disks if seagate_disk_failed(disk)), None)
-        if failed is not None:
-            return DeployDeviceError(
-                SEAGATE_FAILED_MESSAGE, code=ErrorCode.DISK_SEAGATE_FAILED,
-                detail=f"{failed.device}: {failed.model or 'unknown model'}, {failed.size_mib} MiB",
-            )
-        # Not "no HFS volume": its card would offer Wipe Internal Disk, which
-        # refuses this disk.
-        misreported = next((disk for disk in disks if disk_size_misreported(disk)), None)
-        if misreported is not None:
-            return DeployDeviceError(
-                size_misreported_message(misreported.size_mib), code=ErrorCode.DISK_SIZE_MISREPORTED,
-                detail=f"{misreported.device}: {misreported.model or 'unknown model'}, {misreported.size_mib} MiB",
-            )
-    if connection is not None:
-        held = held_up(acpd.read_processes(connection), preflight=True)
-        if held is not None:
-            if callbacks is not None:
-                callbacks.debug(**held.fields)
-            return held_up_error(held)
+
+    def internal_state(table: GptVerdict | None = None) -> DiskState | None:
+        """None while only its partition table can tell."""
+        state = internal_disk_step(DiskEvidence(disks, model=internal_disk_model(no_internal_disk), table=table))
+        if not isinstance(state, DiskState):
+            return None
+        callbacks.update(internal_disk_state=state.reason)
+        return state
+
+    internal = internal_state()
+    if internal is not None and internal.wrong_size and (listed := internal.disk) is not None:
+        message, code = internal_disk_error(internal)
+        return DeployDeviceError(message, code=code, disk="internal",
+                                 detail=f"{listed.device}: {listed.model or 'unknown model'}, {listed.size_mib} MiB")
+    held = held_up(acpd.read_processes(connection), preflight=True)
+    if held is not None:
+        callbacks.debug(**held.fields)
+        return held_up_error(held)
     if disks is None:
         return disks_unreadable_error(mast_discovery, DeployDeviceError)
+    if not disks or internal is not None and internal.reason == "not_listed":
+        callbacks.debug(**read_disk_evidence_conn(connection, stop_at_failure=True))
     if disks:
-        verdicts = {disk.device: read_gpt_verdict_conn(connection, disk.device) for disk in disks} if connection else {}
-        if callbacks is not None and verdicts:
-            callbacks.debug(gpt_verdicts={device: {"kind": verdict.kind, "formats": list(verdict.formats)}
-                                          for device, verdict in verdicts.items()})
-        if any(verdict.kind == "apple_hfs" for verdict in verdicts.values()):
-            return DeployDeviceError(HFS_ON_DISK_NOT_MOUNTED_MESSAGE, code=ErrorCode.DEPLOY_DISK_NOT_MOUNTED)
-        found = [text for text in (gpt_verdict_description(verdict) for verdict in verdicts.values()) if text]
-        message = " ".join([no_hfs_partition_message(), *dict.fromkeys(found)])
-        return DeployDeviceError(message, code=ErrorCode.DEPLOY_NO_HFS_PARTITION)
+        verdicts = {disk.device: read_gpt_verdict_conn(connection, disk.device) for disk in disks}
+        internal = internal_state(next((verdicts[disk.device] for disk in disks if disk.builtin), None))
+        callbacks.debug(gpt_verdicts={device: {"kind": verdict.kind, "formats": list(verdict.formats)}
+                                      for device, verdict in verdicts.items()})
+        if internal is None:
+            message, code = _no_volume_listed_error(verdicts.values())
+            return DeployDeviceError(message, code=code, disk="usb" if no_internal_disk else "unknown")
+        usb = [verdicts[disk.device] for disk in disks if not disk.builtin]
+        message, code = internal_disk_error(internal)
+        return DeployDeviceError(message, code=code, disk="internal",
+                                 detail=f"USB disk: {_no_volume_listed_error(usb)[0]}" if usb else None)
     detail = mast_queries_detail(attempts=MAST_DISCOVERY_ATTEMPTS, delay_seconds=MAST_DISCOVERY_DELAY_SECONDS)
     if no_internal_disk:
         return DeployDeviceError(NO_USB_DISK_MESSAGE, code=ErrorCode.DEPLOY_NO_USB_DISK_DETECTED, detail=detail)
@@ -1099,12 +1270,8 @@ def pre_upload_action_message(action: RemoteAction) -> str | None:
 def resolve_deploy_artifact_paths(
     distribution_root,
     payload_family: str,
-    *,
-    resolver=None,
 ) -> DeployArtifactPaths:
-    if resolver is None:
-        resolver = resolve_payload_artifacts
-    resolved_artifacts = resolver(distribution_root, payload_family)
+    resolved_artifacts = resolve_payload_artifacts(distribution_root, payload_family)
     return DeployArtifactPaths(
         smbd=resolved_artifacts["smbd"].absolute_path,
         xattr_migrator=resolved_artifacts["xattr_migrator"].absolute_path,
@@ -1213,28 +1380,117 @@ def prepare_deploy_payload_context(
     )
 
 
+@dataclass
+class _VolumeSearch:
+    """What select_deploy_payload_home has found out about the volumes, and
+    how it tries them. Before the yes (`asking`) no volume is claimed or
+    written to, unless which disk to ask about depends on it: there is a USB
+    disk to turn to (`has_alternative`), and the mount table does not show the
+    volume to try working."""
+
+    connection: SshConnection
+    payload_dir_name: str
+    mount_wait_seconds: int
+    claims: VolumeClaims
+    asking: bool
+    has_alternative: bool
+    writable: Mapping[str, bool]
+    states: dict[str, VolumeState] = field(default_factory=dict)
+    checks: list[PayloadCandidateCheck] = field(default_factory=list)
+
+    def first_usable(
+        self, volumes: Sequence[MaStVolume], *, has_room: Callable[[MaStVolume], bool] | None = None,
+    ) -> PayloadHome | None:
+        """The first of `volumes`, in this order, that can be used; those tried
+        before are left out."""
+        left = [volume for volume in volumes if volume.volume_root not in self.states]
+        while left:
+            home = self._take(left)
+            if home is None:
+                return None
+            place = next((n for n, volume in enumerate(left) if volume.volume_root == home.volume_root), None)
+            if has_room is None or place is None or has_room(left[place]):
+                self.states[home.volume_root] = "usable"
+                return home
+            self.states[home.volume_root] = "full"
+            left = left[place + 1:]
+        return None
+
+    def _take(self, volumes: Sequence[MaStVolume]) -> PayloadHome | None:
+        first = volumes[0]
+        if self.asking and (not self.has_alternative or self.writable.get(first.volume_root, False)):
+            return PayloadHome(first.volume_root, first.device_path, self.payload_dir_name)
+        selection = select_payload_home_with_diagnostics_conn(
+            self.connection, tuple(volumes), self.payload_dir_name, wait_seconds=self.mount_wait_seconds, claims=self.claims)
+        self.checks.extend(selection.checks)
+        self.states.update({check.volume.volume_root: volume_after_test(check) for check in selection.checks})
+        return selection.payload_home
+
+
+def _disk_job_ended(connection: SshConnection, callbacks: OperationCallbacks) -> bool:
+    """Whether a disk was being formatted or checked just now, which can be why
+    no volume of it could be used. It is waited out; one that keeps running
+    stops the install (require_no_disk_check)."""
+    if not disk_jobs_running(acpd.read_processes(connection)):
+        return False
+    require_no_disk_check(connection, callbacks)
+    return True
+
+
 def select_deploy_payload_home(
     connection: SshConnection,
     *,
     dry_run: bool,
     payload_dir_name: str,
-    mount_wait_seconds: int,
-    claims: VolumeClaims,
     callbacks: OperationCallbacks | None = None,
-    wait_for_mast_volumes: Callable[..., MaStDiscoveryResult] | None = None,
-    select_payload_home: Callable[..., PayloadHomeSelection] | None = None,
-    no_internal_disk: bool = False,
-) -> PayloadHome:
+    **choosing: Any,
+) -> PayloadDiskChoice:
+    """Wait for the disks, then pick the first volume that can be used
+    (_choose_payload_disk). A disk that was being formatted or checked is
+    looked at again once that has ended, before anything is said about it."""
     callbacks = callbacks or OperationCallbacks()
     if dry_run:
-        return build_dry_run_payload_home(payload_dir_name)
+        return PayloadDiskChoice(build_dry_run_payload_home(payload_dir_name))
+    try:
+        choice = _choose_payload_disk(connection, payload_dir_name=payload_dir_name, callbacks=callbacks, **choosing)
+    except DeployDeviceError as exc:
+        if exc.code not in _EXPLAINED_BY_DISK_ERRORS or not _disk_job_ended(connection, callbacks):
+            raise
+    else:
+        if not choice.replaces_internal or not _disk_job_ended(connection, callbacks):
+            return choice
+    return _choose_payload_disk(connection, payload_dir_name=payload_dir_name, callbacks=callbacks, **choosing)
 
+
+def _choose_payload_disk(
+    connection: SshConnection,
+    *,
+    payload_dir_name: str,
+    mount_wait_seconds: int,
+    claims: VolumeClaims,
+    callbacks: OperationCallbacks,
+    no_internal_disk: bool = False,
+    asking: bool = False,
+    usb_agreed: Callable[[str], bool] | None = None,
+    logged: DiskFailingEvidence | None = None,
+    has_room: Callable[[MaStVolume], bool] | None = None,
+) -> PayloadDiskChoice:
+    """The internal disk's volume, then the USB volume a yes was given for, the
+    one holding this install, and the others in Apple's order; a failing
+    internal disk comes after the one holding this install. The caller asks
+    before it installs on a USB disk in place of an internal one
+    (PayloadDiskChoice.needs_question).
+    `asking` and `usb_agreed`: the app's two runs (services.payload_disk).
+    `logged`: this boot's disk errors, of any disk. `has_room`: whether the
+    install fits on a mounted volume, asked of the internal disk when there is
+    a USB disk to turn to."""
     mast_discovery = storage_service.wait_for_mast_volumes_with_diagnostics(
         connection,
         callbacks=callbacks,
         attempts=MAST_DISCOVERY_ATTEMPTS,
         delay_seconds=MAST_DISCOVERY_DELAY_SECONDS,
-        wait_for_mast_volumes=wait_for_mast_volumes,
+        expect_internal=not no_internal_disk,
+        usb_agreed=usb_agreed,
     )
     disks = mast_discovery.disks
     if disks is None:
@@ -1246,39 +1502,93 @@ def select_deploy_payload_home(
         storage_service.require_no_in_memory_volumes(
             connection, callbacks, disks=disks, error=DeployDeviceError,
         )
-    if not mast_discovery.volumes:
-        callbacks.debug(mast_disk_inventory=mast_disk_inventory_debug_summary(disks or ()))
+    volumes = mast_discovery.volumes
+    if not volumes:
+        if disks is not None:
+            callbacks.debug(mast_disk_inventory=mast_disk_inventory_debug_summary(disks))
         raise mast_no_volume_error(
             mast_discovery, no_internal_disk=no_internal_disk, connection=connection, callbacks=callbacks,
         )
 
     callbacks.stage("select_payload_home")
-    if select_payload_home is None:
-        select_payload_home = select_payload_home_with_diagnostics_conn
-    selection = select_payload_home(
-        connection,
-        mast_discovery.volumes,
-        payload_dir_name,
-        wait_seconds=mount_wait_seconds,
-        claims=claims,
+    internal_volumes = tuple(volume for volume in volumes if volume.builtin)
+    usb_volumes = tuple(volume for volume in volumes if not volume.builtin)
+
+    def agreed(volume: MaStVolume) -> bool:
+        return usb_agreed is not None and usb_agreed(volume.adisk_uuid)
+
+    # The USB volume this install lives on is known without mounting any: Apple's
+    # diskd lets a disk sleep, and another must not take its place, nor the user
+    # be asked whether to move to the disk Samba is already on.
+    copies = read_payload_copies_conn(connection, volumes, look=False) if usb_volumes else PayloadCopies()
+    installed = frozenset(volume.volume_root for volume in usb_volumes if copies.holds(volume))
+    if usb_volumes and not copies.volume_uuid:
+        # An install that names no volume: the smb.conf the manager wrote names
+        # its disk. There is none when Samba never started this boot.
+        running = read_runtime_payload_dir_conn(connection) or ""
+        installed = frozenset(
+            volume.volume_root for volume in usb_volumes if running.startswith(volume.volume_root + "/"))
+    search = _VolumeSearch(
+        connection, payload_dir_name, mount_wait_seconds, claims,
+        asking=asking, has_alternative=bool(usb_volumes) and not no_internal_disk, writable=copies.writable or {},
     )
-    callbacks.debug(
-        mast_candidate_checks=_best_effort_debug_summary(
-            payload_candidate_checks_debug_summary,
-            selection.checks,
-        ),
-    )
-    if selection.payload_home is None:
-        volume_count = len(mast_discovery.volumes)
-        # One code per cause: the app shows its own text for each code.
-        if any(check.mounted for check in selection.checks):
-            message, code = NO_WRITABLE_VOLUME_MESSAGE, ErrorCode.DEPLOY_DISK_NOT_WRITABLE
-        elif any(check.mount.present for check in selection.checks):
-            message, code = UNCONFIRMED_VOLUME_MESSAGE, ErrorCode.DEPLOY_DISK_NOT_CONFIRMED
-        else:
-            message, code = NO_MOUNTED_VOLUME_MESSAGE, ErrorCode.DEPLOY_DISK_NOT_MOUNTED
-        raise DeployDeviceError(message, code=code, detail=mast_volumes_detail(volume_count))
-    return selection.payload_home
+    evidence = DiskEvidence(
+        disks, model=internal_disk_model(no_internal_disk), errors=logged is not None and logged.internal_disk_errors)
+    home: PayloadHome | None = None
+    if internal_volumes and usb_volumes and internal_disk_failing(evidence):
+        # Samba is not moved from the USB disk it lives on to a failing one.
+        home = search.first_usable([volume for volume in usb_volumes if volume.volume_root in installed])
+    stays_on_usb = home is not None
+    if home is None:
+        home = search.first_usable(internal_volumes, has_room=has_room if usb_volumes else None)
+    if home is None and usb_volumes:
+        # A stable sort: Apple's order within each group.
+        home = search.first_usable(sorted(
+            usb_volumes, key=lambda volume: (not agreed(volume), volume.volume_root not in installed)))
+    if search.checks:
+        callbacks.debug(mast_candidate_checks=_best_effort_debug_summary(payload_candidate_checks_debug_summary, search.checks))
+    tested = {check.volume.volume_root for check in search.checks}
+    states = search.states
+    if stays_on_usb:
+        # Nobody tried it, and it was not turned down for a volume's sake.
+        states = {**{volume.volume_root: "usable" for volume in internal_volumes}, **states}
+    chosen = next((volume for volume in volumes if home is not None and volume.volume_root == home.volume_root), None)
+    internal = settle_internal_disk_conn(connection, replace(evidence, volumes=states))
+    if internal is not None and (not internal.usable or any(volume.volume_root in tested for volume in internal_volumes)):
+        callbacks.update(internal_disk_state=internal.reason)
+    if home is None:
+        raise _no_usable_volume_error(internal, states, usb_volumes, no_internal_disk=no_internal_disk)
+    choice = PayloadDiskChoice(
+        home, chosen, internal, usb_volumes, installed,
+        moves=chosen is not None and copies.holds(chosen) is False,
+        usb_agreed=any(agreed(volume) for volume in usb_volumes))
+    if chosen is not None:
+        callbacks.update(payload_disk="internal" if chosen.builtin else "usb")
+    if not choice.needs_question:
+        callbacks.update(usb_question="not_needed")
+    return choice
+
+
+def _no_usable_volume_error(
+    internal: DiskState | None, tested: Mapping[str, VolumeState], usb_volumes: Sequence[MaStVolume], *,
+    no_internal_disk: bool,
+) -> DeployDeviceError:
+    """Every volume was tried and none can be used. About the internal disk,
+    where Samba belongs; about the USB disk when there is no internal one, or
+    only a new disk would help. With both, the detail says which disk the error
+    is about, and what is wrong with the other."""
+    detail = mast_volumes_detail(len(tested))
+    usb = [tested[volume.volume_root] for volume in usb_volumes if volume.volume_root in tested]
+    if internal is None or internal.outcome == "replace":
+        message, code = VOLUME_PROBLEM_ERRORS[best_volume(usb or tested.values())]
+        if internal is not None:
+            detail += f" The error is about the USB disk. Internal disk: {internal_disk_error(internal)[0]}"
+        return DeployDeviceError(message, code=code, detail=detail,
+                                 disk="usb" if no_internal_disk or internal is not None else "unknown")
+    if usb:
+        detail += f" The error is about the internal disk. USB disk: {VOLUME_PROBLEM_ERRORS[best_volume(usb)][0]}"
+    message, code = internal_disk_error(internal)
+    return DeployDeviceError(message, code=code, detail=detail, disk="internal")
 
 
 def prepare_deployment_plan(
@@ -1292,59 +1602,85 @@ def prepare_deployment_plan(
     wait_after_reboot: bool = True,
     rsync_enabled: bool = False,
     callbacks: OperationCallbacks | None = None,
-    resolver=None,
-    wait_for_mast_volumes: Callable[..., MaStDiscoveryResult] | None = None,
-    select_payload_home: Callable[..., PayloadHomeSelection] | None = None,
-    build_plan=None,
     artifacts: DeployArtifactPaths | None = None,
+    asking: bool = False,
+    usb_agreed: Callable[[str], bool] | None = None,
+    disk_errors: DiskFailingEvidence | None = None,
 ) -> PreparedDeployPlan:
     if artifacts is None:
-        artifacts = resolve_deploy_artifact_paths(
-            distribution_root,
-            payload_context.payload_family,
-            resolver=resolver,
-        )
+        artifacts = resolve_deploy_artifact_paths(distribution_root, payload_context.payload_family)
     claims = VolumeClaims()
-    payload_home = select_deploy_payload_home(
-        connection,
-        dry_run=dry_run,
-        payload_dir_name=payload_dir_name,
-        mount_wait_seconds=mount_wait_seconds,
-        callbacks=callbacks,
-        wait_for_mast_volumes=wait_for_mast_volumes or storage_service.wait_for_mast_volumes_conn,
-        select_payload_home=select_payload_home or select_payload_home_with_diagnostics_conn,
-        no_internal_disk=device_has_no_internal_disk(payload_context.compatibility),
-        claims=claims,
-    )
-    if callbacks is not None:
-        callbacks.stage("build_deployment_plan")
-    if build_plan is None:
-        build_plan = build_deployment_plan
-    plan = build_plan(
-        connection.host,
-        payload_home,
-        artifacts.smbd,
-        xattr_migrator_path=artifacts.xattr_migrator,
-        rsync_path=artifacts.rsync,
-        service_path=artifacts.service,
-        rsync_enabled=rsync_enabled,
-        startup_mode=payload_context.startup_mode,
-        apple_mount_wait_seconds=mount_wait_seconds,
-        wait_after_reboot=wait_after_reboot,
-        payload_held=claims.holds(payload_home.volume_root),
-    )
-    if callbacks is not None:
-        callbacks.debug(
-            payload_volume_root=plan.volume_root,
-            payload_device_path=plan.device_path,
-            payload_dir=plan.payload_dir,
+    say = callbacks or OperationCallbacks()
+
+    def plan_for(home: PayloadHome) -> DeploymentPlan:
+        return build_deployment_plan(
+            connection.host,
+            home,
+            artifacts.smbd,
+            xattr_migrator_path=artifacts.xattr_migrator,
+            rsync_path=artifacts.rsync,
+            service_path=artifacts.service,
+            rsync_enabled=rsync_enabled,
+            startup_mode=payload_context.startup_mode,
+            apple_mount_wait_seconds=mount_wait_seconds,
+            wait_after_reboot=wait_after_reboot,
+            payload_held=claims.holds(home.volume_root),
         )
+
+    full: list[Summary] = []
+
+    def has_room(volume: MaStVolume) -> bool:
+        # The programs are nearly all of the install; what it generates fits
+        # in the margin. The check after the yes has the exact figures.
+        room = _payload_room(
+            connection, plan_for(PayloadHome(volume.volume_root, volume.device_path, payload_dir_name)),
+            [f"{volume.volume_root}/{name}" for name in sorted(legacy_payload_names(payload_dir_name, ""))],
+            {BINARY_SMBD_SOURCE: artifacts.smbd, BINARY_RSYNC_SOURCE: artifacts.rsync},
+            read_volume_space_conn)
+        line = _no_room(room, volume.name or volume.volume_root, say)
+        if line is not None:
+            full.append(line)
+        return line is None
+
+    try:
+        disk = select_deploy_payload_home(
+            connection,
+            dry_run=dry_run,
+            payload_dir_name=payload_dir_name,
+            mount_wait_seconds=mount_wait_seconds,
+            callbacks=callbacks,
+            no_internal_disk=device_has_no_internal_disk(payload_context.compatibility),
+            claims=claims,
+            asking=asking,
+            usb_agreed=usb_agreed,
+            logged=disk_errors,
+            has_room=has_room,
+        )
+    except DeviceError as exc:
+        if exc.code == ErrorCode.DEPLOY_DISK_FULL and disk_errors is not None and _errors_of_its_disk(exc, disk_errors):
+            full.append(FULL_DISK_HAS_ERRORS)
+        for line in full:
+            say.message(line)
+        raise explained_by_disk_errors(exc, disk_errors)
+    if not disk.usb_agreed:
+        # Once: a yes to the USB disk was given with these lines in the log.
+        for line in full:
+            say.message(line)
+    payload_home = disk.payload_home
+    say.stage("build_deployment_plan")
+    plan = plan_for(payload_home)
+    say.debug(
+        payload_volume_root=plan.volume_root,
+        payload_device_path=plan.device_path,
+        payload_dir=plan.payload_dir,
+    )
     return PreparedDeployPlan(
         payload_context=payload_context,
         artifacts=artifacts,
         payload_home=payload_home,
         plan=plan,
         volume_claims=claims,
+        disk=disk,
     )
 
 
@@ -1458,16 +1794,21 @@ def wait_for_previous_migration(
                           phase=phase, outcome="finished")
 
 
-def _require_payload_volume(payload_home: PayloadHome, volumes: Sequence[MaStVolume]) -> MaStVolume:
-    """The volume the install goes on, whose UUID the Flash config gets. Stops,
-    before anything on the device changes, when it is not listed any more."""
-    for volume in volumes:
-        if volume.volume_root == payload_home.volume_root:
-            return volume
-    raise DeployDeviceError(
-        CHOSEN_VOLUME_GONE_MESSAGE, code=ErrorCode.DEPLOY_DISK_CHANGED,
-        detail=f"{payload_home.volume_root} is not in the new list",
-    )
+def _require_chosen_volume(
+    disk: PayloadDiskChoice, volumes: Sequence[MaStVolume], *, changed: bool = False,
+) -> MaStVolume:
+    """Stop when the volume picked is gone or another one took its name: a
+    disk unplugged while the question was open, or an internal disk that came
+    back and took a USB disk's dkN. Checked before anything on the device
+    changes, and again (`changed`) once Samba is stopped, before the migration
+    and the uploads write to the volume."""
+    picked = disk.volume
+    assert picked is not None  # only a dry run has none, and it installs nothing
+    if any((volume.adisk_uuid, volume.volume_root) == (picked.adisk_uuid, picked.volume_root) for volume in volumes):
+        return picked
+    message, code = ((PAYLOAD_VOLUME_UNMOUNTED_MESSAGE, ErrorCode.DEPLOY_DISK_NOT_MOUNTED) if changed
+                     else (CHOSEN_VOLUME_GONE_MESSAGE, ErrorCode.DEPLOY_DISK_CHANGED))
+    raise DeployDeviceError(message, code=code, detail=f"{picked.volume_root} ({picked.name}) is not in the new list")
 
 
 def upload_and_verify_deployment_payload(
@@ -1528,8 +1869,12 @@ def upload_and_verify_deployment_payload(
     # Before the inventory, so it sees what that migration left behind.
     wait_for_previous_migration(connection, callbacks=callbacks)
     callbacks.stage("inventory_legacy_metadata")
-    inventory = inventory_metadata(connection, plan, claims=claims)
-    payload_volume = _require_payload_volume(payload_home, inventory.volumes)
+    skip_internal = prepared_plan.disk.leaves_internal_alone
+    inventory = inventory_metadata(connection, plan, claims=claims, skip_internal=skip_internal)
+    chosen_volume = _require_chosen_volume(prepared_plan.disk, inventory.volumes)
+    internal = prepared_plan.disk.internal
+    if skip_internal and internal is not None and internal.disk is not None and usable_partitions(internal.disk):
+        callbacks.message(INTERNAL_METADATA_LEFT)
     callbacks.debug(legacy_tdb_paths=[item["path"] for item in inventory.candidates],
                     legacy_unavailable_roots=inventory.unavailable)
     # Kept and skipped paths are shown inside their shares, as a Mac sees them.
@@ -1768,7 +2113,7 @@ def upload_and_verify_deployment_payload(
         config,
         payload_home,
         payload=payload_record(
-            volume_uuid=payload_volume.adisk_uuid, builtin=payload_volume.builtin, smbd_path=plan.smbd_path,
+            volume_uuid=chosen_volume.adisk_uuid, builtin=chosen_volume.builtin, smbd_path=plan.smbd_path,
             rsync_path=plan.rsync_path),
         telemetry_enabled=runtime_config.telemetry_enabled,
         rsync_enabled=runtime_config.rsync_enabled,
@@ -1826,7 +2171,8 @@ def upload_and_verify_deployment_payload(
         # A legacy writer could create its first TDB between the initial
         # inventory and shutdown. Probe again now that writers are stopped;
         # old configuration and payload software are still available.
-        inventory = inventory_metadata(connection, plan, claims=claims)
+        inventory = inventory_metadata(connection, plan, claims=claims, skip_internal=skip_internal)
+        _require_chosen_volume(prepared_plan.disk, inventory.volumes, changed=True)
         callbacks.debug(legacy_tdb_paths=[item["path"] for item in inventory.candidates],
                         legacy_unavailable_roots=inventory.unavailable)
 

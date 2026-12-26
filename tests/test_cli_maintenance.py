@@ -22,6 +22,7 @@ from timecapsulesmb.services.runtime import AIRPORT_ADMIN_PASSWORD_REJECTED_MESS
 from timecapsulesmb.core.config import MANAGED_PAYLOAD_DIR_NAME
 from timecapsulesmb.device.probe import ProbeResult, SshAccessStatus
 from timecapsulesmb.device.storage import MaStDiskSnapshot, MaStPartitionSnapshot, MaStVolume
+from timecapsulesmb.device.wipe import GptVerdict
 from timecapsulesmb.deploy.commands import (
     RunScriptAction,
     render_remote_action,
@@ -32,7 +33,6 @@ from timecapsulesmb.deploy.planner import build_uninstall_plan
 from timecapsulesmb.deploy.verify import VerificationResult
 
 from tests import disk_lists
-
 from tests.cli_support import AUTH_FAILED_CLI_STEPS, CliTestCase, FakeCommandContext
 from tests.device_ps import stuck_stop_output
 from tests.reboot_support import FakeInstalledRuntime, acp_password_answer, ssh_off_connect
@@ -78,6 +78,9 @@ class CliMaintenanceTests(CliTestCase):
     ) -> SimpleNamespace:
         mounted = mounted_volumes if mounted_volumes is not None else (self._mast_volume("dk2"),)
         read = read_volumes if read_volumes is not None else mounted
+        # An Extreme, asked only when no internal disk is listed.
+        stack.enter_context(mock.patch("timecapsulesmb.device.disk_state.probe_remote_airport_identity_conn",
+                                       return_value=mock.Mock(model="AirPort7,120", syap=None)))
         return SimpleNamespace(
             read_mast_list_conn=stack.enter_context(mock.patch(
                 "timecapsulesmb.services.storage.read_mast_list_conn", return_value=disk_lists.list_with(*read))),
@@ -818,16 +821,17 @@ class CliMaintenanceTests(CliTestCase):
         mounted = "Removed the managed payload from the mounted disks, the flash hooks, and runtime state."
         others = "Removed the managed payload from the other disks, the flash hooks, and runtime state."
         internal, usb = "/Volumes/dk2/.samba4", "/Volumes/dk5/.samba4"
-        unread = maintenance_service.UNINSTALL_DISKS_UNREAD
+        missing, unread = maintenance_service.UNINSTALL_INTERNAL_DISK_MISSING, maintenance_service.UNINSTALL_DISKS_UNREAD
         for name, payload_dirs, unreached, refused, expected in (
             ("every disk", [usb], (), [], everything),
+            ("no internal disk", [usb], (missing,), [], mounted + remains),
             ("no list of disks", [usb], (unread,), [], mounted + remains),
             ("no list of disks and none mounted", [], (unread,), [], no_disk + remains),
             ("no disk at all", [], (), [], no_disk),
             ("one of two disks refused", [internal, usb], (), [internal], others),
             ("the only disk refused", [usb], (), [usb], no_disk),
             ("both disks refused", [internal, usb], (), [internal, usb], no_disk),
-            ("one refused, others out of reach", [usb], (unread,), [usb], no_disk + remains),
+            ("one refused, one out of reach", [usb], (missing,), [usb], no_disk + remains),
         ):
             output = io.StringIO()
             plan = replace(
@@ -1320,6 +1324,62 @@ class CliMaintenanceTests(CliTestCase):
         self.assertIn("HFS volumes:", text)
         self.assertIn("2. /dev/dk5 on /Volumes/dk5 (External, external)", text)
         self.assertIn("HFS volume: /dev/dk5 on /Volumes/dk5", text)
+
+    def test_fsck_asks_before_a_lone_usb_volume_when_the_internal_disk_is_out(self) -> None:
+        for args, asked, message in ((["--no-reboot"], True, None), (["--yes", "--no-reboot"], False, "--volume dk5"),
+                                     (["--volume", "dk5", "--no-reboot"], False, None)):
+            output = io.StringIO()
+            with self.subTest(args=args), ExitStack() as stack:
+                stack.enter_context(mock.patch("timecapsulesmb.cli.fsck.load_env_config",
+                                               return_value=self.make_app_config(self.make_valid_env())))
+                self._patch_mast_volume_flow(stack, "fsck", mounted_volumes=(self._mast_volume("dk5", builtin=False),))
+                stack.enter_context(mock.patch("timecapsulesmb.device.disk_state.probe_remote_airport_identity_conn",
+                                               return_value=mock.Mock(model="AirPortTimeCapsule8,119", syap=None)))
+                stack.enter_context(mock.patch("builtins.input", side_effect=["1", "n"] if asked else ["n"]))
+                repair = stack.enter_context(mock.patch("timecapsulesmb.services.maintenance.run_ssh"))
+                with redirect_stdout(output):
+                    if message is None:
+                        fsck.main(args)
+                    else:
+                        with self.assertRaises(SystemExit) as stopped:
+                            fsck.main(args)
+                        self.assertIn(message, str(stopped.exception))
+                repair.assert_not_called()
+                self.assertEqual("1. /dev/dk5 on /Volumes/dk5" in output.getvalue(), asked)
+                self.assertEqual("cannot use the device's internal disk" in output.getvalue(), asked)
+
+    def test_fsck_names_what_may_bring_the_internal_disk_back_the_cli_way(self) -> None:
+        # With nothing to repair the reason is all there is to say.
+        usb = self._mast_volume("dk5", builtin=False)
+        back, wipe = "Unplugging the device for 10 seconds", "`tcapsule wipe-internal-disk` formats it"
+        for name, mounted, disks, advice in (
+            ("did not mount", (usb,), (disk_lists.INTERNAL, disk_lists.USB), back),
+            ("blank", (usb,), (disk_lists.INTERNAL_BLANK, disk_lists.USB), wipe),
+            ("nothing listed, blank", (), (disk_lists.INTERNAL_BLANK,), wipe),
+        ):
+            output = io.StringIO()
+            with self.subTest(name), ExitStack() as stack:
+                stack.enter_context(mock.patch("timecapsulesmb.cli.fsck.load_env_config",
+                                               return_value=self.make_app_config(self.make_valid_env())))
+                flow = self._patch_mast_volume_flow(stack, "fsck", mounted_volumes=mounted)
+                flow.read_mast_list_conn.return_value = disk_lists.read_of(*disks)
+                stack.enter_context(mock.patch("timecapsulesmb.device.disk_state.read_gpt_verdict_conn",
+                                               return_value=GptVerdict("blank")))
+                stack.enter_context(mock.patch("builtins.input", side_effect=["1", "n"]))
+                repair = stack.enter_context(mock.patch("timecapsulesmb.services.maintenance.run_ssh"))
+                with redirect_stdout(output):
+                    if mounted:
+                        fsck.main(["--no-reboot"])
+                        said = output.getvalue()
+                        self.assertIn("1. /dev/dk5 on /Volumes/dk5", said)
+                    else:
+                        with self.assertRaises(SystemExit) as stopped:
+                            fsck.main(["--no-reboot"])
+                        said = str(stopped.exception)
+                        self.assertTrue(said.startswith("no HFS volumes found. "))
+                repair.assert_not_called()
+                self.assertIn(advice, said)
+                self.assertNotIn("“Wipe Internal Disk”", said)
 
     def test_fsck_repairs_a_volume_that_does_not_mount(self) -> None:
         # Checkup sends the user here for one, and damage may be why it does not.

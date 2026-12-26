@@ -151,6 +151,13 @@
 "confirm.deploy.disk_unreadable.action" = "Trotzdem installieren";
 "confirm.deploy.disk_unreadable.message" = "Die Festplatte des Geräts konnte die TimeCapsuleSMB-Dateien nicht oder nur zu langsam lesen; sie fällt möglicherweise aus. Kopieren Sie zuerst die Dateien, die Sie brauchen. Versuchen Sie dann, das Gerät im AirPort-Dienstprogramm neu zu starten, oder trennen Sie es 10 Sekunden lang vom Strom und schließen Sie es wieder an. Führen Sie danach die „Überprüfung“ aus, um zu sehen, ob die Fehler wieder auftreten. Das AirPort-Dienstprogramm zeigt die Festplatte möglicherweise trotzdem als in Ordnung an. Eine Installation behebt das nicht. Trotzdem installieren?";
 "confirm.deploy.disk_unreadable.title" = "Die Festplatte fällt möglicherweise aus";
+"confirm.deploy.disk_failing_smart.action" = "Trotzdem installieren";
+"confirm.deploy.disk_failing_smart.message" = "Laut ihrer eigenen Zustandsprüfung (SMART) fällt die interne Festplatte aus. Kopieren Sie zuerst die Dateien, die Sie brauchen, und ersetzen Sie dann die Festplatte. Eine Installation behebt das nicht. Trotzdem installieren?";
+"confirm.deploy.disk_failing_smart.title" = "Die Festplatte meldet, dass sie ausfällt";
+"confirm.deploy.usb_disk.action" = "Auf USB-Festplatte installieren";
+"confirm.deploy.usb_disk.disk_errors" = "Diese USB-Festplatte fällt möglicherweise aus: Das Gerät hat Fehler auf ihr gemeldet.";
+"confirm.deploy.usb_disk.message" = "Stattdessen auf der USB-Festplatte „%@“ installieren? Die Dateifreigabe funktioniert nicht mehr, sobald diese Festplatte abgezogen wird. Während der Installation startet das Gerät neu.";
+"confirm.deploy.usb_disk.title" = "Auf einer USB-Festplatte installieren?";
 "confirm.fsck.no_reboot.action" = "fsck ausführen";
 "confirm.fsck.no_reboot.message" = "fsck auf dem ausgewählten HFS-Volume ausführen? Auf einer großen Festplatte kann das eine Stunde oder länger dauern. Trennen Sie die Time Capsule nicht vom Strom, bis der Vorgang abgeschlossen ist.";
 "confirm.fsck.no_reboot.title" = "Festplattenreparatur ausführen?";
@@ -403,7 +410,12 @@
 "backend.summary.activation_completed" = "NetBSD-4-Aktivierung abgeschlossen.";
 "backend.summary.configuration_saved" = "Konfiguration gespeichert und SSH-Authentifizierung geprüft.";
 "backend.summary.deploy_completed" = "Samba-Installation oder -Aktualisierung abgeschlossen.";
+"backend.summary.deploy.back_to_internal" = "Samba zieht von der USB-Festplatte zurück auf die interne Festplatte.";
+"backend.summary.deploy.usb_disk_chosen" = "Die Installation verwendet die USB-Festplatte „%@“.";
+"backend.summary.deploy.usb_disk_instead" = "Die interne Festplatte konnte nicht verwendet werden, daher verwendet die Installation die USB-Festplatte „%@“.";
+"backend.summary.deploy.internal_disk_back" = "Die interne Festplatte kann wieder verwendet werden, daher verwendet die Installation sie statt der USB-Festplatte.";
 "backend.summary.deploy.old_copy_left" = "Dateien einer älteren Kopie von TimeCapsuleSMB sind auf „%@“ verblieben. Das Gerät verwendet diese Kopie nicht.";
+"backend.summary.deploy.internal_metadata_left" = "Die Installation verwendet die interne Festplatte nicht, daher werden Mac-Metadaten, die eine ältere Version möglicherweise dort gespeichert hat, nicht migriert. Eine Installation, die diese Festplatte verwendet, migriert sie.";
 "backend.summary.doctor_checks_passed" = "Diagnoseprüfungen bestanden.";
 "backend.summary.doctor_found_fatal" = "Bei der Diagnose wurden ein oder mehrere schwerwiegende Probleme gefunden.";
 "backend.summary.flash_backup_saved" = "Flash-Sicherung unter %@ gespeichert.";
@@ -422,6 +434,7 @@
 "backend.summary.migration.skipped_path" = "  %@";
 "backend.summary.migration.unreadable_folder" = "Das Gerät konnte diesen Ordner nicht lesen: %@";
 "backend.summary.deploy.disk_space" = "„%1$@“ hat %2$@ MB frei, und die Installation braucht etwa %3$@ MB.";
+"backend.summary.deploy.disk_errors" = "Die Festplatte des Geräts hat Fehler gemeldet, die sie nicht beheben konnte; sie fällt möglicherweise aus. Kopieren Sie die Dateien, die Sie brauchen.";
 "backend.summary.migration.waiting_for_previous" = "Warten, bis die Metadaten-Migration einer früheren Installation abgeschlossen ist...";
 "backend.summary.flash_write_not_needed" = "Schreiben in den Flash-Speicher war nicht erforderlich.";
 "backend.summary.fsck_completed" = "Festplattenreparatur mit fsck abgeschlossen.";
@@ -439,6 +452,8 @@
 "backend.summary.uninstall_completed" = "Deinstallation abgeschlossen.";
 "backend.summary.uninstall_unverified" = "Deinstallation ohne Überprüfung nach dem Neustart abgeschlossen.";
 "backend.summary.uninstall_disks_unread" = "Das Gerät hat seine Liste der Festplatten nicht zurückgegeben, daher sind auf einer nicht eingebundenen Festplatte möglicherweise noch Dateien von TimeCapsuleSMB vorhanden. Eine spätere Deinstallation entfernt sie.";
+"backend.summary.uninstall_internal_disk_missing" = "Das Gerät konnte seine interne Festplatte nicht verwenden, daher sind darauf möglicherweise noch Dateien von TimeCapsuleSMB vorhanden. Eine spätere Deinstallation entfernt sie, sobald die Festplatte wieder verfügbar ist.";
+"backend.summary.uninstall_disks_not_mounted" = "Auf „%@“ sind möglicherweise noch Dateien von TimeCapsuleSMB vorhanden, weil das Einbinden fehlgeschlagen ist. Eine spätere Deinstallation entfernt sie.";
 "backend.summary.uninstall_files_left" = "Auf „%@“ sind noch Dateien von TimeCapsuleSMB vorhanden: Die Festplatte hat das Löschen verweigert. Das Gerät verwendet sie nicht mehr.";
 "backend.summary.update_required" = "Update erforderlich.";
 "backend.summary.version_metadata_unavailable" = "Versionsmetadaten sind nicht verfügbar.";
@@ -629,6 +644,13 @@
 "maintenance.completion.wipe_disk" = "Neuformatierung abgeschlossen";
 "maintenance.fsck.no_volumes" = "Suchen Sie vor der Planung einer Festplattenreparatur nach Volumes.";
 "maintenance.fsck.not_mounted" = "Nicht eingebunden";
+"internal_disk_out.failing" = "Die interne Festplatte hat Fehler gemeldet, die sie nicht beheben konnte; sie fällt möglicherweise aus. Kopieren Sie zuerst die Dateien, die Sie brauchen.";
+"internal_disk_out.failing_smart" = "Laut ihrer eigenen Zustandsprüfung (SMART) fällt die interne Festplatte aus. Kopieren Sie zuerst die Dateien, die Sie brauchen, und ersetzen Sie dann die Festplatte.";
+"internal_disk_out.format" = "Auf der internen Festplatte des Geräts gibt es keinen Datenträger, den TimeCapsuleSMB verwenden kann. Starten Sie zuerst das Gerät neu und versuchen Sie es noch einmal. Wenn das nicht hilft und die Festplatte nichts enthält, was Sie brauchen, wird sie mit „Interne Festplatte neu formatieren“ formatiert.";
+"internal_disk_out.full" = "Die interne Festplatte des Geräts ist voll. Löschen Sie Dateien, die Sie nicht mehr brauchen, oder ältere Time Machine-Backups von der Festplatte, und führen Sie dann „Samba installieren / aktualisieren“ erneut aus.";
+"internal_disk_out.repair" = "Das Gerät hat seine interne Festplatte schreibgeschützt eingebunden, daher kann TimeCapsuleSMB sie nicht verwenden. Die „Festplattenreparatur“ kann sie möglicherweise wieder nutzbar machen.";
+"internal_disk_out.replace" = "Die interne Festplatte des Geräts ist ausgefallen und muss ersetzt werden.";
+"internal_disk_out.restart" = "TimeCapsuleSMB kann die interne Festplatte des Geräts zurzeit nicht verwenden. Wenn Sie das Gerät 10 Sekunden lang vom Strom trennen und wieder anschließen, ist die Festplatte danach möglicherweise wieder verfügbar.";
 "maintenance.wipe_disk.format.apfs" = "APFS";
 "maintenance.wipe_disk.format.basic_data" = "exFAT oder NTFS";
 "maintenance.wipe_disk.format.fat32" = "FAT32";
@@ -774,7 +796,6 @@
 "backend.recovery.step.Check available free space." = "Prüfen Sie den verfügbaren freien Speicherplatz.";
 "backend.recovery.step.Check boot logs from the CLI if the checkup still fails." = "Wenn die Überprüfung weiterhin fehlschlägt, prüfen Sie die Startprotokolle über die Befehlszeile.";
 "backend.recovery.step.Check that the IP address is the Time Capsule or AirPort address." = "Prüfen Sie, ob die IP-Adresse die Time Capsule- oder AirPort-Adresse ist.";
-"backend.recovery.step.Check that the disk is connected and seated." = "Prüfen Sie, ob die Festplatte angeschlossen ist und richtig sitzt.";
 "backend.recovery.step.Check that the name matches the one AirPort Utility shows, spaces and punctuation included." = "Prüfen Sie, ob der Name genau dem entspricht, den das AirPort-Dienstprogramm anzeigt, einschließlich Leerzeichen und Satzzeichen.";
 "backend.recovery.step.Check the detected model and OS." = "Prüfen Sie das erkannte Modell und Betriebssystem.";
 "backend.recovery.step.Check the disk is installed and formatted HFS." = "Prüfen Sie, ob die Festplatte eingebaut und mit HFS formatiert ist.";
@@ -856,6 +877,7 @@
 "backend.recovery.step.If the disk stops responding again, it may be failing: copy off the files you need. Connect a USB disk to a Mac; if file sharing is off, take an internal disk out and connect it to a Mac with a SATA-to-USB adapter." = "Wenn die Festplatte erneut nicht mehr reagiert, fällt sie möglicherweise aus: Kopieren Sie die Dateien, die Sie brauchen. Schließen Sie eine USB-Festplatte an einen Mac an; wenn die Dateifreigabe aus ist, bauen Sie eine interne Festplatte aus und schließen Sie sie mit einem SATA-USB-Adapter an einen Mac an.";
 "backend.recovery.step.If the disk stops responding again, it may be failing: replace the disk." = "Wenn die Festplatte erneut nicht mehr reagiert, fällt sie möglicherweise aus: Ersetzen Sie die Festplatte.";
 "backend.recovery.step.If the files are damaged again after reinstalling, the disk may be failing." = "Wenn die Dateien nach der Neuinstallation wieder beschädigt sind, ist die Festplatte möglicherweise defekt.";
+"backend.recovery.step.If the internal disk does not come back, free up space on the USB disk if it is full, or run “Disk Repair” on it, then run “Install / Update Samba” again." = "Wenn die interne Festplatte nicht wieder erscheint, geben Sie auf der USB-Festplatte Speicherplatz frei, falls sie voll ist, oder führen Sie die „Festplattenreparatur“ für sie aus, und führen Sie danach „Samba installieren / aktualisieren“ erneut aus.";
 "backend.recovery.step.If the primary bank could not be read, install the firmware again with AirPort Utility." = "Wenn die primäre Bank nicht gelesen werden konnte, installieren Sie die Firmware mit dem AirPort-Dienstprogramm erneut.";
 "backend.recovery.step.If the primary bank still fails its checksum after the restart, install the firmware again with AirPort Utility." = "Wenn die primäre Bank ihre Prüfsumme nach dem Neustart weiterhin nicht besteht, installieren Sie die Firmware mit dem AirPort-Dienstprogramm erneut.";
 "backend.recovery.step.If the reads keep disagreeing, leave the firmware as it is: this device's flash may be failing." = "Wenn die Lesevorgänge weiterhin abweichen, lassen Sie die Firmware unverändert: Der Flash-Speicher dieses Geräts könnte defekt sein.";
@@ -865,6 +887,7 @@
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again." = "Wenn dieser Mac oder das Gerät über Wi-Fi verbunden ist, verbinden Sie es per Ethernet und führen Sie dann „Samba installieren / aktualisieren“ erneut aus.";
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again." = "Wenn dieser Mac oder das Gerät über Wi-Fi verbunden ist, verbinden Sie es per Ethernet und versuchen Sie es dann erneut.";
 "backend.recovery.step.If this keeps happening, restart the device." = "Wenn das weiterhin passiert, starten Sie das Gerät neu.";
+"backend.recovery.step.If this keeps happening, the disk may be failing. Copy off the files you need before you try anything else." = "Wenn dies weiterhin passiert, fällt die Festplatte möglicherweise aus. Kopieren Sie die Dateien, die Sie brauchen, bevor Sie etwas anderes versuchen.";
 "backend.recovery.step.If you disconnected a USB disk, connect it to the device again." = "Wenn Sie eine USB-Festplatte getrennt haben, schließen Sie sie wieder an das Gerät an.";
 "backend.recovery.step.If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog." = "Wenn Sie einen Pfad zur Firmware-Vorlage angegeben haben, geben Sie die Datei für dieses Modell an, oder lassen Sie den Pfad leer, um Apples Katalog zu verwenden.";
 "backend.recovery.step.If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again." = "Wenn Sie die Firmware-Datei haben, aus der sie gepatcht wurde, wählen Sie sie unter „Apple-Firmware-Optionen“ aus und wählen Sie dann erneut „Wiederherstellung planen“.";
@@ -901,7 +924,6 @@
 "backend.recovery.step.Otherwise, click “Copy Diagnostics” and report it at https://github.com/jamesyc/TimeCapsuleSMB/issues." = "Andernfalls klicken Sie auf „Diagnosedaten kopieren“ und melden Sie das Problem unter https://github.com/jamesyc/TimeCapsuleSMB/issues.";
 "backend.recovery.step.Otherwise, install Apple's firmware again with AirPort Utility." = "Andernfalls installieren Sie Apples Firmware mit dem AirPort-Dienstprogramm erneut.";
 "backend.recovery.step.Otherwise, try unplugging the device for 10 seconds, plugging it back in and waiting 2 minutes." = "Andernfalls versuchen Sie, das Gerät 10 Sekunden lang vom Strom zu trennen, es wieder anzuschließen und 2 Minuten zu warten.";
-"backend.recovery.step.Power-cycle the device and retry after the disk spins up." = "Trennen Sie das Gerät kurz vom Strom, schließen Sie es wieder an und versuchen Sie es erneut, sobald die Festplatte angelaufen ist.";
 "backend.recovery.step.Power-cycle the device if AirPort Utility also cannot manage it." = "Trennen Sie das Gerät kurz vom Strom und schließen Sie es wieder an, wenn es sich auch mit dem AirPort-Dienstprogramm nicht verwalten lässt.";
 "backend.recovery.step.Power-cycle the device." = "Trennen Sie das Gerät kurz vom Strom und schließen Sie es wieder an.";
 "backend.recovery.step.Quit and reopen TimeCapsuleSMB, then try again." = "Beenden Sie TimeCapsuleSMB, öffnen Sie es erneut und versuchen Sie es dann noch einmal.";
@@ -1122,6 +1144,10 @@
 "backend.recovery.deploy.unsupported_device.message" = "Dieses AirPort-Modell kann TimeCapsuleSMB nicht ausführen.";
 "backend.recovery.deploy.deploy_no_disk_detected.title" = "Keine interne Festplatte erkannt";
 "backend.recovery.deploy.deploy_no_disk_detected.message" = "Das Gerät hat keine interne Festplatte gemeldet.";
+"backend.recovery.deploy.deploy_internal_disk_not_detected.title" = "Keine interne Festplatte erkannt";
+"backend.recovery.deploy.deploy_internal_disk_not_detected.message" = "Das Gerät hat keine interne Festplatte gemeldet, und TimeCapsuleSMB kann die angeschlossene USB-Festplatte in ihrem jetzigen Zustand nicht verwenden.";
+"backend.recovery.deploy.deploy_disk_not_usable.title" = "Die Festplatte konnte nicht gelesen werden";
+"backend.recovery.deploy.deploy_disk_not_usable.message" = "Das Gerät hat die Festplatte gefunden, konnte sie aber nicht lesen.";
 "backend.recovery.deploy.deploy_disks_unreadable.title" = "Die Liste der Festplatten konnte nicht gelesen werden";
 "backend.recovery.deploy.deploy_disks_unreadable.message" = "Der AirPort-Dienst von Apple auf dem Gerät hat während der Installation seine Liste der Festplatten nicht zurückgegeben. Samba wurde für die Installation beendet und läuft gerade nicht.";
 "backend.recovery.deploy.deploy_cannot_start_programs.title" = "Das Gerät kann keine Programme starten";
@@ -1140,6 +1166,8 @@
 "backend.recovery.disk_format_running.message" = "Das Gerät formatiert eine Festplatte. Wenn Sie es jetzt neu starten oder vom Strom trennen, kann die Festplatte unbrauchbar werden.";
 "backend.recovery.deploy.deploy_disk_not_writable.title" = "Kein beschreibbares Volume für Installationsdateien";
 "backend.recovery.deploy.deploy_disk_not_writable.message" = "Das Gerät hat HFS-Volumes gefunden, aber keines davon konnte den Installationsordner von TimeCapsuleSMB aufnehmen.";
+"backend.recovery.deploy.deploy_disk_read_only.title" = "Die Festplatte ist schreibgeschützt";
+"backend.recovery.deploy.deploy_disk_read_only.message" = "Das Gerät lässt nicht zu, dass etwas auf die Festplatte geschrieben wird, daher kann Samba nicht darauf installiert werden. Der Datenträger ist möglicherweise beschädigt. Es wurde nichts geändert.";
 "backend.recovery.deploy.deploy_disk_full.title" = "Die Festplatte ist voll";
 "backend.recovery.deploy.deploy_disk_full.message" = "Auf der Festplatte ist nicht genug Platz für die Installationsdateien. Es wurde nichts geändert.";
 "backend.recovery.deploy.deploy_disk_full.no_internal_disk.title" = "Die Festplatte ist voll";
@@ -1322,6 +1350,8 @@
 "backend.recovery.rsync_not_running.message" = "Die Dateifreigabe und Time Machine laufen, aber rsync wurde nicht gestartet.";
 "backend.recovery.disk_failing.title" = "Die Festplatte fällt aus";
 "backend.recovery.disk_failing.message" = "Die Festplatte des Geräts hat Fehler gemeldet, die sie nicht beheben konnte; sie fällt wahrscheinlich aus. Die Dateifreigabe und Time Machine funktionieren damit nicht zuverlässig, und eine Neuinstallation repariert die Festplatte nicht. Das AirPort-Dienstprogramm zeigt die Festplatte möglicherweise trotzdem als in Ordnung an: Seine eigene Prüfung erkennt diese Fehler nicht.";
+"backend.recovery.internal_disk_failing.title" = "Die Festplatte fällt aus";
+"backend.recovery.internal_disk_failing.message" = "Laut ihrer eigenen Zustandsprüfung (SMART) fällt die interne Festplatte aus, und das Gerät kann sie nicht verwenden.";
 "backend.recovery.disk_not_responding.title" = "Die Festplatte reagiert nicht";
 "backend.recovery.disk_not_responding.message" = "Ein Festplattenvorgang auf dem Gerät wartet seit Minuten, ohne fertig zu werden. Der AirPort-Dienst von Apple wartet ebenfalls auf die Festplatte, daher kann das Gerät nicht über das Netzwerk aktualisiert oder neu gestartet werden.";
 "backend.recovery.kernel_memory_low.title" = "Das Gerät hat zu wenig Speicher";

@@ -11,11 +11,7 @@ from unittest import mock
 
 from timecapsulesmb.core.config import AppConfig
 from timecapsulesmb.core.release import CLI_VERSION_CODE, RELEASE_TAG
-from timecapsulesmb.services.deploy import (
-    payload_record,
-    render_flash_runtime_config,
-    render_rsync_daemon_config,
-)
+from timecapsulesmb.services.deploy import payload_record, render_flash_runtime_config, render_rsync_daemon_config
 from timecapsulesmb.services.deploy import render_flash_runtime_config as render_gui_flash_runtime_config
 from timecapsulesmb.deploy.planner import (
     GENERATED_FLASH_CONFIG_SOURCE,
@@ -40,7 +36,7 @@ from timecapsulesmb.device.storage import (
     select_payload_home_with_diagnostics_conn,
     verify_payload_home_conn,
     VolumeMountResult,
-    volume_root_is_writable_conn,
+    volume_write_error_conn,
     wait_for_mast_volumes_conn,
     read_mast_volumes_conn,
     read_mounted_hfs_volumes_conn,
@@ -49,7 +45,8 @@ from timecapsulesmb.device.storage import (
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection
 from tests.acp_replies import acp_key, acp_ran, ended_at_deadline, failed_get
 from tests.disk_lists import (
-    INTERNAL, INTERNAL_BLANK, listed_disk, mast_text, netbsd6_internal_and_usb, read_of, read_text,
+    INTERNAL, INTERNAL_BLANK, NO_SPACE, USB, USB2, USB_BLANK, listed_disk, mast_text, netbsd6_internal_and_usb,
+    read_of, read_text,
 )
 from tests.storage_fixtures import MAST_FIXTURES, FakeDiskd
 
@@ -259,14 +256,66 @@ class StorageRuntimeTests(unittest.TestCase):
         self.assertEqual(read_mock.call_args_list[0], mock.call(connection, check_acpd=True))
         self.assertEqual(sleep_mock.call_args_list, [mock.call(3)] * (MAST_PARTITIONLESS_ATTEMPTS - 1))
 
+    def test_the_wait_for_an_internal_disk_ends_only_on_the_internal_disk(self) -> None:
+        # Apple's disk service lists a USB disk before the internal one after
+        # a start. `then`: what every later read lists.
+        msdos = listed_disk("wd0", True, "dk2", "PS3FAT", fmt="msdos")
+        no_list = read_text(FAILED)
+        nothing = read_of()
+        cases = (
+            # name, reads, then, on a Time Capsule, on an Extreme
+            ("the USB disk first", [read_of(USB), read_of(USB)], read_of(INTERNAL, USB), 3, 1),
+            ("the internal disk first shows no partitions", [read_of(INTERNAL_BLANK, USB)] * 14, read_of(INTERNAL, USB),
+             15, 1),
+            ("the internal disk never shows partitions", [], read_of(INTERNAL_BLANK, USB), 20, 1),
+            ("no internal disk", [], read_of(USB), 10, 1),
+            ("a USB disk without partitions alone", [], read_of(USB_BLANK), 20, 20),
+            ("another format on the internal disk", [], read_of(msdos, USB), 1, 1),
+            ("a working internal disk beside a blank USB disk", [], read_of(INTERNAL, USB_BLANK), 1, 1),
+            ("a read without a list in between", [read_of(USB), no_list], read_of(INTERNAL, USB), 3, 1),
+            ("the USB disk is unplugged during the wait", [read_of(USB)], nothing, 10, 1),
+        )
+        for name, first, then, capsule, extreme in cases:
+            for expect_internal, reads in ((True, capsule), (False, extreme)):
+                with self.subTest(name, expect_internal=expect_internal), \
+                        mock.patch("timecapsulesmb.device.storage.read_mast_volumes_with_output_conn",
+                                   side_effect=itertools.chain(first, itertools.repeat(then))), \
+                        mock.patch("timecapsulesmb.device.storage.time.sleep") as sleep:
+                    result = wait_for_mast_volumes_conn(SshConnection("root@10.0.0.2", "pw", ""), attempts=10,
+                                                        delay_seconds=3, expect_internal=expect_internal)
+                    self.assertEqual(result.attempts, reads)
+                    self.assertEqual(sleep.call_count, reads - 1)
+                    last = [*first, then][min(reads, len(first) + 1) - 1]
+                    self.assertEqual(result.volumes, last.volumes)
+
+    def test_the_wait_for_an_internal_disk_ends_once_the_usb_disk_the_user_agreed_to_is_listed(self) -> None:
+        agreed = read_of(USB).volumes[0].adisk_uuid
+        cases = (
+            # name, reads, then, reads made
+            ("listed at once", [], read_of(USB), 1),
+            ("beside an internal disk without partitions", [], read_of(INTERNAL_BLANK, USB), 1),
+            ("listed later", [read_of()] * 2, read_of(USB), 3),
+            ("without partitions yet", [read_of(USB_BLANK)] * 4, read_of(USB), 5),
+            ("another USB disk", [], read_of(USB2), 10),
+        )
+        for name, first, then, reads in cases:
+            with self.subTest(name), \
+                    mock.patch("timecapsulesmb.device.storage.read_mast_volumes_with_output_conn",
+                               side_effect=itertools.chain(first, itertools.repeat(then))), \
+                    mock.patch("timecapsulesmb.device.storage.time.sleep"):
+                result = wait_for_mast_volumes_conn(
+                    SshConnection("root@10.0.0.2", "pw", ""), attempts=10, delay_seconds=3, expect_internal=True,
+                    usb_agreed=lambda volume_uuid: volume_uuid == agreed)
+                self.assertEqual(result.attempts, reads)
+
     def test_a_wait_that_ends_without_a_list_keeps_the_last_disks_it_saw(self) -> None:
-        reads = itertools.chain([read_of(INTERNAL_BLANK)], itertools.repeat(read_text(FAILED)))
+        reads = itertools.chain([read_of(USB)], itertools.repeat(read_text(FAILED)))
         with mock.patch("timecapsulesmb.device.storage.read_mast_volumes_with_output_conn", side_effect=reads), \
                 mock.patch("timecapsulesmb.device.storage.time.sleep"):
             result = wait_for_mast_volumes_conn(SshConnection("root@10.0.0.2", "pw", ""), attempts=10,
-                                                delay_seconds=3)
-        self.assertEqual((result.attempts, result.unread), (MAST_PARTITIONLESS_ATTEMPTS, MAST_PARTITIONLESS_ATTEMPTS - 1))
-        self.assertEqual([disk.device for disk in result.disks], ["wd0"])
+                                                delay_seconds=3, expect_internal=True)
+        self.assertEqual((result.attempts, result.unread), (10, 9))
+        self.assertEqual([volume.partition_device for volume in result.volumes], ["dk5"])
 
     def test_wait_for_mast_volumes_stops_once_partitions_fill_in(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "")
@@ -345,7 +394,7 @@ class StorageRuntimeTests(unittest.TestCase):
         external = MaStVolume("sd0", "dk3", "/Volumes/dk3", "USB", "51f93e6f-dc69-524d-986d-cee4d7cb3573", False, "hfs")
 
         with mock.patch("timecapsulesmb.device.storage.ensure_volume_root_mounted_conn", return_value=VolumeMountResult(True)) as mount_mock:
-            with mock.patch("timecapsulesmb.device.storage.volume_root_is_writable_conn", side_effect=[True]) as writable_mock:
+            with mock.patch("timecapsulesmb.device.storage.volume_write_error_conn", side_effect=[None]) as writable_mock:
                 selection = select_payload_home_with_diagnostics_conn(connection, (external, internal), ".samba4", wait_seconds=30, claims=VolumeClaims())
 
         self.assertEqual(selection.payload_home, PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"))
@@ -649,7 +698,7 @@ class StorageRuntimeTests(unittest.TestCase):
         external = MaStVolume("sd0", "dk3", "/Volumes/dk3", "USB", "51f93e6f-dc69-524d-986d-cee4d7cb3573", False, "hfs")
 
         with mock.patch("timecapsulesmb.device.storage.ensure_volume_root_mounted_conn", side_effect=[VolumeMountResult(False), VolumeMountResult(True)]) as mount_mock:
-            with mock.patch("timecapsulesmb.device.storage.volume_root_is_writable_conn", return_value=True) as writable_mock:
+            with mock.patch("timecapsulesmb.device.storage.volume_write_error_conn", return_value=None) as writable_mock:
                 selection = select_payload_home_with_diagnostics_conn(connection, (external, internal), ".samba4", wait_seconds=9, claims=VolumeClaims())
 
         self.assertEqual(selection.payload_home, PayloadHome("/Volumes/dk3", "/dev/dk3", ".samba4"))
@@ -674,7 +723,7 @@ class StorageRuntimeTests(unittest.TestCase):
                 VolumeMountResult(True, "use_volume_rcs=0 mounted=yes"),
             ],
         ):
-            with mock.patch("timecapsulesmb.device.storage.volume_root_is_writable_conn", return_value=True):
+            with mock.patch("timecapsulesmb.device.storage.volume_write_error_conn", return_value=None):
                 selection = select_payload_home_with_diagnostics_conn(
                     connection,
                     (external, internal),
@@ -726,7 +775,7 @@ class StorageRuntimeTests(unittest.TestCase):
         external = MaStVolume("sd0", "dk3", "/Volumes/dk3", "USB", "51f93e6f-dc69-524d-986d-cee4d7cb3573", False, "hfs")
 
         with mock.patch("timecapsulesmb.device.storage.ensure_volume_root_mounted_conn", return_value=VolumeMountResult(True)):
-            with mock.patch("timecapsulesmb.device.storage.volume_root_is_writable_conn", return_value=False):
+            with mock.patch("timecapsulesmb.device.storage.volume_write_error_conn", return_value=NO_SPACE):
                 selection = select_payload_home_with_diagnostics_conn(
                     connection,
                     (internal, external),
@@ -739,6 +788,33 @@ class StorageRuntimeTests(unittest.TestCase):
         self.assertEqual([check.mounted for check in selection.checks], [True, True])
         self.assertEqual([check.writable for check in selection.checks], [False, False])
 
+    def test_the_test_write_leaves_nothing_behind_or_says_why_it_failed(self) -> None:
+        # The real script, run by this computer's shell on a folder it can
+        # write to, one it cannot, and one that is not there.
+        connection = SshConnection("root@10.0.0.2", "pw", "")
+
+        def on_this_computer(_connection, command, **_kwargs):
+            return subprocess.run(command, shell=True, capture_output=True, text=True)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("timecapsulesmb.device.storage.run_ssh", side_effect=on_this_computer):
+            root = Path(tmp) / "a volume"
+            root.mkdir()
+            self.assertIsNone(volume_write_error_conn(connection, str(root)))
+            self.assertEqual(list(root.iterdir()), [])
+            self.assertIn("No such file or directory", volume_write_error_conn(connection, f"{tmp}/none") or "")
+
+    def test_a_failed_test_write_is_recorded_in_the_devices_words(self) -> None:
+        volume = MaStVolume("wd0", "dk2", "/Volumes/dk2", "Data", "f42bdb83-c265-5522-a087-25606a4d0abf", True, "hfs")
+        refused = mock.Mock(returncode=1, stdout=f"{NO_SPACE}\n")
+        with mock.patch("timecapsulesmb.device.storage.ensure_volume_root_mounted_conn", return_value=VolumeMountResult(True)), \
+                mock.patch("timecapsulesmb.device.storage.run_ssh", return_value=refused):
+            selection = select_payload_home_with_diagnostics_conn(
+                SshConnection("root@10.0.0.2", "pw", ""), (volume,), ".samba4", wait_seconds=30, claims=VolumeClaims())
+        self.assertIsNone(selection.payload_home)
+        self.assertEqual((selection.checks[0].writable, selection.checks[0].write_error), (False, NO_SPACE))
+        self.assertEqual(payload_candidate_checks_debug_summary(selection.checks)[0]["write_error"], NO_SPACE)
+
     def test_volume_root_writable_timeout_raises_coded_disk_write_error(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "")
         with mock.patch(
@@ -746,7 +822,7 @@ class StorageRuntimeTests(unittest.TestCase):
             side_effect=SshCommandTimeout("Timed out waiting for ssh command to finish: mkdir write test"),
         ):
             with self.assertRaises(StorageDeviceError) as raised:
-                volume_root_is_writable_conn(connection, "/Volumes/dk2")
+                volume_write_error_conn(connection, "/Volumes/dk2")
 
         self.assertEqual(raised.exception.code, "disk_write_test_unresponsive")
         # An SSH deadline: the message names the connection as well as the disk.
@@ -760,7 +836,7 @@ class StorageRuntimeTests(unittest.TestCase):
         external = MaStVolume("sd0", "dk3", "/Volumes/dk3", "USB", "51f93e6f-dc69-524d-986d-cee4d7cb3573", False, "hfs")
 
         with mock.patch("timecapsulesmb.device.storage.ensure_volume_root_mounted_conn", return_value=VolumeMountResult(False)):
-            with mock.patch("timecapsulesmb.device.storage.volume_root_is_writable_conn") as writable_mock:
+            with mock.patch("timecapsulesmb.device.storage.volume_write_error_conn") as writable_mock:
                 selection = select_payload_home_with_diagnostics_conn(connection, (internal, external), ".samba4", wait_seconds=30, claims=VolumeClaims())
 
         self.assertIsNone(selection.payload_home)
@@ -773,12 +849,12 @@ class StorageRuntimeTests(unittest.TestCase):
         external = MaStVolume("sd0", "dk3", "/Volumes/dk3", "USB", "51f93e6f-dc69-524d-986d-cee4d7cb3573", False, "hfs")
 
         with mock.patch("timecapsulesmb.device.storage.ensure_volume_root_mounted_conn", return_value=VolumeMountResult(True)):
-            with mock.patch("timecapsulesmb.device.storage.volume_root_is_writable_conn", side_effect=[False, True]):
+            with mock.patch("timecapsulesmb.device.storage.volume_write_error_conn", side_effect=[NO_SPACE, None]):
                 selection = select_payload_home_with_diagnostics_conn(connection, (internal, external), ".samba4", wait_seconds=30, claims=VolumeClaims())
         self.assertEqual(selection.payload_home, PayloadHome("/Volumes/dk3", "/dev/dk3", ".samba4"))
 
         with mock.patch("timecapsulesmb.device.storage.ensure_volume_root_mounted_conn", return_value=VolumeMountResult(True)):
-            with mock.patch("timecapsulesmb.device.storage.volume_root_is_writable_conn", return_value=False):
+            with mock.patch("timecapsulesmb.device.storage.volume_write_error_conn", return_value=NO_SPACE):
                 selection = select_payload_home_with_diagnostics_conn(connection, (internal, external), ".samba4", wait_seconds=30, claims=VolumeClaims())
         self.assertIsNone(selection.payload_home)
         self.assertEqual([check.writable for check in selection.checks], [False, False])
