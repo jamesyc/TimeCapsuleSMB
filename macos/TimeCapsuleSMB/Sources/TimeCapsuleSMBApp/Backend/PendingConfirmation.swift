@@ -74,21 +74,21 @@ private struct ConfirmationPresentation {
     init?(details: [String: JSONValue]) {
         guard
             let presentationKey = Self.detailString(details, "presentation_id"),
-            let title = Self.localizedString("confirm.\(presentationKey).title"),
+            let title = L10n.stringIfPresent("confirm.\(presentationKey).title"),
             let message = Self.localizedMessage(for: presentationKey, details: details)
         else {
             return nil
         }
         self.title = title
         self.message = message
-        self.actionTitle = Self.localizedString("confirm.\(presentationKey).action")
+        self.actionTitle = L10n.stringIfPresent("confirm.\(presentationKey).action")
             ?? Self.detailString(details, "action_title")
             ?? L10n.string("action.confirm")
     }
 
     private static func localizedMessage(for presentationKey: String, details: [String: JSONValue]) -> String? {
         let messageKey = "confirm.\(presentationKey).message"
-        guard let template = localizedString(messageKey) else {
+        guard let template = L10n.stringIfPresent(messageKey) else {
             return nil
         }
         let values = detailObject(details, "presentation_values")
@@ -119,7 +119,7 @@ private struct ConfirmationPresentation {
             return wipeDiskMessage(template: template, values: values)
         case "wipe-disk.disk_failing", "wipe-disk.disk_unreadable":
             // The warning follows what the wipe deletes; it never replaces it.
-            guard let wipeTemplate = localizedString("confirm.wipe-disk.confirm.message"),
+            guard let wipeTemplate = L10n.stringIfPresent("confirm.wipe-disk.confirm.message"),
                   let wipe = wipeDiskMessage(template: wipeTemplate, values: values) else {
                 return template
             }
@@ -154,40 +154,35 @@ private struct ConfirmationPresentation {
                 return nil
             }
             guard let used = intValue(volume, "used_mib"),
-                  let usedTemplate = localizedString("confirm.wipe-disk.confirm.volume_used") else {
+                  let usedTemplate = L10n.stringIfPresent("confirm.wipe-disk.confirm.volume_used") else {
                 return name
             }
             return format(usedTemplate, name, DiskSize.decimalSize(used))
         }
         if !volumes.isEmpty {
-            return localizedString("confirm.wipe-disk.confirm.volumes").map {
+            return L10n.stringIfPresent("confirm.wipe-disk.confirm.volumes").map {
                 format($0, ListFormatter.localizedString(byJoining: volumes))
             }
         }
         switch stringValue(values, "gpt_verdict") {
         case "bogus_map":
-            return localizedString("confirm.wipe-disk.confirm.bogus_map")
+            return L10n.stringIfPresent("confirm.wipe-disk.confirm.bogus_map")
         case "blank":
-            return localizedString("confirm.wipe-disk.confirm.blank")
+            return L10n.stringIfPresent("confirm.wipe-disk.confirm.blank")
         case "foreign":
             var names: [String] = []
             for case .string(let code) in arrayValue(values, "formats") {
-                if let name = localizedString("maintenance.wipe_disk.format.\(code)"), !names.contains(name) {
+                if let name = L10n.stringIfPresent("maintenance.wipe_disk.format.\(code)"), !names.contains(name) {
                     names.append(name)
                 }
             }
-            guard !names.isEmpty, let formatsTemplate = localizedString("confirm.wipe-disk.confirm.formats") else {
+            guard !names.isEmpty, let formatsTemplate = L10n.stringIfPresent("confirm.wipe-disk.confirm.formats") else {
                 return nil
             }
             return format(formatsTemplate, ListFormatter.localizedString(byJoining: names))
         default:
             return nil
         }
-    }
-
-    private static func localizedString(_ key: String) -> String? {
-        let value = L10n.string(key)
-        return value == key ? nil : value
     }
 
     private static func format(_ template: String, _ arguments: CVarArg...) -> String {

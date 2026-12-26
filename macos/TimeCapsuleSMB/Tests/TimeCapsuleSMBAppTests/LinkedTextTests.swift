@@ -48,10 +48,12 @@ final class LinkedTextTests: XCTestCase {
         let guide = "https://github.com/jamesyc/TimeCapsuleSMB/blob/main/FAQ.md#a-seagate-disk-reports-386-gb"
         for language in AppLanguage.allCases where language != .system {
             L10n.apply(language: language)
-            for (key, url) in [("doctor.check.disk_seagate_failed", guide),
-                               ("backend.recovery.disk_seagate_failed.action.1", thread),
-                               ("backend.recovery.disk_seagate_failed.action.2", guide)] {
-                XCTAssertEqual(links(in: L10n.string(key)).map(\.1), [URL(string: url)!], "\(language) \(key)")
+            let translated = L10n.strings(language: language)
+            let steps = translated.filter { $0.key.hasPrefix("backend.recovery.step.") }
+            for (line, url) in [(translated["doctor.check.disk_seagate_failed"], guide),
+                                (steps.first { $0.key.contains(thread) }?.value, thread),
+                                (steps.first { $0.key.contains(guide) }?.value, guide)] {
+                XCTAssertEqual(links(in: line ?? "").map(\.1), [URL(string: url)!], "\(language) \(url)")
             }
         }
     }

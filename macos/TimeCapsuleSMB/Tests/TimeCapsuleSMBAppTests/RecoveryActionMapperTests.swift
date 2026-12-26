@@ -614,7 +614,10 @@ final class RecoveryActionMapperTests: XCTestCase {
             message: raw,
             recovery: try recoveryValue(
                 title: "Copying the installation files timed out",
-                actions: ["Connect by Ethernet.", "If it times out again, run “Disk Repair”."],
+                actions: [
+                    "If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again.",
+                    "A step no catalog has."
+                ],
                 message: "The files did not reach the device in time.",
                 localizationKey: "deploy.payload_upload_timeout"
             ).decode(BackendRecoveryPayload.self)
@@ -625,11 +628,10 @@ final class RecoveryActionMapperTests: XCTestCase {
 
         XCTAssertEqual(german.title, "Das Kopieren der Installationsdateien hat das Zeitlimit überschritten")
         XCTAssertTrue(german.message?.hasPrefix("Die Dateien sind nicht rechtzeitig auf dem Gerät angekommen") == true, german.message ?? "")
-        XCTAssertEqual(
-            german.steps.first,
-            "Wenn dieser Mac oder das Gerät über Wi-Fi verbunden ist, verbinden Sie es per Ethernet und führen Sie dann „Samba installieren / aktualisieren“ erneut aus."
-        )
-        XCTAssertEqual(german.steps.count, 2)
+        XCTAssertEqual(german.steps, [
+            "Wenn dieser Mac oder das Gerät über Wi-Fi verbunden ist, verbinden Sie es per Ethernet und führen Sie dann „Samba installieren / aktualisieren“ erneut aus.",
+            "A step no catalog has."
+        ])
         // The helper's text is diagnostics: English, whatever the app language.
         XCTAssertEqual(german.details, raw)
         let lines = [german.title, german.message ?? ""] + german.steps

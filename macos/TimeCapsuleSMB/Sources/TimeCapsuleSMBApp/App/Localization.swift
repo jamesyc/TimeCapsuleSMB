@@ -100,6 +100,12 @@ enum L10n {
         string(key, language: currentLanguage)
     }
 
+    /// Nil for a key no catalog has.
+    static func stringIfPresent(_ key: String) -> String? {
+        let value = string(key)
+        return value == key ? nil : value
+    }
+
     /// Plural keys live in Localizable.stringsdict: pass the template straight
     /// from `string(_:language:)` to `String(format:)`, since a copy loses its
     /// plural rules. Foundation picks the plural form from the locale passed.

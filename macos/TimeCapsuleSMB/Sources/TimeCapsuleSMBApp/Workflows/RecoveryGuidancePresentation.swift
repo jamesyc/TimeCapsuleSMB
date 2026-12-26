@@ -62,8 +62,8 @@ enum BackendRecoveryLocalization {
             )
         }
         let keyPrefix = "backend.recovery.\(localizationKey)"
-        let localizedMessage = localizedStringIfPresent("\(keyPrefix).message")
-        var actions = localizedActions(keyPrefix: keyPrefix, fallback: recovery.actions)
+        let localizedMessage = L10n.stringIfPresent("\(keyPrefix).message")
+        var actions = recovery.actions.map(localizedStep)
         // The helper marks the cards where macOS may block the app.
         switch recovery.localNetworkBlock {
         case .proven:
@@ -74,21 +74,15 @@ enum BackendRecoveryLocalization {
             break
         }
         return LocalizedBackendRecovery(
-            title: localizedStringIfPresent("\(keyPrefix).title") ?? recovery.title,
+            title: L10n.stringIfPresent("\(keyPrefix).title") ?? recovery.title,
             message: formatted(localizedMessage, values: recovery.localizationValues) ?? recovery.message,
             actions: actions
         )
     }
 
-    private static func localizedActions(keyPrefix: String, fallback: [String]) -> [String] {
-        fallback.enumerated().map { index, action in
-            localizedStringIfPresent("\(keyPrefix).action.\(index + 1)") ?? action
-        }
-    }
-
-    private static func localizedStringIfPresent(_ key: String) -> String? {
-        let value = L10n.string(key)
-        return value == key ? nil : value
+    /// The catalogs key a step by the helper's English, which many cards share.
+    static func localizedStep(_ english: String) -> String {
+        L10n.stringIfPresent("backend.recovery.step.\(english)") ?? english
     }
 
     private static func formatted(_ template: String?, values: [String: String]) -> String? {

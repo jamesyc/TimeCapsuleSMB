@@ -258,54 +258,8 @@ extension DoctorCheckPayload {
             return L10n.string(problem.detailKey)
         }
         switch code {
-        case "metadata_migration_in_progress":
-            return L10n.string("doctor.check.metadata_migration_in_progress")
-        // A legacy database no deploy has finished migrating: the helper's
-        // line lists the paths, which the catalog leaves out.
-        case "legacy_metadata_pending":
-            return L10n.string("doctor.check.legacy_metadata_pending")
-        case "disk_not_mounting":
-            return L10n.string("doctor.check.disk_not_mounting")
-        // The manager has not taken over the disks from Apple's diskd: the
-        // helper's line names its phase, which the catalog leaves out.
-        case "diskd_handoff_pending":
-            return L10n.string("doctor.check.diskd_handoff_pending")
-        case "diskd_restart_needed":
-            return L10n.string("doctor.check.diskd_restart_needed")
-        // Apple's diskd waits on ACPd for good: the helper's line counts the
-        // seconds, which the catalog leaves out.
-        case "diskd_stuck":
-            return L10n.string("doctor.check.diskd_stuck")
-        // ACPd waits for one of its own programs for good: the helper's line
-        // names the CLI's command too, which the catalog leaves out.
-        case "acpd_release_held":
-            return L10n.string("doctor.check.acpd_release_held")
-        // A failed Seagate internal disk, whatever the other disks hold.
-        case "disk_seagate_failed":
-            return L10n.string("doctor.check.disk_seagate_failed")
-        // No disk has an HFS volume: the helper's line names the disk and
-        // what gpt found; the catalog's says what to do.
-        case "disk_size_misreported":
-            return L10n.string("doctor.check.disk_size_misreported")
         case "disk_no_hfs_partition":
             return L10n.string("doctor.check.disk_no_hfs_partition")
-        // A volume AirPort Utility's erase left only in memory: the helper's
-        // line names it and its disk; the catalog's says what is lost and why.
-        case "disk_volumes_in_memory":
-            return L10n.string("doctor.check.disk_volumes_in_memory")
-        // The helper's line quotes the kernel's; the catalog's says what it means.
-        case "disk_failing":
-            return L10n.string("doctor.check.disk_failing")
-        // The helper's line quotes the kernel's and names the disk; the
-        // catalog has one sentence per disk it could name.
-        case "disk_errors_logged":
-            return L10n.string("doctor.check.disk_errors_logged")
-        case "disk_errors_logged_internal":
-            return L10n.string("doctor.check.disk_errors_logged_internal")
-        case "disk_errors_logged_usb":
-            return L10n.string("doctor.check.disk_errors_logged_usb")
-        case "debug_logging_on":
-            return L10n.string("doctor.check.debug_logging_on")
         // This Mac's settings differ from the device's installed ones: the helper's
         // line gives both values of each; the catalog's names them by their
         // labels in the device's settings.
@@ -319,9 +273,6 @@ extension DoctorCheckPayload {
             let formatter = ListFormatter()
             formatter.locale = L10n.currentLanguage.locale
             return L10n.format("doctor.check.settings_not_applied", formatter.string(from: labels) ?? labels.joined(separator: ", "))
-        // The device joins or extends another Wi-Fi network (wpa_supplicant runs).
-        case "wifi_client":
-            return L10n.string("doctor.check.wifi_client")
         // The process listing timed out; on a device on Wi-Fi the line names
         // the link as a possible cause, otherwise the device's own.
         case "process_listing_timed_out":
@@ -344,40 +295,19 @@ extension DoctorCheckPayload {
         case "disk_check_running":
             guard let programs = details.stringValue(for: "programs") else { return message }
             return L10n.format("doctor.check.disk_check_running", programs)
-        case "client_on_unshared_network":
-            return L10n.string("doctor.check.client_on_unshared_network")
-        // The helper's text names ports and the connect error; the dashboard
-        // shows the moved-device or SSH banner beside this row.
-        case "ssh_disabled":
-            return L10n.string("doctor.check.ssh_disabled")
-        case "ssh_not_answering":
-            return L10n.string("doctor.check.ssh_not_answering")
-        case "device_unreachable":
-            return L10n.string("doctor.check.device_unreachable")
-        // Nothing answers, judged by this Mac's router toward the device
-        // (checks.connection): the same network, or another one.
-        case "device_silent":
-            return L10n.string("doctor.check.device_silent")
-        case "device_off_network":
-            return L10n.string("doctor.check.device_off_network")
         // This Mac slept or changed networks meanwhile, or has no network at
         // all: the card's own words.
-        case let code? where ["check_interrupted", "client_offline"].contains(code):
-            return L10n.sentences(["message", "action.1"].map { L10n.string("backend.recovery.\(code).\($0)") })
-        // The helper's line says how long ago the restart was asked for.
-        case "device_restarting":
-            return L10n.string("doctor.check.device_restarting")
+        case "check_interrupted":
+            return L10n.sentences([L10n.string("backend.recovery.check_interrupted.message"),
+                                   BackendRecoveryLocalization.localizedStep("Try again.")])
+        case "client_offline":
+            return L10n.sentences([L10n.string("backend.recovery.client_offline.message"), BackendRecoveryLocalization.localizedStep(
+                "Connect this Mac to the device's network by Wi-Fi or one of its LAN ports, then try again.")])
         // What the app sees about itself goes after the line's own steps. A
         // Checkup result has no recovery card to carry the helper's
         // local_network_block mark, so the line goes by its code.
         case "acp_no_route":
             return L10n.sentences([L10n.string("doctor.check.acp_no_route")] + localNetworkFacts().localizedSteps)
-        // Only the AirPort service's port is blocked from this Mac: file
-        // sharing may work, and installs and restarts do not.
-        case "acp_unreachable":
-            return L10n.string("doctor.check.acp_unreachable")
-        case "link_local_interface_gone":
-            return L10n.string("doctor.check.link_local_interface_gone")
         case "mac_smb3_disabled":
             guard let path = details.stringValue(for: "path") else { return message }
             return L10n.format("doctor.check.mac_smb3_disabled", path)
@@ -386,8 +316,11 @@ extension DoctorCheckPayload {
                 return message
             }
             return L10n.format("doctor.check.mac_smb3_disabled_for_server", path, section)
+        // Any other code: the catalog's line for it, which leaves out what the
+        // helper's quotes (paths, ports, kernel lines), or the helper's own.
+        // A line with something to fill in needs a case above.
         default:
-            return message
+            return code.flatMap { L10n.stringIfPresent("doctor.check.\($0)") } ?? message
         }
     }
 }

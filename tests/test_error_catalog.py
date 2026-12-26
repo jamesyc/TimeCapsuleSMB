@@ -1,8 +1,9 @@
 """The app shows errors from its own catalogs: an error box's guidance from
-backend.recovery.<localization_key>.title, .message and .action.N (the
-helper's English error text below it is diagnostics), and one-line errors as
-that guidance's title. These tests keep every catalog complete, the English
-catalog in the helper's words, and every ErrorCode with guidance of its own.
+backend.recovery.<localization_key>.title and .message and one
+backend.recovery.step.<English step> per step (the helper's English error text
+below it is diagnostics), and one-line errors as that guidance's title. These
+tests keep every catalog complete, the English catalog in the helper's words,
+and every ErrorCode with guidance of its own.
 """
 from __future__ import annotations
 
@@ -36,7 +37,8 @@ from timecapsulesmb.services.callbacks import OperationCallbacks
 from timecapsulesmb.services.deploy import DeployDeviceError, select_deploy_payload_home
 from timecapsulesmb.transport.errors import ssh_timeout_slow_device_message
 
-RECOVERY_PART = re.compile(r"\.(title|message|action\.\d+)$")
+RECOVERY_PART = re.compile(r"\.(title|message)$")
+STEP_PREFIX = "backend.recovery.step."
 APP_ERROR_PREFIXES = ("backend.recovery.",)
 
 
@@ -73,14 +75,15 @@ class RecoveryCatalogTests(unittest.TestCase):
                     self.assertEqual(message.replace("%@", "Office"), ssh_timeout_slow_device_message("Office"))
                 else:
                     self.assertEqual(message, info.message)
-                actions = [text(english[f"{prefix}.action.{i}"]) for i in range(1, len(info.actions) + 1)]
-                self.assertEqual(actions, list(info.actions))
-                # The app maps actions by position: an extra one would never show.
-                self.assertNotIn(f"{prefix}.action.{len(info.actions) + 1}", english)
+                # The app looks a step up by the helper's English.
+                self.assertEqual([text(english.get(STEP_PREFIX + step, "")) for step in info.actions], list(info.actions))
 
-    def test_recovery_keys_name_one_entry_each(self) -> None:
-        keys = [info.localization_key for info in recovery_entries()]
-        self.assertEqual(len(keys), len(set(keys)))
+    def test_a_recovery_key_names_one_title_and_message(self) -> None:
+        # The app looks both up by the key, and each step by its own English.
+        said: dict[str | None, tuple[str, str]] = {}
+        for info in recovery_entries():
+            with self.subTest(key=info.localization_key):
+                self.assertEqual(said.setdefault(info.localization_key, (info.title, info.message)), (info.title, info.message))
 
     def test_recovery_for_sends_the_key_of_the_most_specific_entry(self) -> None:
         english = catalog("en")
@@ -121,9 +124,12 @@ class RecoveryCatalogTests(unittest.TestCase):
 
     def test_catalogs_hold_no_recovery_text_the_helper_never_sends(self) -> None:
         keys = {info.localization_key for info in recovery_entries()}
+        steps = {step for info in recovery_entries() for step in info.actions}
         for key in catalog("en"):
-            if key.startswith("backend.recovery."):
-                with self.subTest(key=key):
+            with self.subTest(key=key):
+                if key.startswith(STEP_PREFIX):
+                    self.assertIn(key.removeprefix(STEP_PREFIX), steps)
+                elif key.startswith("backend.recovery."):
                     self.assertIn(RECOVERY_PART.sub("", key.removeprefix("backend.recovery.")), keys)
 
 

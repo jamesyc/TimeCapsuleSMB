@@ -226,11 +226,12 @@ final class LocalNetworkAppFactsTests: XCTestCase {
     private func localNetworkError(
         code: String = "acp_no_route",
         key: String = "acp_no_route",
-        block: String? = "proven"
+        block: String? = "proven",
+        actions: [String] = ["One.", "Two.", "Three.", "Four.", "Five."]
     ) throws -> BackendErrorViewModel {
         let recovery = try recoveryValue(
             title: "This Mac refused the connection",
-            actions: ["One.", "Two.", "Three.", "Four.", "Five."],
+            actions: actions,
             suggestedOperation: "deploy",
             localizationKey: key,
             localNetworkBlock: block
@@ -262,18 +263,22 @@ final class LocalNetworkAppFactsTests: XCTestCase {
     }
 
     func testTheRefusalCardNamesEveryCauseInEveryLanguage() throws {
-        // macOS's setting, a VPN and a firewall refuse a connection alike: the
-        // setting's steps first, as on its own card, then the rest.
+        // macOS's setting, a VPN and a firewall refuse a connection alike.
         let originalLanguage = L10n.currentLanguage
         defer { L10n.apply(language: originalLanguage) }
+        let quit = "Quit and reopen TimeCapsuleSMB, then try again."
+        let filter = "Turn off any VPN or firewall that filters local network traffic, then try again."
         for language in AppLanguage.allCases where language != .system {
             L10n.apply(language: language)
-            let card = RecoveryGuidancePresentation(error: try localNetworkError(), localNetworkFacts: .empty)
+            let card = RecoveryGuidancePresentation(
+                error: try localNetworkError(actions: [quit, filter]), localNetworkFacts: .empty
+            )
             let block = RecoveryGuidancePresentation(
                 error: try localNetworkError(key: "local_network_permission_denied"), localNetworkFacts: .empty
             )
-            XCTAssertEqual(Array(card.steps.prefix(4)), Array(block.steps.prefix(4)), "\(language)")
-            XCTAssertTrue(card.steps[4].contains("VPN"), "\(language): \(card.steps[4])")
+            // No step stays in the helper's English.
+            XCTAssertEqual(Set(card.steps).isDisjoint(with: [quit, filter]), language != .english, "\(language)")
+            XCTAssertTrue(card.steps[1].contains("VPN"), "\(language): \(card.steps[1])")
             XCTAssertNotEqual(card.title, block.title, "\(language)")
             let line = L10n.string("doctor.check.acp_no_route")
             XCTAssertTrue(line.contains("VPN") && line.contains("TimeCapsuleSMB"), "\(language): \(line)")

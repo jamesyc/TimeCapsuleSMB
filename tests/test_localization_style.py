@@ -165,14 +165,14 @@ class LocalizationStyleTests(unittest.TestCase):
                     self.assertIsNone(re.search(pattern, text), text)
 
     def test_a_repeated_recovery_line_has_one_translation(self) -> None:
-        # Labels may differ by gender or context; a step or a finding that
-        # English repeats word for word reads the same on every card.
+        # Labels may differ by gender or context; a line that English repeats
+        # word for word reads the same on every card.
         lines: dict[str, list[str]] = {}
         for key, text in catalog_texts("en"):
             if key.startswith(("backend.recovery.", "doctor.check.")):
                 lines.setdefault(text, []).append(key)
         repeated = {text: keys for text, keys in lines.items() if len(keys) > 1}
-        self.assertGreater(len(repeated), 50)
+        self.assertGreater(len(repeated), 25)
         for language in LANGUAGES:
             strings = dict(catalog_texts(language))
             for text, keys in repeated.items():

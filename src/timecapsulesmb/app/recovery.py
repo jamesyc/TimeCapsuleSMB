@@ -2311,9 +2311,10 @@ _STAGE_RECOVERY: dict[tuple[str, str, str], RecoveryInfo] = {
 }
 
 
-# The app shows each entry from its catalogs as backend.recovery.<key>.title,
-# .message and .action.N, keyed by where the entry sits in these tables:
-# "<code>", "<operation>.<code>" or "<operation>.<code>.<stage>". The English
+# The app shows each entry from its catalogs as backend.recovery.<key>.title
+# and .message, keyed by where the entry sits in these tables: "<code>",
+# "<operation>.<code>" or "<operation>.<code>.<stage>". A step, which many
+# entries share, is backend.recovery.step.<its English here>. The English
 # catalog repeats this text (tests/test_error_catalog.py checks both).
 _DEFAULTS = {code: replace(info, localization_key=code) for code, info in _DEFAULTS.items()}
 _OPERATION_CODE_RECOVERY = {
