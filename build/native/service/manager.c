@@ -28,7 +28,6 @@
 
 #define MANAGER_LOG TC_RAM_ROOT "/var/runtime.log"
 #define SETTINGS_MS 30000
-#define INVENTORY_MS 10000
 #define AUDIT_MS 30000
 /* Staging copies smbd from the disk, and reads can be slow for the first
  * minutes after boot while the disk spins up and settles. */
@@ -36,14 +35,18 @@
 /* A staging run reads its binary at most twice (worker.h): both reads, at
  * their budget, and the run's other steps fit before it is stopped. */
 typedef char stage_job_fits_two_payload_reads[2 * TC_PAYLOAD_READ_BUDGET_MS + 30000 <= STAGE_JOB_MS ? 1 : -1];
-/* Host tests shorten these two; the device uses the defaults. */
+/* Host tests shorten these three; the device uses the defaults. */
+#ifndef INVENTORY_MS
+#define INVENTORY_MS 10000
+#endif
 #ifndef JOB_RETRY_MS
 #define JOB_RETRY_MS 5000
 #endif
 /* A disk that appears after boot settles (a slow USB spin-up) can leave one
- * storage pass with no payload anywhere. payload=missing waits for a second
- * pass this long after the first to agree: longer than a MaSt poll
- * (INVENTORY_MS) plus TC_STORAGE_SETTLE_MS, so a late disk is in it. */
+ * storage pass without the payload's volume. payload=missing waits for a second
+ * full pass this long after the first to agree, over a disk list read after it
+ * (storage_schedule.h): longer than a MaSt poll (INVENTORY_MS) plus
+ * TC_STORAGE_SETTLE_MS, so the wait for that list costs no time as a rule. */
 #ifndef TC_PAYLOAD_RECHECK_MS
 #define TC_PAYLOAD_RECHECK_MS 30000
 #endif
@@ -57,9 +60,9 @@ typedef char stage_job_fits_two_payload_reads[2 * TC_PAYLOAD_READ_BUDGET_MS + 30
 #ifndef TC_LOCKS_RESET_GAP_MS
 #define TC_LOCKS_RESET_GAP_MS 600000
 #endif
-/* A disk not mounting this long, with no other holding the Samba files, goes
- * in the title and a heartbeat (sample_unmounted). A claim cycle takes about
- * a minute (two attempts of DISKD_USE_VOLUME_MOUNT_TIMEOUT_SECONDS); a
+/* A listed disk that keeps Samba off by not mounting this long goes in the
+ * title and a heartbeat (sample_unmounted). A claim cycle takes about a
+ * minute (two attempts of DISKD_USE_VOLUME_MOUNT_TIMEOUT_SECONDS); a
  * spun-down disk mounts in the first. */
 #ifndef TC_UNMOUNTED_MS
 #define TC_UNMOUNTED_MS 600000
@@ -287,8 +290,8 @@ struct manager {
      * Staging, and so Samba, waits while the kernel hostname is unset. */
     char hostname[256];
     int hostname_waiting;
-    /* Since when a disk MaSt lists has not mounted while no other holds the
-     * Samba files, on the manager's clock, -1 while that is not so (the
+    /* Since when a disk MaSt lists keeps Samba off by not mounting
+     * (sample_unmounted), on the manager's clock, -1 while that is not so (the
      * title's unmounted=). unmounted_paused is how much of that diskd spent
      * checking or formatting a disk, which does not count towards
      * TC_UNMOUNTED_MS; unmounted_sampled is the previous sample and
@@ -364,8 +367,8 @@ static void trace_at(const char *what, long long now) {
     (void)now;
 #endif
 }
-/* The title's payload= word: Samba's files missing from every disk, else
- * Samba's own verdict; NULL for none. */
+/* The title's payload= word: Samba's files missing from their volume, or that
+ * volume from the disks, else Samba's own verdict; NULL for none. */
 static const char *payload_word(const struct manager *m) {
     return m->storage_schedule.missing ? "missing" : verdict_names[m->samba_unit.shown];
 }
@@ -495,7 +498,7 @@ static void unit_superseded(struct unit *u, long long now) {
 static void unit_changed(struct unit *u, long long now) {
     unit_superseded(u, now);
     u->dirty = 1;
-    tc_storage_retry_finish(&u->retry, now, 0);
+    tc_storage_retry_finish(&u->retry, now, TC_RETRY_NONE);
     u->logged_wait = -1;
 }
 static void changed(struct manager *m, long long now) {
@@ -734,8 +737,8 @@ static int audit_job(void *opaque) {
     return tc_worker_finish(tc_worker_result(&result, sizeof(result)) ? 1 : 0);
 }
 static int payload_same(const struct tc_storage_snapshot *a, const struct tc_storage_snapshot *b) {
-    return a->payload_index >= 0 && b->payload_index >= 0 && !strcmp(a->payload, b->payload) && !strcmp(a->smbd_source, b->smbd_source) &&
-           !strcmp(a->inventory.volumes[a->payload_index].uuid, b->inventory.volumes[b->payload_index].uuid);
+    return a->payload_index >= 0 && b->payload_index >= 0 && !strcmp(a->payload, b->payload) &&
+           !memcmp(&a->name, &b->name, sizeof(a->name));
 }
 static uint32_t storage_pending(const struct manager *m) {
     return m->storage.retry_prepare | m->storage.retry_payload;
@@ -763,6 +766,7 @@ static int samba_settings_equal(const struct tc_samba_settings *a, const struct 
         /* smb.conf does not depend on these. */
         c->telemetry = c->discovery_debug = c->rsync = 0;
         c->mount_attempts = c->mount_timeout = c->mount_poll = c->ata_idle = 0;
+        memset(&c->payload, 0, sizeof(c->payload));
     }
     return !memcmp(&first, &second, sizeof(first));
 }
@@ -792,6 +796,7 @@ static void pump_inventory(struct manager *m, long long now) {
         if (tc_child_ok(&m->mast_job) && !m->mast_job.stopping &&
             m->mast_job.used == sizeof(m->mast_result) && m->mast_result.status == ACP_OK &&
             !tc_mast_parse(&inventory, m->mast_result.text, m->mast_result.length)) {
+            tc_storage_listed(&m->storage_schedule, m->mast.started);
             tc_mast_finished(&m->mast, now, TC_MAST_READ, INVENTORY_MS, JOB_RETRY_MS);
             if (tc_storage_observe(&m->topology, &inventory, now))
                 invalidate_storage(m, now);
@@ -828,7 +833,9 @@ static void pump_settings(struct manager *m, long long now) {
                 int storage_changed =
                     !m->have_settings ||
                     m->settings.config.internal_root != m->settings_result.config.internal_root ||
-                    m->settings.config.advertise_afp != m->settings_result.config.advertise_afp;
+                    m->settings.config.advertise_afp != m->settings_result.config.advertise_afp ||
+                    memcmp(&m->settings.config.payload, &m->settings_result.config.payload,
+                           sizeof(m->settings.config.payload));
                 if (!m->have_settings || m->settings.config.ata_idle != m->settings_result.config.ata_idle) {
                     m->tune_ata = 1;
                     storage_changed = 1;
@@ -871,6 +878,13 @@ static int units_running(const struct manager *m) {
             return 1;
     return 0;
 }
+/* The payload's volume is not listed, or is mounted without the files, and a
+ * volume works: file sharing is off until its disk is back or a reinstall, and
+ * the title says so (payload=missing). With no volume in use at all, the disks
+ * are the news (sample_unmounted). */
+static int payload_gone(const struct manager *m) {
+    return m->storage.available && tc_storage_payload_absent(&m->storage);
+}
 static void pump_storage(struct manager *m, long long now) {
     struct tc_storage_schedule *schedule = &m->storage_schedule;
     long long due;
@@ -902,16 +916,18 @@ static void pump_storage(struct manager *m, long long now) {
                 m->have_applied = 0;
             }
             {
-                /* Only a definite absence: a failed inspection or a disk still
-                 * being prepared retries, and a read-only disk is never
-                 * inspected; any of them may yet hold the payload. */
-                int absent = m->storage.payload_index < 0 && m->storage.available && !m->storage.readonly &&
-                             !storage_pending(m);
+                int absent = payload_gone(m);
                 int missing = schedule->missing;
                 tc_storage_finished(schedule, now, 1, storage_pending(m) != 0, absent, TC_PAYLOAD_RECHECK_MS);
                 trace_at(absent ? "storage pass: no payload" : "storage pass", now);
                 if (schedule->missing != missing) {
                     trace_at(schedule->missing ? "payload missing" : "payload found", now);
+                    if (schedule->missing && *m->storage.name.volume)
+                        timestamped_fprintf(stderr, "manager: storage: the Samba files were installed on volume %s, "
+                                                    "which is not connected or lacks them\n", m->storage.name.volume);
+                    else if (schedule->missing)
+                        timestamped_fprintf(stderr, "manager: storage: the config names no volume with the Samba files; "
+                                                    "an install writes it\n");
                     set_manager_title(m);
                 }
             }
@@ -1912,31 +1928,31 @@ static void sample_bufstall(struct manager *m, long long now) {
             m->report_longest = m->bufstall.ended_longest;
     }
 }
-/* File sharing has no disk: one MaSt lists failed activation (retry_prepare
- * without mounted; a disk that mounted but failed later preparation keeps
- * mounted), and no available disk holds the Samba files, so Samba is off
- * (pump_storage). diskd can hang on a disk that stopped answering and then
- * accepts every useVolume without mounting it, until a restart. A disk that
- * fails while another serves the Samba files is left to the share checks.
- * The time diskd spends in fsck_hfs or newfs_hfs does not count: the quick
- * check after each claim must not restart the clock, and a long repair is
- * not a hang. A sample interval counts as theirs when either end saw them,
- * since they may have run for most of it. The title keeps the episode's start
- * either way. An episode belongs to one diskd in `ready`, the only phase that
- * claims, and to that diskd's own storage results: leaving `ready` (the owner
- * retired, or a conflict) ends it, and a new owner starts one only once its
- * own full storage pass has failed too, never from its predecessor's.
- * Reporting only: the manager never restarts the device. `repair` is
- * tc_proc_facts' disk_repair: Apple's diskd checks a volume with fsck_hfs
- * before mounting it, about a second for the quick check after most claims
- * and up to an hour on 2-3 TB for the repair after an unclean power-off, or
- * formats one with newfs_hfs. Neither is a disk that stopped answering. (An
- * Erase in AirPort Utility also repartitions the disk, which removes its
- * volumes from MaSt.) */
+/* File sharing has no disk: the one with the Samba files is listed in MaSt and
+ * failed activation (tc_storage_unmounted; a disk that mounted but failed later
+ * preparation keeps mounted), or none listed is that one and nothing mounts
+ * (payload_gone covers it when something does). diskd can hang on a
+ * disk that stopped answering and then accepts every useVolume without
+ * mounting it, until a restart. A disk that fails while another serves the
+ * Samba files is left to the share checks. The time diskd spends in fsck_hfs
+ * or newfs_hfs does not count: the quick check after each claim must not
+ * restart the clock, and a long repair is not a hang. A sample interval counts
+ * as theirs when either end saw them, since they may have run for most of it.
+ * The title keeps the episode's start either way. An episode belongs to one
+ * diskd in `ready`, the only phase that claims, and to that diskd's own
+ * storage results: leaving `ready` (the owner retired, or a conflict) ends it,
+ * and a new owner starts one only once its own full storage pass has failed
+ * too, never from its predecessor's. Reporting only: the manager never
+ * restarts the device. `repair` is tc_proc_facts' disk_repair: Apple's diskd
+ * checks a volume with fsck_hfs before mounting it, about a second for the
+ * quick check after most claims and up to an hour on 2-3 TB for the repair
+ * after an unclean power-off, or formats one with newfs_hfs. Neither is a disk
+ * that stopped answering. (An Erase in AirPort Utility also repartitions the
+ * disk, which removes its volumes from MaSt.) */
 static void sample_unmounted(struct manager *m, long long now, int repair) {
-    uint32_t pending = m->storage.retry_prepare & ~m->storage.mounted;
+    uint32_t pending = tc_storage_unmounted(&m->storage);
     int failing = tc_diskd_ready(&m->handoff) && m->storage_owner_generation == m->handoff.generation && pending &&
-                  m->storage.payload_index < 0,
+                  m->storage.payload_index < 0 && !payload_gone(m),
         internal = 0, maintenance, shown;
     size_t i;
     maintenance = failing && repair;
@@ -1945,7 +1961,7 @@ static void sample_unmounted(struct manager *m, long long now, int repair) {
     } else if (m->unmounted_since < 0) {
         m->unmounted_since = now;
         m->unmounted_paused = 0;
-        timestamped_fprintf(stderr, "manager: storage: no disk with the Samba files has mounted since %lld\n",
+        timestamped_fprintf(stderr, "manager: storage: file sharing is off, a listed disk has not mounted since %lld\n",
                             now / 1000);
     } else if (maintenance || m->unmounted_maintenance) {
         m->unmounted_paused += now - m->unmounted_sampled;
@@ -1956,12 +1972,11 @@ static void sample_unmounted(struct manager *m, long long now, int repair) {
     if (shown != m->unmounted_shown) {
         m->unmounted_shown = shown;
         if (shown)
-            timestamped_fprintf(stderr, "manager: storage: no disk with the Samba files has mounted for %lld s\n",
+            timestamped_fprintf(stderr, "manager: storage: file sharing is off, a listed disk has not mounted for %lld s\n",
                                 (now - m->unmounted_since) / 1000);
         else
-            timestamped_fprintf(stderr,
-                                "manager: storage: a disk with the Samba files is mounted again, none is listed, "
-                                "or diskd left ready\n");
+            timestamped_fprintf(stderr, "manager: storage: no listed disk that did not mount keeps file sharing off "
+                                        "now, or diskd left ready\n");
         set_manager_title(m);
     }
     if (shown) {
@@ -2081,14 +2096,14 @@ static int finish_run(struct unit *u, long long now) {
     if (published) {
         u->dirty = 0;
         u->logged_wait = -1;
-        tc_storage_retry_finish(&u->retry, now, 0);
+        tc_storage_retry_finish(&u->retry, now, TC_RETRY_NONE);
         return 1;
     }
     k->discard();
     /* A superseded run keeps the retry its supersede left (unit_changed
      * starts the episode over): it failed nothing. */
     if (current && k->backs_off)
-        tc_storage_retry_finish(&u->retry, now, 1);
+        tc_storage_retry_finish(&u->retry, now, TC_RETRY_FAILED);
     else if (current)
         u->retry.at = now + JOB_RETRY_MS;
     if (!current)

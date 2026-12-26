@@ -403,6 +403,7 @@
 "backend.summary.activation_completed" = "NetBSD 4-activering voltooid.";
 "backend.summary.configuration_saved" = "Configuratie opgeslagen en SSH-authenticatie gecontroleerd.";
 "backend.summary.deploy_completed" = "Samba-installatie of -update voltooid.";
+"backend.summary.deploy.old_copy_left" = "Er staan nog bestanden van een oudere kopie van TimeCapsuleSMB op ‘%@’. Het apparaat gebruikt die kopie niet.";
 "backend.summary.doctor_checks_passed" = "Diagnostische controles geslaagd.";
 "backend.summary.doctor_found_fatal" = "De diagnose heeft een of meer ernstige problemen gevonden.";
 "backend.summary.flash_backup_saved" = "Flashback-up opgeslagen in %@.";
@@ -864,6 +865,7 @@
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again." = "Gebruikt deze Mac of het apparaat Wi-Fi, verbind die dan via Ethernet en voer daarna ‘Samba installeren / bijwerken’ opnieuw uit.";
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again." = "Gebruikt deze Mac of het apparaat Wi-Fi, verbind die dan via Ethernet en probeer het daarna opnieuw.";
 "backend.recovery.step.If this keeps happening, restart the device." = "Als dit blijft gebeuren, start het apparaat dan opnieuw op.";
+"backend.recovery.step.If you disconnected a USB disk, connect it to the device again." = "Als u een USB-schijf van het apparaat hebt verwijderd, sluit deze dan weer aan.";
 "backend.recovery.step.If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog." = "Hebt u een pad naar een firmwaresjabloon opgegeven, geef dan het bestand voor dit model op, of laat het pad leeg om de catalogus van Apple te gebruiken.";
 "backend.recovery.step.If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again." = "Hebt u het firmwarebestand waaruit hij is gepatcht, kies het dan onder ‘Apple-firmwareopties’ en kies daarna opnieuw ‘Herstel plannen’.";
 "backend.recovery.step.If you need its files, do not erase the disk: a data recovery service may be able to get them back. Other owners describe the same failure on Tom's Hardware (https://forums.tomshardware.com/threads/seagate-1tb-st1000vm002-unallocated-3-86-gb.3657800/)." = "Hebt u de bestanden erop nodig, wis de schijf dan niet: een dataherstelservice kan ze mogelijk terughalen. Andere eigenaren beschrijven hetzelfde defect op Tom's Hardware (https://forums.tomshardware.com/threads/seagate-1tb-st1000vm002-unallocated-3-86-gb.3657800/).";
@@ -1150,6 +1152,8 @@
 "backend.recovery.deploy.deploy_disk_refused_folder.message" = "Het volume op de schijf heeft de installatiemap van TimeCapsuleSMB niet aangemaakt of liet er geen bestanden in schrijven. Mogelijk is het volume beschadigd of is het tijdens de installatie ontkoppeld. Samba is voor de installatie gestopt en is nu niet actief.";
 "backend.recovery.deploy.deploy_disk_not_mounted.title" = "HFS-schijf niet gekoppeld";
 "backend.recovery.deploy.deploy_disk_not_mounted.message" = "De schijf heeft een HFS-volume, maar het apparaat heeft het niet gekoppeld, ook niet toen daarom werd gevraagd.";
+"backend.recovery.deploy.deploy_disk_changed.title" = "Schijf voor de installatie niet gevonden";
+"backend.recovery.deploy.deploy_disk_changed.message" = "De schijf die voor de installatie is gekozen, is er niet meer of is onder een andere naam teruggekomen. Er is niets gewijzigd.";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.title" = "HFS-schijf niet gekoppeld";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.message" = "De schijf heeft een HFS-volume, maar het apparaat heeft het niet gekoppeld, ook niet toen daarom werd gevraagd.";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.no_internal_disk.title" = "HFS-schijf niet gekoppeld";
@@ -1303,7 +1307,7 @@
 "backend.recovery.acp_connection_lost.title" = "Verbinding verbroken voordat SSH werd ingeschakeld";
 "backend.recovery.acp_connection_lost.message" = "De verbinding met de AirPort-service van het apparaat mislukte vlak voordat SSH werd ingeschakeld en werkt nu weer. Er is niets gewijzigd.";
 "backend.recovery.payload_missing_from_disk.title" = "Samba-bestanden ontbreken";
-"backend.recovery.payload_missing_from_disk.message" = "De TimeCapsuleSMB-bestanden ontbreken op alle schijven van het apparaat, zoals na ‘Wis schijf’ in AirPort-configuratieprogramma.";
+"backend.recovery.payload_missing_from_disk.message" = "Geen enkele gekoppelde schijf van het apparaat bevat de Samba-bestanden van deze installatie.";
 "backend.recovery.payload_damaged_on_disk.title" = "Samba-bestanden beschadigd";
 "backend.recovery.payload_damaged_on_disk.message" = "De TimeCapsuleSMB-bestanden op de schijf van het apparaat zijn beschadigd en komen niet meer overeen met wat er is geïnstalleerd.";
 "backend.recovery.payload_unreadable_on_disk.title" = "De schijf kan de Samba-bestanden niet lezen";

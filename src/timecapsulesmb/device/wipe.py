@@ -1,7 +1,7 @@
 """Wipe Internal Disk's device side: the disk's geometry, the commands that
 zero both ends of the disk and read them back, and what the device says about
-the disk (its partition table, diskd's disk jobs, where the Samba files are,
-and which volumes an erase left only in memory).
+the disk (its partition table, diskd's disk jobs, and which volumes an erase
+left only in memory).
 
 Apple's `gpt` rejects some partition tables ("bogus map": a table made for a
 bigger disk, partitions past the end or overlapping, a legacy MBR beside a
@@ -15,17 +15,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import re
 import shlex
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 import unicodedata
 
 from timecapsulesmb.device.command import SIGNAL_STATUS, run_program_conn
 from timecapsulesmb.device.processes import diskd_job_pids
+from timecapsulesmb.device.storage import MaStDiskSnapshot, MaStPartitionSnapshot
 from timecapsulesmb.transport.errors import SshCannotForkError, TransportError, ends_cannot_fork
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh
-
-if TYPE_CHECKING:
-    from timecapsulesmb.device.storage import MaStDiskSnapshot, MaStPartitionSnapshot
-
 
 
 WIPE_BYTES_PER_END = 10 * 1024 * 1024
@@ -442,33 +439,6 @@ def erase_disk_arguments(disk_uuid: str, disk: str, volume_name: str, method: in
     )
 
 
-def payload_home_probe_command(roots: tuple[str, ...], payload_dir_name: str) -> str:
-    """For each volume root: "mounted yes"/"mounted no" when the mount table
-    lists it (whether the payload directory is there), else "unmounted".
-    Nothing is mounted or claimed: a volume diskd has not mounted stays as it
-    is."""
-    lines = ["mounts=$(/sbin/mount) || exit 1"]
-    for root in roots:
-        quoted_root = shlex.quote(root)
-        payload = shlex.quote(f"{root}/{payload_dir_name}")
-        lines.append(
-            f'case "$mounts" in *" on "{quoted_root}" type "*) '
-            f"if [ -d {payload} ]; then echo {quoted_root}' yes'; else echo {quoted_root}' no'; fi ;; "
-            f"*) echo {quoted_root}' unmounted' ;; esac"
-        )
-    return "\n".join(lines)
-
-
-def parse_payload_home_probe(output: str) -> dict[str, str]:
-    """root -> "yes", "no" or "unmounted"."""
-    found: dict[str, str] = {}
-    for line in output.splitlines():
-        root, _, state = line.rpartition(" ")
-        if root and state in {"yes", "no", "unmounted"}:
-            found[root] = state
-    return found
-
-
 # diskd is the manager's child, so the gpt and newfs_hfs output of every erase
 # lands in the manager's log, which is in RAM and starts empty at each boot.
 # Reading it touches no disk: a failing disk cannot slow it, nor is a sleeping
@@ -623,8 +593,6 @@ def _disks_in_log(formats: tuple[WedgeFormat, ...]) -> tuple[MaStDiskSnapshot, .
     device that gave no list. Only the internal disk is ever a wd; on some
     models it is an sd, like a USB disk, and then counts as one: that card
     offers no wipe."""
-    # storage imports this module.
-    from timecapsulesmb.device.storage import MaStDiskSnapshot, MaStPartitionSnapshot
     wedges = {fmt.wedge: fmt.rejected_disk for fmt in formats}
     return tuple(
         MaStDiskSnapshot(disk, "", None, disk.startswith("wd"),

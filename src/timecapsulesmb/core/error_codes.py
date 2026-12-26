@@ -222,6 +222,9 @@ class ErrorCode(str, Enum):
     DEPLOY_DISK_REFUSED_FOLDER = "deploy_disk_refused_folder"
     DEPLOY_DISK_NOT_CONFIRMED = "deploy_disk_not_confirmed"
     DEPLOY_DISK_NOT_MOUNTED = "deploy_disk_not_mounted"
+    # The disk picked for the install was not in the list read again just
+    # before the first change (services.deploy).
+    DEPLOY_DISK_CHANGED = "deploy_disk_changed"
     FLASH_CAPACITY_PROBE_FAILED = "flash_capacity_probe_failed"
     INSUFFICIENT_FLASH_SPACE = "insufficient_flash_space"
     # The device's own flash answered a write of the startup files with an

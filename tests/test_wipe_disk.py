@@ -18,6 +18,7 @@ from unittest import mock
 from tests.acp_replies import acp_key, acp_ran, ended_at_deadline, failed_get, plist, program_ran
 from tests.disk_lists import (
     USB_BLANK,
+    copies_output,
     found_text,
     list_of,
     listed_disk,
@@ -458,23 +459,6 @@ class VolumeNameTests(unittest.TestCase):
         self.assertEqual(wipe.erase_volume_name(('Say "hi"', "Backups")), "Backups")
         self.assertEqual(wipe.erase_volume_name(("a:b",)), "Data")
         self.assertEqual(wipe.erase_volume_name(()), "Data")
-
-
-class PayloadHomeProbeTests(unittest.TestCase):
-    def test_only_mounted_volumes_are_looked_at(self) -> None:
-        command = wipe.payload_home_probe_command(("/Volumes/dk2", "/Volumes/dk4"), ".samba4")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "dk2" / ".samba4").mkdir(parents=True)
-            fake_mount = root / "mount"
-            fake_mount.write_text(f"#!/bin/sh\necho '/dev/dk2 on {root}/dk2 type hfs (local)'\n")
-            fake_mount.chmod(0o755)
-            script = command.replace("/sbin/mount", str(fake_mount)).replace("/Volumes", str(root))
-            proc = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True)
-        self.assertEqual(wipe.parse_payload_home_probe(proc.stdout), {f"{root}/dk2": "yes", f"{root}/dk4": "unmounted"})
-        # Nothing claims or mounts a volume.
-        self.assertNotIn("useVolume", command)
-        self.assertNotIn("mount_hfs", command)
 
 
 # a2397abe's log (TC8,119): AirPort Utility's erase of a disk whose table
@@ -1844,7 +1828,7 @@ class PrepareWipeTests(unittest.TestCase):
             self.assertEqual([found.device for found in wipe_disk.read_disks_conn(CONNECTION)], [disk().device])
 
     def test_the_preflight_reads_only_and_claims_nothing(self) -> None:
-        plan = self.prepare(disk(), payload="/Volumes/dk2 no\n")
+        plan = self.prepare(disk(), payload=copies_output(mounted=("dk2",)))
         self.assertEqual((plan.geometry, plan.raw_partition, plan.volume_name), (TWO_TB, 2, "Data"))
         for command in self.commands:
             with self.subTest(command=command[:40]):
@@ -1853,14 +1837,14 @@ class PrepareWipeTests(unittest.TestCase):
                 self.assertNotIn("/bin/dd", command)
 
     def test_the_app_has_a_policy_for_every_stage_of_the_preflight(self) -> None:
-        self.prepare(disk(), payload="/Volumes/dk2 no\n")
+        self.prepare(disk(), payload=copies_output(mounted=("dk2",)))
         stages = [call.args[0] for call in self.callbacks.stage.call_args_list]
         self.assertIn("check_in_memory_volumes", stages)
         self.assertEqual([stage for stage in stages if stage_policy("wipe-disk", stage) is None], [])
 
     def test_a_usb_volume_in_memory_stops_the_wipe_before_it_reads_the_disk(self) -> None:
         usb = disk(device="sd1", builtin=False, uuid=USB_UUID)
-        self.prepare(disk(), payload="/Volumes/dk2 no\n", others=(usb,))
+        self.prepare(disk(), payload=copies_output(mounted=("dk2",)), others=(usb,))
         # The wipe's restart would take a USB volume; the internal disk's is
         # what it fixes.
         self.assertEqual(self.guard.call_args.kwargs["usb_only"], True)
@@ -1868,25 +1852,32 @@ class PrepareWipeTests(unittest.TestCase):
         refused = wipe_disk.WipeDiskError("in memory", code=ErrorCode.USB_DISK_VOLUMES_IN_MEMORY,
                                           reason="volumes_in_memory")
         with self.assertRaises(wipe_disk.WipeDiskError) as raised:
-            self.prepare(disk(), payload="/Volumes/dk2 no\n", others=(usb,), in_memory=refused)
+            self.prepare(disk(), payload=copies_output(mounted=("dk2",)), others=(usb,), in_memory=refused)
         self.assertIs(raised.exception, refused)
         self.assertFalse(any("drvctl" in command for command in self.commands), self.commands)
 
     def test_install_comes_next_unless_samba_lives_on_another_disk(self) -> None:
-        self.assertTrue(self.prepare(disk(), payload="/Volumes/dk2 yes\n").offer_install)
-        self.assertTrue(self.prepare(disk(), payload="/Volumes/dk2 unmounted\n").offer_install)
-        # Nothing holds it at all: Install too.
-        self.assertTrue(self.prepare(disk(), payload="/Volumes/dk2 no\n").offer_install)
         usb = disk(device="sd1", builtin=False, uuid=USB_UUID,
                    partitions=(MaStPartitionSnapshot("dk5", "USB", "hfs", uuid=NEW_VOLUME_UUID),))
-        # A USB volume holds them: no Install, unless this disk may too.
-        self.assertFalse(self.prepare(disk(), payload="/Volumes/dk2 no\n/Volumes/dk5 yes\n", others=(usb,)).offer_install)
-        self.assertTrue(self.prepare(disk(), payload="/Volumes/dk2 unmounted\n/Volumes/dk5 yes\n",
-                                     others=(usb,)).offer_install)
-        # Both volumes were looked at in one read.
-        [probe] = [command for command in self.commands if "mounts=$(/sbin/mount)" in command]
-        self.assertIn("/Volumes/dk2", probe)
-        self.assertIn("/Volumes/dk5", probe)
+        gone = "0e6a7b2d-6a46-5e3f-9f8e-1c2d3b4a5f60"
+        both = {"mounted": ("dk2", "dk5")}
+        for name, others, device, offered in (
+            ("Samba runs from this disk", (), copies_output(OLD_VOLUME_UUID, mounted=("dk2",)), True),
+            ("from this disk, not mounted", (usb,), copies_output(OLD_VOLUME_UUID, mounted=("dk5",)), True),
+            ("from the USB disk", (usb,), copies_output(NEW_VOLUME_UUID, **both), False),
+            ("from the USB disk, not mounted", (usb,), copies_output(NEW_VOLUME_UUID, mounted=("dk2",)), False),
+            ("from a disk that is not connected", (usb,), copies_output(gone, **both), True),
+            # An install that names no volume: any copy counts, and so does a
+            # disk that was not looked at.
+            ("a copy on this disk", (), copies_output(**both, copies=("dk2",)), True),
+            ("no copy", (usb,), copies_output(**both), True),
+            ("a copy on the USB disk alone", (usb,), copies_output(**both, copies=("dk5",)), False),
+            ("a copy on both", (usb,), copies_output(**both, copies=("dk2", "dk5")), True),
+            ("a copy on the USB disk, this one not mounted", (usb,), copies_output(mounted=("dk5",), copies=("dk5",)), True),
+            ("no answer", (usb,), "", True),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.prepare(disk(), payload=device, others=others).offer_install, offered)
 
     def test_refused_disks(self) -> None:
         cases = {

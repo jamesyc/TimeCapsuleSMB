@@ -266,7 +266,7 @@ int tc_file_crc32(const char *path, uint32_t *crc) {
     return 0;
 }
 
-int tc_copy_file(const char *source, const char *destination, mode_t mode, long long crc32, long long *read_out,
+int tc_copy_file(const char *source, const char *destination, mode_t mode, uint32_t crc32, long long *read_out,
                  long long *elapsed_ms) {
     unsigned char buffer[32768];
     struct stat before, after, output_stat;
@@ -345,7 +345,7 @@ int tc_copy_file(const char *source, const char *destination, mode_t mode, long 
         errno = ESTALE;
         goto out;
     }
-    if (crc32 >= 0 && read_crc != (uint32_t)crc32) {
+    if (read_crc != crc32) {
         /* The disk returned other bytes than deploy wrote. The launch checks
          * the RAM copy, which is what exec reads. */
         operation = "verify";

@@ -23,7 +23,7 @@ from tests.loopback import has_ipv6_loopback
 from tests.native.build import compile_service, header_define
 from tests.processes import signal_if_ours
 from timecapsulesmb.device import probe
-from timecapsulesmb.services.deploy import render_payload_checksums
+from timecapsulesmb.services.deploy import payload_record
 
 
 # This host build shortens the manager's waits; the device keeps the defaults.
@@ -31,6 +31,7 @@ from timecapsulesmb.services.deploy import render_payload_checksums
 TIMINGS=dict(
     TC_STORAGE_SETTLE_MS=500,   # device 5 s
     TC_STORAGE_RETRY_MS=500,    # device 5 s; automatic retries back off 1x, 3x, then 12x
+    INVENTORY_MS=1000,          # device 10 s: how often MaSt is read
     JOB_RETRY_MS=500,           # device 5 s
     TC_PAYLOAD_RECHECK_MS=3000, # device 30 s
     TC_STALE_KILL_MS=2000,      # device 10 s
@@ -59,10 +60,10 @@ TIMINGS=dict(
     # go through several exits.
     TC_ROLE_RETRY_MS=100,        # device 1 s
     TC_UNMOUNTED_MS=2000,        # device 600 s; whole seconds: tests compare the logged "for N s"
-    ONCE_REPORTS=2,              # device 16: test_a_full_once_report_list_sends_no_new_report fills it
+    ONCE_REPORTS=2,              # device 24: test_a_full_once_report_list_sends_no_new_report fills it
     # Checks of files the disk could not read double from 12x
     # TC_STORAGE_RETRY_MS (6 s here) up to this.
-    TC_IMAGE_UNREADABLE_MAX_MS=12000, # device 1 day
+    TC_UNREADABLE_MAX_MS=12000,  # device 1 day
     TC_LOCKS_CHECK_MS=200,       # device 5 s
     # The refill test's quiet window lasts about 3 s; this leaves it 5x.
     TC_LOCKS_RESET_GAP_MS=15000, # device 10 min
@@ -254,7 +255,12 @@ if key=='MaSt':
         import json
         with (root/'events').open('a') as out:
             out.write(json.dumps(dict(kind='blocked',role='inventory',pid=os.getpid()))+'\\n')
-        while (root/'mast-hold').exists():time.sleep(.05)
+        # Until the hold is gone, or another one is asked for.
+        def hold():
+            try:return (root/'mast-hold').read_text()
+            except FileNotFoundError:return None
+        first=hold()
+        while first is not None and hold()==first:time.sleep(.05)
     captured=(root/'inventory').read_text()
     if (root/'claim-counts').exists():
         import json,plistlib
@@ -379,7 +385,7 @@ def manager(manager_tools):
     image=root/'dk2/.samba4/smbd'
     image.write_text(f'#!{sys.executable}\n'+CHILD);image.chmod(0o755)
     (root/'mounts').write_text(f'{root}/dk2 dk2 1\n{root}/dk3 dk3 1\n')
-    (root/'config').write_text('TELEMETRY=0\n')
+    deploy_checksum(root)
     (root/'events').write_text('')
     (root/'hostname').write_text('capsule\n')
     volumes=[dict(deviceName='sd0',builtin=True,partitions=[dict(deviceName='dk2',name='Data',format='hfs',users=1,
@@ -652,7 +658,7 @@ def fill(path,size):
 def test_a_lock_directory_past_the_limit_restarts_smbd_with_it_empty(manager):
     root,start,events,wait,_,_=manager
     locks=root/'locks'
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     start()
     # Staging empties the directory before smbd's first start; Samba's files
     # come after it.
@@ -784,9 +790,6 @@ def found_after_ms(log,name):
     return int(match.group(1))
 
 
-def smbd_starts(rows):return [e for e in rows if e['role']=='smbd' and e['kind']=='start']
-
-
 def test_samba_waits_for_the_hostname_and_starts_once_it_is_mapped(manager):
     # ACPd sets the hostname seconds after boot and gives no notice. Discovery
     # stays up in diskless mode (AirPort Utility needs _airport) meanwhile.
@@ -852,7 +855,7 @@ def test_samba_and_discovery_never_use_the_name_read_before_the_hostname_was_set
     root,start,events,wait,_,_=manager
     (root/'name').write_text("Kevin's AirPort Time Capsule")
     (root/'hostname').write_text('')
-    (root/'config').write_text('TELEMETRY=0\n')
+    write_config(root,'TELEMETRY=0\n')
     process=start()
     wait(lambda rows:any(e['role']=='discovery' and '--diskless' in e['args'] for e in rows))
     time.sleep(2) # The first settings read has finished without a hostname.
@@ -864,7 +867,7 @@ def test_samba_and_discovery_never_use_the_name_read_before_the_hostname_was_set
     # The next read now has the hostname. It must derive the same name and
     # change nothing. Telemetry starting proves that read was applied (a
     # telemetry change alone does not reload Samba).
-    (root/'config').write_text('TELEMETRY=1\n');process.send_signal(signal.SIGHUP)
+    write_config(root,'TELEMETRY=1\n');process.send_signal(signal.SIGHUP)
     rows=wait(started('telemetry'))
     assert not any(e['role']=='smbd' and e['kind'] in ('reload','stop') for e in rows)
     assert len(smbd_starts(rows))==1
@@ -1027,10 +1030,23 @@ def test_failed_stage_never_advertises_desired_shares_and_retries(manager):
     wait(lambda rows:any(e['role']=='discovery' and '--adisk-share' in e['args'] for e in rows))
 
 
+# The fixture's volumes: dk2 on the internal disk, dk3 on the USB one.
+VOLUMES={'dk2':uuid.UUID(bytes=bytes([0x11])*16),'dk3':uuid.UUID(bytes=bytes([0x22])*16)}
+
+
+def write_config(root,text):
+    """Other settings beside the lines about the payload the last install
+    wrote (deploy_checksum), without which no payload runs."""
+    config=root/'config'
+    named=[line for line in config.read_text().splitlines()
+           if line.startswith(('TC_PAYLOAD_VOLUME=','TC_PAYLOAD_DISK=','TC_SMBD_CRC32=','TC_RSYNC_CRC32='))]
+    config.write_text(''.join(line+'\n' for line in [*text.splitlines(),*named]))
+
+
 def deploy_checksum(root,rsync=False,disk='dk2'):
-    """What deploy writes: the payload's own checksums file, beside the
-    binaries it describes. rsync, when asked for, gets other bytes than smbd,
-    so a check against the wrong binary's checksum shows."""
+    """What deploy writes: the payload's binaries, and the config that names
+    its volume and their checksums. rsync, when asked for, gets other bytes
+    than smbd, so a check against the wrong binary's checksum shows."""
     payload=root/disk/'.samba4'
     good=(payload/'smbd').read_bytes()
     lines=['TELEMETRY=0']
@@ -1040,9 +1056,22 @@ def deploy_checksum(root,rsync=False,disk='dk2'):
         lines.append('RSYNC_ENABLED=1')
     elif not (payload/'rsync').exists():
         (payload/'rsync').write_bytes(good+b'# rsync\n')
-    (payload/'checksums').write_text(render_payload_checksums(smbd_path=payload/'smbd',rsync_path=payload/'rsync'))
-    (root/'config').write_text('\n'.join(lines)+'\n')
+    record=payload_record(volume_uuid=str(VOLUMES[disk]),builtin=disk=='dk2',smbd_path=payload/'smbd',rsync_path=payload/'rsync')
+    (root/'config').write_text(''.join(line+'\n' for line in [*lines,*(f'{key}={value}' for key,value in record.items())]))
     return good
+
+
+def name_payload(root,volume):
+    """The config of an install that put the same binaries on this volume."""
+    config=root/'config'
+    config.write_text(re.sub('TC_PAYLOAD_DISK=.*',f"TC_PAYLOAD_DISK={'internal' if volume=='dk2' else 'usb'}",
+        re.sub('TC_PAYLOAD_VOLUME=.*',f'TC_PAYLOAD_VOLUME={VOLUMES.get(volume,volume)}',config.read_text())))
+
+
+def install_on_usb(root):
+    """An install on the USB disk that could not delete the payload on the
+    internal one: both hold working files, with the same binaries."""
+    shutil.copytree(root/'dk2/.samba4',root/'dk3/.samba4');name_payload(root,'dk3')
 
 
 def verdicts(root):
@@ -1147,7 +1176,7 @@ def test_an_rsync_missing_a_listener_is_restarted_and_says_so(manager,switch,mis
     # binds its port, or binds it for IPv4 alone, is restarted once its time
     # to get ready has passed, and the log names what it lacks.
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     (root/switch).touch()
     start()
     wait(lambda rows:rsync_starts(rows),40)
@@ -1214,7 +1243,7 @@ def test_steady_serving_clears_the_restart_count(manager):
     # for TC_ROLE_STEADY_MS (3 s here, device 10 min): its next restart waits
     # 8 s again, not 16.
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     (root/'rsync-no-ipv6').touch()
     process=start()
     until(root,lambda:'manager: rsync is missing its IPv6 listener; restarting, next wait 8 s' in runtime_log(root),40)
@@ -1302,7 +1331,7 @@ def test_a_partial_program_waits_for_its_clients_before_restarting(manager,progr
     # why; once they are gone it restarts. The clients are on the fake
     # kernel's connection list before it starts, so nothing races the deadline.
     root,start,events,wait,_,_=manager
-    if program=='rsync':enable_rsync(root)
+    if program=='rsync':deploy_checksum(root,rsync=True)
     (root/switch).touch()
     connections(root,f'{port} established')
     process=start()
@@ -1324,7 +1353,7 @@ def test_a_wait_for_clients_ends_at_its_ceiling(manager):
     # A client that never leaves holds the restart for TC_ROLE_DEFER_MAX_MS
     # (30 s here, device 24 h), then the program restarts anyway.
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     (root/'rsync-no-ipv6').touch()
     connections(root,'873 established')
     start()
@@ -1338,7 +1367,7 @@ def test_clients_that_cannot_be_counted_hold_the_restart(manager):
     # A connection list the manager cannot read counts as clients: the restart
     # waits rather than cut anyone off, and the log says the count was unread.
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     (root/'rsync-no-ipv6').touch()
     connections(root,'873 established')
     (root/'connections').chmod(0)
@@ -1353,7 +1382,7 @@ def test_each_program_counts_only_established_connections_on_its_own_port(manage
     # smbd's has only a closing connection and its listener. rsync waits for
     # its client; smbd, with none, restarts at its deadline.
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     (root/'no-ipv6').touch();(root/'rsync-no-ipv6').touch()
     connections(root,'873 established','445 time_wait','445 listen')
     start()
@@ -1392,7 +1421,7 @@ def test_a_restart_for_a_listener_is_reported_once_per_manager(manager):
     # How often a program misses a listener in the field: one listener: report
     # per manager and program, whatever the number of restarts.
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'no-ipv6').touch()
     start()
     wait(lambda rows:len(smbd_starts(rows))>=3,60)
@@ -1436,14 +1465,13 @@ def test_an_smbd_missing_a_listener_is_restarted_and_advertised_for_what_it_answ
     wait(advertised_since_last_smbd_start,40)
 
 
-@pytest.mark.parametrize('checksum',[True,False])
-def test_an_image_that_fails_to_exec_is_not_copied_again_unless_it_fails_its_checksum(manager,checksum):
-    # A copy that matches what deploy wrote, or one there is no checksum for,
-    # would come back the same: relaunching backs off, nothing is copied.
+def test_an_image_that_fails_to_exec_is_not_copied_again_unless_it_fails_its_checksum(manager):
+    # A copy that matches what deploy wrote would come back the same:
+    # relaunching backs off, nothing is copied.
     root,start,events,wait,_,_=manager
     payload=root/'dk2/.samba4/smbd'
     payload.write_bytes(b'not an executable\n');payload.chmod(0o755)
-    if checksum:deploy_checksum(root)
+    deploy_checksum(root)
     start()
     until(root,lambda:console_log(root).count(f'exec {root}/ram/sbin/smbd: Exec format error')>=2)
     inode=(root/'ram/sbin/smbd').stat().st_ino
@@ -1567,7 +1595,7 @@ def test_rsync_files_missing_from_the_payload_never_keep_samba_off(manager,lost)
     # and rsync's own runs wait longer each time, logging the cause once.
     # Putting the file back clears it.
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     payload=root/'dk2/.samba4';lost=payload/lost;kept=lost.read_bytes()
     lost.unlink()
     start()
@@ -1592,7 +1620,7 @@ def test_a_payload_without_rsync_stops_the_rsync_of_the_old_one(manager):
     process=start()
     rows=wait(lambda rows:rsync_starts(rows) and serving(rows),40)
     old=rsync_starts(rows)[0]
-    inventory(volumes[1:])
+    inventory(volumes[1:]);name_payload(root,'dk3')
     (root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
     process.send_signal(signal.SIGHUP)
     until(root,lambda:verdicts(root)==(probe.RSYNC_MISSING,),40)
@@ -1624,7 +1652,7 @@ def test_a_stalled_rsync_read_never_holds_samba(manager):
     # rsync's run blocks on its source (a disk retrying a bad sector, here a
     # FIFO nobody writes): Samba is staged and serves meanwhile.
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     source=root/'dk2/.samba4/rsync';source.unlink();os.mkfifo(source)
     start()
     wait(serving,40)
@@ -1670,7 +1698,7 @@ def test_an_rsync_that_keeps_failing_waits_longer_each_time_and_says_why(manager
     # TC_STORAGE_RETRY_MS (0.5, 1.5, 6 s here), not the short staging retry,
     # each wait logged once.
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     conf=root/'dk2/.samba4/rsyncd.conf';conf.write_text(UNSTAGEABLE_RSYNC_CONF)
     start()
     wait(serving,40)
@@ -1708,7 +1736,7 @@ def test_rsync_failing_again_after_it_was_turned_back_on_starts_over(manager):
     # rsync turned off and on again is another episode: its retries start
     # over, and its first failure is logged again.
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     conf=root/'dk2/.samba4/rsyncd.conf';conf.write_text(UNSTAGEABLE_RSYNC_CONF)
     process=start()
     wait(serving,40)
@@ -1734,7 +1762,7 @@ def test_a_failed_copy_from_another_payload_stops_the_rsync_of_the_old_one(manag
     process=start()
     rows=wait(lambda rows:rsync_starts(rows) and serving(rows),40)
     old=rsync_starts(rows)[0]
-    inventory(volumes[1:])
+    inventory(volumes[1:]);name_payload(root,'dk3')
     (root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
     process.send_signal(signal.SIGHUP)
     until(root,lambda:verdicts(root)==(probe.RSYNC_DAMAGED,),40)
@@ -1748,7 +1776,7 @@ def test_a_foreign_rsync_holds_back_only_rsync(manager):
     # Samba stages and serves meanwhile: rsync is optional. The fake process
     # table lists the killed daemon until it is reaped.
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     foreign=sleeper(ignore_term=True)
     try:
         external(root,
@@ -1904,7 +1932,7 @@ def test_a_verdict_that_changes_is_reported_again(manager,monkeypatch,tmp_path):
     root,start,events,wait,_,_=manager
     payload=root/'dk2/.samba4/smbd'
     good=deploy_checksum(root)
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     damage(payload,good)
     control=tmp_path/'eio'
     monkeypatch.setenv('TC_TEST_EIO',f'@{control}')
@@ -1924,7 +1952,7 @@ def test_a_slow_copy_is_reported_once_per_manager(manager,monkeypatch):
     root,start,events,wait,_,_=manager
     pad(root/'dk2/.samba4/smbd')
     deploy_checksum(root)
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     monkeypatch.setenv('TC_TEST_SLOW_READ',f"20000:{root/'dk2/.samba4/smbd'}")
     start()
     wait(lambda rows:smbd_starts(rows),40)
@@ -1940,7 +1968,7 @@ def test_a_slow_copy_dropped_from_a_full_queue_is_sent_once_it_fits(manager,monk
     root,start,events,wait,_,_=manager
     pad(root/'dk2/.samba4/smbd')
     deploy_checksum(root)
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'report-exit').write_text('1')
     (root/'hostname').write_text('')
     sleepers(root,*[(8101+i,8101+i,0,LSSLEEP,0,400,0,'biowait',f'q{i+1}') for i in range(5)])
@@ -1964,7 +1992,7 @@ def test_a_full_once_report_list_sends_no_new_report(manager,monkeypatch,tmp_pat
     root,start,events,wait,_,_=manager
     payload=root/'dk2/.samba4'
     good=deploy_checksum(root,rsync=True)
-    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    write_config(root,'TELEMETRY=1\nRSYNC_ENABLED=1\n')
     damage(payload/'smbd',good)
     monkeypatch.setenv('TC_TEST_EIO_OPEN',str(payload/'rsync'))
     control=tmp_path/'eio'
@@ -1989,7 +2017,7 @@ def test_once_reports_waiting_or_in_flight_fill_the_list(manager,monkeypatch,tmp
     root,start,events,wait,_,_=manager
     payload=root/'dk2/.samba4'
     good=deploy_checksum(root,rsync=True)
-    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    write_config(root,'TELEMETRY=1\nRSYNC_ENABLED=1\n')
     damage(payload/'smbd',good)
     monkeypatch.setenv('TC_TEST_EIO_OPEN',str(payload/'rsync'))
     control=tmp_path/'eio'
@@ -2025,7 +2053,7 @@ def test_a_payload_verdict_is_reported_once_per_manager(manager,monkeypatch,faul
     # of the copy: one heartbeat says it, as for a disk that will not mount.
     root,start,events,wait,_,_=manager
     good=deploy_checksum(root)
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     if fault=='eio':
         monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/smbd'))
     else:
@@ -2046,7 +2074,7 @@ def test_a_short_write_restarts_telemetry_and_the_report_goes_to_the_next_daemon
     # starts writes no event of its own.
     root,start,events,wait,_,_=manager
     deploy_checksum(root,rsync=True)
-    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    write_config(root,'TELEMETRY=1\nRSYNC_ENABLED=1\n')
     (root/'report-short').touch()
     monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
     start()
@@ -2067,7 +2095,7 @@ def test_a_report_with_an_invalid_reason_is_dropped_not_handed(manager,monkeypat
     # never delivered, is queued again once reasons are valid.
     root,start,events,wait,_,_=manager
     deploy_checksum(root,rsync=True)
-    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    write_config(root,'TELEMETRY=1\nRSYNC_ENABLED=1\n')
     (root/'report-invalid').touch()
     monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
     start()
@@ -2084,7 +2112,7 @@ def test_a_report_waits_for_a_daemon_that_cannot_start_and_keeps_its_token(manag
     # its token, so the server keeps one row for both.
     root,start,events,wait,_,_=manager
     deploy_checksum(root,rsync=True)
-    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    write_config(root,'TELEMETRY=1\nRSYNC_ENABLED=1\n')
     (root/'report-exit').write_text('1')
     monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
     # Held until fork fails, so no daemon can replace it at once.
@@ -2117,7 +2145,7 @@ def test_an_answer_written_before_the_daemon_exits_is_read_before_the_reap(manag
     # report is delivered once and not handed to the next daemon.
     root,start,events,wait,_,_=manager
     deploy_checksum(root,rsync=True)
-    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    write_config(root,'TELEMETRY=1\nRSYNC_ENABLED=1\n')
     (root/'report-answer-exit').touch()
     monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
     start()
@@ -2138,7 +2166,7 @@ def test_lines_that_answer_no_handed_report_are_logged_once_and_ignored(manager,
     # token, and its answer ends it.
     root,start,events,wait,_,_=manager
     deploy_checksum(root,rsync=True)
-    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    write_config(root,'TELEMETRY=1\nRSYNC_ENABLED=1\n')
     (root/toggle).touch()
     monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
     start()
@@ -2157,7 +2185,7 @@ def test_part_of_a_line_from_a_daemon_that_died_does_not_reach_the_next(manager,
     # answers nothing, and the report would wait out that daemon's life.
     root,start,events,wait,_,_=manager
     deploy_checksum(root,rsync=True)
-    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    write_config(root,'TELEMETRY=1\nRSYNC_ENABLED=1\n')
     (root/'report-partial-exit').touch()
     monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
     start()
@@ -2171,20 +2199,20 @@ def test_part_of_a_line_from_a_daemon_that_died_does_not_reach_the_next(manager,
 def test_telemetry_off_ends_a_handed_report_and_its_token(manager,monkeypatch):
     root,start,events,wait,_,_=manager
     deploy_checksum(root,rsync=True)
-    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    write_config(root,'TELEMETRY=1\nRSYNC_ENABLED=1\n')
     monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
     # The daemon holds the report (a POST retrying) while telemetry goes off.
     (root/'report-hold').touch()
     process=start()
     wait(lambda rows:verdict_reports(events),30)
     first=report_tokens(events)[0]
-    (root/'config').write_text('TELEMETRY=0\nRSYNC_ENABLED=1\n');process.send_signal(signal.SIGHUP)
+    write_config(root,'TELEMETRY=0\nRSYNC_ENABLED=1\n');process.send_signal(signal.SIGHUP)
     # The daemon is stopped with it unanswered: dropped with its token.
     wait(lambda rows:any(e['role']=='telemetry' and e['kind']=='stop' for e in rows))
     (root/'report-hold').unlink()
     assert verdict_outcomes(events)==[]
     # On again: the verdict, never delivered, is a new report.
-    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n');process.send_signal(signal.SIGHUP)
+    write_config(root,'TELEMETRY=1\nRSYNC_ENABLED=1\n');process.send_signal(signal.SIGHUP)
     wait(lambda rows:0 in verdict_outcomes(events),30)
     assert verdict_reports(events)==['rsync:unreadable']*2
     assert report_tokens(events)[1]!=first
@@ -2193,7 +2221,7 @@ def test_telemetry_off_ends_a_handed_report_and_its_token(manager,monkeypatch):
 def test_a_failed_verdict_report_is_sent_again_until_delivered(manager,monkeypatch):
     root,start,events,wait,_,_=manager
     deploy_checksum(root,rsync=True)
-    (root/'config').write_text('TELEMETRY=1\nRSYNC_ENABLED=1\n')
+    write_config(root,'TELEMETRY=1\nRSYNC_ENABLED=1\n')
     (root/'report-exit').write_text('1')
     monkeypatch.setenv('TC_TEST_EIO',str(root/'dk2/.samba4/rsync'))
     start()
@@ -2214,25 +2242,96 @@ def test_a_failed_verdict_report_is_sent_again_until_delivered(manager,monkeypat
     assert verdicts(root)==(probe.RSYNC_UNREADABLE,)
 
 
-def test_payloads_on_two_disks_are_each_checked_against_their_own_checksums(manager):
-    # Another disk keeps an older payload, with its own checksums, that
-    # deploy could not reach: storage may pick either, and neither is damage.
+def test_another_disks_copy_never_runs_when_the_payloads_disk_goes_away(manager):
     root,start,events,wait,inventory,volumes=manager
-    good=deploy_checksum(root)
-    other=root/'dk3/.samba4';shutil.copytree(root/'dk2/.samba4',other)
-    (other/'smbd').write_bytes(good+b'# an older release\n')
-    deploy_checksum(root,disk='dk3')
+    install_on_usb(root)
     process=start();wait(serving,40)
-    inventory(volumes[1:]);(root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
+    inventory(volumes[:1]);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n')
+    process.send_signal(signal.SIGHUP)
+    wait(lambda rows:any(e['role']=='smbd' and e['kind']=='stop' for e in rows),20)
+    # Two passes missed it: a definite absence, which doctor reports.
+    wait(lambda _:manager_titles(root)[-1].endswith(' payload=missing'),20)
+    assert len(smbd_starts(events()))==1
+    assert stderr(root).count(f"manager: storage: the Samba files were installed on volume {VOLUMES['dk3']}, "
+                              'which is not connected or lacks them')==1
+    # The disk is back.
+    inventory(volumes);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n{root}/dk3 dk3 1\n')
     process.send_signal(signal.SIGHUP)
     wait(lambda rows:len(smbd_starts(rows))==2,40)
-    assert (root/'ram/sbin/smbd').read_bytes()==(other/'smbd').read_bytes()
+    wait(lambda _:'payload=missing' not in manager_titles(root)[-1],20)
+    assert f'{root}/dk3/.samba4' in (root/'ram/etc/smb.conf').read_text()
+
+
+def test_the_disk_with_the_payload_may_come_back_under_another_uuid(manager):
+    # diskd makes a volume's UUID from the kernel's name for its partition
+    # too, so a USB disk that attaches as another sdN has another one.
+    root,start,events,wait,inventory,volumes=manager
+    install_on_usb(root)
+    process=start();wait(serving,40)
+    inventory(volumes[:1]);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n')
+    process.send_signal(signal.SIGHUP)
+    wait(lambda rows:any(e['role']=='smbd' and e['kind']=='stop' for e in rows),20)
+    renamed=dict(volumes[1],deviceName='sd3',partitions=[dict(volumes[1]['partitions'][0],uuid=bytes([0x44])*16)])
+    inventory([volumes[0],renamed]);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n{root}/dk3 dk3 1\n')
+    process.send_signal(signal.SIGHUP)
+    wait(lambda rows:len(smbd_starts(rows))==2,40)
+    wait(lambda _:'payload=missing' not in manager_titles(root)[-1],20)
+    assert f'{root}/dk3/.samba4' in (root/'ram/etc/smb.conf').read_text()
+
+
+def test_an_internal_disk_that_comes_back_never_starts_its_old_samba(manager):
+    # Installed on the USB disk while the internal one could not be used: it
+    # comes first in every other way.
+    root,start,events,wait,inventory,volumes=manager
+    install_on_usb(root)
+    inventory(volumes[1:]);(root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
+    process=start();rows=wait(serving,40)
+    inventory(volumes);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n{root}/dk3 dk3 1\n')
+    process.send_signal(signal.SIGHUP)
+    # Its share is served, by the same Samba.
+    wait(lambda rows:any(e['role']=='smbd' and e['kind']=='reload' for e in rows),25)
+    conf=(root/'ram/etc/smb.conf').read_text()
+    assert '[Data]' in conf and f'{root}/dk3/.samba4' in conf and f'{root}/dk2/.samba4' not in conf
+    assert smbd_starts(events())==smbd_starts(rows)
+    # Nor after a restart, when both are there from the start.
+    process.terminate();process.wait(timeout=30)
+    start();wait(lambda rows:len(smbd_starts(rows))==2,40)
+    assert f'{root}/dk3/.samba4' in (root/'ram/etc/smb.conf').read_text()
+    assert not any(probe._title_payload_problems(t.split()) for t in manager_titles(root))
+
+
+@pytest.mark.parametrize('change',['another-volume','no-checksum'])
+def test_a_config_that_names_no_listed_volume_keeps_samba_off_until_it_does(manager,change):
+    root,start,events,wait,_,_=manager
+    config=(root/'config').read_text()
+    process=start();wait(serving,40)
+    if change=='another-volume':name_payload(root,uuid.UUID(int=0x44))
+    else:(root/'config').write_text(re.sub('TC_SMBD_CRC32=.*\n','',config))
+    process.send_signal(signal.SIGHUP)
+    wait(lambda rows:any(e['role']=='smbd' and e['kind']=='stop' for e in rows),20)
+    wait(lambda _:manager_titles(root)[-1].endswith(' payload=missing'),20)
+    assert ('the config names no volume with the Samba files' in stderr(root))==(change=='no-checksum')
+    (root/'config').write_text(config)
+    process.send_signal(signal.SIGHUP)
+    wait(lambda rows:len(smbd_starts(rows))==2,40)
+
+
+def test_new_checksums_for_the_same_volume_have_the_binaries_copied_again(manager):
+    root,start,_,wait,_,_=manager
+    good=deploy_checksum(root,rsync=True)
+    process=start();wait(lambda rows:rsync_starts(rows) and serving(rows),40)
+    (root/'dk2/.samba4/smbd').write_bytes(good+b'# new\n')
+    deploy_checksum(root,rsync=True)
+    process.send_signal(signal.SIGHUP)
+    wait(lambda rows:len(smbd_starts(rows))==2 and len(rsync_starts(rows))==2,40)
+    assert (root/'ram/sbin/smbd').read_bytes()==good+b'# new\n'
+    assert (root/'ram/sbin/rsync').read_bytes()==good+b'# new\n# rsync\n'
     assert not any(probe._title_payload_problems(t.split()) for t in manager_titles(root))
 
 
 def test_rsync_files_leave_ram_with_the_payload_and_come_back_with_it(manager):
     root,start,events,wait,inventory,volumes=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     process=start();wait(lambda rows:rsync_starts(rows) and serving(rows),40)
     inventory(volumes[1:]);(root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
     process.send_signal(signal.SIGHUP)
@@ -2284,9 +2383,9 @@ def test_rsync_modules_follow_the_shares_and_the_running_rsync_keeps_serving(man
     # rsync alone. The manager records each delivery after the publish it
     # follows, so the files are in place once the line is.
     root,start,events,wait,inventory,volumes=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     def configure(disk_root):
-        (root/'config').write_text(f'TELEMETRY=0\nRSYNC_ENABLED=1\nINTERNAL_SHARE_USE_DISK_ROOT={disk_root}\n')
+        write_config(root,f'TELEMETRY=0\nRSYNC_ENABLED=1\nINTERNAL_SHARE_USE_DISK_ROOT={disk_root}\n')
     def modules():
         # The payload rules hold bytes that are no text on their own.
         text=(root/'ram/etc/rsyncd.conf').read_bytes().decode('utf-8','replace')
@@ -2333,7 +2432,7 @@ def test_a_new_copy_of_rsync_restarts_the_running_one(manager):
     rows=wait(lambda rows:rsync_starts(rows) and serving(rows),40)
     old=rsync_starts(rows)[0]
     count=len(rsync_deliveries(root))
-    inventory(volumes[1:]);(root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
+    inventory(volumes[1:]);name_payload(root,'dk3');(root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
     process.send_signal(signal.SIGHUP)
     rows=wait(lambda rows:len(rsync_starts(rows))==2,40)
     assert rsync_deliveries(root)[count:]==['rsync delivered: restart']
@@ -2449,6 +2548,33 @@ def test_title_never_calls_a_payload_missing_without_a_definite_absence(manager,
     assert not any('payload=missing' in title for title in manager_titles(root))
 
 
+def test_a_disk_that_cannot_be_claimed_does_not_hide_that_the_payload_is_gone(manager):
+    # Samba never runs from that disk, so it is no reason to wait, nor what the
+    # title says of the disks (unmounted=), which doctor would take as the
+    # whole answer.
+    root,start,events,wait,inventory,volumes=manager
+    broken=dict(deviceName='sd2',partitions=[dict(deviceName='dk4',name='More',format='hfs',users=1,uuid=bytes([0x33])*16)])
+    inventory([volumes[1],broken]);(root/'fail-claim').write_text('/dk4')
+    start();wait_storage_failure(root,'activate')
+    until(root,lambda:verdicts(root)==(probe.DISK_PAYLOAD_MISSING,))
+    time.sleep(TIMINGS['TC_UNMOUNTED_MS']/1000+1)
+    assert not any('unmounted=' in title for title in manager_titles(root))
+    assert not smbd_starts(events())
+
+
+def test_a_device_without_a_volume_is_not_said_to_miss_the_payload(manager):
+    # Its one disk is unplugged or lists no volume, which is what Checkup says
+    # then: a reinstall has nowhere to go.
+    root,start,_,wait,inventory,_=manager
+    process=start();wait(serving,40)
+    inventory([]);(root/'mounts').write_text('')
+    process.send_signal(signal.SIGHUP)
+    wait(lambda rows:any(e['role']=='smbd' and e['kind']=='stop' for e in rows),20)
+    # Past the pass that would confirm it.
+    time.sleep(TIMINGS['TC_PAYLOAD_RECHECK_MS']/1000+2)
+    assert not any('payload=missing' in title for title in manager_titles(root))
+
+
 def test_title_waits_for_a_second_pass_before_calling_the_payload_missing(manager):
     # One pass with no payload anywhere, as when a disk enumerates after boot
     # settles, is not enough: a payload back by the confirming pass is never
@@ -2467,6 +2593,18 @@ def test_title_waits_for_a_second_pass_before_calling_the_payload_missing(manage
     assert not any('payload=missing' in title for title in manager_titles(root))
 
 
+def storage_trace(root):
+    """The manager's storage passes and payload verdicts, each with its time
+    on the manager's own clock."""
+    path=root/'trace'
+    rows=[]
+    for line in (path.read_text().splitlines() if path.exists() else []):
+        what,sep,at=line.rpartition(' at ')
+        if sep and what.startswith(('storage pass','payload ')):
+            rows.append((what,int(at)))
+    return rows
+
+
 def test_a_pass_sooner_than_the_recheck_does_not_confirm_a_missing_payload(manager):
     # A disk event (or a settings change) runs another pass within
     # TC_PAYLOAD_RECHECK_MS of the first that found no payload: two passes,
@@ -2475,14 +2613,7 @@ def test_a_pass_sooner_than_the_recheck_does_not_confirm_a_missing_payload(manag
     root,start,_,wait,inventory,volumes=manager
     os.mkfifo(root/'disk-events')
     recheck=TIMINGS['TC_PAYLOAD_RECHECK_MS']
-    def trace():
-        path=root/'trace'
-        rows=[]
-        for line in (path.read_text().splitlines() if path.exists() else []):
-            what,sep,at=line.rpartition(' at ')
-            if sep and what.startswith(('storage pass','payload ')):
-                rows.append((what,int(at)))
-        return rows
+    def trace():return storage_trace(root)
     process=start();wait(started('smbd'))
     inventory(volumes[1:]);(root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
     process.send_signal(signal.SIGHUP)
@@ -2505,6 +2636,81 @@ def test_a_pass_sooner_than_the_recheck_does_not_confirm_a_missing_payload(manag
     wait(lambda _:manager_titles(root)[-1].endswith(' payload=missing'),20)
 
 
+def blocked(rows,role):
+    return len([e for e in rows if e.get('kind')=='blocked' and e['role']==role])
+
+
+def first_pass_without_the_payload(root,wait):
+    wait(lambda _:any(what=='storage pass: no payload' for what,_ in storage_trace(root)),20)
+
+
+def test_an_unanswered_disk_list_never_confirms_a_missing_payload(manager):
+    # The USB disk arrives after the first pass missed it, and diskd, scanning
+    # it, does not answer MaSt until long past the recheck: the only list the
+    # manager has is older than the disk.
+    root,start,_,wait,inventory,volumes=manager
+    install_on_usb(root)
+    inventory(volumes[:1]);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n')
+    (root/'mast-hold').touch()
+    process=start()
+    wait(lambda rows:blocked(rows,'inventory')>=1,20)
+    # The first read gives the list without the disk, the next one waits.
+    (root/'mast-hold').write_text('the next one')
+    first_pass_without_the_payload(root,wait)
+    inventory(volumes);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n{root}/dk3 dk3 1\n')
+    process.send_signal(signal.SIGHUP)
+    wait(lambda rows:blocked(rows,'inventory')>=2,20)
+    time.sleep(TIMINGS['TC_PAYLOAD_RECHECK_MS']/1000+2)
+    assert not any('payload=missing' in title for title in manager_titles(root))
+    (root/'mast-hold').unlink()
+    wait(serving,40)
+    assert not any('payload=missing' in title for title in manager_titles(root))
+
+
+def test_a_disk_list_begun_before_the_first_pass_ended_never_confirms_a_missing_payload(manager):
+    # The first pass is still running when the manager asks for the disks
+    # again, and the answer, from before the USB disk arrived, comes after the
+    # recheck time: it is newer than the first pass only by when it ended.
+    root,start,_,wait,inventory,volumes=manager
+    install_on_usb(root)
+    inventory(volumes[:1]);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n')
+    (root/'mast-hold').touch();(root/'hold-activation').touch()
+    start();wait(lambda rows:blocked(rows,'inventory')>=1,20)
+    (root/'mast-hold').write_text('the second')
+    wait(lambda rows:blocked(rows,'activation')>=1 and blocked(rows,'inventory')>=2,20)
+    (root/'hold-activation').unlink()
+    first_pass_without_the_payload(root,wait)
+    time.sleep(TIMINGS['TC_PAYLOAD_RECHECK_MS']/1000+1)
+    (root/'mast-hold').write_text('the third')
+    # Time enough for a recheck to run on the second list.
+    wait(lambda rows:blocked(rows,'inventory')>=3,20);time.sleep(2)
+    inventory(volumes);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n{root}/dk3 dk3 1\n')
+    (root/'mast-hold').unlink()
+    wait(serving,40)
+    assert not any(what=='payload missing' for what,_ in storage_trace(root)), storage_trace(root)
+
+
+def test_a_retry_pass_over_another_disk_never_confirms_a_missing_payload(manager):
+    # The files are back right after the first pass missed them. Another disk
+    # does not mount, and the passes that only retry it keep the first pass's
+    # word about the files, the one that ends after the recheck time too.
+    root,start,_,wait,inventory,volumes=manager
+    broken=dict(deviceName='sd2',partitions=[dict(deviceName='dk4',name='More',format='hfs',users=1,uuid=bytes([0x33])*16)])
+    inventory([*volumes,broken]);(root/'fail-claim').write_text('dk4')
+    write_config(root,'TELEMETRY=0\nDISKD_USE_VOLUME_ATTEMPTS=1\n')
+    smbd=root/'dk2/.samba4/smbd';away=smbd.with_name('smbd.away');smbd.rename(away)
+    start();first_pass_without_the_payload(root,wait)
+    away.rename(smbd)
+    # The second retry starts 2 s after the first pass, with a newer disk list.
+    wait(lambda _:len(storage_trace(root))>=2,20)
+    (root/'hold-activation').touch()
+    wait(lambda rows:blocked(rows,'activation')>=1,20)
+    time.sleep(TIMINGS['TC_PAYLOAD_RECHECK_MS']/1000)
+    (root/'hold-activation').unlink()
+    wait(serving,60)
+    assert not any(what=='payload missing' for what,_ in storage_trace(root)), storage_trace(root)
+
+
 def test_data_disk_removal_reloads_without_restarting_unaffected_samba(manager):
     root,start,events,wait,inventory,volumes=manager
     process=start();initial=wait(started('smbd'))
@@ -2521,9 +2727,8 @@ def test_failed_payload_switch_then_reversion_recopies_ram_image(manager):
     root,start,events,wait,inventory,volumes=manager
     process=start();wait(started('smbd'))
     external=root/'dk3/.samba4'
-    (external/'private').mkdir(parents=True)
-    shutil.copy2(root/'dk2/.samba4/smbd',external/'smbd')
-    (external/'logs').write_text('stage collision')
+    shutil.copytree(root/'dk2/.samba4',external);shutil.rmtree(external/'logs')
+    (external/'logs').write_text('stage collision');name_payload(root,'dk3')
     inventory(volumes[1:]);(root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
     process.send_signal(signal.SIGHUP)
     wait(lambda rows:any(e['role']=='smbd' and e['kind']=='stop' for e in rows),20)
@@ -2533,7 +2738,7 @@ def test_failed_payload_switch_then_reversion_recopies_ram_image(manager):
     assert not (root/'ram/sbin/smbd').exists()
     # Desired state reverts to the old applied config, whose image was already
     # removed. Comparing only desired/applied config would skip the required copy.
-    inventory(volumes);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n{root}/dk3 dk3 1\n')
+    inventory(volumes);name_payload(root,'dk2');(root/'mounts').write_text(f'{root}/dk2 dk2 1\n{root}/dk3 dk3 1\n')
     process.send_signal(signal.SIGHUP)
     wait(lambda rows:len([e for e in rows if e['role']=='smbd' and e['kind']=='start'])==2,25)
     assert (root/'ram/sbin/smbd').read_bytes()==(root/'dk2/.samba4/smbd').read_bytes()
@@ -2554,10 +2759,10 @@ def test_unavailable_mast_retains_service_and_singleton_refuses_duplicate(manage
 def test_telemetry_preference_does_not_reload_samba(manager):
     root,start,events,wait,_,_=manager
     process=start();wait(started('smbd'))
-    (root/'config').write_text('TELEMETRY=1\n');process.send_signal(signal.SIGHUP)
+    write_config(root,'TELEMETRY=1\n');process.send_signal(signal.SIGHUP)
     wait(started('telemetry'))
     assert not any(e['role']=='smbd' and e['kind'] in ('reload','stop') for e in events())
-    (root/'config').write_text('TELEMETRY=0\n');process.send_signal(signal.SIGHUP)
+    write_config(root,'TELEMETRY=0\n');process.send_signal(signal.SIGHUP)
     wait(lambda rows:any(e['role']=='telemetry' and e['kind']=='stop' for e in rows))
 
 
@@ -2569,7 +2774,7 @@ def test_an_old_telemetry_daemon_holds_back_only_telemetry_until_it_is_killed(ma
     foreign=sleeper(ignore_term=True)
     try:
         external(root,f'{foreign.pid} 1 {foreign.pid} S telemetry /old/telemetry --daemon\n')
-        (root/'config').write_text('TELEMETRY=1\n')
+        write_config(root,'TELEMETRY=1\n')
         start();wait(started('smbd'))
         assert not any(e['role']=='telemetry' for e in events())
         assert foreign.wait(timeout=15)==-signal.SIGKILL
@@ -2583,7 +2788,7 @@ def test_failed_name_read_keeps_last_identity_without_renaming_samba(manager):
     root,start,events,wait,_,_=manager
     process=start();wait(started('smbd'))
     before=(root/'ram/etc/smb.conf').read_bytes()
-    (root/'bad-name').touch();(root/'config').write_text('TELEMETRY=1\n')
+    (root/'bad-name').touch();write_config(root,'TELEMETRY=1\n')
     process.send_signal(signal.SIGHUP)
     # Telemetry starting proves the same settings job completed, avoiding a
     # timing assertion that could pass before the failed name read was handled.
@@ -2654,24 +2859,16 @@ def test_discovery_stays_diskless_until_smbd_listens(manager):
 
 def test_rsync_is_owned_then_drained_before_its_ram_files_are_removed(manager):
     root,start,_,wait,_,_=manager
-    shutil.copy2(root/'dk2/.samba4/smbd',root/'dk2/.samba4/rsync')
-    (root/'dk2/.samba4/rsyncd.conf').write_text('port = 873\nlist = true\n')
-    (root/'config').write_text('TELEMETRY=0\nRSYNC_ENABLED=1\n')
+    deploy_checksum(root,rsync=True)
     process=start();values=wait(started('rsync'))
     rsync=next(e for e in values if e['role']=='rsync' and e['kind']=='start')
     assert rsync['ppid']==process.pid and rsync['group']==rsync['pid']
     assert rsync['args'][:2]==['--daemon','--no-detach']
-    (root/'config').write_text('TELEMETRY=0\nRSYNC_ENABLED=0\n');process.send_signal(signal.SIGHUP)
+    write_config(root,'TELEMETRY=0\nRSYNC_ENABLED=0\n');process.send_signal(signal.SIGHUP)
     wait(lambda rows:any(e['role']=='rsync' and e['kind']=='stop' for e in rows)
          and not (root/'ram/sbin/rsync').exists() and not (root/'ram/etc/rsyncd.conf').exists())
     assert not (root/'ram/etc/rsyncd.conf').exists()
     with pytest.raises(ProcessLookupError):os.kill(rsync['pid'],0)
-
-
-def enable_rsync(root):
-    shutil.copy2(root/'dk2/.samba4/smbd',root/'dk2/.samba4/rsync')
-    (root/'dk2/.samba4/rsyncd.conf').write_text('port = 873\nlist = true\n')
-    (root/'config').write_text('TELEMETRY=0\nRSYNC_ENABLED=1\n')
 
 
 def sleeper(ignore_term=False):
@@ -2690,7 +2887,7 @@ UNSTAGEABLE_RSYNC_CONF='motd file = '+'x'*3000+'\n'
 @pytest.mark.parametrize('enabled',[False,True])
 def test_rsync_clients_and_ssh_servers_are_left_running(manager,enabled):
     root,start,events,wait,_,_=manager
-    if enabled:enable_rsync(root)
+    if enabled:deploy_checksum(root,rsync=True)
     # Issue #346: a client run by hand on the device, and the servers sshd
     # starts for a remote client, are named rsync too. They are the user's
     # transfers, not a stale daemon, and must not hold back the managed one.
@@ -2718,7 +2915,7 @@ def test_rsync_clients_and_ssh_servers_are_left_running(manager,enabled):
 
 def test_foreign_rsync_daemon_is_stopped_before_the_managed_one_starts(manager):
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     foreign=sleeper()
     try:
         external(root,
@@ -2736,7 +2933,7 @@ def test_foreign_rsync_daemon_is_stopped_before_the_managed_one_starts(manager):
 
 def test_term_resistant_rsync_daemon_is_killed_and_logged_once(manager):
     root,start,events,wait,_,_=manager
-    enable_rsync(root)
+    deploy_checksum(root,rsync=True)
     foreign=sleeper(ignore_term=True)
     try:
         external(root,
@@ -2981,7 +3178,7 @@ def watch_lines(root,what):
 
 def test_an_owner_that_never_exits_after_its_term_is_watched_and_reported_once(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     stock=StockDiskd(root)
     try:
         acpd_rows(root)
@@ -3003,7 +3200,7 @@ def test_an_owner_already_wedged_when_the_manager_starts_is_watched_while_busy(m
     # A manager started after the deadlock finds diskd asleep in netio: its
     # TERM waits for good, and the watch says so.
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     stock=StockDiskd(root,wmesg='netio')
     try:
         start()
@@ -3570,7 +3767,7 @@ def test_healthy_rechecks_do_not_restat_or_restage_disk_software(manager):
     # Deploy owns software replacement. Reconciliation of unchanged MaSt and
     # Healthy reconciliation must not read the sleeping HDD to fingerprint executables.
     (root/'dk2/.samba4/smbd').unlink()
-    (root/'config').write_text('TELEMETRY=1\n');process.send_signal(signal.SIGHUP)
+    write_config(root,'TELEMETRY=1\n');process.send_signal(signal.SIGHUP)
     wait(started('telemetry'))
     assert len([e for e in events() if e['role']=='smbd' and e['kind']=='start'])==1
     assert not any(e['role']=='smbd' and e['kind']=='stop' for e in events())
@@ -3611,7 +3808,7 @@ def test_boot_and_rechecks_never_migrate_or_consume_legacy_metadata(manager,chan
     helper.write_text(f'#!{sys.executable}\nfrom pathlib import Path\nPath({str(root/"MIGRATED")!r}).touch()\n')
     helper.chmod(0o755)
     process=start();wait(started('smbd'))
-    (root/'config').write_text('TELEMETRY=1\n');process.send_signal(signal.SIGHUP)
+    write_config(root,'TELEMETRY=1\n');process.send_signal(signal.SIGHUP)
     wait(started('telemetry'))
     if change=='hotplug':
         (root/'mounts').write_text(f'{root}/dk2 dk2 1\n{root}/dk3 dk3 1\n')
@@ -3626,10 +3823,10 @@ def test_ata_tuning_runs_at_start_and_preference_change_not_healthy_rechecks(man
     volumes[0]['deviceName']='wd0';inventory(volumes)
     process=start();wait(started('smbd'))
     assert [e['args'] for e in events() if e['role']=='ata']==[['wd0','setidle','300']]
-    (root/'config').write_text('TELEMETRY=1\n');process.send_signal(signal.SIGHUP)
+    write_config(root,'TELEMETRY=1\n');process.send_signal(signal.SIGHUP)
     wait(started('telemetry'))
     assert len([e for e in events() if e['role']=='ata'])==1
-    (root/'config').write_text('TELEMETRY=1\nATA_IDLE_SECONDS=1800\n')
+    write_config(root,'TELEMETRY=1\nATA_IDLE_SECONDS=1800\n')
     process.send_signal(signal.SIGHUP)
     wait(lambda rows:len([e for e in rows if e['role']=='ata'])==2)
     assert [e['args'] for e in events() if e['role']=='ata'][-2:]==[
@@ -3644,7 +3841,7 @@ def test_ata_tuning_runs_at_start_and_preference_change_not_healthy_rechecks(man
 def test_mounted_ata_disk_gets_a_timer_atactl_accepts(manager,disk,idle,timer):
     root,start,events,wait,inventory,volumes=manager
     volumes[0]['deviceName']=disk;inventory(volumes)
-    (root/'config').write_text(f'ATA_IDLE_SECONDS={idle}\n')
+    write_config(root,f'ATA_IDLE_SECONDS={idle}\n')
     start();wait(started('smbd'))
     commands=[e for e in events() if e['role']=='ata']
     assert [(e['args'],e['result']) for e in commands]==[([disk,'setidle',timer],0)]
@@ -3662,7 +3859,7 @@ def test_ata_timers_skip_usb_disks(manager):
     only the internal one is tuned, even when both are mounted."""
     root,start,events,wait,inventory,volumes=manager
     assert (volumes[0]['deviceName'],volumes[1]['deviceName'])==('sd0','sd1')
-    (root/'config').write_text('ATA_IDLE_SECONDS=600\n')
+    write_config(root,'ATA_IDLE_SECONDS=600\n')
     start();wait(started('smbd'))
     assert [e['args'] for e in events() if e['role']=='ata']==[
         ['sd0','setidle','600']]
@@ -3671,8 +3868,7 @@ def test_ata_timers_skip_usb_disks(manager):
 def test_ata_timers_skip_a_device_with_only_a_usb_disk(manager):
     root,start,events,wait,inventory,volumes=manager
     inventory(volumes[1:])
-    usb=root/'dk3/.samba4';(usb/'private').mkdir(parents=True)
-    (usb/'smbd').write_bytes((root/'dk2/.samba4/smbd').read_bytes());(usb/'smbd').chmod(0o755)
+    usb_payload(root)
     start();wait(started('smbd'))
     assert not [e for e in events() if e['role']=='ata']
 
@@ -3762,23 +3958,42 @@ def test_partial_retry_preserves_healthy_payload_and_does_not_inspect_it(manager
     assert not any(e['role']=='smbd' and e['kind']=='stop' for e in events())
 
 
-def test_internal_pending_payload_recovers_from_external_fallback(manager):
+def test_an_incomplete_payload_serves_once_it_is_whole_whatever_the_other_disk_holds(manager):
     root,start,events,wait,_,_=manager
+    shutil.copytree(root/'dk2/.samba4',root/'dk3/.samba4')
     home=root/'dk2/.samba4';(home/'private').rename(home/'private.saved')
-    external=root/'dk3/.samba4';(external/'private').mkdir(parents=True)
-    shutil.copy2(home/'smbd',external/'smbd')
-    start();wait(started('smbd'))
-    assert str(external) in (root/'ram/etc/smb.conf').read_text()
+    start();wait_storage_failure(root,'payload inspection')
+    assert not smbd_starts(events())
     (home/'private.saved').rename(home/'private')
-    wait(lambda rows:len([e for e in rows if e['role']=='smbd' and e['kind']=='start'])==2,15)
+    wait(serving,40)
     assert str(home) in (root/'ram/etc/smb.conf').read_text()
+    assert len(smbd_starts(events()))==1
+
+
+@pytest.mark.parametrize('broken',['smbd','private'])
+def test_another_disks_broken_copy_is_never_asked_for_and_counts_as_none(manager,broken):
+    # Left on the internal disk by an install that moved to the USB disk. A
+    # retry would wake that disk again and again, and hold back the verdict
+    # doctor reports once the USB disk is gone.
+    root,start,events,wait,inventory,volumes=manager
+    install_on_usb(root)
+    left=root/'dk2/.samba4'
+    if broken=='smbd':(left/'smbd').chmod(0o644)
+    else:shutil.rmtree(left/'private')
+    process=start();wait(serving,40)
+    time.sleep(4*TIMINGS['TC_STORAGE_RETRY_MS']/1000)
+    assert 'stage=payload inspection' not in runtime_log(root)
+    inventory(volumes[:1]);(root/'mounts').write_text(f'{root}/dk2 dk2 1\n')
+    process.send_signal(signal.SIGHUP)
+    wait(lambda _:manager_titles(root)[-1].endswith(' payload=missing'),20)
+    assert len(smbd_starts(events()))==1
 
 
 @pytest.mark.parametrize('debug_key',[None,'SMBD_DEBUG_LOGGING','MDNS_DEBUG_LOGGING'])
 def test_launch_trims_actual_payload_logs_and_preserves_debug(manager,debug_key):
     root,start,events,wait,_,_=manager
     debug = debug_key is not None
-    (root/'config').write_text('TELEMETRY=0\n'+(debug_key+'=1\n' if debug else ''))
+    write_config(root,'TELEMETRY=0\n'+(debug_key+'=1\n' if debug else ''))
     logs=root/'dk2/.samba4/logs';logs.mkdir()
     paths=[logs/'discovery.log',logs/'smbd-console.log']
     content=b'old data\n'*6000+b'tail data\n'*2000
@@ -3861,13 +4076,13 @@ def test_unreadable_but_appendable_console_log_does_not_block_samba(manager):
 @pytest.mark.parametrize('initial', [0, 1])
 def test_internal_export_root_change_reloads_without_restarting(manager, initial):
     root, start, events, wait, _, _ = manager
-    (root/'config').write_text(f'TELEMETRY=0\nINTERNAL_SHARE_USE_DISK_ROOT={initial}\n')
+    write_config(root,f'TELEMETRY=0\nINTERNAL_SHARE_USE_DISK_ROOT={initial}\n')
     process = start()
     rows = wait(started('smbd'))
     pid = next(e['pid'] for e in rows if e['role'] == 'smbd' and e['kind'] == 'start')
     before = (root/'ram/etc/smb.conf').read_text()
     usb = next(line for line in before.splitlines() if 'tc:volume dk3 =' in line)
-    (root/'config').write_text(f'TELEMETRY=0\nINTERNAL_SHARE_USE_DISK_ROOT={1-initial}\n')
+    write_config(root,f'TELEMETRY=0\nINTERNAL_SHARE_USE_DISK_ROOT={1-initial}\n')
     process.send_signal(signal.SIGHUP)
     wait(lambda rows: any(e['role'] == 'smbd' and e['kind'] == 'reload' for e in rows))
     after = (root/'ram/etc/smb.conf').read_text()
@@ -3937,7 +4152,7 @@ def report_matches(events,outcome):
 
 def test_buffer_stall_raises_wakes_in_process_and_restores_after_the_stall(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     kernel(root)
     start();wait(started('smbd'))
     kernel(root,(4242,'getnewbuf'),(4243,'select'))
@@ -3969,7 +4184,7 @@ def test_buffer_stall_raises_wakes_in_process_and_restores_after_the_stall(manag
 
 def test_buffer_stall_recovers_while_every_fork_fails(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     kernel(root)
     # The daemon the report goes to must run before forks fail.
     start();wait(started('smbd'));wait(started('telemetry'))
@@ -3990,7 +4205,7 @@ def test_buffer_stall_recovers_while_every_fork_fails(manager):
 
 def test_unsent_reports_are_merged_into_the_worst_outcome_and_longest_wait(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     kernel(root)
     start();wait(started('smbd'));wait(started('telemetry'))
     # No daemon to hand reports to: it exits and cannot start again.
@@ -4017,7 +4232,7 @@ def test_a_stop_with_a_report_handed_waits_only_for_the_daemon(manager):
     # The daemon holds a report (a POST retrying) when the manager stops:
     # TERM ends the daemon, the report is dropped, and the manager exits.
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'report-hold').touch()
     kernel(root)
     process=start();wait(started('smbd'))
@@ -4035,7 +4250,7 @@ def test_a_crashed_telemetry_daemon_whose_child_holds_its_group_is_killed_and_re
     # its group: the group gets TERM, then SIGKILL after TC_CHILD_GRACE_MS,
     # and the next daemon gets the report again under the same token.
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'telemetry-worker').touch()
     (root/'report-hold').touch()
     kernel(root)
@@ -4070,7 +4285,7 @@ def test_report_completion_preserves_new_episodes_and_retries_failed_snapshot(ma
     # daemon exited instead (1): the next daemon gets the report merged
     # with that episode, under the same token.
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'report-hold').touch()
     (root/'report-exit').write_text(str(status))
     kernel(root)
@@ -4116,7 +4331,7 @@ def test_a_held_report_is_not_handed_again_while_its_daemon_lives(manager):
     # The hold spans manager passes its log shows: one finds a stuck
     # process, a later one sees it gone (their reports wait their turn).
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'report-hold').touch()
     kernel(root)
     start();wait(started('smbd'))
@@ -4140,7 +4355,7 @@ def test_a_buffer_stall_report_with_an_invalid_reason_is_dropped_with_its_episod
     # jam reports: the episode's report is dropped with a line in the log,
     # never handed later, and the reports behind it go on.
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'report-invalid').touch()
     kernel(root)
     start();wait(started('smbd'));wait(started('telemetry'))
@@ -4156,7 +4371,7 @@ def test_a_buffer_stall_report_with_an_invalid_reason_is_dropped_with_its_episod
 
 def test_a_daemon_that_dies_holding_a_report_hands_it_to_the_next_under_its_token(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'report-hold').touch()
     kernel(root)
     start();wait(started('smbd'))
@@ -4189,7 +4404,7 @@ def test_failed_wake_is_logged_once(manager):
 
 def test_buffer_stall_that_outlasts_the_raise_is_restored_then_raised_again(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     kernel(root)
     start();wait(started('smbd'))
     kernel(root,(4242,'getnewbuf'))
@@ -4218,7 +4433,7 @@ def test_post_raise_stall_counts_as_stuck(manager):
 
 def test_capped_stall_is_rechecked_and_raised_once_the_cache_shrinks(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     kernel(root)
     start();wait(started('smbd'))
     kernel(root,(4242,'getnewbuf'),bufmem=RAISED_LOWATER)
@@ -4247,7 +4462,7 @@ def test_capped_stall_that_clears_is_not_reported_with_telemetry_off(manager):
 
 def test_refused_raise_is_logged_once_and_wakes_nothing(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     kernel(root,readonly=True)
     start();wait(started('smbd'))
     kernel(root,(4242,'getnewbuf'),readonly=True)
@@ -4447,7 +4662,7 @@ def test_waiting_process_that_keeps_running_is_not_stuck(manager):
 
 def test_long_stuck_episode_is_reported_then_its_end_is_reported(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     start();wait(started('smbd'))
     pid,group=smbd_ids(events)
     sleepers(root,(pid,group,0,LSSLEEP,0,0,2000,'needbuf','smbd'))
@@ -4463,7 +4678,7 @@ def test_long_stuck_episode_is_reported_then_its_end_is_reported(manager):
 
 def test_stuck_episode_shorter_than_the_report_time_is_not_reported(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     start();wait(started('smbd'))
     sleepers(root,(6001,6001,0,LSSLEEP,0,0,0,'biowait','rsync'))
     until(root,lambda:'stuck: pid 6001' in stderr(root))
@@ -4479,7 +4694,7 @@ def test_stuck_episode_shorter_than_the_report_time_is_not_reported(manager):
 
 def test_failed_stuck_report_is_retried_and_keeps_its_order(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'report-exit').write_text('1')
     start();wait(started('smbd'))
     sleepers(root,(7001,7001,0,LSSLEEP,0,400,0,'biowait','smbd'))
@@ -4502,7 +4717,7 @@ def test_failed_stuck_report_is_retried_and_keeps_its_order(manager):
 
 def test_buffer_stall_and_stuck_reports_are_handed_one_at_a_time(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     kernel(root)
     start();wait(started('smbd'))
     # One process, waiting for a buffer without a kill being able to wake it.
@@ -4525,7 +4740,7 @@ def test_failing_buffer_stall_and_stuck_reports_each_keep_their_token(manager):
     # it, as itself, while the stuck report waits at the queue's front; once
     # it is delivered the stuck report goes, under its own token.
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'report-exit').write_text('1')
     kernel(root)
     start();wait(started('smbd'))
@@ -4572,7 +4787,7 @@ def test_unreadable_process_table_is_logged_once_and_holds_audits_until_it_retur
 
 def test_stuck_report_waits_for_a_buffer_stall_to_end(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     kernel(root)
     start();wait(started('smbd'))
     kernel(root,(5000,'getnewbuf'))
@@ -4590,7 +4805,7 @@ def test_stuck_report_waits_for_a_buffer_stall_to_end(manager):
 
 def test_failed_report_requeued_into_a_full_queue_drops_the_newest(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'report-hold').touch()
     (root/'report-exit').write_text('1')
     start();wait(started('smbd'))
@@ -4625,7 +4840,7 @@ def unmounted_reports(events):
 
 def unmounted_starts(root):
     """When each episode began, as the manager logs it on the started= clock."""
-    return re.findall(r'manager: storage: no disk with the Samba files has mounted since (\d+)\n',stderr(root))
+    return re.findall(r'manager: storage: file sharing is off, a listed disk has not mounted since (\d+)\n',stderr(root))
 
 
 def never_mounts(root,how,disks=('dk2','dk3')):
@@ -4644,9 +4859,9 @@ def mounts_again(root):
 
 
 def usb_payload(root):
-    """The USB disk holds Samba files of its own, as the internal one does."""
-    home=root/'dk2/.samba4';external=root/'dk3/.samba4';(external/'private').mkdir(parents=True)
-    shutil.copy2(home/'smbd',external/'smbd')
+    """The Samba files on the USB disk alone, as the config then says."""
+    external=root/'dk3/.samba4';(root/'dk2/.samba4').rename(external);name_payload(root,'dk3')
+    return external
 
 
 @pytest.mark.parametrize('how',['refused','accepted'])
@@ -4654,7 +4869,7 @@ def test_disks_that_never_mount_are_titled_and_reported_once_until_one_mounts(ma
     # Disks that stopped answering: doctor reads unmounted= to say "restart",
     # and the heartbeat counts it in the field. Both wait out TC_UNMOUNTED_MS.
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     never_mounts(root,how)
     start()
     wait_storage_failure(root,'activate')
@@ -4664,12 +4879,12 @@ def test_disks_that_never_mount_are_titled_and_reported_once_until_one_mounts(ma
     wait(lambda rows:len(unmounted_reports(events))==1)
     # The internal disk is among them.
     assert unmounted_reports(events)==['unmounted:internal']
-    duration=re.search(r'no disk with the Samba files has mounted for (\d+) s',stderr(root))
+    duration=re.search(r'file sharing is off, a listed disk has not mounted for (\d+) s',stderr(root))
     assert duration and int(duration[1])>=TIMINGS['TC_UNMOUNTED_MS']//1000
     mounts_again(root)
     wait(started('smbd'),25)
     wait(lambda _:'unmounted' not in title_words(root),20)
-    assert 'manager: storage: a disk with the Samba files is mounted again, none is listed, or diskd left ready' in stderr(root)
+    assert 'manager: storage: no listed disk that did not mount keeps file sharing off now, or diskd left ready' in stderr(root)
     assert len(unmounted_reports(events))==1
 
 
@@ -4677,13 +4892,30 @@ def test_usb_disk_holding_the_only_samba_files_is_reported_as_usb(manager):
     # An AirPort Extreme, or a Time Capsule serving from USB: no internal disk
     # is involved, which the heartbeat says.
     root,start,events,wait,inventory,volumes=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     inventory(volumes[1:]);usb_payload(root)
     never_mounts(root,'refused',disks=('dk3',));(root/'mounts').write_text('')
     start()
     wait(lambda rows:len(unmounted_reports(events))==1,20)
     assert unmounted_reports(events)==['unmounted:usb']
     assert 'unmounted' in title_words(root)
+
+
+def test_no_disk_mounts_and_the_one_with_the_samba_files_is_not_listed(manager):
+    # Any listed disk may then be the one to repair or restart for: with none
+    # in use, nothing shows that a reinstall is what is needed.
+    root,start,events,wait,inventory,volumes=manager
+    write_config(root,'TELEMETRY=1\n')
+    usb_payload(root);inventory(volumes[:1]);never_mounts(root,'refused')
+    start()
+    wait(lambda _:'unmounted' in title_words(root),20)
+    wait(lambda rows:len(unmounted_reports(events))==1)
+    assert unmounted_reports(events)==['unmounted:internal']
+    assert not any('payload=missing' in title for title in manager_titles(root))
+    # Once it mounts, it is plain that the files are elsewhere.
+    mounts_again(root)
+    wait(lambda _:title_words(root).get('payload')=='missing',20)
+    wait(lambda _:'unmounted' not in title_words(root),20)
 
 
 @pytest.mark.parametrize('case',['usb-fails','internal-fails-usb-serves'])
@@ -4702,6 +4934,20 @@ def test_disk_failing_while_another_serves_the_samba_files_is_not_called_unmount
     time.sleep(3*UNMOUNTED_S)
     assert not any('unmounted=' in title for title in manager_titles(root))
     assert unmounted_starts(root)==[]
+
+
+def test_a_disk_that_cannot_help_is_not_the_one_file_sharing_waits_for(manager):
+    # The disk with the Samba files is mounted, read-only: a restart, which is
+    # what unmounted= stands for, helps neither it nor by mounting the other.
+    root,start,events,wait,_,_=manager
+    write_config(root,'TELEMETRY=1\n')
+    never_mounts(root,'refused',disks=('dk3',))
+    (root/'mounts').write_text(f'{root}/dk2 dk2 0\n')
+    start()
+    wait_storage_failure(root,'activate')
+    time.sleep(TIMINGS['TC_UNMOUNTED_MS']/1000+2)
+    assert unmounted_starts(root)==[] and unmounted_reports(events)==[]
+    assert not started('smbd')(events()) and not any('unmounted=' in title for title in manager_titles(root))
 
 
 def test_hung_internal_disk_beside_a_usb_disk_without_samba_files_is_called_unmounted(manager):
@@ -4787,7 +5033,7 @@ def test_unmounted_report_dropped_from_a_full_queue_is_sent_once_it_fits(manager
     # keep the front, so it never goes out meanwhile; once reports succeed it
     # is queued again and delivered once.
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'report-exit').write_text('1')
     sleepers(root,*[(8101+i,8101+i,0,LSSLEEP,0,400,0,'biowait',f'q{i+1}') for i in range(5)])
     never_mounts(root,'refused')
@@ -4804,7 +5050,7 @@ def test_unmounted_report_waiting_in_flight_is_not_queued_again(manager):
     # The report is retried until delivered, but never while one is queued or
     # in flight: a slow POST must not turn into a queue of duplicates.
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     (root/'report-hold').touch()
     never_mounts(root,'refused')
     start()
@@ -4819,7 +5065,7 @@ def test_unmounted_report_waiting_in_flight_is_not_queued_again(manager):
 
 def test_second_unmounted_episode_in_one_manager_run_is_not_reported_again(manager):
     root,start,events,wait,_,_=manager
-    (root/'config').write_text('TELEMETRY=1\n')
+    write_config(root,'TELEMETRY=1\n')
     never_mounts(root,'refused')
     process=start()
     wait(lambda rows:len(unmounted_reports(events))==1,20)
@@ -4995,12 +5241,12 @@ def test_a_new_owner_starts_no_unmounted_episode_from_its_predecessors_claims(ma
     mounts_again(root)
     (root/'hold-activation').touch()
     def blocked():return sum(e['role']=='activation' and e['kind']=='blocked' for e in events())
-    held,started_episodes=blocked(),stderr(root).count('no disk with the Samba files has mounted since')
+    held,started_episodes=blocked(),stderr(root).count('file sharing is off, a listed disk has not mounted since')
     (root/'diskd-probe-hold').unlink()
     wait(lambda _:handoff(root).startswith('ready:'),30)
     wait(lambda _:blocked()>held,30)
     acted_on_fresh_table(root,process,events,wait)
-    assert stderr(root).count('no disk with the Samba files has mounted since')==started_episodes
+    assert stderr(root).count('file sharing is off, a listed disk has not mounted since')==started_episodes
     assert 'unmounted' not in title_words(root)
     (root/'hold-activation').unlink()
     wait(started('smbd'),timeout=30)
@@ -5070,7 +5316,7 @@ def test_stock_term_waits_until_apple_diskd_idles_in_its_event_loop(manager):
         wait_log(root,'diskd: quiesce reason=busy',timeout=30)
         # Idle, but an acp call may be forwarded to it.
         external(root,row,**IDLE_STOCK)
-        processes(root,'client','99998 1 99998 S acp acp -A MaSt\n')
+        processes(root,'client','99998 1 99998 S acp acp -q MaSt\n')
         acted_on_fresh_table(root,process,events,wait)
         assert not select.select([stock.stdout],[],[],0)[0] and handoff(root).endswith(':busy')
         assert not smbd_starts(events())

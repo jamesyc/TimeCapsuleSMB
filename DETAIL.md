@@ -118,6 +118,10 @@ The device can mount the internal HDD itself and read and write it freely. Apple
 
 The disk holds the files, programs run from RAM, and flash holds only the small files that must always be mounted.
 
+Deploy writes four lines about the install into `/mnt/Flash/tcapsulesmb.conf`: the UUID of the volume it installed on (`TC_PAYLOAD_VOLUME`), whether that volume is on the internal disk or a USB disk (`TC_PAYLOAD_DISK`) and the CRC-32 of each binary (`TC_SMBD_CRC32`, `TC_RSYNC_CRC32`). The manager runs Samba from that volume. Apple's firmware computes a volume's UUID partly from the device name its disk got (such as `sd1`), so a USB disk that comes back under another name has a new one. When no volume has the saved UUID, the manager looks on the other volumes of the same kind of disk and uses one whose `smbd` matches the CRC-32. While it finds none Samba stays off, so a copy that another release left on a disk never runs.
+
+This matters when a disk comes back. Say the internal disk was missing, you installed on a USB disk, and the internal disk works again with its old copy of Samba. Samba keeps running from the USB disk. The next deploy moves it back to the internal disk.
+
 Names:
 - `.samba4` is the payload directory on the HDD, and its name is fixed
 - the RAM runtime is always at `/mnt/Memory/samba4`
@@ -277,7 +281,7 @@ Each saved device is identified by its AirPort MAC address (`TC_AIRPORT_MAC`). I
 - `boot.sh` prepares directories, installs the diskd, wcifsnd and statsd guards and the locks filesystem, then runs `service manager`, which starts Apple's loopback `diskd`
 - the manager starts `/mnt/Flash/service discovery` with the Samba name and one ADisk row per share; discovery reads everything else from ACP, the interface table and the flash config
 - discovery registers again when the network changes, and deregisters everything at shutdown so the daemon sends goodbye packets
-- with no Samba payload on any disk, none of our records are registered; Apple's `_airport` and `_device-info` stay up either way
+- while the volume Samba was installed on is not connected or lacks the Samba files, none of our records are registered; Apple's `_airport` and `_device-info` stay up either way
 - a name conflict or registration error is retried with backoff; we never start the daemon ourselves
 
 ## Boot flow
@@ -310,8 +314,8 @@ The [manager](build/native/service/manager.c) handles everything that repeats:
 
 - It watches for disk and network changes, and reads Apple's disk list (`MaSt`) and the mount table before using a volume.
 - It mounts volumes through Apple's `diskd.useVolume`, keeps Apple's `mDNSResponder` and `afpserver` running, and runs `diskd` on loopback.
-- It uses a valid internal payload first, then an external one.
-- It copies `smbd`, the login files and the Samba config into RAM, checks `smbd` against the payload's checksums, and runs `smbd` as its child. A configuration change reloads Samba; a new `smbd` restarts it.
+- It uses the payload on the volume that `TC_PAYLOAD_VOLUME` names, or the same `smbd` on a disk of that kind when no volume has that UUID (see [Where everything lives](#where-everything-lives)).
+- It copies `smbd`, the login files and the Samba config into RAM, checks `smbd` against `TC_SMBD_CRC32`, and runs `smbd` as its child. A configuration change reloads Samba; a new `smbd` restarts it.
 - It expects `smbd` to listen on TCP `445` for IPv4 and IPv6. One that gets only one of them keeps serving and stays advertised, and doctor says so. The manager restarts it to get the other: 2 minutes after it starts or loses a listener, then after longer waits up to an hour. While a client is connected, the restart waits until the client leaves, or 24 hours at most.
 - It starts `service discovery` and `service telemetry --daemon` from the Flash image, and restarts any child that exits, with backoff.
 - It stops Apple's SMB server (`wcifsfs`) and any `wcifsnd` that discovery did not start.
@@ -324,8 +328,8 @@ Internal shares point at `ShareRoot` unless the disk-root option is on; external
 A full lock directory makes `smbd` fail to open files and can stop a backup partway. When the files in `/mnt/Locks` reach 4 MiB, the manager logs it, restarts `smbd` with the directory emptied, and sends a `locks_reset` heartbeat. Clients reconnect as they would after a dropped connection.
 
 The manager's process title shows what it found:
-- `payload=missing`: no disk holds the Samba files, as after an erase. Reinstall.
-- `payload=damaged`: `smbd` on the disk does not match its checksum. Reinstall.
+- `payload=missing`: the disk Samba was installed on is not connected, or the files are gone from it, as after an erase. Connect the disk again, or reinstall.
+- `payload=damaged`: `smbd` on the disk does not match its CRC-32. Reinstall.
 - `payload=unreadable`: the disk could not read it. The disk is failing.
 - `unmounted=`: a disk has not mounted for 10 minutes. Restart the device, then run Disk Repair.
 - `stuck=`: a process has been asleep in the kernel for 2 minutes or more.
@@ -342,7 +346,7 @@ Logs:
 
 Deploy always copies the rsync binary and its configuration to the payload (`/Volumes/dkX/.samba4/rsync` and `rsyncd.conf`). It runs only when turned on: Enable rsync in the app, or `tcapsule deploy --enable-rsync`, saved as `RSYNC_ENABLED=1` in `/mnt/Flash/tcapsulesmb.conf`. It is off by default.
 
-When it is on, the manager copies rsync to RAM, checks it against the payload's checksums, and runs it as a daemon on TCP `873`, on IPv4 and IPv6. Each SMB share is also an rsync module with the same name and folder, so `rsync rsync://<device>/` lists the shares Finder shows: an internal disk's `ShareRoot`, or the whole disk with [Share internal disk root](#share-internal-disk-root) on, and each external disk's whole volume. rsync treats two names that differ only in letter case or spaces as one, so when two disks have such names (`My Disk` and `MyDisk`), the second module gets the disk's device name, `MyDisk (dk4)`, until the first disk leaves. Every module is writable, runs as `root` and asks for no password, so turn rsync on only on a network you trust. `tcapsule deploy --enable-rsync` prints that warning on every run except a `--json` dry run. Its log is `/mnt/Memory/samba4/var/rsync.log`.
+When it is on, the manager copies rsync to RAM, checks it against `TC_RSYNC_CRC32`, and runs it as a daemon on TCP `873`, on IPv4 and IPv6. Each SMB share is also an rsync module with the same name and folder, so `rsync rsync://<device>/` lists the shares Finder shows: an internal disk's `ShareRoot`, or the whole disk with [Share internal disk root](#share-internal-disk-root) on, and each external disk's whole volume. rsync treats two names that differ only in letter case or spaces as one, so when two disks have such names (`My Disk` and `MyDisk`), the second module gets the disk's device name, `MyDisk (dk4)`, until the first disk leaves. Every module is writable, runs as `root` and asks for no password, so turn rsync on only on a network you trust. `tcapsule deploy --enable-rsync` prints that warning on every run except a `--json` dry run. Its log is `/mnt/Memory/samba4/var/rsync.log`.
 
 When a disk comes or goes, or a setting changes the shares, the manager rewrites the modules. rsync reads its configuration at each new connection, so a transfer in progress keeps running. rsync restarts for a new copy of its binary. It also restarts, as `smbd` does, when it gets only one of its IPv4 and IPv6 listeners: after its start window, or 2 minutes after it loses one, and only once no transfer is running, or after 24 hours. A connection that sends nothing for 10 minutes is closed, and the log shows client addresses without looking up their names.
 
@@ -1017,6 +1021,7 @@ Run it after setup, after a deploy, and after a reboot.
 - stops before changing anything while a volume exists only in memory (see [Volumes that exist only in memory](#volumes-that-exist-only-in-memory))
 - builds the plan and the configuration on this computer before stopping anything
 - asks before stopping or replacing anything, unless `--yes` is given; answering no leaves the device as it was
+- reads the disk list again after the questions. If the chosen volume is gone, or another disk has taken its name, it stops with `deploy_disk_changed` before changing anything.
 - checks with `df` that the payload volume has room for `smbd`, `rsync` and their files, plus 1 MiB, counting the old software and Samba's logs it is about to delete from every payload folder on that volume, a v2 `samba4` included. If not, it stops before changing anything with `deploy_disk_full`. When `df` can't be read, the deploy carries on. A Time Machine backup still writing until Samba stops can fill a disk that just passed, which gives `deploy_disk_filled_up` below
 - stops the current and older TimeCapsuleSMB processes and Apple's file servers, disables `rc.local`, deletes Samba's logs, and runs `sync`. If the manager is still running 20 seconds after it was asked to stop, or a process left running has waited minutes on the disk, the deploy stops with `manager_stop_timeout`. Otherwise the deploy fails with the error the stop printed: run it again once that process has finished its work. A `sync` that times out while a process is stuck on the disk gives `disk_not_responding`
 - migrates old metadata (see [Migrating older metadata](#migrating-older-metadata))

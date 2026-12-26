@@ -403,6 +403,7 @@
 "backend.summary.activation_completed" = "NetBSD 4 aktyvavimas baigtas.";
 "backend.summary.configuration_saved" = "Konfigūracija išsaugota ir SSH autentifikacija patvirtinta.";
 "backend.summary.deploy_completed" = "Diegimas baigtas.";
+"backend.summary.deploy.old_copy_left" = "Diske „%@“ liko senesnės TimeCapsuleSMB kopijos failų. Įrenginys šios kopijos nenaudos.";
 "backend.summary.doctor_checks_passed" = "Diagnostikos patikrinimai pavyko.";
 "backend.summary.doctor_found_fatal" = "Diagnostika rado vieną ar daugiau kritinių problemų.";
 "backend.summary.flash_backup_saved" = "Flash atminties atsarginė kopija išsaugota į %@.";
@@ -864,6 +865,7 @@
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again." = "Jei šis Mac ar įrenginys naudoja Wi-Fi, prijunkite jį Ethernet kabeliu, tada dar kartą paleiskite „Įdiegti / atnaujinti Samba“.";
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again." = "Jei šis Mac ar įrenginys naudoja Wi-Fi, prijunkite jį Ethernet kabeliu, tada bandykite dar kartą.";
 "backend.recovery.step.If this keeps happening, restart the device." = "Jei tai kartojasi, paleiskite įrenginį iš naujo.";
+"backend.recovery.step.If you disconnected a USB disk, connect it to the device again." = "Jei ištraukėte USB diską, vėl įkiškite jį į įrenginį.";
 "backend.recovery.step.If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog." = "Jei nurodėte programinės įrangos šablono kelią, nurodykite šio modelio failą arba palikite kelią tuščią, kad būtų naudojamas Apple katalogas.";
 "backend.recovery.step.If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again." = "Jei turite programinės įrangos failą, iš kurio jis buvo pataisytas, pasirinkite jį skiltyje „Apple programinės įrangos parinktys“, tada vėl pasirinkite „Planuoti atkūrimą“.";
 "backend.recovery.step.If you need its files, do not erase the disk: a data recovery service may be able to get them back. Other owners describe the same failure on Tom's Hardware (https://forums.tomshardware.com/threads/seagate-1tb-st1000vm002-unallocated-3-86-gb.3657800/)." = "Jei jums reikia jo failų, neištrinkite disko: duomenų atkūrimo tarnybai gali pavykti juos atgauti. Kiti savininkai tą patį gedimą aprašo Tom's Hardware svetainėje (https://forums.tomshardware.com/threads/seagate-1tb-st1000vm002-unallocated-3-86-gb.3657800/).";
@@ -1150,6 +1152,8 @@
 "backend.recovery.deploy.deploy_disk_refused_folder.message" = "Disko tomas nesukūrė TimeCapsuleSMB diegimo aplanko arba neleido į jį rašyti failų. Tomas gali būti pažeistas arba diegimo metu galėjo būti atjungtas. Samba buvo sustabdyta diegimui ir dabar neveikia.";
 "backend.recovery.deploy.deploy_disk_not_mounted.title" = "HFS diskas neprijungtas";
 "backend.recovery.deploy.deploy_disk_not_mounted.message" = "Diske yra HFS tomas, bet įrenginys jo neprijungė, net kai buvo paprašytas.";
+"backend.recovery.deploy.deploy_disk_changed.title" = "Diegimui pasirinktas diskas nerastas";
+"backend.recovery.deploy.deploy_disk_changed.message" = "Diegimui pasirinkto disko nebėra arba jis vėl atsirado kitu pavadinimu. Niekas nepakeista.";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.title" = "HFS diskas neprijungtas";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.message" = "Diske yra HFS tomas, bet įrenginys jo neprijungė, net kai buvo paprašytas.";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.no_internal_disk.title" = "HFS diskas neprijungtas";
@@ -1303,7 +1307,7 @@
 "backend.recovery.acp_connection_lost.title" = "Ryšys nutrūko prieš įjungiant SSH";
 "backend.recovery.acp_connection_lost.message" = "Ryšys su įrenginio AirPort tarnyba nutrūko prieš pat įjungiant SSH, o dabar vėl veikia. Niekas nepakeista.";
 "backend.recovery.payload_missing_from_disk.title" = "Trūksta Samba diegimo failų";
-"backend.recovery.payload_missing_from_disk.message" = "Visuose įrenginio diskuose trūksta TimeCapsuleSMB diegimo failų, pavyzdžiui, po disko ištrynimo su AirPort Utility (Erase Disk).";
+"backend.recovery.payload_missing_from_disk.message" = "Nė viename prijungtame įrenginio diske nėra šio diegimo Samba failų.";
 "backend.recovery.payload_damaged_on_disk.title" = "Samba diegimo failai sugadinti";
 "backend.recovery.payload_damaged_on_disk.message" = "TimeCapsuleSMB diegimo failai įrenginio diske sugadinti ir nebesutampa su tuo, kas buvo įdiegta.";
 "backend.recovery.payload_unreadable_on_disk.title" = "Diskas negali nuskaityti Samba diegimo failų";

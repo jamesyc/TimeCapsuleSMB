@@ -356,7 +356,7 @@ def parse_run(output: str) -> dict[str, tuple[int, str]]:
 
 # Payload files that do not change while the tool runs: their size and time
 # are compared too, so even an in-place write through a broken guard shows.
-STABLE_PAYLOAD_FILES = ("smbd", "rsync", "checksums", "rsyncd.conf")
+STABLE_PAYLOAD_FILES = ("smbd", "rsync", "rsyncd.conf")
 
 
 def parse_payload_listing(text: str) -> str:

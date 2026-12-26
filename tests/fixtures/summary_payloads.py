@@ -66,6 +66,7 @@ from timecapsulesmb.services.deploy import (
     disk_space_summary,
     migration_not_converted_summary,
     migration_not_removed_summary,
+    old_copy_left_summary,
     unreadable_folder_summary,
 )
 from timecapsulesmb.services.set_ssh import SetSshResult, SetSshStatusResult, disable_set_ssh, enable_set_ssh
@@ -596,6 +597,7 @@ def cases() -> list[tuple[str, str, str, bool, object]]:
     rows.append(("log_unreadable_folder", "log", "deploy", True,
                  unreadable_folder_summary("Data/MacBook Pro.incomplete/bands")))
     rows.append(("log_disk_space", "log", "deploy", True, disk_space_summary("Data", 0, 13)))
+    rows.append(("log_old_copy_left", "log", "deploy", True, old_copy_left_summary("Data")))
     return rows
 
 

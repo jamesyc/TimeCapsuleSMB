@@ -41,8 +41,8 @@ class DiskPayloadError(DeviceError):
 
 
 class DiskPayloadMissingError(DiskPayloadError):
-    """The manager inspected every disk and none holds a payload, as after an
-    Erase in AirPort Utility."""
+    """The volume Samba was installed on is not connected or lacks the files, as
+    after an Erase in AirPort Utility."""
 
     code = ErrorCode.PAYLOAD_MISSING_FROM_DISK
 
@@ -55,7 +55,7 @@ class DiskPayloadDamagedError(DiskPayloadError):
 
 
 class DiskPayloadUnreadableError(DiskPayloadError):
-    """The disk could not return smbd or its checksums, or only too slowly
+    """The disk could not return smbd, or only too slowly
     for the manager's read budget: the disk is probably failing, which a
     reinstall does not fix. Its own cause, apart from the kernel's disk
     errors (device.disk_errors.DiskFailingError), with the same way out."""

@@ -7,7 +7,7 @@ from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.release import CLI_VERSION_CODE, RELEASE_TAG, release_major
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.compat import is_netbsd4_payload_family
-from timecapsulesmb.device.disk_errors import DiskFailingError, disk_errors_explain, read_disk_errors_conn
+from timecapsulesmb.device.disk_errors import DiskFailingError, disk_errors_explain, read_install_disk_errors_conn
 from timecapsulesmb.device.errors import AcpdQuitError, DeviceError, DeviceRestartingError
 from timecapsulesmb.device.held_up import DeviceHeldUpError
 from timecapsulesmb.device.probe import (
@@ -369,7 +369,7 @@ def activate_runtime(
         except DeviceError:
             # ACPd cannot invalidate the kernel's failed disk transfers.
             # Ignore stale payload verdicts, as the runtime wait does on quit.
-            errors = read_disk_errors_conn(connection)
+            errors = read_install_disk_errors_conn(connection)
             if disk_errors_explain(errors):
                 callbacks.debug(disk_error_lines=list(errors[-5:]))
                 raise DiskFailingError(errors) from None
@@ -381,7 +381,7 @@ def activate_runtime(
         # fixes the first two, a new disk the last; the manager keeps
         # checking the disk itself and clears a verdict the disk outgrew.
         raise runtime_failure_error(
-            runtime, "NetBSD 4 activation failed.", disk_errors=read_disk_errors_conn(connection),
+            runtime, "NetBSD 4 activation failed.", disk_errors=read_install_disk_errors_conn(connection),
         )
     callbacks.message(decision.detail)
     if decision.verify_runtime and not decision.run_actions:

@@ -445,6 +445,7 @@
 "backend.summary.activation_completed" = "NetBSD 4 activation completed.";
 "backend.summary.configuration_saved" = "Configuration saved and SSH authentication verified.";
 "backend.summary.deploy_completed" = "Samba installation or update completed.";
+"backend.summary.deploy.old_copy_left" = "Files of an older TimeCapsuleSMB copy were left on “%@”. The device will not use that copy.";
 "backend.summary.doctor_checks_passed" = "Doctor checks passed.";
 "backend.summary.doctor_found_fatal" = "Doctor found one or more fatal problems.";
 "backend.summary.flash_backup_saved" = "Flash backup saved to %@.";
@@ -922,6 +923,7 @@
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again." = "If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again.";
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again." = "If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again.";
 "backend.recovery.step.If this keeps happening, restart the device." = "If this keeps happening, restart the device.";
+"backend.recovery.step.If you disconnected a USB disk, connect it to the device again." = "If you disconnected a USB disk, connect it to the device again.";
 "backend.recovery.step.If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog." = "If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog.";
 "backend.recovery.step.If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again." = "If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again.";
 // The note above backend.recovery.disk_seagate_failed.title covers this step.
@@ -1242,6 +1244,8 @@
 "backend.recovery.deploy.deploy_disk_refused_folder.message" = "The disk's volume would not create the TimeCapsuleSMB installation folder, or would not let files be written to it. The volume may be damaged, or it may have been unmounted during the install. Samba was stopped for the install and is not running now.";
 "backend.recovery.deploy.deploy_disk_not_mounted.title" = "HFS disk not mounted";
 "backend.recovery.deploy.deploy_disk_not_mounted.message" = "The disk has an HFS volume, but the device has not mounted it, and did not when asked.";
+"backend.recovery.deploy.deploy_disk_changed.title" = "Disk for the install not found";
+"backend.recovery.deploy.deploy_disk_changed.message" = "The disk chosen for the install is no longer there, or came back under another name. Nothing was changed.";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.title" = "HFS disk not mounted";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.message" = "The disk has an HFS volume, but the device has not mounted it, and did not when asked.";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.no_internal_disk.title" = "HFS disk not mounted";
@@ -1412,7 +1416,7 @@
 "backend.recovery.acp_connection_lost.title" = "Connection lost before SSH was turned on";
 "backend.recovery.acp_connection_lost.message" = "The connection to the device's AirPort service failed just before SSH was turned on, and works again now. Nothing was changed.";
 "backend.recovery.payload_missing_from_disk.title" = "Samba files are missing";
-"backend.recovery.payload_missing_from_disk.message" = "The TimeCapsuleSMB files are missing from every disk on the device, as after an Erase in AirPort Utility.";
+"backend.recovery.payload_missing_from_disk.message" = "No mounted disk on the device holds this install's Samba files.";
 "backend.recovery.payload_damaged_on_disk.title" = "Samba files are damaged";
 "backend.recovery.payload_damaged_on_disk.message" = "The TimeCapsuleSMB files on the device's disk are damaged and no longer match what was installed.";
 "backend.recovery.payload_unreadable_on_disk.title" = "The disk cannot read the Samba files";

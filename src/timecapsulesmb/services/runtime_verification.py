@@ -11,7 +11,7 @@ from timecapsulesmb.deploy.verify import render_managed_runtime_verification
 from timecapsulesmb.core.net import endpoint_host
 from timecapsulesmb.device import acpd
 from timecapsulesmb.device.diskd import StuckDiskd, handoff_log_fields, stuck_diskd
-from timecapsulesmb.device.disk_errors import DiskFailingError, disk_errors_explain, read_disk_errors_conn
+from timecapsulesmb.device.disk_errors import DiskFailingError, disk_errors_explain, read_install_disk_errors_conn
 from timecapsulesmb.device.processes import parse_ps_rows
 from timecapsulesmb.device.errors import AcpdQuitError, DeviceError, RsyncNotRunningError
 from timecapsulesmb.device.held_up import DeviceHeldUpError, HeldUp, held_up
@@ -86,7 +86,7 @@ def verify_managed_runtime_ready(
     if read_runtime_logs is None:
         read_runtime_logs = read_runtime_log_tails_conn
     if read_disk_errors is None:
-        read_disk_errors = read_disk_errors_conn
+        read_disk_errors = read_install_disk_errors_conn
     if read_start_state is None:
         read_start_state = probe_manager_startup_age_conn
     callbacks.stage(stage)

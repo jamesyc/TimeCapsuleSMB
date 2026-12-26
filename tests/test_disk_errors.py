@@ -8,8 +8,10 @@ import re
 import unittest
 from contextlib import redirect_stderr
 from unittest import mock
+
+from tests import disk_lists
 from tests.acp_replies import acp_key, acp_ran, ended_at_deadline, failed_get
-from tests.disk_lists import INTERNAL, mast_text
+from tests.disk_lists import INTERNAL, copies_output, mast_text
 
 from timecapsulesmb.cli.runtime import confirm_despite_failing_disk
 from timecapsulesmb.core.error_codes import ErrorCode
@@ -36,9 +38,9 @@ from timecapsulesmb.device.errors import (
     RsyncNotRunningError,
     RsyncUnreadableError,
 )
-from timecapsulesmb.device import probe
+from timecapsulesmb.device import disk_errors, probe
 from timecapsulesmb.device.processes import PS_LISTING_END
-from timecapsulesmb.device.storage import MaStDiskSnapshot, MaStPartitionSnapshot
+from timecapsulesmb.device.storage import MaStDiskSnapshot, MaStPartitionSnapshot, PayloadCopies
 from timecapsulesmb.device.probe import (
     DISK_PAYLOAD_PROBLEMS,
     ManagedRuntimeProbeResult,
@@ -52,6 +54,7 @@ from timecapsulesmb.services.runtime_verification import runtime_failure_error, 
 from timecapsulesmb.transport.errors import (
     CANNOT_START_PROGRAMS_MESSAGE,
     SshCommandTimeout,
+    SshConnectionLostError,
     SshNetworkError,
 )
 from timecapsulesmb.transport.ssh import SshConnection
@@ -366,9 +369,10 @@ class RepairTargetTests(unittest.TestCase):
         mast_disk("sd1", builtin=False,
                   partitions=(MaStPartitionSnapshot("dk5", "USB", "hfs", uuid="0e6a7b2d-6a46-5e3f-9f8e-1c2d3b4a5f60"),)),
     )
-    # The payload probe's answer (storage.payload_on_disk): the files on the
-    # internal disk's volume.
-    ON_INTERNAL = "/Volumes/dk2 yes\n/Volumes/dk5 no\n"
+    # Samba runs from the internal disk's volume, or the USB one's
+    # (storage.payload_on_disk).
+    ON_INTERNAL = copies_output("5c418e94-6028-5b5b-92be-ec4e27902b91", mounted=("dk2", "dk5"))
+    ON_USB = copies_output("0e6a7b2d-6a46-5e3f-9f8e-1c2d3b4a5f60", mounted=("dk5",))
 
     def evidence(self, errors, volume, *, disks=DISKS, problems=(), payload: str | BaseException = ON_INTERNAL):
         self.probes: list[str] = []
@@ -417,11 +421,14 @@ class RepairTargetTests(unittest.TestCase):
             ("USB volume, files on the internal disk", (), "dk5", self.ON_INTERNAL, None),
             ("USB volume, internal disk's lines left out", (self.INTERNAL,), "dk5", self.ON_INTERNAL, None),
             ("the files' volume", (), "/dev/dk2", self.ON_INTERNAL, UNREADABLE_EVIDENCE),
-            ("USB volume holding the files", (), "dk5", "/Volumes/dk2 no\n/Volumes/dk5 yes\n", UNREADABLE_EVIDENCE),
+            ("USB volume holding the files", (), "dk5", self.ON_USB, UNREADABLE_EVIDENCE),
+            # An install that names no volume: a copy on either disk counts.
+            ("USB volume, a copy on the internal disk", (), "dk5", copies_output(mounted=("dk2", "dk5"), copies=("dk2",)), None),
+            ("USB volume, a copy on both", (), "dk5", copies_output(mounted=("dk2", "dk5"), copies=("dk2", "dk5")),
+             UNREADABLE_EVIDENCE),
             # Nothing says they are elsewhere: the internal volume is not
             # mounted, or the probe did not answer.
-            ("internal volume unmounted", (), "dk5", "/Volumes/dk2 unmounted\n/Volumes/dk5 no\n",
-             UNREADABLE_EVIDENCE),
+            ("no copy seen, internal volume unmounted", (), "dk5", copies_output(mounted=("dk5",)), UNREADABLE_EVIDENCE),
             ("probe unanswered", (), "dk5", SshNetworkError("reset"), UNREADABLE_EVIDENCE),
         )
         for name, errors, volume, payload, expected in cases:
@@ -489,6 +496,70 @@ class DiskInventoryLookupTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNone(self.lookup(run_ssh))
                 run_ssh.assert_called_once()
+
+
+class InstallDiskErrorsTests(unittest.TestCase):
+    """Whose errors can say why Samba is off."""
+
+    WD0, SD1 = "wd0a: error reading fsbn 64", "sd1a: error writing fsbn 8"
+    ERRORS = (WD0, SD1)
+
+    def read(self, *, installed: str, errors=ERRORS, disks=(disk_lists.INTERNAL, disk_lists.USB), copies=None):
+        """read_install_disk_errors_conn on a device whose Flash config names
+        the volume `installed`, "" for none."""
+        stored = copies or mock.Mock(return_value=PayloadCopies(
+            disk_lists.UUIDS.get(installed, ""), on_usb=installed != "dk2" if installed else None))
+        inventory = mock.Mock(return_value=None if disks is None else disk_lists.read_of(*disks).disks)
+        with mock.patch.object(disk_errors, "read_disk_errors_conn", return_value=errors), \
+                mock.patch.object(disk_errors, "read_disk_inventory_conn", inventory), \
+                mock.patch("timecapsulesmb.device.disk_errors.read_payload_copies_conn", stored):
+            found = disk_errors.read_install_disk_errors_conn(SshConnection("host", "pw", ""))
+        self.reads = inventory.call_count + stored.call_count
+        return found
+
+    def test_only_the_disk_samba_runs_from_says_why_it_is_off(self) -> None:
+        self.assertEqual(self.read(installed="dk2"), (self.WD0,))
+        self.assertEqual(self.read(installed="dk5"), (self.SD1,))
+        self.assertEqual(self.read(installed="dk5", errors=(self.WD0,)), ())
+
+    def test_without_a_list_of_disks_the_named_volume_leaves_no_line_out(self) -> None:
+        # A caller that read both itself: which disk holds the volume is
+        # unknown, on either kind.
+        for on_usb, installed in ((True, "dk5"), (False, "dk2")):
+            copies = PayloadCopies(disk_lists.UUIDS[installed], on_usb=on_usb)
+            self.assertEqual(disk_errors.install_disk_errors(self.ERRORS, None, copies), self.ERRORS)
+
+    def test_every_disk_counts_when_samba_s_is_not_known(self) -> None:
+        failed = mock.Mock(side_effect=SshConnectionLostError("closed"))
+        for name, device in (
+            ("the install names no volume", {"installed": ""}),
+            ("the disks did not list", {"installed": "dk5", "disks": None}),
+            ("the config could not be read", {"installed": "dk5", "copies": failed}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.read(**device), self.ERRORS)
+
+    def test_a_disk_that_is_not_listed_keeps_only_the_lines_it_may_have_left(self) -> None:
+        INTERNAL, USB, BLANK = disk_lists.INTERNAL, disk_lists.USB, disk_lists.INTERNAL_BLANK
+        gone = "sd2a: error reading fsbn 8"
+        for name, installed, disks, errors, kept in (
+            ("a USB disk, beside the internal one", "dk5", (INTERNAL,), self.ERRORS, (self.SD1,)),
+            ("a USB disk, beside an internal one without a volume", "dk5", (BLANK,), self.ERRORS, (self.SD1,)),
+            ("a USB disk, and no disk is listed", "dk5", (), self.ERRORS, (self.SD1,)),
+            ("a USB disk, beside another", "dk6", (USB,), (*self.ERRORS, gone), (gone,)),
+            ("the internal disk, beside a USB one", "dk2", (USB,), self.ERRORS, (self.WD0,)),
+            ("the internal disk lost its volume", "dk2", (BLANK, USB), self.ERRORS, (self.WD0,)),
+            # A blank USB disk is not where an install on the internal one was.
+            ("the internal disk, beside a blank USB one", "dk2", (disk_lists.USB_BLANK,), self.ERRORS, (self.WD0,)),
+            ("only the other disk failed", "dk2", (USB,), (self.SD1,), ()),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.read(installed=installed, disks=disks, errors=errors), kept)
+
+    def test_a_log_without_errors_costs_no_other_read(self) -> None:
+        for errors in ((), None):
+            self.assertEqual(self.read(installed="dk2", errors=errors), errors)
+            self.assertEqual(self.reads, 0)
 
 
 class DiskFailingWarningTests(unittest.TestCase):
@@ -733,7 +804,7 @@ class RuntimeFailureTests(unittest.TestCase):
     def test_the_runtime_check_finds_its_reader_when_it_runs(self) -> None:
         # Resolved at call time like the other readers, so patching the
         # module's reader reaches a caller that passes none.
-        with mock.patch("timecapsulesmb.services.runtime_verification.read_disk_errors_conn",
+        with mock.patch("timecapsulesmb.services.runtime_verification.read_install_disk_errors_conn",
                         return_value=self.ERRORS) as read:
             with self.assertRaises(DiskFailingError):
                 verify_managed_runtime_ready(
@@ -761,7 +832,7 @@ class RuntimeFailureTests(unittest.TestCase):
             with mock.patch("timecapsulesmb.services.activation.probe_managed_runtime_conn",
                             return_value=runtime(problem=DAMAGED)):
                 with mock.patch("timecapsulesmb.services.activation.run_activation_actions_and_verify") as run:
-                    with mock.patch("timecapsulesmb.services.activation.read_disk_errors_conn",
+                    with mock.patch("timecapsulesmb.services.activation.read_install_disk_errors_conn",
                                     return_value=self.ERRORS):
                         with self.assertRaises(DiskFailingError):
                             activate_runtime(SshConnection("host", "pw", ""), [], callbacks=OperationCallbacks())
@@ -788,7 +859,7 @@ class RuntimeFailureTests(unittest.TestCase):
                 with self.subTest(case=name, errors=errors), \
                         mock.patch("timecapsulesmb.services.activation.require_compatible_install"), \
                         mock.patch("timecapsulesmb.services.activation.probe_managed_runtime_conn", return_value=verification), \
-                        mock.patch("timecapsulesmb.services.activation.read_disk_errors_conn", return_value=errors) as read, \
+                        mock.patch("timecapsulesmb.services.activation.read_install_disk_errors_conn", return_value=errors) as read, \
                         mock.patch("timecapsulesmb.device.acpd.restart_verdict", return_value=RestartVerdict("hung" if restart else "none")), \
                         mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=answers), \
                         mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=quit_listing if answers else ""), \
@@ -815,14 +886,19 @@ class RuntimeFailureTests(unittest.TestCase):
         "tcapsule-ps: end\n"
     )
 
-    def activate(self, listings, *, errors=None, answers=False):
-        """activate_runtime with these process listings, read in turn."""
+    def activate(self, listings, *, errors=None, answers=False, installed="dk2", restart=RestartVerdict("none")):
+        """activate_runtime with these process listings, read in turn.
+        `installed`: the volume Samba runs from (dk2 internal, dk5 USB)."""
         debug: dict[str, object] = {}
         callbacks = OperationCallbacks(add_debug_fields=lambda **fields: debug.update(fields))
         with mock.patch("timecapsulesmb.services.activation.require_compatible_install"), \
                 mock.patch("timecapsulesmb.services.activation.probe_managed_runtime_conn", return_value=runtime()), \
-                mock.patch("timecapsulesmb.services.activation.read_disk_errors_conn", return_value=errors), \
-                mock.patch("timecapsulesmb.device.acpd.restart_verdict", return_value=RestartVerdict("none")) as marker, \
+                mock.patch("timecapsulesmb.device.disk_errors.read_disk_errors_conn", return_value=errors), \
+                mock.patch("timecapsulesmb.device.disk_errors.read_disk_inventory_conn",
+                           return_value=disk_lists.list_of(disk_lists.INTERNAL, disk_lists.USB).disks), \
+                mock.patch("timecapsulesmb.device.disk_errors.read_payload_copies_conn",
+                           return_value=PayloadCopies(disk_lists.UUIDS[installed])), \
+                mock.patch("timecapsulesmb.device.acpd.restart_verdict", return_value=restart) as marker, \
                 mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=answers) as syut, \
                 mock.patch("timecapsulesmb.device.acpd.read_processes", side_effect=listings) as listing, \
                 mock.patch("timecapsulesmb.services.activation.run_activation_actions_and_verify") as start:
@@ -925,6 +1001,24 @@ class RuntimeFailureTests(unittest.TestCase):
         # Kernel disk errors say more than a stall: the disk is failing.
         error, _debug, _syut, _listing = self.activate([self.STALLED_ACPD_LISTING], errors=self.ERRORS)
         self.assertIsInstance(error, DiskFailingError)
+
+    def test_activate_keeps_a_refusal_that_disk_errors_do_not_explain(self) -> None:
+        # A disk check or a restart ends by itself, and unplugging the device,
+        # as a failing disk's way out has it, would cut either off. Errors of a
+        # disk that Samba does not run from say nothing about Samba.
+        repair = "107 1 15 S 0 select 0:00.32 sshd\n4211 4200 4200 R 0 - 1:12.04 fsck_hfs\ntcapsule-ps: end\n"
+        silent = self.STALLED_ACPD_LISTING.replace("421 379 39 D 127 biolock 0:00.00 mount_hfs\n", "")
+        restarting = {"restart": RestartVerdict("restarting", 9.0), "answers": True}
+        for name, listing, options, code in (
+            ("disk check", repair, {"answers": True}, ErrorCode.FSCK_ALREADY_RUNNING),
+            ("restart under way", silent, restarting, "device_restarting"),
+            ("errors of the other disk", silent, {"installed": "dk5"}, ErrorCode.ACPD_BROKEN),
+            ("errors of Samba's disk", silent, {}, ErrorCode.DISK_FAILING),
+        ):
+            with self.subTest(name), mock.patch("timecapsulesmb.device.acpd.pause"):
+                error, debug, _syut, _listing = self.activate([listing, listing], errors=self.ERRORS, **options)
+                self.assertEqual(error.code, code)
+                self.assertEqual("disk_error_lines" in debug, code == ErrorCode.DISK_FAILING)
 
     def test_activate_without_a_stall_keeps_the_acpd_refusal(self) -> None:
         healthy = self.STALLED_ACPD_LISTING.replace("421 379 39 D 127 biolock 0:00.00 mount_hfs\n", "")

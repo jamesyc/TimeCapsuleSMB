@@ -10,7 +10,7 @@ import zlib
 
 import pytest
 from tests.native.build import ROOT, compile_modules, header_define
-from timecapsulesmb.services.deploy import render_payload_checksums, render_rsync_daemon_config
+from timecapsulesmb.services.deploy import payload_record, render_rsync_daemon_config
 
 
 # The read budget (worker.h) and a simulated read that takes longer than it:
@@ -82,7 +82,7 @@ def stage(stage_tools):
     (payload / "smbd").write_bytes(b"samba-image")
     (payload / "rsync").write_bytes(b"rsync-image")
     (payload / "rsyncd.conf").write_bytes(RSYNC_GLOBALS)
-    (root / "runtime.conf").write_text("RSYNC_ENABLED=1\n")
+    deployed(root, payload)
     mounts = root / "mounts"
     mounts.write_text(f"{root}/dk2 dk2 1\n")
 
@@ -322,6 +322,7 @@ def test_failed_stage_keeps_applied_configuration_and_retries(stage, fault):
     assert not list((root / "ram").rglob("*.next"))
     (root / "mounts").write_text(f"{root}/dk2 dk2 1\n")
     (payload / "smbd").write_bytes(b"retry-image")
+    deployed(root, payload)
     (payload / "rsyncd.conf").write_text("[Data]\npath = /old\n")
     if fault == "symlink": (payload / "logs/cores/smbd").unlink()
     assert run().returncode == 0
@@ -377,7 +378,6 @@ def test_a_disk_that_goes_away_during_a_run_reports_nothing_about_the_payload(st
     # read that never finishes: only one that stayed the payload's disk until
     # the run ended says any of them.
     root, payload, run = stage
-    checksums(root, payload)
     fault = {}
     if finding == "missing":
         (payload / "rsync").unlink()
@@ -386,7 +386,7 @@ def test_a_disk_that_goes_away_during_a_run_reports_nothing_about_the_payload(st
     else:
         # Bytes left after the first read, which the budget then refuses.
         (payload / "rsync").write_bytes(b"rsync-image" * 10000)
-        checksums(root, payload)
+        deployed(root, payload)
         fault = {"TC_TEST_SLOW_READ": f"{STALL_MS}:{payload / 'rsync'}"}
     expected = {"missing": "missing=2", "damaged": "copy=-2 ", "stalled": "read=-4 "}[finding]
     assert expected in run("rsync-copy", **fault).stdout.decode()
@@ -411,22 +411,28 @@ def test_lock_cleanup_preserves_mount_root_and_never_follows_symlinks(stage):
     assert (protected / 'preserve').read_text() == 'user data'
 
 
-def checksums(root, payload):
-    """The checksums file deploy writes into the payload with its binaries."""
-    (payload / "checksums").write_text(render_payload_checksums(smbd_path=payload / "smbd", rsync_path=payload / "rsync"))
-    return {name: f"{zlib.crc32((payload / name).read_bytes()):08x}" for name in ("smbd", "rsync")}
+def deployed(root, payload):
+    """The config deploy writes: the payload's volume, and its binaries'
+    CRC-32s, which are returned."""
+    record = payload_record(volume_uuid="11111111-1111-1111-1111-111111111111", builtin=True,
+                            smbd_path=payload / "smbd", rsync_path=payload / "rsync")
+    (root / "runtime.conf").write_text("RSYNC_ENABLED=1\n" + "".join(f"{key}={value}\n" for key, value in record.items()))
+    return {"smbd": record["TC_SMBD_CRC32"], "rsync": record["TC_RSYNC_CRC32"]}
 
 
 @pytest.mark.parametrize("image", ["smbd", "rsync"])
-def test_stage_refuses_a_copy_that_differs_from_its_payloads_checksum(stage, image):
+def test_stage_refuses_a_copy_that_differs_from_the_one_deployed(stage, image):
     root, payload, run = stage
     command = {"smbd": "copy", "rsync": "rsync-copy"}[image]
-    crc = checksums(root, payload)
+    crc = deployed(root, payload)
     assert run().returncode == 0 and run("rsync-copy").returncode == 0
     applied = (root / "ram/etc/smb.conf").read_bytes()
     good = (payload / image).read_bytes()
     # Same size, other bytes: what a disk returning stale blocks would give.
+    # Also a USB disk that another device installed to in between, whose own
+    # checksums file, from an older release, vouches for them.
     (payload / image).write_bytes(good[:-1] + b"!")
+    (payload / "checksums").write_text(f"{image} {zlib.crc32(good[:-1] + b'!'):08x}\n")
     result = run(command)
     assert result.returncode == 3
     read = zlib.crc32(good[:-1] + b"!")
@@ -446,7 +452,7 @@ def test_a_damaged_image_is_checked_in_place_and_logged_once_per_reading(stage):
     # After damage the manager asks for a probe: a disk copy that still
     # fails is neither copied into RAM nor logged again for the same reading.
     root, payload, run = stage
-    crc = checksums(root, payload)
+    crc = deployed(root, payload)
     good = (payload / "smbd").read_bytes()
     (payload / "smbd").write_bytes(good[:-1] + b"!")
     read = zlib.crc32(good[:-1] + b"!")
@@ -478,7 +484,7 @@ def test_a_disk_that_cannot_return_the_bytes_reports_what_it_read(stage, image, 
     # Big enough that the budget runs out with bytes left to read.
     for name in ("smbd", "rsync"):
         (payload / name).write_bytes(name.encode() * 40000)
-    crc = checksums(root, payload)
+    crc = deployed(root, payload)
     setting = str(payload / image) if fault == "TC_TEST_EIO" else f"{STALL_MS}:{payload / image}"
     result = run(command, **{fault: setting})
     assert result.returncode == 3
@@ -501,7 +507,6 @@ def test_each_copy_logs_how_long_its_reads_took(stage):
     # How far healthy disks are from the read budget, in the field. On the
     # simulated clock each read takes 1000 ms: the bytes, then the end.
     root, payload, run = stage
-    checksums(root, payload)
     result = run(TC_TEST_SLOW_READ=f"1000:{payload / 'smbd'}")
     assert result.returncode == 0
     assert b"stage: copied smbd in 2000 ms" in result.stderr
@@ -510,7 +515,7 @@ def test_each_copy_logs_how_long_its_reads_took(stage):
 def test_a_stall_on_another_file_leaves_this_copy_alone(stage):
     # The budget is per file: rsync's stall says nothing about smbd.
     root, payload, run = stage
-    crc = checksums(root, payload)
+    crc = deployed(root, payload)
     result = run(TC_TEST_SLOW_READ=f"{STALL_MS}:{payload / 'rsync'}")
     assert result.returncode == 0 and result.stdout.decode().strip() == f"copy=0 crc={int(crc['smbd'], 16)} read=-1 missing=0"
 
@@ -523,7 +528,7 @@ def test_the_read_budget_counts_only_while_bytes_remain(stage, read_ms, stalled)
     # refused, so a disk that returned everything in time is not a stall.
     root, payload, run = stage
     (payload / "smbd").write_bytes(bytes(range(256)) * 390 + b"x" * 160)
-    crc = checksums(root, payload)
+    crc = deployed(root, payload)
     result = run(TC_TEST_SLOW_READ=f"{read_ms}:{payload / 'smbd'}")
     if stalled:
         # Reads start at 0, B/2 and B: the third is refused, two chunks in.
@@ -535,27 +540,11 @@ def test_the_read_budget_counts_only_while_bytes_remain(stage, read_ms, stalled)
         assert (root / "ram/sbin/smbd").read_bytes() == (payload / "smbd").read_bytes()
 
 
-def test_a_checksums_file_the_disk_cannot_read_is_the_disks_damage(stage):
-    # EIO on the checksums file is the disk's damage, as an unreadable binary
-    # is, not a payload without the line (read=-3): reinstalling would not
-    # help. It has its own reading (read=-5), so it is logged even right
-    # after an unreadable binary (read=-2), and not again after itself.
-    root, payload, run = stage
-    checksums(root, payload)
-    result = run(TC_TEST_EIO_OPEN=str(payload / "checksums"))
-    assert result.returncode == 3 and result.stdout.decode().strip() == "copy=-2 crc=-1 read=-5 missing=0"
-    assert f"stage: {payload}/checksums unreadable: Input/output error".encode() in result.stderr
-    result = run(PROBE="1", SEEN="-2", TC_TEST_EIO_OPEN=str(payload / "checksums"))
-    assert f"stage: {payload}/checksums unreadable: Input/output error".encode() in result.stderr
-    result = run(PROBE="1", SEEN="-5", TC_TEST_EIO_OPEN=str(payload / "checksums"))
-    assert result.returncode == 3 and b"checksums unreadable" not in result.stderr
-
-
 def test_a_fault_named_through_a_file_lasts_while_the_file_does(stage, tmp_path):
     # "@FILE": the fault applies while FILE names the path, so a test can
     # clear it while the manager runs.
     root, payload, run = stage
-    crc = checksums(root, payload)
+    crc = deployed(root, payload)
     control = tmp_path / "eio"
     control.write_text(f"{payload / 'smbd'}\n")
     assert run(TC_TEST_EIO=f"@{control}").stdout.decode().strip() == f"copy=-2 crc={int(crc['smbd'], 16)} read=-2 missing=0"
@@ -564,56 +553,7 @@ def test_a_fault_named_through_a_file_lasts_while_the_file_does(stage, tmp_path)
     assert result.returncode == 0 and (root / "ram/sbin/smbd").exists()
 
 
-@pytest.mark.parametrize("content", ["smbd 1234567\nrsync 89abcdef\n", "smbd 1234567G\n", "rsync 89abcdef\n",
-                                     "x" * 300])
-def test_a_damaged_checksums_file_is_damage_too(stage, content):
-    root, payload, run = stage
-    (payload / "checksums").write_text(content)
-    result = run()
-    assert result.returncode == 3 and result.stdout.decode().strip() == "copy=-2 crc=-1 read=-3 missing=0"
-    assert f"stage: {payload}/checksums is damaged: no checksum for smbd".encode() in result.stderr
-    assert not (root / "ram/sbin/smbd").exists()
-    # The manager passes back what the last run read: the same damage is not
-    # logged again.
-    result = run(PROBE="1", SEEN="-3")
-    assert result.returncode == 3 and result.stdout.decode().strip() == "copy=-2 crc=-1 read=-3 missing=0"
-    assert b"checksums is damaged" not in result.stderr
-
-
 def test_a_run_that_fails_at_once_still_reports_its_result(stage):
     root, payload, run = stage
     result = run(BAD_HASH="1")
     assert result.returncode == 3 and result.stdout.decode().strip() == "copy=-1 crc=-1 read=-1 missing=-1"
-
-
-def test_a_checksums_file_that_cannot_be_read_says_so(stage):
-    # Damage all the same, but the log names the read error, not a missing
-    # entry: the disk is what to look at, not the deploy.
-    root, payload, run = stage
-    (payload / "checksums").mkdir()
-    result = run()
-    assert result.returncode == 3 and result.stdout.decode().strip() == "copy=-2 crc=-1 read=-3 missing=0"
-    assert f"stage: {payload}/checksums unreadable: Is a directory".encode() in result.stderr
-    assert b"no checksum" not in result.stderr
-
-
-def test_a_checksums_file_that_cannot_be_opened_is_a_plain_failure(stage):
-    # Not the disk's damage (no EIO): the run fails and retries as any other.
-    root, payload, run = stage
-    checksums(root, payload)
-    (payload / "checksums").chmod(0)
-    try:
-        result = run()
-    finally:
-        (payload / "checksums").chmod(0o600)
-    assert result.returncode != 0 and result.stdout.decode().strip() == "copy=-1 crc=-1 read=-1 missing=0"
-    assert f"stage: {payload}/checksums unreadable: Permission denied".encode() in result.stderr
-    assert not (root / "ram/sbin/smbd").exists()
-
-
-def test_a_payload_without_a_checksums_file_is_copied_unchecked(stage):
-    # A payload from before checksums, or one another disk kept: nothing to
-    # check it against, so it is copied as it was.
-    root, payload, run = stage
-    result = run()
-    assert result.returncode == 0 and result.stdout.decode().strip() == "copy=0 crc=-1 read=-1 missing=0"

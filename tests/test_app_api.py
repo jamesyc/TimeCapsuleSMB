@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -97,7 +98,6 @@ from timecapsulesmb.device.storage import (
     PayloadHomeSelection,
     StorageDeviceError,
     VolumeMountResult,
-    build_dry_run_payload_home,
 )
 from timecapsulesmb.deploy.executor import XattrMigrationResult
 from timecapsulesmb.deploy.planner import GENERATED_FLASH_CONFIG_SOURCE
@@ -7138,7 +7138,7 @@ class AppApiTests(unittest.TestCase):
             "service": SimpleNamespace(absolute_path=REPO_ROOT / "bin/service/service"),
             "rsync": SimpleNamespace(absolute_path=REPO_ROOT / "bin/rsync/rsync"),
         }
-        payload_home = build_dry_run_payload_home(MANAGED_PAYLOAD_DIR_NAME)
+        payload_home = PayloadHome(INTERNAL_VOLUME.volume_root, INTERNAL_VOLUME.device_path, MANAGED_PAYLOAD_DIR_NAME)
         params = {
             "dry_run": False,
             "no_reboot": False,
@@ -7178,8 +7178,7 @@ class AppApiTests(unittest.TestCase):
                                             with mock.patch("timecapsulesmb.services.deploy.run_remote_actions") as remote_actions:
                                                 with mock.patch("timecapsulesmb.services.deploy.flush_remote_filesystem_writes"), mock.patch("timecapsulesmb.services.deploy.reboot_device", return_value=None) as wait:
                                                     with mock.patch("timecapsulesmb.services.runtime_verification.probe_managed_runtime_conn", return_value=managed_runtime_probe()) as verify_runtime:
-                                                        with mock.patch("timecapsulesmb.services.deploy.render_flash_runtime_config", return_value="runtime\n") as render_runtime, \
-                                                                mock.patch("timecapsulesmb.services.deploy.render_payload_checksums", return_value="sums\n") as render_checksums:
+                                                        with mock.patch("timecapsulesmb.services.deploy.render_flash_runtime_config", return_value="runtime\n") as render_runtime:
                                                             rc = service.run_api_request(
                                                                 {
                                                                     "operation": "deploy",
@@ -7217,12 +7216,13 @@ class AppApiTests(unittest.TestCase):
         self.assertEqual(render_runtime.call_args.kwargs["vfs_aio_fork_enabled"], True)
         self.assertEqual(render_runtime.call_args.kwargs["debug_logging"], False)
         self.assertEqual(render_runtime.call_args.kwargs["ata_idle_seconds"], 0)
-        # The checksums the device checks its RAM copies against are of the
-        # very files uploaded, and go into the payload with them.
-        self.assertEqual(render_checksums.call_args.kwargs["smbd_path"], upload_sources["binary:smbd"])
-        self.assertEqual(render_checksums.call_args.kwargs["rsync_path"], upload_sources["binary:rsync"])
-        self.assertIn("generated:checksums", upload_sources)
-        self.assertNotIn("CRC32", "".join(str(arg) for arg in render_runtime.call_args.kwargs))
+        # The config names the volume chosen, and the very files uploaded.
+        self.assertEqual(render_runtime.call_args.kwargs["payload"], {
+            "TC_PAYLOAD_VOLUME": INTERNAL_VOLUME.adisk_uuid,
+            "TC_PAYLOAD_DISK": "internal",
+            "TC_SMBD_CRC32": f"{zlib.crc32(upload_sources['binary:smbd'].read_bytes()):08x}",
+            "TC_RSYNC_CRC32": f"{zlib.crc32(upload_sources['binary:rsync'].read_bytes()):08x}",
+        })
         self.assertEqual(upload_sources["binary:smbd"], REPO_ROOT / "bin/samba4/smbd")
         self.assertEqual(collector.events_of_type("result")[0]["payload"]["rebooted"], True)
         self.assertEqual(collector.events_of_type("result")[0]["payload"]["verified"], True)
@@ -7237,7 +7237,7 @@ class AppApiTests(unittest.TestCase):
             "service": SimpleNamespace(absolute_path=REPO_ROOT / "bin/service/service"),
             "rsync": SimpleNamespace(absolute_path=REPO_ROOT / "bin/rsync/rsync"),
         }
-        payload_home = build_dry_run_payload_home(MANAGED_PAYLOAD_DIR_NAME)
+        payload_home = INTERNAL_HOME
         params = {"dry_run": False, "no_reboot": False}
         params["confirmation_id"] = self.confirmation_id_for(
             "deploy",
@@ -7286,8 +7286,6 @@ class AppApiTests(unittest.TestCase):
                 "upload_xattr_migrator",
                 "upload_smbd",
                 "upload_rsync",
-                # The payload's checksums, after the binaries they describe.
-                "upload_payload",
                 "upload_boot_files",
                 "upload_runtime_config",
             ],
@@ -7558,7 +7556,7 @@ class AppApiTests(unittest.TestCase):
             "service": SimpleNamespace(absolute_path=REPO_ROOT / "bin/service/service"),
             "rsync": SimpleNamespace(absolute_path=REPO_ROOT / "bin/rsync/rsync"),
         }
-        payload_home = build_dry_run_payload_home(MANAGED_PAYLOAD_DIR_NAME)
+        payload_home = INTERNAL_HOME
         params = {"dry_run": False, "no_wait": False}
         params["confirmation_id"] = self.confirmation_id_for(
             "deploy",

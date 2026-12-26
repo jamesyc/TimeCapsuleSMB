@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -32,7 +32,6 @@ PACKAGED_DFREE_SH_SOURCE = "packaged:dfree.sh"
 PACKAGED_BOOT_SOURCE = "packaged:boot.sh"
 GENERATED_FLASH_CONFIG_SOURCE = "generated:tcapsulesmb.conf"
 GENERATED_RSYNC_CONFIG_SOURCE = "generated:rsyncd.conf"
-GENERATED_PAYLOAD_CHECKSUMS_SOURCE = "generated:checksums"
 DEFAULT_APPLE_MOUNT_WAIT_SECONDS = 30
 DEFAULT_DISKD_USE_VOLUME_ATTEMPTS = 2
 PAYLOAD_BINARY_UPLOAD_TIMEOUT_SECONDS = 180
@@ -87,6 +86,12 @@ class DeploymentPlan:
     wait_after_reboot: bool
     post_deploy_checks: list[PlannedCheck]
     apple_mount_wait_seconds: int
+
+    def old_copy_removals(self, directory: str) -> list[RemovePathsAction]:
+        """payload_removals for a payload folder on another disk. The device
+        runs Samba only from the volume the Flash config names, so what a
+        failing disk refuses to delete stops nothing."""
+        return [replace(removal, best_effort=True) for removal in self.payload_removals(directory)]
 
     def payload_removals(self, directory: str) -> list[RemovePathsAction]:
         """What deploy deletes from a payload folder before it uploads: the
@@ -256,7 +261,6 @@ def build_deployment_plan(
         "xattr_migrator": f"{payload_dir}/xattr-hfs-migrate",
         "rsync": f"{payload_dir}/rsync",
         "rsyncd.conf": f"{payload_dir}/rsyncd.conf",
-        "checksums": f"{payload_dir}/checksums",
     }
     private_dir = f"{payload_dir}/private"
     cache_dir = f"{payload_dir}/cache"
@@ -278,7 +282,6 @@ def build_deployment_plan(
         RemotePermission(payload_targets["smbd"], "755"),
         RemotePermission(payload_targets["rsync"], "755"),
         RemotePermission(payload_targets["rsyncd.conf"], "600"),
-        RemotePermission(payload_targets["checksums"], "600"),
         RemotePermission(flash_targets["boot.sh"], "755"),
         RemotePermission(flash_targets["service"], "755"),
         RemotePermission(flash_targets["dfree.sh"], "755"),
@@ -299,7 +302,7 @@ def build_deployment_plan(
     payload_software = [*payload_targets.values(), *(
         f"{payload_dir}/{name}" for name in (
             "service", "telemetry", "discoveryd", "smb.conf.template", "mdns", "nbns", "mdns-advertiser", "nbns-advertiser",
-            "mdns-smbd-advertiser", "sbin/smbd", "sbin/mdns-smbd-advertiser",
+            "mdns-smbd-advertiser", "checksums", "sbin/smbd", "sbin/mdns-smbd-advertiser",
             "sbin/service", "sbin/telemetry", "sbin/discoveryd", "sbin/mdns", "sbin/nbns",
             "sbin/mdns-advertiser", "sbin/nbns-advertiser", "manager.sh", "common.sh",
             "boot.sh", "start-samba.sh", "watchdog.sh", "migrate.sh", "xattr-migrate-wrapper.sh",
@@ -340,10 +343,6 @@ def build_deployment_plan(
             FileTransfer(BINARY_SMBD_SOURCE, payload_targets["smbd"], PAYLOAD_BINARY_UPLOAD_TIMEOUT_SECONDS, "checked-in smbd"),
             FileTransfer(BINARY_RSYNC_SOURCE, payload_targets["rsync"], PAYLOAD_BINARY_UPLOAD_TIMEOUT_SECONDS, "checked-in rsync"),
             FileTransfer(GENERATED_RSYNC_CONFIG_SOURCE, payload_targets["rsyncd.conf"], FLASH_TEXT_UPLOAD_TIMEOUT_SECONDS, "generated rsync daemon config"),
-            # After the binaries it describes: a payload never has checksums
-            # for files that are not its own (an interrupted deploy removed
-            # the old ones first).
-            FileTransfer(GENERATED_PAYLOAD_CHECKSUMS_SOURCE, payload_targets["checksums"], FLASH_TEXT_UPLOAD_TIMEOUT_SECONDS, "generated payload checksums"),
             FileTransfer(BINARY_SERVICE_SOURCE, flash_targets["service"], PAYLOAD_BINARY_UPLOAD_TIMEOUT_SECONDS, "native manager, discovery and telemetry service"),
             FileTransfer(PACKAGED_BOOT_SOURCE, flash_targets["boot.sh"], FLASH_TEXT_UPLOAD_TIMEOUT_SECONDS, "packaged boot.sh"),
             FileTransfer(PACKAGED_DFREE_SH_SOURCE, flash_targets["dfree.sh"], FLASH_TEXT_UPLOAD_TIMEOUT_SECONDS, "packaged dfree.sh"),

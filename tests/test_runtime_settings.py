@@ -21,7 +21,7 @@ from timecapsulesmb.services.deploy import DeployRuntimeConfig, render_flash_run
 def written(values: dict[str, str], **settings: object) -> dict[str, str]:
     """The compared keys of the Flash config deploy writes, as the device's
     shell reads them back."""
-    text = render_flash_runtime_config(AppConfig.from_values(values), None, **settings)
+    text = render_flash_runtime_config(AppConfig.from_values(values), None, payload={}, **settings)
     pairs = (line.partition("=") for line in text.splitlines())
     return {key: value.strip("'") for key, _, value in pairs if key in COMPARED_FLASH_KEYS}
 

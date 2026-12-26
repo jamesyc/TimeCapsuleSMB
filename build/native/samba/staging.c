@@ -138,9 +138,9 @@ static int finish(FILE *file) {
  * at that folder. Nothing of ours is inside, ".." cannot leave it, and
  * uploaded symlinks are stored as they are.
  *
- * A whole volume holds a payload folder at its top: its own TC_PAYLOAD_DIR,
- * or one a client could plant there, since the runtime takes the payload from
- * any volume (runtime.c). Its module:
+ * A whole volume can hold a payload folder (TC_PAYLOAD_DIR) at its top: this
+ * install's, with what the manager runs as root, or one an earlier install
+ * left there with its metadata. Its module:
  * - is chrooted one level up ("/Volumes/./dk2"). With the module's path inside
  *   the chroot not "/", rsync removes ".." from the paths clients name and
  *   roots absolute option paths at the module (rsyncd.conf(5), "use chroot");
@@ -363,58 +363,8 @@ int tc_rsync_publish(void) {
     return publish(rsync_files, 1);
 }
 
-/* Sets result->crc32 to the CRC-32 the payload's checksums file records for
- * name. Deploy writes it with the binaries, one "NAME XXXXXXXX" line each, so
- * a payload carries the checksums of its own files. -1 without the file (a
- * payload from before checksums: nothing to check). Returns 0;
- * TC_COPY_DISK_DAMAGED when the disk cannot read the file or it has no valid
- * line for name, since that is damage too (logged unless the last run saw
- * it); or -1 for another failure to open it. */
-static int payload_checksum(const char *payload, const char *name, const struct tc_stage_copy *how,
-                            struct tc_stage_result *result) {
-    char path[352], text[256], *line, *save = NULL;
-    size_t length, n = strlen(name);
-    int failed, unreadable = 0;
-    FILE *file;
-    result->crc32 = -1;
-    snprintf(path, sizeof(path), "%s/checksums", payload);
-    file = tc_test_eio("TC_TEST_EIO_OPEN", path) ? NULL : fopen(path, "r");
-    if (!file && errno == ENOENT)
-        return 0;
-    if (!file && errno != EIO) {
-        fprintf(stderr, "stage: %s unreadable: %s\n", path, strerror(errno));
-        return -1;
-    }
-    if (!file)
-        unreadable = errno;
-    else {
-        length = fread(text, 1, sizeof(text) - 1, file);
-        if (ferror(file))
-            unreadable = errno ? errno : EIO;
-        failed = unreadable || fgetc(file) != EOF;
-        fclose(file);
-        text[length] = 0;
-        for (line = failed ? NULL : strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
-            if (!strncmp(line, name, n) && line[n] == ' ' && strlen(line + n + 1) == 8 &&
-                strspn(line + n + 1, "0123456789abcdef") == 8) {
-                result->crc32 = (long long)strtoul(line + n + 1, NULL, 16);
-                return 0;
-            }
-    }
-    /* A file the disk could not read (EIO) is the disk's damage, as an
-     * unreadable binary is; one without the line is the payload's. */
-    result->read = tc_read_damage(unreadable) ? TC_STAGE_UNREADABLE_CHECKSUMS : TC_STAGE_BAD_CHECKSUMS;
-    if (how->seen != result->read) {
-        if (unreadable)
-            fprintf(stderr, "stage: %s unreadable: %s\n", path, strerror(unreadable));
-        else
-            fprintf(stderr, "stage: %s is damaged: no checksum for %s\n", path, name);
-    }
-    return TC_COPY_DISK_DAMAGED;
-}
-
 int tc_stage_disk_unreadable(long long read) {
-    return read == TC_COPY_UNREADABLE || read == TC_COPY_STALLED || read == TC_STAGE_UNREADABLE_CHECKSUMS;
+    return read == TC_COPY_UNREADABLE || read == TC_COPY_STALLED;
 }
 
 /* Which of the files a run needs the payload lacks: result->missing, a bit
@@ -483,15 +433,13 @@ static int stage_close(struct stage_run *run, int failed, const struct tc_stage_
     return failed ? -1 : 0;
 }
 
-/* Copies a program's binary to RAM, checked against its payload's checksum.
+/* Copies a program's binary to RAM, checked against the CRC-32 deployed.
  * After damage (how->probe), the disk copy is first checked where it is: one
  * that has not changed is neither copied into RAM again nor logged again. */
-static int copy_binary(const char *payload, const char *name, const char *source, const char *destination,
+static int copy_binary(const char *name, uint32_t deployed, const char *source, const char *destination,
                        const struct tc_stage_copy *how, struct tc_stage_result *result) {
     uint32_t crc = 0;
-    int checked = payload_checksum(payload, name, how, result);
-    if (checked)
-        return result->copy = checked;
+    result->crc32 = deployed;
     if (how->probe) {
         if (tc_file_crc32(source, &crc)) {
             long long unread = tc_read_damage(errno);
@@ -504,15 +452,15 @@ static int copy_binary(const char *payload, const char *name, const char *source
                 fprintf(stderr, "copy verify failed: %s: %s\n", source, strerror(errno));
             return result->copy = TC_COPY_DISK_DAMAGED;
         }
-        if (result->crc32 >= 0 && crc != (uint32_t)result->crc32) {
+        if (crc != deployed) {
             result->read = crc;
             if (how->seen != (long long)crc)
                 fprintf(stderr, "copy verify failed: %s: CRC-32 read %08x, deployed %08x\n", source, (unsigned)crc,
-                        (unsigned)result->crc32);
+                        (unsigned)deployed);
             return result->copy = TC_COPY_DISK_DAMAGED;
         }
     }
-    result->copy = tc_copy_file(source, destination, 0755, result->crc32, &result->read, &result->copy_ms);
+    result->copy = tc_copy_file(source, destination, 0755, deployed, &result->read, &result->copy_ms);
     /* Each copy's time: how far healthy disks are from the read budget. */
     if (!result->copy)
         fprintf(stderr, "stage: copied %s in %lld ms\n", name, result->copy_ms);
@@ -554,9 +502,10 @@ int tc_samba_stage(const struct tc_storage_snapshot *storage, const struct tc_sa
      * the old generation before asking for replacement; there is no rollback
      * generation. A failed job is retried from the payload after cleanup. */
     if (how->copy) {
-        const char *needed[] = {storage->smbd_source};
+        const char *needed[] = {path};
+        snprintf(path, sizeof(path), "%s/smbd", storage->payload);
         if (payload_missing(needed, 1, how, result) ||
-            copy_binary(storage->payload, "smbd", storage->smbd_source, TC_SMBD_BIN, how, result))
+            copy_binary("smbd", storage->name.smbd, path, TC_SMBD_BIN, how, result))
             goto out;
     }
     file = prepare_file(TC_SMBD_CONF);
@@ -607,7 +556,7 @@ int tc_rsync_stage(const struct tc_storage_snapshot *storage, const struct tc_st
         goto out;
     if (stage_rsync_config(storage->payload, &storage->shares))
         goto out;
-    if (how->copy && copy_binary(storage->payload, "rsync", source, TC_RSYNC_BIN, how, result))
+    if (how->copy && copy_binary("rsync", storage->name.rsync, source, TC_RSYNC_BIN, how, result))
         goto out;
     failed = 0;
 out:

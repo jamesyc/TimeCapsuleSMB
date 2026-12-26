@@ -74,12 +74,15 @@ static void retries(void) {
     assert(tc_storage_due(&s, 1) == 3000);
 }
 
-/* Missing only after two passes the recheck time apart found no payload. */
+/* Missing only after two passes the recheck time apart found no payload, the
+ * second over a list read after the first. */
 static void payload_verdict(void) {
     struct tc_storage_schedule s = fresh();
     tc_storage_started(&s);
     tc_storage_finished(&s, 1000, 1, 0, 1, RECHECK);
     assert(!s.missing);
+    assert(tc_storage_due(&s, 0) == -1); /* no newer list yet */
+    tc_storage_listed(&s, 1000);
     assert(tc_storage_due(&s, 0) == 31000);
     /* A disk event's pass sooner than that confirms nothing. */
     tc_storage_invalidate(&s, 2000);
@@ -103,7 +106,50 @@ static void payload_verdict(void) {
     tc_storage_invalidate(&s, 50000);
     tc_storage_started(&s);
     tc_storage_finished(&s, 50000, 1, 0, 1, RECHECK);
+    tc_storage_listed(&s, 52000);
     assert(!s.missing && tc_storage_due(&s, 0) == 80000);
+}
+
+/* A pass over a list read before the files were first missed confirms
+ * nothing, however late it ends: a disk may have arrived since. Nothing is
+ * due, so the manager does not spin, until MaSt answers. */
+static void an_older_list_confirms_nothing(void) {
+    struct tc_storage_schedule s = fresh();
+    tc_storage_listed(&s, 500);
+    tc_storage_started(&s);
+    tc_storage_finished(&s, 1000, 1, 0, 1, RECHECK);
+    assert(tc_storage_due(&s, 0) == -1);
+    tc_storage_invalidate(&s, 40000);
+    tc_storage_started(&s);
+    tc_storage_listed(&s, 40500); /* this pass still uses the older one */
+    tc_storage_finished(&s, 41000, 1, 0, 1, RECHECK);
+    assert(!s.missing);
+    /* The new list is there: the recheck, long due, runs now. */
+    tc_storage_tick(&s, 41000, 0);
+    assert(s.dirty && tc_storage_due(&s, 0) == 41000);
+    tc_storage_started(&s);
+    tc_storage_finished(&s, 42000, 1, 0, 1, RECHECK);
+    assert(s.missing);
+}
+
+/* A pass for the retries does not look at the payload's volume again, so it
+ * neither confirms the verdict nor takes it back. */
+static void a_retry_pass_confirms_nothing(void) {
+    struct tc_storage_schedule s = fresh();
+    tc_storage_started(&s);
+    tc_storage_finished(&s, 1000, 1, 1, 1, RECHECK);
+    tc_storage_listed(&s, 20000);
+    assert(!tc_storage_started(&s));
+    tc_storage_tick(&s, 31000, 1); /* it runs past the recheck time */
+    tc_storage_finished(&s, 32000, 1, 1, 1, RECHECK);
+    assert(!s.missing);
+    tc_storage_tick(&s, 32000, 0);
+    assert(tc_storage_started(&s));
+    tc_storage_finished(&s, 33000, 1, 1, 1, RECHECK);
+    assert(s.missing);
+    assert(!tc_storage_started(&s));
+    tc_storage_finished(&s, 48000, 1, 1, 1, RECHECK);
+    assert(s.missing);
 }
 
 /* The recheck asks for its pass no sooner than a hold: a disk event just
@@ -112,6 +158,7 @@ static void recheck_waits_for_a_hold(void) {
     struct tc_storage_schedule s = fresh();
     tc_storage_started(&s);
     tc_storage_finished(&s, 1000, 1, 0, 1, RECHECK);
+    tc_storage_listed(&s, 20000);
     tc_storage_invalidate(&s, 30000);
     tc_storage_hold(&s, 30000 + SETTLE);
     tc_storage_tick(&s, 31000, 0);
@@ -120,6 +167,7 @@ static void recheck_waits_for_a_hold(void) {
     s = fresh();
     tc_storage_started(&s);
     tc_storage_finished(&s, 1000, 1, 0, 1, RECHECK);
+    tc_storage_listed(&s, 20000);
     tc_storage_tick(&s, 31000, 0);
     assert(s.dirty && tc_storage_due(&s, 0) == 31000);
 }
@@ -130,6 +178,7 @@ static void a_pass_across_the_recheck_confirms_it(void) {
     struct tc_storage_schedule s = fresh();
     tc_storage_started(&s);
     tc_storage_finished(&s, 1000, 1, 0, 1, RECHECK);
+    tc_storage_listed(&s, 20000);
     tc_storage_invalidate(&s, 30000);
     tc_storage_started(&s);
     tc_storage_tick(&s, 31000, 1); /* the pass runs: no recheck yet */
@@ -145,6 +194,8 @@ int main(void) {
     superseded_is_not_failed();
     retries();
     payload_verdict();
+    an_older_list_confirms_nothing();
+    a_retry_pass_confirms_nothing();
     recheck_waits_for_a_hold();
     a_pass_across_the_recheck_confirms_it();
     return 0;

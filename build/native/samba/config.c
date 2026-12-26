@@ -15,6 +15,25 @@ static unsigned number(const struct config_item *item, unsigned fallback, unsign
     n = strtoul(item->value, &end, 10);
     return errno || *end || n < minimum || n > maximum ? fallback : (unsigned)n;
 }
+/* Eight lowercase hex digits, as deploy writes a CRC-32. */
+static int crc32_value(const struct config_item *item, uint32_t *crc) {
+    if (strlen(item->value) != 8 || strspn(item->value, "0123456789abcdef") != 8)
+        return -1;
+    *crc = (uint32_t)strtoul(item->value, NULL, 16);
+    return 0;
+}
+/* A volume no disk has is as good as none, so the UUID's form is not checked. */
+static void payload_name(struct tc_payload_name *name, const struct config_item *volume,
+                         const struct config_item *smbd, const struct config_item *rsync,
+                         const struct config_item *disk) {
+    struct tc_payload_name read = {0};
+    if (strlen(volume->value) < sizeof(read.volume) && !crc32_value(smbd, &read.smbd) &&
+        !crc32_value(rsync, &read.rsync)) {
+        strcpy(read.volume, volume->value);
+        read.builtin = !strcmp(disk->value, "internal") ? 1 : !strcmp(disk->value, "usb") ? 0 : -1;
+        *name = read;
+    }
+}
 
 int tc_runtime_config_load(struct tc_runtime_config *config) {
     /* Native NBNS is automatic; stale NBNS_ENABLED values must not block startup. */
@@ -34,7 +53,11 @@ int tc_runtime_config_load(struct tc_runtime_config *config) {
                                   {"DISKD_USE_VOLUME_MOUNT_TIMEOUT_SECONDS", "", 0},
                                   {"DISKD_USE_VOLUME_MOUNT_POLL_SECONDS", "", 0},
                                   {"ATA_IDLE_SECONDS", "", 0},
-                                  {"REQUIRE_SMB_SIGNING", "", 0}};
+                                  {"REQUIRE_SMB_SIGNING", "", 0},
+                                  {"TC_PAYLOAD_VOLUME", "", 0},
+                                  {"TC_SMBD_CRC32", "", 0},
+                                  {"TC_RSYNC_CRC32", "", 0},
+                                  {"TC_PAYLOAD_DISK", "", 0}};
     struct utsname system;
     memset(config, 0, sizeof(*config));
     if (config_read_snapshot(TC_FLASH_CONFIG_PATH, items, sizeof(items) / sizeof(items[0])))
@@ -63,6 +86,7 @@ int tc_runtime_config_load(struct tc_runtime_config *config) {
     config->mount_poll = number(&items[14], 3, 1, 60);
     config->ata_idle = number(&items[15], 300, 0, 86400);
     config->require_signing = boolean(&items[16], 0);
+    payload_name(&config->payload, &items[17], &items[18], &items[19], &items[20]);
     if (config->telemetry < 0 || config->rsync < 0 || config->internal_root < 0 ||
         config->browse_compatibility < 0 || config->any_protocol < 0 || config->require_signing < 0 ||
         config->require_encryption < 0 || config->disable_encryption < 0 || config->netatalk < 0 ||

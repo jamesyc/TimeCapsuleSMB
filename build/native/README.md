@@ -66,8 +66,22 @@ Samba's run maps the hostname, writes its three files and copies smbd; rsync's
 run writes rsyncd.conf and copies rsync. Neither waits on, stops or copies the
 other, and a payload is valid with Samba's files alone. A run that copies a
 binary anew and fails stops the program still serving the old copy. Deploy
-writes `checksums` into the payload after the binaries, one `NAME XXXXXXXX`
-CRC-32 line each, so a payload on another disk is checked against its own. Staging checks the bytes it reads against them, and a
+names the payload in the Flash config (`struct tc_payload_name`):
+`TC_PAYLOAD_VOLUME`, the UUID of the volume it is on, `TC_PAYLOAD_DISK` (`usb` or
+`internal`), the kind of disk that volume is on, and `TC_SMBD_CRC32` and
+`TC_RSYNC_CRC32`, the CRC-32 of each binary there. Samba runs from `.samba4` on
+that volume. A volume's UUID can change without an erase (Firmware facts, "Disks
+and HFS"), so while no listed volume has it, a volume on the same kind of disk
+counts as that one if its smbd has the deployed CRC-32. A copy another release
+left on a disk deploy could not clean therefore never runs, not even alone. The
+UUID and the two CRC-32s are one record: without all of them no volume is named,
+and the title says `payload=missing`. Every deploy
+writes them, and removes `rc.local` first and installs it last, so no manager
+starts with the config of an earlier install. The CRC-32s are on the Flash and
+not beside the binaries, so a disk another device installed to in the meantime
+gives `payload=damaged` and does not run that device's Samba. Checkup reads
+`TC_PAYLOAD_DISK` too, to name the disk once the device no longer lists it.
+Staging checks the bytes it reads against the CRC-32s, and a
 read error (EIO) counts as damage too; each launch checks the RAM image, so a
 copy damaged in RAM, or gone, is copied afresh instead of crashing at every
 relaunch, and each program starts only from a copy its unit verified.
@@ -80,16 +94,16 @@ wait paces copies only; each unit has its own retry for failed runs: Samba's
 after 5 s, rsync's after 5, 15, then 60 s, which a publish, another payload or
 rsync turned back on starts over. Both units have the same verdicts, which
 waiting does not clear: Samba's in the title as `payload=missing|damaged|unreadable`
-(missing from every disk, smbd damaged, or a disk that could not read it),
+(no volume with the files connected, smbd damaged, or a disk that could not read
+it),
 rsync's as `rsync=missing|damaged|unreadable` (rsync or rsyncd.conf missing
 from the payload, rsync damaged, or unreadable). Unreadable is a read that
-failed with EIO, of the binary or its `checksums` file, or that took longer than
-`TC_PAYLOAD_READ_BUDGET_MS` (90 s while bytes remain; a healthy disk returns
+failed with EIO, or that took longer than `TC_PAYLOAD_READ_BUDGET_MS` (90 s while bytes remain; a healthy disk returns
 smbd in seconds; two reads and the run's other steps fit the 240 s staging
 deadline, and the verdict lands within Activate's and doctor's startup windows):
 the disk is failing, so a new disk fixes it, not a reinstall. The manager keeps
 checking the disk copy, after 5 and 15 s, then 60 s doubling each time up to a
-day (`TC_IMAGE_UNREADABLE_MAX_MS`), so a failing disk the user is copying files
+day (`TC_UNREADABLE_MAX_MS`), so a failing disk the user is copying files
 off is not kept busy, and clears the verdict once the disk returns it whole.
 Each copy's time is logged (`stage: copied smbd in N ms`), and a copy that
 took 30 s or more (`TC_SLOW_COPY_MS`) goes out once per manager and program as
@@ -111,7 +125,7 @@ restarts a Samba that serves; it waits for rsync instead. A publish while smbd i
 reaches it as a SIGHUP once it is ready. rsync's RAM files go once rsync is
 disabled or its payload is gone, including files an earlier manager left. A
 symlink at the RAM path is a test build linked in by hand: it must be readable
-but need not match. A payload without a `checksums` file is not checked.
+but need not match.
 
 The manager reads `acp -q MaSt` asynchronously, with a native parser,
 five-second topology confirmation and ten-second recovery poll. Apple
@@ -209,20 +223,20 @@ The manager also reports two states nothing in user space can clear; it
 never restarts the device for them. A process asleep uninterruptibly for 2
 minutes without running is named in the title (`stuck=PID:COMM:WAIT:SECONDS`)
 and, after 5 minutes, in a `stuck:<comm>:<wait>:<seconds>` heartbeat
-(`stuck-cleared:...` when a reported one ends). When a disk MaSt lists has
-not mounted for 10 minutes and no other holds the Samba files, so Samba is
-off (diskd can hang on a disk that stopped answering, which a restart
+(`stuck-cleared:...` when a reported one ends). When the disk with the Samba
+files is listed in MaSt but has not mounted for 10 minutes, or none listed is
+that disk and none mounts, so Samba is off (diskd can hang on a disk that stopped answering, which a restart
 clears), the title carries `unmounted=<start>` on the `started=` clock and one
 `unmounted:internal` or `unmounted:usb` heartbeat goes out per manager (the
 same once-per-manager reports as the payload verdicts': each reason retried
-until delivered, then never sent again; the manager remembers 16 of them
+until delivered, then never sent again; the manager remembers 24 of them
 (`ONCE_REPORTS`, counting those still waiting or in flight), and when that
 list is full it logs once and sends no new one rather than resending one it
-cannot record). Time
-diskd spends in `fsck_hfs` or `newfs_hfs` does not count towards the 10
-minutes; a disk that fails while another serves the Samba files is left to
-doctor's share checks. Doctor reads both words from the title; `unmounted=`
-is its whole verdict. A restart of smbd with an emptied lock directory
+cannot record). Time diskd spends in `fsck_hfs` or `newfs_hfs` does not count
+towards the 10 minutes; any other disk that does not mount, or one beside
+Samba files that are known to be gone (`payload=missing`), is left to doctor's
+share checks. Doctor reads both words from the
+title; `unmounted=` is its whole verdict. A restart of smbd with an emptied lock directory
 (`/mnt/Locks` past 4 MiB, DETAIL.md) sends a `locks_reset:<KiB>` heartbeat.
 
 Apple's mDNSResponder and afpserver remain alive; the AFP preference controls
@@ -325,20 +339,29 @@ event pushes a deadline audit later.
 
 ## Storage schedule
 
-`service/storage_schedule.c` says when the next storage pass is due and
-whether the payload is missing, in place of separate flags and times in the
-manager. A full pass is due when the inventory, the settings or a disk
-changes (at once, or after the disk settles, 5 s); otherwise the retries
-the last pass left run at their retry time (5 s, then 15 s, then 60 s), and
-SIGHUP brings either forward. A pass that a newer change overtakes while it
-runs failed nothing: it takes no backoff step, and the change already
-scheduled the next pass. The payload is missing once two finished passes at
-least 30 s (`TC_PAYLOAD_RECHECK_MS`) apart found no payload on any disk: a
-pass sooner than that, for a settings change or a disk event, confirms
-nothing. The pass that rechecks waits for a disk still settling, and a pass
-that reaches the verdict by itself (it started before the recheck time and
-ended after it) leaves no recheck to run. The start gate and the select
-deadline both take the due time from the schedule.
+`service/storage_schedule.c` says when the next storage pass is due and whether
+the payload is missing, in place of separate flags and times in the manager. A
+full pass is due when the inventory, the settings or a disk changes (at once, or
+after the disk settles, 5 s); otherwise the retries the last pass left run at
+their retry time (5 s, then 15 s, then 60 s), and SIGHUP brings either forward.
+A pass that a newer change overtakes while it runs failed nothing: it takes no
+backoff step, and the change already scheduled the next pass. The payload is
+missing once two finished passes at least 30 s (`TC_PAYLOAD_RECHECK_MS`) apart
+found the files on no volume that can hold them
+(`tc_storage_payload_absent`), while another volume was in use: with none in
+use, the disks are the news, not the files. The second is a full pass over a
+disk list whose MaSt read began after the first pass ended: a pass for the
+retries does not look at that volume again, and while diskd scans a disk that
+has just arrived MaSt does not answer, so the last list lacks it. Until there is
+such a list no recheck is due. A pass less than 30 s after the first, for a
+settings change or a disk event, confirms nothing. While such a volume is listed
+but not mounted, read-only, or gives an error when the files are looked up, they
+may still be on it, so Samba stays off without that verdict. Checkup then says
+why for the internal disk; for a USB disk only once it has not mounted for 10
+minutes (the title's `unmounted=`). The pass that rechecks waits for a disk
+still settling, and a pass that reaches the verdict by itself (it started before
+the recheck time and ended after it) leaves no recheck to run. The start gate
+and the select deadline both take the due time from the schedule.
 
 ## MaSt schedule
 
@@ -1136,6 +1159,12 @@ cite them by number. ([DETAIL.md](../../DETAIL.md) has the user-facing side.)
 - diskd's erase formats `dk0`-`dk2` by name; wedge names are unique across
   disks, so a USB disk holding those names (from APconfig/APswap/APdata GPT
   labels) gets formatted instead.
+- A volume's MaSt `uuid` is not stored on the disk. diskd computes it, as a
+  version-5 UUID, from the kernel's name for the partition, its start, the
+  creation date of the volume's root folder and the volume's size. On an MBR disk
+  the kernel names the partition after the unit (`sd0e`), so a USB disk that
+  attaches as another `sdN` comes back with a new UUID, unchanged. Apple's
+  layout on an internal disk uses fixed labels, and its UUID stays.
 - Apple's HFS stores at most 3,802 bytes in one attribute: Darwin 8's
   inline-only `hfs_setxattr` allows (attributes B-tree node size - 20) / 2 -
   284, rounded down to even, for its 8 KiB nodes, and fails larger values with

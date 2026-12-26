@@ -11,7 +11,11 @@ from unittest import mock
 
 from timecapsulesmb.core.config import AppConfig
 from timecapsulesmb.core.release import CLI_VERSION_CODE, RELEASE_TAG
-from timecapsulesmb.services.deploy import render_flash_runtime_config, render_payload_checksums, render_rsync_daemon_config
+from timecapsulesmb.services.deploy import (
+    payload_record,
+    render_flash_runtime_config,
+    render_rsync_daemon_config,
+)
 from timecapsulesmb.services.deploy import render_flash_runtime_config as render_gui_flash_runtime_config
 from timecapsulesmb.deploy.planner import (
     GENERATED_FLASH_CONFIG_SOURCE,
@@ -48,6 +52,10 @@ from tests.disk_lists import (
     INTERNAL, INTERNAL_BLANK, listed_disk, mast_text, netbsd6_internal_and_usb, read_of, read_text,
 )
 from tests.storage_fixtures import MAST_FIXTURES, FakeDiskd
+
+
+PAYLOAD = {"TC_PAYLOAD_VOLUME": "f42bdb83-c265-5522-a087-25606a4d0abf", "TC_PAYLOAD_DISK": "internal",
+           "TC_SMBD_CRC32": "84d769f0", "TC_RSYNC_CRC32": "00e7f91d"}
 
 
 FAILED = failed_get("MaSt")
@@ -792,6 +800,7 @@ class StorageRuntimeTests(unittest.TestCase):
         rendered = render_flash_runtime_config(
             config,
             PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+            payload=PAYLOAD,
             debug_logging=True,
         )
 
@@ -803,7 +812,6 @@ class StorageRuntimeTests(unittest.TestCase):
         self.assertNotIn("NET_IPV4_HINT", rendered)
         self.assertNotIn("PAYLOAD_VOLUME_HINT", rendered)
         self.assertNotIn("PAYLOAD_DEVICE_HINT", rendered)
-        self.assertNotIn("PAYLOAD_INSTALL_ID", rendered)
         self.assertIn(f"TC_DEPLOY_RELEASE_TAG={RELEASE_TAG}\n", rendered)
         self.assertIn(f"TC_DEPLOY_CLI_VERSION_CODE={CLI_VERSION_CODE}\n", rendered)
         self.assertIn("TELEMETRY=true\n", rendered)
@@ -842,6 +850,7 @@ class StorageRuntimeTests(unittest.TestCase):
         rendered = render_flash_runtime_config(
             config,
             PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+            payload=PAYLOAD,
             debug_logging=False,
         )
         # Old configs remain loadable, but neither shell nor native runtime
@@ -855,34 +864,34 @@ class StorageRuntimeTests(unittest.TestCase):
         rendered = render_flash_runtime_config(
             AppConfig.from_values({}),
             PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+            payload=PAYLOAD,
             telemetry_enabled=False,
         )
 
         self.assertIn("TELEMETRY=false\n", rendered)
 
-    def test_payload_checksums_record_the_crc32_of_each_binary_staged_to_ram(self) -> None:
+    def test_the_payload_record_names_the_volume_its_disk_and_the_crc32_of_each_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             smbd, rsync = Path(tmp) / "smbd", Path(tmp) / "rsync"
             smbd.write_bytes(b"payload data")
             rsync.write_bytes(b"rsync 316")
-            rendered = render_payload_checksums(smbd_path=smbd, rsync_path=rsync)
-        # zlib's CRC-32, eight lowercase hex digits with leading zeros kept,
-        # in the "NAME XXXXXXXX" lines the manager's staging reads.
-        self.assertEqual(rendered, "smbd 84d769f0\nrsync 00e7f91d\n")
+            # zlib's CRC-32, eight lowercase hex digits with leading zeros kept.
+            for builtin, disk in ((True, "internal"), (False, "usb")):
+                self.assertEqual(
+                    payload_record(volume_uuid=PAYLOAD["TC_PAYLOAD_VOLUME"], builtin=builtin, smbd_path=smbd, rsync_path=rsync),
+                    {**PAYLOAD, "TC_PAYLOAD_DISK": disk})
 
-    def test_flash_runtime_config_records_no_checksums(self) -> None:
-        # They travel with the payload they describe, not in device config.
+    def test_flash_runtime_config_holds_the_payload_record(self) -> None:
         rendered = render_flash_runtime_config(
-            AppConfig.from_values({}),
-            PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
-        )
-
-        self.assertNotIn("CRC32", rendered)
+            AppConfig.from_values({}), PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"), payload=PAYLOAD)
+        for name, value in PAYLOAD.items():
+            self.assertEqual([line for line in rendered.splitlines() if line.startswith(f"{name}=")], [f"{name}={value}"])
 
     def test_flash_runtime_config_can_enable_rsync(self) -> None:
         rendered = render_flash_runtime_config(
             AppConfig.from_values({}),
             PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+            payload=PAYLOAD,
             rsync_enabled=True,
         )
 
@@ -919,6 +928,7 @@ class StorageRuntimeTests(unittest.TestCase):
         rendered = render_gui_flash_runtime_config(
             config,
             PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+            payload=PAYLOAD,
             debug_logging=None,
         )
 
@@ -931,6 +941,7 @@ class StorageRuntimeTests(unittest.TestCase):
         rendered = render_flash_runtime_config(
             config,
             PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+            payload=PAYLOAD,
             debug_logging=False,
         )
 
@@ -951,6 +962,7 @@ class StorageRuntimeTests(unittest.TestCase):
         rendered = render_gui_flash_runtime_config(
             config,
             PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+            payload=PAYLOAD,
             debug_logging=False,
             internal_share_use_disk_root=True,
             smb_browse_compatibility=True,
@@ -980,6 +992,7 @@ class StorageRuntimeTests(unittest.TestCase):
         rendered = render_flash_runtime_config(
             config,
             PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+            payload=PAYLOAD,
         )
 
         self.assertIn("ANY_PROTOCOL=0\n", rendered)
@@ -991,6 +1004,7 @@ class StorageRuntimeTests(unittest.TestCase):
                 rendered = render_flash_runtime_config(
                     AppConfig.from_values({"TC_REQUIRE_SMB_SIGNING": saved}),
                     PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+                    payload=PAYLOAD,
                     require_smb_signing=override,
                 )
                 self.assertIn(f"REQUIRE_SMB_SIGNING={expected}\n", rendered)
@@ -1007,6 +1021,7 @@ class StorageRuntimeTests(unittest.TestCase):
                 rendered = render_flash_runtime_config(
                     AppConfig.from_values({"TC_REQUIRE_SMB_SIGNING": "true", **extra}),
                     PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+                    payload=PAYLOAD,
                 )
                 self.assertIn("REQUIRE_SMB_SIGNING=1\n", rendered)
 
@@ -1018,6 +1033,7 @@ class StorageRuntimeTests(unittest.TestCase):
         rendered = render_flash_runtime_config(
             config,
             PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+            payload=PAYLOAD,
         )
 
         self.assertIn("REQUIRE_SMB_ENCRYPTION=0\n", rendered)
@@ -1035,6 +1051,7 @@ class StorageRuntimeTests(unittest.TestCase):
             render_flash_runtime_config(
                 config,
                 PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+                payload=PAYLOAD,
             )
 
     def test_flash_runtime_config_rejects_any_protocol_with_smb_encryption(self) -> None:
@@ -1049,6 +1066,7 @@ class StorageRuntimeTests(unittest.TestCase):
             render_flash_runtime_config(
                 config,
                 PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+                payload=PAYLOAD,
             )
 
     def test_flash_runtime_config_deploy_time_overrides_can_disable_saved_values(self) -> None:
@@ -1066,6 +1084,7 @@ class StorageRuntimeTests(unittest.TestCase):
         rendered = render_gui_flash_runtime_config(
             config,
             PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+            payload=PAYLOAD,
             debug_logging=False,
             internal_share_use_disk_root=False,
             smb_browse_compatibility=False,
@@ -1097,7 +1116,7 @@ class StorageRuntimeTests(unittest.TestCase):
         )
         for name, values, override, expected in cases:
             with self.subTest(name):
-                rendered = render_flash_runtime_config(AppConfig.from_values(values), home,
+                rendered = render_flash_runtime_config(AppConfig.from_values(values), home, payload=PAYLOAD,
                                                        vfs_aio_fork_enabled=override)
                 self.assertIn(f"\nVFS_AIO_FORK_ENABLED={expected}\n", rendered)
 
@@ -1107,6 +1126,7 @@ class StorageRuntimeTests(unittest.TestCase):
         rendered = render_flash_runtime_config(
             config,
             PayloadHome("/Volumes/dk2", "/dev/dk2", ".samba4"),
+            payload=PAYLOAD,
             debug_logging=False,
         )
 

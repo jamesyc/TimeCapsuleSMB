@@ -16,8 +16,7 @@
  * Damage, the disk's at staging or the RAM copy's at a launch, makes the next
  * copy wait 1x, 3x, then 12x TC_STORAGE_RETRY_MS, and copies go on at 12x for
  * as long as it lasts. A disk that could not return the file at all, or not
- * in time, waits longer after that: each wait doubles, up to a day, since
- * every check reads the whole binary from a disk that is failing. Disk damage
+ * in time, waits longer after that (TC_RETRY_UNREADABLE). Disk damage
  * stays reported until a copy's bytes match or the payload changes: a run
  * that fails without reading other bytes says nothing new. Any other staging
  * failure leaves the wait alone: the unit's
@@ -29,17 +28,10 @@
  * Whether RAM holds the files is apart from all that: another payload is
  * another file to trust, but the old one's files stay in RAM until removed. */
 enum tc_image_state { TC_IMAGE_NEEDED, TC_IMAGE_VERIFIED, TC_IMAGE_DISK_DAMAGED };
-/* The longest wait between checks of a disk that could not return the file. */
-#ifndef TC_IMAGE_UNREADABLE_MAX_MS
-#define TC_IMAGE_UNREADABLE_MAX_MS 86400000LL
-#endif
 struct tc_image {
     enum tc_image_state state;
     /* at: no copy before it (0 for none); failures: how far the wait has grown. */
     struct tc_storage_retry wait;
-    /* The last wait after 12x for a disk that could not return the file,
-     * which the next doubles; 0 before that. */
-    long long unreadable_wait;
     /* 1 once the manager removed the RAM files, until the next copy; 0, as
      * at the start, when RAM may hold them (an earlier manager's too). */
     int removed;

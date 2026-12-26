@@ -48,6 +48,7 @@ SUMMARY_KEYS: dict[str, tuple[str, ...]] = {
     "ssh.disable_requested": (),
     "ssh.disabled": (),
     "deploy_completed": (),
+    "deploy.old_copy_left": ("str",),
     "activation_already_active": (),
     "activation_completed": (),
     "activation_completed_followup": (),

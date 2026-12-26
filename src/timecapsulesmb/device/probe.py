@@ -2279,7 +2279,7 @@ class DiskPayloadProblem:
 
 DISK_PAYLOAD_MISSING = DiskPayloadProblem(
     "payload=missing", "disk_payload",
-    "the Samba files are missing from every disk, as after an Erase in AirPort Utility",
+    "no mounted disk holds this install's Samba files",
     DiskPayloadMissingError,
 )
 DISK_PAYLOAD_DAMAGED = DiskPayloadProblem(
@@ -3081,11 +3081,10 @@ class ManagerStartupAgeProbeResult:
     now_monotonic_ms: int | None = None
     # The verdicts the title carries (DISK_PAYLOAD_PROBLEMS), in its order.
     payload_problems: tuple[DiskPayloadProblem, ...] = ()
-    # The title's unmounted=: since when a disk MaSt lists has not mounted
-    # while no other holds the Samba files, so Samba is off; in seconds on the
-    # started= clock. The manager shows it only once that has lasted 10
-    # minutes (TC_UNMOUNTED_MS). diskd can hang on a disk that stopped
-    # answering; a restart clears it.
+    # The title's unmounted=: since when a disk MaSt lists has kept Samba off
+    # by not mounting, in seconds on the started= clock. The manager shows it
+    # only once that has lasted 10 minutes (TC_UNMOUNTED_MS). diskd can hang on
+    # a disk that stopped answering; a restart clears it.
     unmounted_since: int | None = None
     # Whether Apple's ACPd runs, from the same listing (processes.acpd_running):
     # None when the listing did not finish or was not read. Its pids then: a

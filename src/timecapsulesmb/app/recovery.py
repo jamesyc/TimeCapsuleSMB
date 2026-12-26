@@ -762,11 +762,11 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         suggested_operation="activate",
         action_ids=("start_smb", "run_checkup"),
     ),
-    # Activation or a deploy's check found no payload on any disk
+    # Activation or a deploy's check found no payload
     # (device.errors.DiskPayloadMissingError).
     ErrorCode.PAYLOAD_MISSING_FROM_DISK: RecoveryInfo(
         "Samba files are missing",
-        "The TimeCapsuleSMB files are missing from every disk on the device, as after an Erase in AirPort Utility.",
+        "No mounted disk on the device holds this install's Samba files.",
         ("Run “Install / Update Samba”.",),
         retryable=False,
         suggested_operation="deploy",
@@ -799,7 +799,7 @@ _DEFAULTS: dict[str, RecoveryInfo] = {
         retryable=False,
         suggested_operation="deploy",
     ),
-    # The disk could not return smbd or its checksums, or only too slowly
+    # The disk could not return smbd, or only too slowly
     # (device.errors.DiskPayloadUnreadableError): the manager's own evidence
     # of a failing disk, which NetBSD 4's kernel log often keeps no line of.
     # The way out is the failing disk's.
@@ -1801,6 +1801,18 @@ _OPERATION_CODE_RECOVERY: dict[tuple[str, str], RecoveryInfo] = {
         (
             "Wait a minute, then run “Install / Update Samba” again.",
             "If the disk still does not mount, try restarting the device.",
+        ),
+        retryable=True,
+        suggested_operation="deploy",
+    ),
+    # Not a volume that did not mount: the next run picks a disk again, the
+    # internal one when it is back.
+    ("deploy", ErrorCode.DEPLOY_DISK_CHANGED): RecoveryInfo(
+        "Disk for the install not found",
+        "The disk chosen for the install is no longer there, or came back under another name. Nothing was changed.",
+        (
+            "If you disconnected a USB disk, connect it to the device again.",
+            "Wait a minute, then run “Install / Update Samba” again.",
         ),
         retryable=True,
         suggested_operation="deploy",

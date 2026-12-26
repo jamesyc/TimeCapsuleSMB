@@ -21,19 +21,19 @@ int tc_make_dir(const char *path, mode_t mode);
 #ifndef TC_PAYLOAD_READ_BUDGET_MS
 #define TC_PAYLOAD_READ_BUDGET_MS 90000
 #endif
-/* crc32 is the CRC-32 (zlib's) the source's bytes must have, or -1 to skip
- * the check. Returns 0, -1, or TC_COPY_DISK_DAMAGED when the bytes read do not
- * have it, or the disk could not read them (EIO) or not within
- * TC_PAYLOAD_READ_BUDGET_MS: the file on the disk, or what the disk returns,
- * is damaged. read_out, when not NULL, gets what the damage read: the CRC-32
- * of the bytes when they did not match, TC_COPY_UNREADABLE when the disk
- * could not read them, TC_COPY_STALLED when it read too slowly, else -1. */
+/* crc32 is the CRC-32 (zlib's) the source's bytes must have. Returns 0, -1, or
+ * TC_COPY_DISK_DAMAGED when the bytes read do not have it, or the disk could
+ * not read them (EIO) or not within TC_PAYLOAD_READ_BUDGET_MS: the file on the
+ * disk, or what the disk returns, is damaged. read_out, when not NULL, gets
+ * what the damage read: the CRC-32 of the bytes when they did not match,
+ * TC_COPY_UNREADABLE when the disk could not read them, TC_COPY_STALLED when
+ * it read too slowly, else -1. */
 #define TC_COPY_DISK_DAMAGED -2
 #define TC_COPY_UNREADABLE -2
 #define TC_COPY_STALLED -4
 /* elapsed_ms, when not NULL, gets how long a copy that went through took to
  * read the source. */
-int tc_copy_file(const char *source, const char *destination, mode_t mode, long long crc32, long long *read_out,
+int tc_copy_file(const char *source, const char *destination, mode_t mode, uint32_t crc32, long long *read_out,
                  long long *elapsed_ms);
 /* The CRC-32 (zlib's) of the file's bytes; -1 with errno when unreadable
  * (EIO), past the read budget (ETIMEDOUT), or when the job reading it was

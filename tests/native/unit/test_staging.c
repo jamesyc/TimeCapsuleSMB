@@ -29,9 +29,9 @@ int main(int argc, char **argv) {
     memset(&storage, 0, sizeof(storage));
     storage.inventory = inventory;
     storage.available = 1;
+    storage.name = settings.config.payload;
     storage.payload_index = 0;
     snprintf(storage.payload, sizeof(storage.payload), "%s/" TC_PAYLOAD_DIR, inventory.volumes[0].root);
-    snprintf(storage.smbd_source, sizeof(storage.smbd_source), "%s/smbd", storage.payload);
     /* INTERNAL_ROOT: the disk-root option. AVAILABLE: the volumes that get a
      * share, as a bit mask by inventory order (the first one alone by
      * default). */

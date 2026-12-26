@@ -403,6 +403,7 @@
 "backend.summary.activation_completed" = "Activación de NetBSD 4 completada.";
 "backend.summary.configuration_saved" = "Configuración guardada y autenticación SSH verificada.";
 "backend.summary.deploy_completed" = "Instalación o actualización de Samba completada.";
+"backend.summary.deploy.old_copy_left" = "En «%@» quedaron archivos de una copia anterior de TimeCapsuleSMB. El dispositivo no usará esa copia.";
 "backend.summary.doctor_checks_passed" = "Las comprobaciones de diagnóstico se superaron.";
 "backend.summary.doctor_found_fatal" = "El diagnóstico encontró uno o más problemas graves.";
 "backend.summary.flash_backup_saved" = "Copia de seguridad de la memoria flash guardada en %@.";
@@ -864,6 +865,7 @@
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again." = "Si este Mac o el dispositivo usa Wi-Fi, conéctelo por Ethernet y vuelva a ejecutar «Instalar / actualizar Samba».";
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again." = "Si este Mac o el dispositivo usa Wi-Fi, conéctelo por Ethernet y vuelva a intentarlo.";
 "backend.recovery.step.If this keeps happening, restart the device." = "Si sigue ocurriendo, reinicie el dispositivo.";
+"backend.recovery.step.If you disconnected a USB disk, connect it to the device again." = "Si desconectó un disco USB, vuelva a conectarlo al dispositivo.";
 "backend.recovery.step.If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog." = "Si indicó una ruta de plantilla de firmware, indique el archivo para este modelo o deje la ruta vacía para usar el catálogo de Apple.";
 "backend.recovery.step.If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again." = "Si tiene el archivo de firmware desde el que se parcheó, elíjalo en «Opciones del firmware de Apple» y luego vuelva a elegir «Planificar restauración».";
 "backend.recovery.step.If you need its files, do not erase the disk: a data recovery service may be able to get them back. Other owners describe the same failure on Tom's Hardware (https://forums.tomshardware.com/threads/seagate-1tb-st1000vm002-unallocated-3-86-gb.3657800/)." = "Si necesita sus archivos, no borre el disco: un servicio de recuperación de datos podría recuperarlos. Otros propietarios describen el mismo fallo en Tom's Hardware (https://forums.tomshardware.com/threads/seagate-1tb-st1000vm002-unallocated-3-86-gb.3657800/).";
@@ -1150,6 +1152,8 @@
 "backend.recovery.deploy.deploy_disk_refused_folder.message" = "El volumen del disco no creó la carpeta de instalación de TimeCapsuleSMB o no permitió escribir archivos en ella. Puede que el volumen esté dañado o que se haya desmontado durante la instalación. Samba se detuvo para la instalación y ahora no está en ejecución.";
 "backend.recovery.deploy.deploy_disk_not_mounted.title" = "Disco HFS no montado";
 "backend.recovery.deploy.deploy_disk_not_mounted.message" = "El disco tiene un volumen HFS, pero el dispositivo no lo ha montado, ni siquiera cuando se le pidió.";
+"backend.recovery.deploy.deploy_disk_changed.title" = "No se encontró el disco para la instalación";
+"backend.recovery.deploy.deploy_disk_changed.message" = "El disco elegido para la instalación ya no está o ha vuelto con otro nombre. No se cambió nada.";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.title" = "Disco HFS no montado";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.message" = "El disco tiene un volumen HFS, pero el dispositivo no lo ha montado, ni siquiera cuando se le pidió.";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.no_internal_disk.title" = "Disco HFS no montado";
@@ -1303,7 +1307,7 @@
 "backend.recovery.acp_connection_lost.title" = "Se perdió la conexión antes de habilitar SSH";
 "backend.recovery.acp_connection_lost.message" = "La conexión con el servicio AirPort del dispositivo falló justo antes de habilitar SSH y ahora vuelve a funcionar. No se cambió nada.";
 "backend.recovery.payload_missing_from_disk.title" = "Faltan los archivos de Samba";
-"backend.recovery.payload_missing_from_disk.message" = "Faltan los archivos de TimeCapsuleSMB en todos los discos del dispositivo, como tras «Borrar disco» en Utilidad AirPort.";
+"backend.recovery.payload_missing_from_disk.message" = "Ningún disco montado del dispositivo contiene los archivos de Samba de esta instalación.";
 "backend.recovery.payload_damaged_on_disk.title" = "Archivos de Samba dañados";
 "backend.recovery.payload_damaged_on_disk.message" = "Los archivos de TimeCapsuleSMB del disco del dispositivo están dañados y ya no coinciden con lo que se instaló.";
 "backend.recovery.payload_unreadable_on_disk.title" = "El disco no puede leer los archivos de Samba";

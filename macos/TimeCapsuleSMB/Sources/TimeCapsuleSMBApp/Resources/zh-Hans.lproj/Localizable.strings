@@ -403,6 +403,7 @@
 "backend.summary.activation_completed" = "NetBSD 4 服务启动已完成。";
 "backend.summary.configuration_saved" = "配置已保存，SSH 身份验证已通过。";
 "backend.summary.deploy_completed" = "Samba 安装或更新已完成。";
+"backend.summary.deploy.old_copy_left" = "“%@”上仍留有旧版 TimeCapsuleSMB 副本的文件。设备不会使用该副本。";
 "backend.summary.doctor_checks_passed" = "诊断检查通过。";
 "backend.summary.doctor_found_fatal" = "诊断发现一个或多个严重问题。";
 "backend.summary.flash_backup_saved" = "闪存备份已保存到 %@。";
@@ -864,6 +865,7 @@
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again." = "如果此 Mac 或设备使用 Wi-Fi，请改用以太网连接，然后再次运行“安装 / 更新 Samba”。";
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again." = "如果此 Mac 或设备使用 Wi-Fi，请改用以太网连接，然后重试。";
 "backend.recovery.step.If this keeps happening, restart the device." = "如果问题持续出现，请重启设备。";
+"backend.recovery.step.If you disconnected a USB disk, connect it to the device again." = "如果你断开了 USB 磁盘，请将其重新连接到设备。";
 "backend.recovery.step.If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog." = "如果你填写了固件模板路径，请改为此型号的文件，或留空该路径以使用苹果的固件列表。";
 "backend.recovery.step.If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again." = "如果你有打补丁前的固件文件，请在“苹果固件选项”中选择它，然后再次选择“规划恢复”。";
 "backend.recovery.step.If you need its files, do not erase the disk: a data recovery service may be able to get them back. Other owners describe the same failure on Tom's Hardware (https://forums.tomshardware.com/threads/seagate-1tb-st1000vm002-unallocated-3-86-gb.3657800/)." = "如果你需要其中的文件，请不要抹掉磁盘：数据恢复服务或许能找回这些文件。其他用户在 Tom's Hardware 上描述过同样的故障（https://forums.tomshardware.com/threads/seagate-1tb-st1000vm002-unallocated-3-86-gb.3657800/）。";
@@ -1150,6 +1152,8 @@
 "backend.recovery.deploy.deploy_disk_refused_folder.message" = "磁盘上的卷没有创建 TimeCapsuleSMB 安装文件夹，或者不允许向其中写入文件。卷可能已损坏，或者可能在安装期间被取消挂载。Samba 已为安装而停止，目前未运行。";
 "backend.recovery.deploy.deploy_disk_not_mounted.title" = "HFS 磁盘未挂载";
 "backend.recovery.deploy.deploy_disk_not_mounted.message" = "磁盘上有 HFS 卷，但设备尚未挂载它，请求挂载时也没有挂载。";
+"backend.recovery.deploy.deploy_disk_changed.title" = "未找到为安装选择的磁盘";
+"backend.recovery.deploy.deploy_disk_changed.message" = "为安装选择的磁盘已不存在，或以其他名称重新出现。没有进行任何更改。";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.title" = "HFS 磁盘未挂载";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.message" = "磁盘上有 HFS 卷，但设备尚未挂载它，请求挂载时也没有挂载。";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.no_internal_disk.title" = "HFS 磁盘未挂载";
@@ -1303,7 +1307,7 @@
 "backend.recovery.acp_connection_lost.title" = "启用 SSH 之前连接中断";
 "backend.recovery.acp_connection_lost.message" = "就在启用 SSH 之前，与设备 AirPort 服务的连接失败，现在已恢复正常。没有进行任何更改。";
 "backend.recovery.payload_missing_from_disk.title" = "缺少 Samba 文件";
-"backend.recovery.payload_missing_from_disk.message" = "设备的所有磁盘上都缺少 TimeCapsuleSMB 文件，例如在 AirPort 实用工具中“抹掉磁盘”之后。";
+"backend.recovery.payload_missing_from_disk.message" = "设备上已挂载的磁盘都没有此次安装的 Samba 文件。";
 "backend.recovery.payload_damaged_on_disk.title" = "Samba 文件已损坏";
 "backend.recovery.payload_damaged_on_disk.message" = "设备磁盘上的 TimeCapsuleSMB 文件已损坏，与安装时的内容不再一致。";
 "backend.recovery.payload_unreadable_on_disk.title" = "磁盘无法读取 Samba 文件";

@@ -104,7 +104,7 @@ class ProbeTests(unittest.TestCase):
         from timecapsulesmb.services.deploy import render_flash_runtime_config
 
         config = AppConfig.from_values({"TC_HOST": "root@10.0.0.2"})
-        text = render_flash_runtime_config(config, None, mdns_advertise_afp=True, require_smb_signing=True)
+        text = render_flash_runtime_config(config, None, payload={}, mdns_advertise_afp=True, require_smb_signing=True)
 
         result = self.run_deployed_version_script(text)
 
@@ -635,7 +635,7 @@ class ProbeTests(unittest.TestCase):
         # names the cause, and its code's next steps the reinstall.
         reinstall = 'run "Install / Update Samba" in the macOS app, or tcapsule deploy from the command line'
         for problem, cause, code in (
-            (probe.DISK_PAYLOAD_MISSING, "the Samba files are missing from every disk, as after an Erase in AirPort Utility",
+            (probe.DISK_PAYLOAD_MISSING, "no mounted disk holds this install's Samba files",
              "payload_missing_from_disk"),
             (probe.DISK_PAYLOAD_DAMAGED, "the Samba files on the disk are damaged and no longer match what was installed",
              "payload_damaged_on_disk"),

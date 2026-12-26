@@ -437,7 +437,7 @@ class FsckOutcome:
     # Set when file sharing was to be started after the reboot and did not start.
     runtime_restart_error: str | None = None
     # The error's own code when one explains it better than "did not restart":
-    # no payload on any disk, which only a reinstall fixes.
+    # the payload is gone, which a reinstall fixes.
     runtime_restart_code: str | None = None
     # fsck_failure_code's: why a run without a status line has no result.
     failure_code: str | None = None

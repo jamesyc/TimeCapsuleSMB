@@ -71,7 +71,6 @@ from timecapsulesmb.deploy.planner import (
     BINARY_XATTR_MIGRATOR_SOURCE,
     DeploymentPlan,
     GENERATED_FLASH_CONFIG_SOURCE,
-    GENERATED_PAYLOAD_CHECKSUMS_SOURCE,
     GENERATED_RSYNC_CONFIG_SOURCE,
     PACKAGED_BOOT_SOURCE,
     PACKAGED_DFREE_SH_SOURCE,
@@ -122,6 +121,8 @@ from timecapsulesmb.device.storage import (
     disk_size_misreported,
     disks_unreadable_error,
     mast_disk_inventory_debug_summary,
+    PAYLOAD_DISK_KEY,
+    PAYLOAD_VOLUME_KEY,
     payload_candidate_checks_debug_summary,
     read_volume_space_conn,
     seagate_disk_failed,
@@ -677,6 +678,14 @@ def _check_payload_disk_capacity(
     raise DeployDeviceError(DISK_FULL_PRECHECK_MESSAGE, code=ErrorCode.DEPLOY_DISK_FULL)
 
 
+def old_copy_left_summary(disk: str) -> Summary:
+    return Summary(
+        "deploy.old_copy_left",
+        f"Files of an older TimeCapsuleSMB copy were left on “{disk}”. The device will not use that copy.",
+        (disk,),
+    )
+
+
 def disk_space_summary(disk: str, free_mb: int, need_mb: int) -> Summary:
     """The app's card is fixed text: this line gives the numbers."""
     return Summary(
@@ -744,6 +753,11 @@ NO_MOUNTED_VOLUME_MESSAGE = (
 UNCONFIRMED_VOLUME_MESSAGE = (
     "A volume is mounted, but the device would not keep it mounted for TimeCapsuleSMB, so it could be "
     "unmounted during deploy."
+)
+
+
+CHOSEN_VOLUME_GONE_MESSAGE = (
+    "The disk chosen for the install is no longer there, or came back under another name. Nothing was changed."
 )
 
 
@@ -1345,8 +1359,6 @@ def _deployment_upload_sources(
     generated_flash_config.write_text(flash_config_text)
     generated_rsync_config = tmpdir / "rsyncd.conf"
     generated_rsync_config.write_text(rsync_config_text)
-    generated_checksums = tmpdir / "checksums"
-    generated_checksums.write_text(render_payload_checksums(smbd_path=plan.smbd_path, rsync_path=plan.rsync_path))
     return {
         BINARY_SMBD_SOURCE: plan.smbd_path,
         BINARY_XATTR_MIGRATOR_SOURCE: plan.xattr_migrator_path,
@@ -1354,7 +1366,6 @@ def _deployment_upload_sources(
         BINARY_RSYNC_SOURCE: plan.rsync_path,
         GENERATED_FLASH_CONFIG_SOURCE: generated_flash_config,
         GENERATED_RSYNC_CONFIG_SOURCE: generated_rsync_config,
-        GENERATED_PAYLOAD_CHECKSUMS_SOURCE: generated_checksums,
         PACKAGED_RC_LOCAL_SOURCE: boot_assets.enter_context(boot_asset_path("rc.local")),
         PACKAGED_DFREE_SH_SOURCE: boot_assets.enter_context(boot_asset_path("dfree.sh")),
         PACKAGED_BOOT_SOURCE: boot_assets.enter_context(boot_asset_path("boot.sh")),
@@ -1447,6 +1458,18 @@ def wait_for_previous_migration(
                           phase=phase, outcome="finished")
 
 
+def _require_payload_volume(payload_home: PayloadHome, volumes: Sequence[MaStVolume]) -> MaStVolume:
+    """The volume the install goes on, whose UUID the Flash config gets. Stops,
+    before anything on the device changes, when it is not listed any more."""
+    for volume in volumes:
+        if volume.volume_root == payload_home.volume_root:
+            return volume
+    raise DeployDeviceError(
+        CHOSEN_VOLUME_GONE_MESSAGE, code=ErrorCode.DEPLOY_DISK_CHANGED,
+        detail=f"{payload_home.volume_root} is not in the new list",
+    )
+
+
 def upload_and_verify_deployment_payload(
     config: AppConfig,
     connection: SshConnection,
@@ -1506,6 +1529,7 @@ def upload_and_verify_deployment_payload(
     wait_for_previous_migration(connection, callbacks=callbacks)
     callbacks.stage("inventory_legacy_metadata")
     inventory = inventory_metadata(connection, plan, claims=claims)
+    payload_volume = _require_payload_volume(payload_home, inventory.volumes)
     callbacks.debug(legacy_tdb_paths=[item["path"] for item in inventory.candidates],
                     legacy_unavailable_roots=inventory.unavailable)
     # Kept and skipped paths are shown inside their shares, as a Mac sees them.
@@ -1743,6 +1767,9 @@ def upload_and_verify_deployment_payload(
     flash_config_text = render_flash_runtime_config(
         config,
         payload_home,
+        payload=payload_record(
+            volume_uuid=payload_volume.adisk_uuid, builtin=payload_volume.builtin, smbd_path=plan.smbd_path,
+            rsync_path=plan.rsync_path),
         telemetry_enabled=runtime_config.telemetry_enabled,
         rsync_enabled=runtime_config.rsync_enabled,
         debug_logging=runtime_config.debug_logging,
@@ -1907,18 +1934,35 @@ def upload_and_verify_deployment_payload(
         # Apply the same explicit ownership list to other detected payloads
         # (DeploymentPlan.payload_removals), Samba's logs included. Their metadata,
         # receipts, other logs and quarantines stay intact.
+        old_copy_errors: dict[str, str] = {}
         for directory in inventory.payload_dirs:
             if directory == plan.payload_dir:
                 continue
             volume = next(v for v in inventory.volumes if directory.startswith(v.volume_root + "/"))
-            run_remote_actions_func(connection, [
-                # The inventory claimed every volume it found a payload on.
-                EnsureVolumeMountedAction(
-                    volume.volume_root, volume.device_path, plan.apple_mount_wait_seconds,
-                    held=claims.holds(volume.volume_root),
-                ),
-                *plan.payload_removals(directory),
-            ])
+
+            def refused(_action: RemovePathsAction, error: str, directory: str = directory) -> None:
+                old_copy_errors.setdefault(directory, error)
+
+            try:
+                run_remote_actions_func(connection, [
+                    # The inventory claimed every volume it found a payload on.
+                    EnsureVolumeMountedAction(
+                        volume.volume_root, volume.device_path, plan.apple_mount_wait_seconds,
+                        held=claims.holds(volume.volume_root),
+                    ),
+                    *plan.old_copy_removals(directory),
+                ], on_refused=refused)
+            except SshError as exc:
+                # The device ran the mount and it failed. A subclass is the
+                # connection's, or a command that hung: those stop the install.
+                if type(exc) is not SshError:
+                    raise
+                old_copy_errors.setdefault(directory, str(exc))
+            if directory in old_copy_errors:
+                callbacks.message(old_copy_left_summary(volume.name or volume.volume_root))
+        callbacks.update(other_copies_left=len(old_copy_errors))
+        if old_copy_errors:
+            callbacks.debug(other_copies_errors=old_copy_errors)
         callbacks.stage("check_flash_capacity")
         try:
             available_flash_bytes, required_flash_bytes = probe_flash_capacity_func(
@@ -2143,18 +2187,26 @@ def _render_flash_config_assignment(key: str, value: str | int) -> str:
     return f"{key}={shell_quote(value)}"
 
 
-def render_payload_checksums(*, smbd_path: Path, rsync_path: Path) -> str:
-    """The payload's own checksums: the manager copies each binary from the
-    disk to RAM at every boot and runs a copy only when its CRC-32 matches.
-    They travel with the files they describe, so a payload on another disk is
-    checked against its own."""
-    return "".join(f"{name} {zlib.crc32(path.read_bytes()):08x}\n" for name, path in (("smbd", smbd_path), ("rsync", rsync_path)))
+def payload_record(*, volume_uuid: str, builtin: bool, smbd_path: Path, rsync_path: Path) -> dict[str, str]:
+    """The Flash config's lines about the payload this install writes: its
+    volume, and the CRC-32 of each binary, which the manager copies to RAM at
+    every boot. A copy that a failing disk would not let deploy delete never
+    runs: the manager uses that volume, or, when none has its UUID, one on the
+    same kind of disk with that smbd (build/native/samba/runtime.h,
+    tc_payload_name). It takes the volume and both CRC-32s, or none."""
+    return {
+        PAYLOAD_VOLUME_KEY: volume_uuid,
+        PAYLOAD_DISK_KEY: "internal" if builtin else "usb",
+        "TC_SMBD_CRC32": f"{zlib.crc32(smbd_path.read_bytes()):08x}",
+        "TC_RSYNC_CRC32": f"{zlib.crc32(rsync_path.read_bytes()):08x}",
+    }
 
 
 def render_flash_runtime_config(
     config: AppConfig,
     payload_home: PayloadHome,
     *,
+    payload: Mapping[str, str],
     telemetry_enabled: bool = True,
     rsync_enabled: bool = False,
     debug_logging: bool | None = None,
@@ -2190,6 +2242,7 @@ def render_flash_runtime_config(
     values: list[tuple[str, str | int]] = [
         ("TC_DEPLOY_RELEASE_TAG", RELEASE_TAG),
         ("TC_DEPLOY_CLI_VERSION_CODE", CLI_VERSION_CODE),
+        *payload.items(),
         ("TELEMETRY", "true" if telemetry_enabled else "false"),
         *((key, managed[key]) for key in (
             "INTERNAL_SHARE_USE_DISK_ROOT",

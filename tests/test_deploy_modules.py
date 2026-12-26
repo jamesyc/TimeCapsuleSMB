@@ -20,7 +20,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from tests.native.build import header_define
-from tests.test_xattr_migration import fake_inventory
+from tests.test_xattr_migration import INSTALL_VOLUME, fake_inventory
 from timecapsulesmb.app.recovery import cli_steps, recovery_for
 from timecapsulesmb.app.stage_policy import stage_policy
 from timecapsulesmb.device.migration_jobs import MigrationActivity, MigrationProgress, RunningMigration
@@ -279,7 +279,7 @@ class DeployModuleTests(unittest.TestCase):
             partition_device,
             f"/Volumes/{partition_device}",
             name,
-            "12345678-1234-1234-1234-123456789012",
+            INSTALL_VOLUME.adisk_uuid,
             builtin,
             "hfs",
         )
@@ -1840,7 +1840,7 @@ class DeployModuleTests(unittest.TestCase):
             events.append(("verify",))
             return PayloadVerificationResult(verified, "ok" if verified else "missing smbd")
 
-        inventory = fake_inventory() if legacy else MigrationInventory((), [], [], [], "")
+        inventory = fake_inventory() if legacy else MigrationInventory((INSTALL_VOLUME,), [], [], [], "")
         callbacks, stages, _logs, _debug, _finish = self._operation_callbacks()
         with ExitStack() as stack:
             stack.enter_context(mock.patch(
@@ -2212,7 +2212,7 @@ class DeployModuleTests(unittest.TestCase):
         self.assertEqual([stage for previous, stage in zip([None, *stages], stages) if stage == previous], [])
         self.assertEqual(stages[stages.index("pre_upload_actions") + 1], "upload_xattr_migrator")
         self.assertEqual(stages[stages.index("check_flash_capacity") + 1:stages.index("post_upload_actions")],
-                         ["upload_smbd", "upload_rsync", "upload_payload", "upload_boot_files"])
+                         ["upload_smbd", "upload_rsync", "upload_boot_files"])
         self.assertEqual(stages[-4:], ["install_runtime_config", "upload_runtime_config", "enable_boot", "flush_boot_hook"])
 
     def test_ctrl_c_mid_install_says_to_run_the_install_again(self) -> None:
@@ -2633,6 +2633,35 @@ class DeployModuleTests(unittest.TestCase):
         self.assertEqual(stages[-1], "check_disk_space")
         remote.assert_not_called()
         upload.assert_not_called()
+
+    def test_a_chosen_volume_that_is_gone_stops_before_anything_changes(self) -> None:
+        # The question may stay open for minutes. The config names the volume
+        # by its UUID, so one that is not listed any more cannot take the install.
+        for name, volumes, code in (("still there", (INSTALL_VOLUME,), ErrorCode.DEPLOY_DISK_FULL),
+                                    ("unplugged", (), ErrorCode.DEPLOY_DISK_CHANGED)):
+            with self.subTest(name):
+                remote = mock.Mock()
+                stages: list[str] = []
+                with mock.patch("timecapsulesmb.services.deploy.inventory_metadata",
+                                return_value=MigrationInventory(volumes, [], [], [], "")), \
+                        self.assertRaises(DeviceError) as raised:
+                    upload_and_verify_deployment_payload(
+                        AppConfig.from_values({}), SshConnection("host", "pw", ""), self._prepared_deploy_plan(),
+                        DeployRuntimeConfig(), callbacks=OperationCallbacks(set_stage=stages.append),
+                        run_remote_actions_func=remote, upload_payload_func=mock.Mock(),
+                        migrate_xattrs_func=mock.Mock(),
+                        probe_flash_capacity_func=mock.Mock(return_value=(1_000_000, 100_000)),
+                        # The next step refuses, so a run that goes on ends there.
+                        read_volume_space_func=lambda *_args: VolumeSpace(0, 0),
+                    )
+                remote.assert_not_called()
+                self.assertEqual(raised.exception.code, code)
+                if not volumes:
+                    self.assertEqual(stages[-1], "inventory_legacy_metadata")
+                    # Its card says that, and never that a volume did not mount.
+                    card = recovery_for("deploy", raised.exception.code, stage=stages[-1])
+                    self.assertEqual(card["message"], str(raised.exception).splitlines()[0])
+                    self.assertEqual((card["retryable"], card["suggested_operation"]), (True, "deploy"))
 
     def test_a_write_the_disk_refused_names_the_disk_whatever_step_wrote_it(self) -> None:
         # The disk's own answer, wherever the install wrote: a disk that filled

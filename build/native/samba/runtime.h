@@ -86,11 +86,26 @@
 #endif
 #define TC_MAXPROC(netbsd4) ((netbsd4) ? TC_NETBSD4_MAXPROC : 90u)
 
+/* The payload this install wrote, as the Flash config names it: the UUID of
+ * its volume (TC_PAYLOAD_VOLUME, spelled as mast.c does), the kind of disk
+ * that is on (TC_PAYLOAD_DISK) and the CRC-32 of each binary there
+ * (TC_SMBD_CRC32, TC_RSYNC_CRC32). Samba runs from that volume, or from the
+ * same smbd on such a disk when no volume has the UUID
+ * (storage/runtime.c payload_volumes), so a copy another release left on a
+ * disk deploy could not reach never runs. One record: without the UUID and
+ * both CRC-32s no volume is named ("", which no volume has). Whole words, so
+ * two compare with memcmp. */
+struct tc_payload_name {
+    char volume[40];
+    uint32_t smbd, rsync;
+    int builtin; /* as tc_volume's: 1 internal, 0 USB; -1 when not recorded */
+};
 struct tc_runtime_config {
     int netbsd4, telemetry, rsync, internal_root, browse_compatibility;
     int any_protocol, require_signing, require_encryption, disable_encryption, netatalk, aio_fork;
     int debug, discovery_debug, advertise_afp;
     unsigned mount_attempts, mount_timeout, mount_poll, ata_idle;
+    struct tc_payload_name payload;
 };
 int tc_runtime_config_load(struct tc_runtime_config *);
 /* Before every smbd start, raise sbmax/maxfiles without lowering larger

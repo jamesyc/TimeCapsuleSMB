@@ -4,19 +4,20 @@ Apple can unmount HFS between writes, and an interrupted software install need
 not boot. Its metadata must survive and rc.local must only enable verified files.
 """
 import subprocess
+import zlib
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from tests.test_xattr_migration import INSTALL_VOLUME, fake_inventory
-
 from timecapsulesmb.device.migration_jobs import MigrationActivity
 from timecapsulesmb.core.config import AppConfig
 from timecapsulesmb.deploy import executor
 from timecapsulesmb.deploy.commands import (
     EnsureVolumeMountedAction, RemovePathsAction,
     StopProcessesAction, StopServiceRuntimeAction,
-    WaitForIdleJobsAction, render_remote_action,
+    WaitForIdleJobsAction,
 )
 from timecapsulesmb.deploy.planner import build_deployment_plan
 from timecapsulesmb.device.storage import PayloadHome, PayloadVerificationResult, VolumeClaims
@@ -26,6 +27,7 @@ from timecapsulesmb.services.deploy import (
     FLASH_CAPACITY_MARGIN_BYTES, DeployDeviceError, DeployRuntimeConfig,
     upload_and_verify_deployment_payload, complete_deployment_after_upload,
 )
+from timecapsulesmb.transport.errors import SshCommandTimeout, SshConnectionLostError, SshNetworkError
 from timecapsulesmb.transport.ssh import SshConnection, SshError, upload_file
 
 
@@ -34,25 +36,16 @@ SAMBA_LOGS = ('logs/log.smbd', 'logs/log.smbd.old')
 
 class Device:
     def __init__(self, root, monkeypatch):
-        from tests.test_xattr_migration import fake_inventory
-        monkeypatch.setattr('timecapsulesmb.services.deploy.inventory_metadata', lambda *_a, **_k: fake_inventory())
         monkeypatch.setattr('timecapsulesmb.services.deploy.probe_migration_activity', lambda *_a: MigrationActivity(()))
         monkeypatch.setattr('timecapsulesmb.services.deploy.inspect_sources', lambda *_a: None)
         self.root = root
-        self.home = PayloadHome('/Volumes/dk2', '/dev/dk2', '.samba4')
-        binary = root / 'binary'
-        binary.write_bytes(b'new executable\n')
-        self.plan = build_deployment_plan(
-            'host', self.home, binary,  xattr_migrator_path=binary,
-            rsync_path=binary, service_path=binary,
-        )
+        self.monkeypatch = monkeypatch
+        self.binary = root / 'binary'
+        self.binary.write_bytes(b'new executable\n')
         self.connection = SshConnection('host', 'unused', '')
-        self.prepared = SimpleNamespace(
-            plan=self.plan, payload_home=self.home, volume_claims=VolumeClaims(),
-            payload_context=SimpleNamespace(payload_family="netbsd6_samba4", is_netbsd4=False,
-                                            startup_mode="reboot_then_verify"),
-        )
+        self.plan_onto(INSTALL_VOLUME)
         self.failure = None
+        self.old_disk_mount_error = None
         self.messages, self.telemetry, self.debug = [], {}, {}
         self.flash_free_kb = 4096
         self.flash_row = '/mnt/Flash'
@@ -85,6 +78,22 @@ class Device:
         monkeypatch.setattr(executor, 'ensure_volume_root_mounted_conn', self.mount)
         monkeypatch.setattr('timecapsulesmb.transport.ssh._run_ssh', self.piped)
         monkeypatch.setattr('timecapsulesmb.services.deploy.run_ssh', self.ssh)
+
+    def plan_onto(self, volume):
+        """The install goes onto this volume, the only one the device lists."""
+        self.home = PayloadHome(volume.volume_root, volume.device_path, '.samba4')
+        self.plan = build_deployment_plan(
+            'host', self.home, self.binary, xattr_migrator_path=self.binary,
+            rsync_path=self.binary, service_path=self.binary,
+        )
+        self.prepared = SimpleNamespace(
+            plan=self.plan, payload_home=self.home, volume_claims=VolumeClaims(),
+            payload_context=SimpleNamespace(payload_family="netbsd6_samba4", is_netbsd4=False,
+                                            startup_mode="reboot_then_verify"),
+        )
+        inventory = fake_inventory()
+        inventory.volumes = (volume,)
+        self.monkeypatch.setattr('timecapsulesmb.services.deploy.inventory_metadata', lambda *_a, **_k: inventory)
 
     def mount(self, *args, **kwargs):
         if self.parked.exists():
@@ -141,6 +150,8 @@ class Device:
         command = self.local(command)
         if self.failure == 'logs' and 'log.smbd' in command:
             command = command.replace('rm -rf', 'false')
+        if self.failure == 'old disk' and command.startswith('rm -rf') and '/Volumes/dk3/' in command:
+            command = command.replace('rm -rf', 'ls /missing 2>&1')
         if self.failure == 'permissions' and 'chmod' in command:
             raise RuntimeError('injected permissions')
         result = subprocess.run(command, shell=True, executable='/bin/sh', text=True, capture_output=True)
@@ -148,7 +159,7 @@ class Device:
             raise RuntimeError(result.stderr or result.stdout)
         return result
 
-    def actions(self, connection, actions, on_action_done=None):
+    def actions(self, connection, actions, on_action_done=None, on_refused=None):
         for i, action in enumerate(actions, 1):
             if isinstance(action, (StopServiceRuntimeAction,
                                    StopProcessesAction, WaitForIdleJobsAction)):
@@ -156,9 +167,11 @@ class Device:
                 if self.failure == 'stop':
                     raise RuntimeError('process service runtime did not stop')
             elif isinstance(action, EnsureVolumeMountedAction):
+                if self.old_disk_mount_error is not None and action.volume_root == '/Volumes/dk3':
+                    raise self.old_disk_mount_error
                 self.mount()
             else:
-                self.ssh(connection, render_remote_action(action))
+                executor.run_remote_actions(connection, [action], on_refused=on_refused)
             if on_action_done:
                 on_action_done(action, i, len(actions))
 
@@ -167,7 +180,7 @@ class Device:
         assert not self.path('/mnt/Flash/rc.local').exists()
         # Migration writes to the disk, so their space is free by now.
         for name in SAMBA_LOGS:
-            assert self.failure == 'logs' or not self.path('/Volumes/dk2/.samba4/' + name).exists()
+            assert self.failure == 'logs' or not self.path(f'{self.home.payload_dir}/{name}').exists()
         if self.failure == phase:
             raise RuntimeError('injected migration ' + phase)
         return executor.XattrMigrationResult('migration complete', ())
@@ -201,7 +214,7 @@ class Device:
                 assert not self.path(name).exists()
                 continue
             assert self.path(name).read_bytes() == content
-            mode = 0o600 if name.endswith(('.conf', '/checksums')) else 0o755
+            mode = 0o600 if name.endswith('.conf') else 0o755
             assert self.path(name).stat().st_mode & 0o777 == mode
         assert not self.path('/Volumes/dk2/.samba4/mdns-smbd-advertiser').exists()
         assert not self.path('/Volumes/dk2/.samba4/sbin/smbd').exists()
@@ -387,28 +400,124 @@ def test_logs_that_cannot_be_deleted_do_not_stop_the_install(tmp_path, monkeypat
             assert device.path(payload + name).exists()
 
 
+def _with_an_old_copy(device, monkeypatch, *, builtin=False):
+    """A payload of an earlier install on another disk, /Volumes/dk3."""
+    secondary = '/Volumes/dk3/.samba4'
+    for name in ('smbd', 'manager.sh', 'private/xattr.tdb'):
+        device.write(secondary + '/' + name, b'old')
+    inv = fake_inventory()
+    inv.volumes = (INSTALL_VOLUME, SimpleNamespace(volume_root='/Volumes/dk3', device_path='/dev/dk3', name='Old disk', builtin=builtin),)
+    inv.payload_dirs = [secondary]
+    monkeypatch.setattr('timecapsulesmb.services.deploy.inventory_metadata', lambda *_a, **_k: inv)
+    return secondary
+
+
+@pytest.mark.parametrize('refusal', ['delete', 'mount'])
+def test_an_old_copy_its_disk_will_not_give_up_does_not_stop_the_install(tmp_path, monkeypatch, refusal):
+    # The device runs Samba only from the volume the config names.
+    device = Device(tmp_path, monkeypatch)
+    secondary = _with_an_old_copy(device, monkeypatch)
+    if refusal == 'delete':
+        device.failure = 'old disk'
+    else:
+        device.old_disk_mount_error = SshError('volume /Volumes/dk3 is not mounted')
+    device.install()
+    device.assert_installed()
+    assert device.path(secondary + '/smbd').exists()
+    assert [message.key for message in device.messages].count('deploy.old_copy_left') == 1
+    [message] = [message for message in device.messages if message.key == 'deploy.old_copy_left']
+    assert message.args == ('Old disk',)
+    assert device.telemetry['other_copies_left'] == 1
+    assert 'missing' in device.debug['other_copies_errors'][secondary] if refusal == 'delete' \
+        else 'not mounted' in device.debug['other_copies_errors'][secondary]
+
+
+def test_an_old_copy_that_was_deleted_is_not_mentioned(tmp_path, monkeypatch):
+    device = Device(tmp_path, monkeypatch)
+    secondary = _with_an_old_copy(device, monkeypatch)
+    device.install()
+    assert not device.path(secondary + '/smbd').exists()
+    assert device.path(secondary + '/private/xattr.tdb').read_bytes() == b'old'
+    assert not [message for message in device.messages if message.key == 'deploy.old_copy_left']
+    assert device.telemetry['other_copies_left'] == 0
+    assert 'other_copies_errors' not in device.debug
+
+
+@pytest.mark.parametrize('error', [SshCommandTimeout('timed out'), SshNetworkError('no route'),
+                                   SshConnectionLostError('Connection to 10.0.0.2 closed by remote host.')])
+def test_a_lost_connection_or_a_hang_on_the_old_disk_stops_the_install(tmp_path, monkeypatch, error):
+    device = Device(tmp_path, monkeypatch)
+    _with_an_old_copy(device, monkeypatch)
+    device.old_disk_mount_error = error
+    with pytest.raises(type(error)):
+        device.install()
+    assert not device.path('/mnt/Flash/rc.local').exists()
+
+
+def _payload_record(device):
+    return [line for line in device.path('/mnt/Flash/tcapsulesmb.conf').read_text().splitlines()
+            if line.startswith(('TC_PAYLOAD_', 'TC_SMBD_', 'TC_RSYNC_'))]
+
+
+def test_the_config_names_the_volume_and_the_binaries_the_install_wrote(tmp_path, monkeypatch):
+    device = Device(tmp_path, monkeypatch)
+    # An earlier install's file, which nothing reads any more.
+    device.write('/Volumes/dk2/.samba4/checksums', b'smbd 1')
+    device.install()
+    crc = [f"{zlib.crc32(device.path('/Volumes/dk2/.samba4/' + name).read_bytes()):08x}" for name in ('smbd', 'rsync')]
+    assert _payload_record(device) == [
+        f'TC_PAYLOAD_VOLUME={INSTALL_VOLUME.adisk_uuid}', 'TC_PAYLOAD_DISK=internal', f'TC_SMBD_CRC32={crc[0]}',
+        f'TC_RSYNC_CRC32={crc[1]}']
+    assert not device.path('/Volumes/dk2/.samba4/checksums').exists()
+
+
+def test_a_move_to_another_disk_and_back_names_the_disk_in_use(tmp_path, monkeypatch):
+    # Each time the disk left behind refuses to delete its copy, which must
+    # not run, so the config names the other one.
+    device = Device(tmp_path, monkeypatch)
+    usb = replace(INSTALL_VOLUME, disk_device='sd1', partition_device='dk3', volume_root='/Volumes/dk3',
+                  adisk_uuid='105b5aa0-ebe6-5928-84d0-9b3f959fe903', builtin=False)
+    device.plan_onto(usb)
+    device.install()
+    assert _payload_record(device)[:2] == [f'TC_PAYLOAD_VOLUME={usb.adisk_uuid}', 'TC_PAYLOAD_DISK=usb']
+    device.plan_onto(INSTALL_VOLUME)
+    # Cut off before the config is written, the old one still names the USB
+    # disk, and with no rc.local nothing starts.
+    device.failure = 'transfer'
+    with pytest.raises((RuntimeError, SshError)):
+        device.install()
+    assert not device.path('/mnt/Flash/rc.local').exists()
+    device.failure = 'old disk'
+    inv = fake_inventory()
+    inv.volumes, inv.payload_dirs = (INSTALL_VOLUME, usb), ['/Volumes/dk3/.samba4']
+    monkeypatch.setattr('timecapsulesmb.services.deploy.inventory_metadata', lambda *_a, **_k: inv)
+    device.install()
+    assert device.path('/Volumes/dk3/.samba4/smbd').exists()
+    assert _payload_record(device)[:2] == [
+        f'TC_PAYLOAD_VOLUME={INSTALL_VOLUME.adisk_uuid}', 'TC_PAYLOAD_DISK=internal']
+
+
 def test_other_payloads_lose_their_software_right_after_the_mount_check(tmp_path, monkeypatch):
-    from tests.test_xattr_migration import fake_inventory
     device = Device(tmp_path, monkeypatch)
     secondary = '/Volumes/dk3/.samba4'
     device.write(secondary + '/manager.sh', b'old program')
     inv = fake_inventory()
-    inv.volumes = (SimpleNamespace(volume_root='/Volumes/dk3', device_path='/dev/dk3'),)
+    inv.volumes = (INSTALL_VOLUME, SimpleNamespace(volume_root='/Volumes/dk3', device_path='/dev/dk3', name='Old disk', builtin=False),)
     inv.payload_dirs = [secondary]
     monkeypatch.setattr('timecapsulesmb.services.deploy.inventory_metadata', lambda *_a, **_k: inv)
     batches = []
     run_actions = device.actions
 
-    def record(connection, actions, on_action_done=None):
+    def record(connection, actions, **kwargs):
         batches.append(list(actions))
-        return run_actions(connection, actions, on_action_done)
+        return run_actions(connection, actions, **kwargs)
 
     device.actions = record
     device.install()
     guard, software, logs = next(batch for batch in batches
                                  if isinstance(batch[0], EnsureVolumeMountedAction)
                                  and batch[0].volume_root == '/Volumes/dk3')
-    assert secondary + '/manager.sh' in software.paths and not software.best_effort
+    assert secondary + '/manager.sh' in software.paths and software.best_effort
     assert logs.paths == tuple(secondary + '/' + name for name in SAMBA_LOGS) and logs.best_effort
 
 

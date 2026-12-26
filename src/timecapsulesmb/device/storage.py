@@ -18,7 +18,7 @@ from timecapsulesmb.device.acp import (
 from timecapsulesmb.device.command import NEVER_RAN
 from timecapsulesmb.device.errors import DeviceError
 from timecapsulesmb.device.held_up import held_up
-from timecapsulesmb.device.wipe import parse_payload_home_probe, payload_home_probe_command
+from timecapsulesmb.device.migration_jobs import FLASH_CONFIG_PATH
 from timecapsulesmb.transport.errors import TransportError
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, run_ssh
 
@@ -160,39 +160,6 @@ def usable_partitions(disk: MaStDiskSnapshot) -> tuple[MaStPartitionSnapshot, ..
     """The disk's HFS volumes that Samba and Install can use (MaStReadResult.volumes)."""
     return tuple(partition for partition in disk.partitions
                  if partition.device.startswith("dk") and partition.format == "hfs" and partition.uuid)
-
-
-PAYLOAD_HOME_PROBE_TIMEOUT_SECONDS = 60
-
-
-def payload_on_disk(connection: SshConnection, disks: tuple[MaStDiskSnapshot, ...], disk_device: str) -> bool:
-    """Whether the disk `disk_device` holds, or may hold, the TimeCapsuleSMB
-    files: a volume of it has them, is not mounted, or was not read, or no
-    mounted volume elsewhere has them. `disks`: MaSt's, whose HFS volumes
-    (usable_partitions) are looked at. Reads only the volumes
-    already mounted; nothing is mounted or claimed. Wipe Internal Disk
-    offers Install afterwards when this is so, and the failing-disk warning
-    applies the manager's verdict, which is about the disk holding the
-    files, only to such a disk."""
-    roots = {
-        f"/Volumes/{partition.device}": disk.device
-        for disk in disks for partition in usable_partitions(disk)
-    }
-    if not roots:
-        return True
-    command = payload_home_probe_command(tuple(roots), MANAGED_PAYLOAD_DIR_NAME)
-    try:
-        proc = run_ssh(connection, f"/bin/sh -c {shlex.quote(command)}", check=False,
-                       timeout=PAYLOAD_HOME_PROBE_TIMEOUT_SECONDS)
-        output = proc.stdout or ""
-    except TransportError:
-        output = ""
-    states = parse_payload_home_probe(output)
-    here = [states.get(root) for root, device in roots.items() if device == disk_device]
-    elsewhere = [states.get(root) for root, device in roots.items() if device != disk_device]
-    if any(state != "no" for state in here):
-        return True
-    return "yes" not in elsewhere
 
 
 @dataclass(frozen=True)
@@ -732,7 +699,7 @@ def verify_payload_home_conn(
         "missing=; "
         "add_missing() { if [ -z \"$missing\" ]; then missing=\"$1\"; else missing=\"$missing; $1\"; fi; }; "
         f"[ -d {payload_dir} ] || add_missing 'missing payload directory'; "
-        f"[ -x {payload_dir}/smbd ] || [ -x {payload_dir}/sbin/smbd ] || add_missing 'missing smbd'; "
+        f"[ -x {payload_dir}/smbd ] || add_missing 'missing smbd'; "
         f"[ -x {payload_dir}/rsync ] || add_missing 'missing rsync'; "
         f"[ -r {payload_dir}/rsyncd.conf ] || add_missing 'missing rsyncd.conf'; "
         f"[ -d {payload_dir}/private ] || add_missing 'missing private directory'; "
@@ -840,6 +807,110 @@ def read_volume_space_conn(
     except (ValueError, IndexError):
         return "unparsed"
     return VolumeSpace(available_bytes=available, freed_bytes=freed)
+
+
+PAYLOAD_COPIES_TIMEOUT_SECONDS = 60
+# The Flash config's line for the volume Samba runs from (services.deploy,
+# payload_record).
+PAYLOAD_VOLUME_KEY = "TC_PAYLOAD_VOLUME"
+# "usb" or "internal": the kind of disk that volume is on.
+PAYLOAD_DISK_KEY = "TC_PAYLOAD_DISK"
+
+
+@dataclass(frozen=True)
+class PayloadCopies:
+    """Which volume Samba runs from. Install names it in the Flash config. Its
+    UUID can change without an erase (build/native/README.md, "Disks and HFS"),
+    so while no listed volume has it the manager uses the files it finds on that
+    kind of disk, if they are the ones Install wrote. An install from before
+    that line names none, and its manager looks for a copy on every disk."""
+
+    # The named volume's UUID; "" for none.
+    volume_uuid: str = ""
+    # The roots of the mounted volumes with a copy, of any release: looked for
+    # only when no volume is named, or no listed one has the UUID; None when
+    # nobody looked.
+    copies: frozenset[str] | None = None
+    # Whether each mounted volume can be written, by its root. None when the
+    # device did not answer.
+    writable: dict[str, bool] | None = None
+    # Whether Install put the named volume's files on a USB disk; None when no
+    # volume is named.
+    on_usb: bool | None = None
+
+    def holds(self, volume: MaStVolume) -> bool | None:
+        """Whether Samba runs from this volume, mounted or not. Without a named
+        one, whether it could: None when that was not looked at."""
+        if self.volume_uuid:
+            return volume.adisk_uuid == self.volume_uuid or volume.volume_root in (self.copies or ())
+        if self.copies is None or volume.volume_root not in (self.writable or {}):
+            return None
+        return volume.volume_root in self.copies
+
+
+_VOLUME_MOUNT = re.compile(r"^/dev/dk\d+ on (/Volumes/dk\d+) type \w+(?: \((.*)\))?$")
+
+
+def read_payload_copies_conn(
+    connection: SshConnection, listed: Sequence[MaStVolume], *, look: bool = True,
+) -> PayloadCopies:
+    """The volume the Flash config names, and the mount table. When none of the
+    `listed` volumes has its UUID, also the copies on those of them that are
+    mounted and on the kind of disk it names; when it names none, unless `look`
+    is False, on every mounted one. Nothing else here reads a disk, and nothing
+    mounts or claims one."""
+    lines = [
+        f"named=$(/usr/bin/sed -n 's/^{PAYLOAD_VOLUME_KEY}=//p' {FLASH_CONFIG_PATH} 2>/dev/null)",
+        f"disk=$(/usr/bin/sed -n 's/^{PAYLOAD_DISK_KEY}=//p' {FLASH_CONFIG_PATH} 2>/dev/null)",
+        'echo "named $named"',
+        'echo "disk $disk"',
+        "mounts=$(/sbin/mount) || exit 1",
+        """echo "$mounts" | /usr/bin/sed 's/^/mount /'""",
+        f'case "$named" in {"|".join(volume.adisk_uuid for volume in listed) or "-"}) exit 0 ;; esac',
+        f'[ -n "$named" ] || disk={"any" if look else "none"}',
+    ]
+    for volume in listed:
+        smbd = shlex.quote(f"{volume.volume_root}/{MANAGED_PAYLOAD_DIR_NAME}/smbd")
+        kind = "internal" if volume.builtin else "usb"
+        lines.append(f'case "$disk" in any|{kind}) case "$mounts" in *" on {volume.volume_root} type "*) '
+                     f"[ ! -f {smbd} ] || echo {shlex.quote(f'copy {volume.volume_root}')} ;; esac ;; esac")
+    proc = run_ssh(connection, f"/bin/sh -c {shlex.quote(chr(10).join(lines))}", check=False,
+                   timeout=PAYLOAD_COPIES_TIMEOUT_SECONDS)
+    named = kind = ""
+    copies: set[str] = set()
+    writable: dict[str, bool] | None = None
+    for line in (proc.stdout or "").splitlines():
+        word, _, value = line.partition(" ")
+        if word == "named":
+            named = value.strip().strip("'\"")
+        elif word == "disk":
+            kind = value.strip().strip("'\"")
+        elif word == "mount":
+            writable = writable or {}
+            if mount := _VOLUME_MOUNT.match(value):
+                writable[mount[1]] = "read-only" not in (mount[2] or "").split(", ")
+        elif word == "copy":
+            copies.add(value)
+    on_usb = {"usb": True, "internal": False}.get(kind) if named else None
+    return PayloadCopies(named, frozenset(copies) if listed and (named or look) else None, writable, on_usb)
+
+
+def payload_on_disk(connection: SshConnection, disks: tuple[MaStDiskSnapshot, ...], disk_device: str) -> bool:
+    """Whether the disk `disk_device` holds, or may hold, the install the
+    device runs: a volume of it does, or could not be looked at, or no other
+    disk's volume does. Mounts and claims nothing. Wipe Internal Disk offers
+    Install afterwards when this is so, and the failing-disk warning applies
+    the manager's verdict, which is about the disk holding the files, only to
+    such a disk."""
+    volumes = mast_volumes(disks)
+    if not volumes:
+        return True
+    try:
+        copies = read_payload_copies_conn(connection, volumes)
+    except TransportError:
+        copies = PayloadCopies()
+    here = [copies.holds(volume) for volume in volumes if volume.disk_device == disk_device]
+    return any(state is not False for state in here) or not any(copies.holds(volume) for volume in volumes)
 
 
 def ordered_payload_candidate_volumes(

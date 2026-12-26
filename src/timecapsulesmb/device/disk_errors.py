@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.errors import DeviceError, DiskPayloadMissingError
@@ -33,11 +33,18 @@ from timecapsulesmb.device.probe import (
     manager_payload_problems,
     read_remote_command_conn,
 )
+from timecapsulesmb.device.storage import (
+    MaStDiskSnapshot,
+    PayloadCopies,
+    mast_volumes,
+    payload_on_disk,
+    read_mast_conn,
+    read_payload_copies_conn,
+    usable_partitions,
+    wipe_refusal,
+)
 from timecapsulesmb.transport.errors import TransportError
 from timecapsulesmb.transport.ssh import SshConnection
-
-if TYPE_CHECKING:
-    from timecapsulesmb.device.storage import MaStDiskSnapshot
 
 
 KERNEL_DISK_MESSAGES_COMMAND = DISK_EVIDENCE_COMMANDS["remote_kernel_disk_messages"]
@@ -75,9 +82,11 @@ def read_disk_errors_conn(connection: SshConnection) -> tuple[str, ...] | None:
 def disk_errors_explain(
     errors: tuple[str, ...] | None, problems: Iterable[DiskPayloadProblem] = (), *, samba_ready: bool = False,
 ) -> bool:
-    """Whether this boot's disk errors are why Samba is off. They outrank the
-    manager's verdicts, except files missing from every disk (an Erase, which
-    errors from before it do not explain), and say nothing while Samba serves."""
+    """Whether this boot's disk errors are why Samba is off. `errors` are
+    those of the disk Samba runs from (install_disk_errors), or every disk's
+    when it is unknown. They outrank the manager's verdicts, except missing
+    files (an Erase, which errors from before it do not explain, or another
+    disk), and say nothing while Samba serves."""
     if not errors or samba_ready:
         return False
     return not any(problem.error_type is DiskPayloadMissingError for problem in problems)
@@ -195,8 +204,6 @@ def kernel_evidence(errors: tuple[str, ...], *, disks: tuple[MaStDiskSnapshot, .
     when it was not read. The internal disk's last line is the one quoted
     when there is one, as the warning's wipe sentence is about it; else the
     last line."""
-    # storage imports this module.
-    from timecapsulesmb.device.storage import wipe_refusal
     if disks is None:
         return DiskFailingEvidence("disk_failing", _kernel_text(errors[-1]))
     builtin = next((disk for disk in disks if disk.builtin), None)
@@ -254,10 +261,44 @@ def disk_errors_of_volume(
     return disk_errors_for(errors, target.device, builtin=target.builtin)
 
 
-# MaSt for the warning's disk wording only: a normal read takes well under a
-# second (the deploy's read_mast stage: 0.07 s), so this is generous, and still
-# a quarter of the 60 s a read that matters waits. Kernel disk errors are when
-# MaSt is likeliest to hang, and the warning should not wait a minute for it.
+def install_disk_errors(
+    errors: tuple[str, ...], disks: tuple[MaStDiskSnapshot, ...] | None, copies: PayloadCopies,
+) -> tuple[str, ...]:
+    """The lines of the disk Samba runs from (`copies`): a failing disk it
+    does not run from is not why it is off. Every line when the install names
+    no volume, or the disks did not list. When its volume is not listed, the
+    lines its disk may have left: not those of a listed disk that holds other
+    volumes or is of the other kind."""
+    if disks is None or not copies.volume_uuid:
+        return errors
+    volume = next((volume.partition_device for volume in mast_volumes(disks) if copies.holds(volume)), None)
+    if volume is not None:
+        return disk_errors_of_volume(errors, disks, volume)
+    others = {line for disk in disks if usable_partitions(disk) or disk.builtin is copies.on_usb
+              for line in disk_errors_for(errors, disk.device, builtin=disk.builtin)}
+    return tuple(line for line in errors
+                 if line not in others and not (copies.on_usb and _INTERNAL_ONLY_LINE.match(line)))
+
+
+def read_install_disk_errors_conn(connection: SshConnection) -> tuple[str, ...] | None:
+    """This boot's errors of the disk Samba runs from (install_disk_errors);
+    the disks and the installed volume are read only when there are errors.
+    None when the kernel log could not be read."""
+    errors = read_disk_errors_conn(connection)
+    if not errors:
+        return errors
+    disks = read_disk_inventory_conn(connection)
+    if disks is None:
+        return errors
+    try:
+        return install_disk_errors(errors, disks, read_payload_copies_conn(connection, mast_volumes(disks), look=False))
+    except TransportError:
+        return errors
+
+
+# MaSt for the warning's disk wording only: a read takes well under a second,
+# but kernel disk errors are when MaSt is likeliest to hang, and the warning
+# should not wait as long for it as a read that matters does.
 DISK_INVENTORY_TIMEOUT_SECONDS = 15
 
 
@@ -266,8 +307,6 @@ def read_disk_inventory_conn(connection: SshConnection) -> tuple[MaStDiskSnapsho
     answer (timed out, a failed get, the connection), which leaves the disk
     unnamed. Nothing after a failure is read: no ACPd or process checks, as
     the warning only words what was seen and the operation reads MaSt again."""
-    # storage imports this module.
-    from timecapsulesmb.device.storage import read_mast_conn
     try:
         return read_mast_conn(connection, timeout=DISK_INVENTORY_TIMEOUT_SECONDS).disks
     except TransportError:
@@ -345,8 +384,6 @@ def _payload_may_be_on_volume_disk(
     """Whether the disk holding `volume` holds, or may hold, the
     TimeCapsuleSMB files (storage.payload_on_disk). Yes when that disk is
     unknown: MaSt unread (`disks` None), or a volume it does not list."""
-    # storage imports this module.
-    from timecapsulesmb.device.storage import payload_on_disk
     target = disk_of_volume(disks, volume) if disks is not None else None
     return target is None or payload_on_disk(connection, disks, target.device)
 

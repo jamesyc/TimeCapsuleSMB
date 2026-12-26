@@ -6758,5 +6758,20 @@
       "type": "log"
     },
     "name": "log_disk_space"
+  },
+  {
+    "event": {
+      "level": "info",
+      "message": "Files of an older TimeCapsuleSMB copy were left on “Data”. The device will not use that copy.",
+      "message_args": [
+        "Data"
+      ],
+      "message_key": "deploy.old_copy_left",
+      "operation": "deploy",
+      "request_id": "fixture",
+      "schema_version": 1,
+      "type": "log"
+    },
+    "name": "log_old_copy_left"
   }
 ]

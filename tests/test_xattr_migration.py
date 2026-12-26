@@ -16,7 +16,8 @@ from types import SimpleNamespace
 import pytest
 
 from timecapsulesmb.deploy import migration as m
-from timecapsulesmb.device.storage import MaStVolume, VolumeClaims
+from timecapsulesmb.device.storage import MaStDiscoveryResult, MaStVolume, VolumeClaims
+from timecapsulesmb.services import storage as storage_service
 from timecapsulesmb.transport import ssh as ssh_transport
 from timecapsulesmb.transport.errors import SshCannotForkError, SshCommandTimeout, SshError
 from timecapsulesmb.transport.ssh import SshConnection
@@ -48,8 +49,12 @@ def skipped_block(items=(), **counts):
 
 
 def fake_inventory():
-    """Installer tests inject discovery, while exercising the real action order."""
-    return m.MigrationInventory((), [{"path": "/Volumes/dk2/.samba4/private/xattr.tdb"}], [], [], "")
+    """Installer tests inject discovery, while exercising the real action order.
+    A test that mocked the deploy's first read of the disks gets its volumes
+    again here, and another one the volume it installs on (INSTALL_VOLUME)."""
+    first = getattr(storage_service.wait_for_mast_volumes_conn, "return_value", None)
+    volumes = first.volumes if isinstance(first, MaStDiscoveryResult) else (INSTALL_VOLUME,)
+    return m.MigrationInventory(volumes, [{"path": "/Volumes/dk2/.samba4/private/xattr.tdb"}], [], [], "")
 
 
 def volume(root, name, uuid):

@@ -403,6 +403,7 @@
 "backend.summary.activation_completed" = "NetBSD-4-Aktivierung abgeschlossen.";
 "backend.summary.configuration_saved" = "Konfiguration gespeichert und SSH-Authentifizierung geprüft.";
 "backend.summary.deploy_completed" = "Samba-Installation oder -Aktualisierung abgeschlossen.";
+"backend.summary.deploy.old_copy_left" = "Dateien einer älteren Kopie von TimeCapsuleSMB sind auf „%@“ verblieben. Das Gerät verwendet diese Kopie nicht.";
 "backend.summary.doctor_checks_passed" = "Diagnoseprüfungen bestanden.";
 "backend.summary.doctor_found_fatal" = "Bei der Diagnose wurden ein oder mehrere schwerwiegende Probleme gefunden.";
 "backend.summary.flash_backup_saved" = "Flash-Sicherung unter %@ gespeichert.";
@@ -864,6 +865,7 @@
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then run “Install / Update Samba” again." = "Wenn dieser Mac oder das Gerät über Wi-Fi verbunden ist, verbinden Sie es per Ethernet und führen Sie dann „Samba installieren / aktualisieren“ erneut aus.";
 "backend.recovery.step.If this Mac or the device is on Wi-Fi, connect it by Ethernet, then try again." = "Wenn dieser Mac oder das Gerät über Wi-Fi verbunden ist, verbinden Sie es per Ethernet und versuchen Sie es dann erneut.";
 "backend.recovery.step.If this keeps happening, restart the device." = "Wenn das weiterhin passiert, starten Sie das Gerät neu.";
+"backend.recovery.step.If you disconnected a USB disk, connect it to the device again." = "Wenn Sie eine USB-Festplatte getrennt haben, schließen Sie sie wieder an das Gerät an.";
 "backend.recovery.step.If you gave a firmware template path, give the file for this model, or leave the path empty to use Apple's catalog." = "Wenn Sie einen Pfad zur Firmware-Vorlage angegeben haben, geben Sie die Datei für dieses Modell an, oder lassen Sie den Pfad leer, um Apples Katalog zu verwenden.";
 "backend.recovery.step.If you have the firmware file it was patched from, choose it under “Apple Firmware Options”, then choose “Plan Restore” again." = "Wenn Sie die Firmware-Datei haben, aus der sie gepatcht wurde, wählen Sie sie unter „Apple-Firmware-Optionen“ aus und wählen Sie dann erneut „Wiederherstellung planen“.";
 "backend.recovery.step.If you need its files, do not erase the disk: a data recovery service may be able to get them back. Other owners describe the same failure on Tom's Hardware (https://forums.tomshardware.com/threads/seagate-1tb-st1000vm002-unallocated-3-86-gb.3657800/)." = "Wenn Sie die Dateien darauf brauchen, löschen Sie die Festplatte nicht: Ein Datenrettungsdienst kann sie möglicherweise wiederherstellen. Andere Besitzer beschreiben denselben Ausfall auf Tom's Hardware (https://forums.tomshardware.com/threads/seagate-1tb-st1000vm002-unallocated-3-86-gb.3657800/).";
@@ -1150,6 +1152,8 @@
 "backend.recovery.deploy.deploy_disk_refused_folder.message" = "Der Datenträger auf der Festplatte hat den Installationsordner von TimeCapsuleSMB nicht angelegt oder ließ keine Dateien darin schreiben. Möglicherweise ist der Datenträger beschädigt oder wurde während der Installation ausgehängt. Samba wurde für die Installation beendet und läuft gerade nicht.";
 "backend.recovery.deploy.deploy_disk_not_mounted.title" = "HFS-Datenträger nicht eingebunden";
 "backend.recovery.deploy.deploy_disk_not_mounted.message" = "Die Festplatte hat einen HFS-Datenträger, aber das Gerät hat ihn nicht eingebunden, auch nicht auf Anforderung.";
+"backend.recovery.deploy.deploy_disk_changed.title" = "Festplatte für die Installation nicht gefunden";
+"backend.recovery.deploy.deploy_disk_changed.message" = "Die für die Installation ausgewählte Festplatte ist nicht mehr da oder unter einem anderen Namen wieder aufgetaucht. Es wurde nichts geändert.";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.title" = "HFS-Datenträger nicht eingebunden";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.message" = "Die Festplatte hat einen HFS-Datenträger, aber das Gerät hat ihn nicht eingebunden, auch nicht auf Anforderung.";
 "backend.recovery.deploy.deploy_disk_not_mounted.read_mast.no_internal_disk.title" = "HFS-Datenträger nicht eingebunden";
@@ -1303,7 +1307,7 @@
 "backend.recovery.acp_connection_lost.title" = "Verbindung vor dem Aktivieren von SSH abgebrochen";
 "backend.recovery.acp_connection_lost.message" = "Die Verbindung zum AirPort-Dienst des Geräts ist kurz vor dem Aktivieren von SSH fehlgeschlagen und funktioniert jetzt wieder. Es wurde nichts geändert.";
 "backend.recovery.payload_missing_from_disk.title" = "Samba-Dateien fehlen";
-"backend.recovery.payload_missing_from_disk.message" = "Die TimeCapsuleSMB-Dateien fehlen auf allen Datenträgern des Geräts, etwa nach „Festplatte löschen“ im AirPort-Dienstprogramm.";
+"backend.recovery.payload_missing_from_disk.message" = "Kein eingebundener Datenträger des Geräts enthält die Samba-Dateien dieser Installation.";
 "backend.recovery.payload_damaged_on_disk.title" = "Samba-Dateien beschädigt";
 "backend.recovery.payload_damaged_on_disk.message" = "Die TimeCapsuleSMB-Dateien auf dem Datenträger des Geräts sind beschädigt und stimmen nicht mehr mit der Installation überein.";
 "backend.recovery.payload_unreadable_on_disk.title" = "Die Festplatte kann die Samba-Dateien nicht lesen";

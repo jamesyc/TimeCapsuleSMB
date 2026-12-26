@@ -1,8 +1,15 @@
 #include "settle.h"
 
-void tc_storage_retry_finish(struct tc_storage_retry *retry, long long now, int pending) {
+void tc_storage_retry_finish(struct tc_storage_retry *retry, long long now, enum tc_retry why) {
     static const unsigned delays[] = {TC_STORAGE_RETRY_MS, 3 * TC_STORAGE_RETRY_MS, 12 * TC_STORAGE_RETRY_MS};
-    if (!pending) { retry->at = 0; retry->failures = 0; return; }
+    if (why == TC_RETRY_NONE) { memset(retry, 0, sizeof(*retry)); return; }
+    if (why == TC_RETRY_UNREADABLE && retry->failures == 2) {
+        retry->unreadable = retry->unreadable ? 2 * retry->unreadable : delays[2];
+        if (retry->unreadable > TC_UNREADABLE_MAX_MS) retry->unreadable = TC_UNREADABLE_MAX_MS;
+        retry->at = now + retry->unreadable;
+        return;
+    }
+    retry->unreadable = 0;
     retry->at = now + delays[retry->failures];
     if (retry->failures < 2) retry->failures++;
 }

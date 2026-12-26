@@ -50,19 +50,31 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "retry-cache")) {
         char path[320];
         struct tc_volume swap;
-        assert(storage.retry_payload == 1 && storage.payload_index == 1);
+        /* The payload is incomplete. */
+        assert(storage.retry_payload == 1 && storage.payload_index == -1 && !tc_storage_payload_absent(&storage));
         previous = storage;
         snprintf(path, sizeof(path), "%s/.samba4/private", inventory.volumes[0].root);
         assert(!mkdir(path, 0700));
-        snprintf(path, sizeof(path), "%s/.samba4/smbd", inventory.volumes[1].root);
-        assert(!unlink(path)); /* Healthy candidates must not be re-statted. */
         swap = inventory.volumes[0]; inventory.volumes[0] = inventory.volumes[1]; inventory.volumes[1] = swap;
         assert(!tc_storage_prepare(&storage, &inventory, &previous, &config, 0, previous.retry_payload));
-        assert(storage.payload_valid == 3 && !storage.retry_payload && !storage.retry_prepare);
-        assert(storage.payload_index == 1); /* Internal UUID moved, priority did not. */
+        /* The outcome moved with its volume. */
+        assert(storage.payload_index == 1 && !storage.retry_payload && !storage.retry_prepare);
+        /* A pass over the other disk alone keeps what the last one found, and
+         * does not look at the payload's disk again. */
+        previous = storage;
+        snprintf(path, sizeof(path), "%s/.samba4/smbd", inventory.volumes[1].root);
+        assert(!unlink(path));
+        swap = inventory.volumes[0]; inventory.volumes[0] = inventory.volumes[1]; inventory.volumes[1] = swap;
+        assert(!tc_storage_prepare(&storage, &inventory, &previous, &config, 0, 1));
+        assert(storage.payload_index == 0);
+        /* One that does look finds it gone. */
+        previous = storage;
+        assert(!tc_storage_prepare(&storage, &inventory, &previous, &config, 0, 1));
+        assert(storage.payload_index == -1 && tc_storage_payload_absent(&storage) && !storage.payload[0]);
     }
     printf("available=%u payload=%s shares=%zu\n", storage.available, storage.payload, storage.shares.count);
     for (i = 0; i < storage.shares.count; i++)
         printf("share=%s path=%s\n", storage.shares.values[i].name, storage.shares.values[i].path);
+    printf("retry=%u absent=%d\n", storage.retry_payload, tc_storage_payload_absent(&storage));
     return 0;
 }

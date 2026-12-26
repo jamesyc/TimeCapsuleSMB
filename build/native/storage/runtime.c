@@ -218,41 +218,65 @@ static int prepare_share(const struct tc_volume *volume, int internal_root, int 
     return 0;
 }
 
-/* 0 present, 1 successfully absent, -1 failed/incomplete inspection. */
-static int payload_at(struct tc_storage_snapshot *snapshot, size_t index) {
-    const struct tc_volume *volume = &snapshot->inventory.volumes[index];
-    char payload[288], source[320], path[320];
-    struct stat st;
-    int guard = tc_storage_guard(volume), result = -1, missing = 0, variant;
-    uint32_t bit = 1u << index;
-    if (guard < 0) return -1;
-    snprintf(payload, sizeof(payload), "%s/" TC_PAYLOAD_DIR, volume->root);
-    for (variant = 0; variant < 2; variant++) {
-        snprintf(source, sizeof(source), "%s/%ssmbd", payload, variant ? "sbin/" : "");
-        if (!stat(source, &st)) {
-            if (S_ISREG(st.st_mode) && !access(source, X_OK)) break;
-            errno = EACCES;
-        } else if (errno == ENOENT) missing++;
+/* The volumes this install's payload can be on: the one with its UUID, or,
+ * when none listed has that, those on the kind of disk it was put on. diskd
+ * makes the UUID from the kernel's name for the partition, among others, so a
+ * USB disk that attaches under another sdN comes back with a new one
+ * (README.md, "Disks and HFS"). None for a config that names no volume. */
+static uint32_t payload_volumes(const struct tc_inventory *inventory, const struct tc_payload_name *name) {
+    uint32_t kind = 0;
+    size_t i;
+    if (!*name->volume) return 0;
+    for (i = 0; i < inventory->count; i++) {
+        if (!strcmp(inventory->volumes[i].uuid, name->volume)) return 1u << i;
+        if (inventory->volumes[i].builtin == name->builtin) kind |= 1u << i;
     }
-    if (variant == 2) { result = missing == 2 ? 1 : -1; goto out; }
-    snprintf(path, sizeof(path), "%s/private", payload);
+    return kind;
+}
+
+int tc_storage_payload_absent(const struct tc_storage_snapshot *snapshot) {
+    return snapshot->payload_index < 0 &&
+           !((snapshot->readonly | snapshot->retry_prepare | snapshot->retry_payload) &
+             payload_volumes(&snapshot->inventory, &snapshot->name));
+}
+
+uint32_t tc_storage_unmounted(const struct tc_storage_snapshot *snapshot) {
+    uint32_t payload = payload_volumes(&snapshot->inventory, &snapshot->name);
+    return snapshot->retry_prepare & ~snapshot->mounted & (payload ? payload : UINT32_MAX);
+}
+
+/* 0 present, 1 successfully absent, -1 failed/incomplete inspection. A volume
+ * with another UUID than the payload's may be any disk: only a whole payload
+ * with the smbd deploy wrote counts there. Its bytes are read for that, at
+ * each full pass, and what is wrong with any other copy does not matter, so
+ * nothing retries it. */
+static int payload_at(const struct tc_volume *volume, const struct tc_payload_name *name) {
+    int named = !strcmp(volume->uuid, name->volume);
+    uint32_t crc;
+    char path[320];
+    struct stat st;
+    int guard = tc_storage_guard(volume), result = -1, saved;
+    if (guard < 0) return named ? -1 : 1;
+    snprintf(path, sizeof(path), "%s/" TC_PAYLOAD_DIR "/smbd", volume->root);
+    if (stat(path, &st)) { result = errno == ENOENT ? 1 : -1; goto out; }
+    if (access(path, X_OK)) goto out;
+    if (!S_ISREG(st.st_mode)) { errno = EACCES; goto out; }
+    snprintf(path, sizeof(path), "%s/" TC_PAYLOAD_DIR "/private", volume->root);
     if (lstat(path, &st)) goto out;
     if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; goto out; }
+    if (!named) {
+        snprintf(path, sizeof(path), "%s/" TC_PAYLOAD_DIR "/smbd", volume->root);
+        if (tc_file_crc32(path, &crc) || crc != name->smbd) goto out;
+    }
     /* Only Samba's files make a payload: rsync is optional, and its own
      * staging reports a missing rsync without holding Samba. */
     result = 0;
 out:
-    {
-        int saved = errno;
-        if (!tc_storage_guard_valid(volume, guard)) { result = -1; errno = ESTALE; }
-        else errno = saved; /* Lifetime-pipe polling can set EAGAIN on success. */
-    }
-    if (!result) {
-        snapshot->payload_valid |= bit;
-        if (variant) snapshot->payload_legacy |= bit;
-    }
+    saved = errno;
+    if (!tc_storage_guard_valid(volume, guard)) { result = -1; errno = ESTALE; }
+    else errno = saved; /* Lifetime-pipe polling can set EAGAIN on success. */
     close(guard);
-    return result;
+    return result < 0 && !named ? 1 : result;
 }
 
 /* The longest and shortest timers atactl accepts; it refuses others. */
@@ -288,10 +312,13 @@ int tc_storage_prepare(struct tc_storage_snapshot *snapshot, const struct tc_inv
                        const struct tc_storage_snapshot *previous, const struct tc_runtime_config *config,
                        int tune_ata, uint32_t requested) {
     size_t i, j;
-    int pass, full = requested == UINT32_MAX;
+    int full = requested == UINT32_MAX, found;
+    uint32_t payload;
     memset(snapshot, 0, sizeof(*snapshot));
     snapshot->inventory = *inventory;
     snapshot->payload_index = -1;
+    snapshot->name = config->payload;
+    payload = payload_volumes(inventory, &snapshot->name);
     for (i = 0; i < inventory->count; i++) {
         const struct tc_volume *volume = &inventory->volumes[i];
         uint32_t bit = 1u << i;
@@ -301,15 +328,16 @@ int tc_storage_prepare(struct tc_storage_snapshot *snapshot, const struct tc_inv
 #define COPY_OUTCOME(field) if (previous->field & (1u << old)) snapshot->field |= bit
             COPY_OUTCOME(available); COPY_OUTCOME(mounted); COPY_OUTCOME(readonly);
             COPY_OUTCOME(retry_prepare); COPY_OUTCOME(retry_payload);
-            COPY_OUTCOME(payload_valid); COPY_OUTCOME(payload_legacy);
 #undef COPY_OUTCOME
-            if (!(requested & (1u << old))) continue;
+            if (!(requested & (1u << old))) {
+                if (previous->payload_index == old) snapshot->payload_index = (int)i;
+                continue;
+            }
         }
         if (tc_worker_cancelled()) return -1;
         mounted = tc_volume_mounted(volume, &writable);
         if (mounted < 0) return -1;
         snapshot->mounted &= ~bit; snapshot->readonly &= ~bit;
-        snapshot->payload_valid &= ~bit; snapshot->payload_legacy &= ~bit;
         snapshot->retry_payload &= ~bit;
         if (mounted) snapshot->mounted |= bit;
         if (mounted && !writable) {
@@ -337,30 +365,19 @@ int tc_storage_prepare(struct tc_storage_snapshot *snapshot, const struct tc_inv
                 if (j == i) tune_disk(volume, config);
             }
         }
-        if (payload_at(snapshot, i) < 0) {
+        if (!(payload & bit) || snapshot->payload_index >= 0) continue;
+        found = payload_at(volume, &snapshot->name);
+        if (!found)
+            snapshot->payload_index = (int)i;
+        else if (found < 0) {
             snapshot->retry_payload |= bit;
             storage_error(volume, "payload inspection");
         }
     }
     if (tc_shares_build(&snapshot->shares, inventory, snapshot->available, config->internal_root,
                         config->advertise_afp)) return -1;
-    /* Retry only pending disks, but keep every known usable candidate. A failed
-     * internal candidate remains pending even while an external payload serves. */
-    for (pass = 1; pass >= 0; pass--) {
-        int selected = -1;
-        for (i = 0; i < inventory->count; i++) {
-            if (inventory->volumes[i].builtin != pass || !(snapshot->payload_valid & (1u << i))) continue;
-            if (selected < 0) selected = (int)i;
-            if (previous && previous->payload_index >= 0 &&
-                previous_index(previous, &inventory->volumes[i]) == previous->payload_index) { selected = (int)i; break; }
-        }
-        if (selected >= 0) {
-            snapshot->payload_index = selected;
-            snprintf(snapshot->payload, sizeof(snapshot->payload), "%s/" TC_PAYLOAD_DIR, inventory->volumes[selected].root);
-            snprintf(snapshot->smbd_source, sizeof(snapshot->smbd_source), "%s/%ssmbd", snapshot->payload,
-                     snapshot->payload_legacy & (1u << selected) ? "sbin/" : "");
-            break;
-        }
-    }
+    if (snapshot->payload_index >= 0)
+        snprintf(snapshot->payload, sizeof(snapshot->payload), "%s/" TC_PAYLOAD_DIR,
+                 inventory->volumes[snapshot->payload_index].root);
     return tc_worker_cancelled() ? -1 : 0;
 }

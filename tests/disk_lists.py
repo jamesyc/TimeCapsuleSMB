@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid as uuids
+from collections.abc import Collection
 
 from tests.acp_replies import plist
 from timecapsulesmb.device.acp import AcpReply, acp_reply
@@ -101,6 +102,17 @@ def list_with(*volumes: MaStVolume) -> MaStDiscoveryResult:
         MaStPartitionSnapshot(volume.partition_device, volume.name, volume.format, uuid=volume.adisk_uuid)
         for volume in on_disk)) for device, on_disk in by_disk.items())
     return MaStDiscoveryResult(disks, AcpReply(None, "no output", "", 0), attempts=1)
+
+
+def copies_output(named: str = "", *, mounted: Collection[str] = (), copies: Collection[str] = ()) -> str:
+    """What the device answers read_payload_copies_conn: its Flash config names
+    the volume with the UUID `named` ("" for an install that names none), and
+    `copies` are the mounted volumes with a copy, looked for only then and when
+    that volume is not listed."""
+    lines = [f"named {named}", "mount /dev/md0a on / type ffs (local)"]
+    lines += [f"mount /dev/{part} on /Volumes/{part} type hfs (local)" for part in mounted]
+    lines += [f"copy /Volumes/{part}" for part in copies]
+    return "\n".join(lines) + "\n"
 
 
 def ps_listing(*rows: str) -> str:
