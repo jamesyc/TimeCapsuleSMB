@@ -188,19 +188,6 @@ class BonjourQueryDiagnostics:
     errors: dict[str, str] = field(default_factory=dict)
     attempts: list[BonjourFamilyDiscoveryAttempt] = field(default_factory=list)
 
-    def family_result(
-        self, record: BonjourResolvedService | None, family: BonjourIPFamily,
-    ) -> tuple[list[str], str | None]:
-        # A successful transport may answer both A and AAAA. Transport failure
-        # must not erase evidence received over the other transport.
-        if self.attempts:
-            records = [r for attempt in self.attempts if attempt.snapshot for r in attempt.snapshot.resolved]
-        else:
-            records = [record] if record else []
-        addresses = list(dict.fromkeys(ip for r in records for ip in getattr(r, family)))
-        error = self.errors.get("query") or (self.errors.get(family) if not addresses else None)
-        return addresses, error
-
 
 class BonjourPermissionDenied(PermissionError):
     """An explicit DNS-SD policy-denied callback, not an inference from empty results."""

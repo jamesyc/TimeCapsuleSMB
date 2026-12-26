@@ -4,6 +4,7 @@ from collections.abc import Iterable, Mapping
 
 from timecapsulesmb.checks.models import CheckResult
 from timecapsulesmb.checks.doctor_state import DoctorSink, DoctorTarget, ProcessSnapshotState, RemoteAccess
+from timecapsulesmb.checks.internal_disk import DISK_TOLD_CODES
 from timecapsulesmb.device.probe import (
     REMOTE_PAYLOAD_LOG_FILENAMES,
     REMOTE_RUNTIME_RAM_LOG_PATHS,
@@ -124,6 +125,9 @@ def _doctor_add_fatal_runtime_log_tails(
     sink: DoctorSink,
     processes: ProcessSnapshotState,
 ) -> None:
+    """What the runtime logged, for the report. The logs on the data disk are
+    read even beside a process stuck on it (_disk_hold): they often still
+    answer, and the first that does not is the last asked for."""
     if sink.fatal() and sink.debug_fields is not None and remote.remote_checks_enabled:
         # A read that blocks on the disk leaves a process that cannot be
         # killed; without a process snapshot the device may have none to spare.
@@ -133,7 +137,7 @@ def _doctor_add_fatal_runtime_log_tails(
         )
         sink.debug_fields.update(logs)
         disk_result = _data_disk_unresponsive_result(logs)
-        if disk_result is not None:
+        if disk_result is not None and not sink.told(*DISK_TOLD_CODES):
             sink.add(disk_result)
         try:
             sink.debug_fields["remote_runtime_ram_diagnostics"] = read_runtime_ram_diagnostics_conn(target.connection)

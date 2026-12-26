@@ -162,6 +162,110 @@ final class DashboardPresentationTests: XCTestCase {
         XCTAssertFalse(row.message.contains("xattr_tdb"))
     }
 
+    func testCheckupPresentationSaysWhatIsWrongWithTheDevicesDisks() throws {
+        let originalLanguage = L10n.currentLanguage
+        defer { L10n.apply(language: originalLanguage) }
+        let missing = "payload_missing_from_disk"
+        typealias Case = (code: String, details: [String: JSONValue], key: String, argument: String?)
+        let cases: [Case] = [
+            ("internal_disk_not_detected", [:], "internal_disk_not_detected", nil),
+            ("internal_disk_not_in_use_yet", [:], "internal_disk_not_in_use_yet", nil),
+            ("internal_disk_not_in_use", [:], "internal_disk_not_in_use", nil),
+            ("internal_disk_read_only", [:], "internal_disk_read_only", nil),
+            ("usb_disk_read_only", ["samba_disk": .string("usb")], "usb_disk_read_only", nil),
+            ("internal_disk_failing", ["reason": .string("read_only")], "internal_disk_failing", nil),
+            ("no_disk_detected", [:], "no_disk_detected", nil),
+            ("disk_format_running", [:], "disk_format_running", nil),
+            ("samba_on_usb_disk", [:], "samba_on_usb_disk", nil),
+            // Only the internal disk's line offers Wipe Internal Disk.
+            ("disk_no_hfs_partition", ["builtin": .bool(true)], "disk_no_hfs_partition", nil),
+            ("disk_no_hfs_partition", ["builtin": .bool(false)], "disk_no_hfs_partition.usb", nil),
+            ("disk_no_hfs_partition", ["builtin": .bool(false), "gpt_verdict": .string("blank")],
+             "disk_no_hfs_partition.usb", nil),
+            // Nobody knows what is on it, so nothing offers to erase it.
+            ("disk_no_hfs_partition", ["builtin": .bool(false), "gpt_verdict": .string("unreadable")],
+             "disk_no_hfs_partition.usb_unreadable", nil),
+            (missing, [:], missing, nil),
+            (missing, ["payload_missing": .string("not_connected")], "\(missing).not_connected", nil),
+            (missing, ["payload_missing": .string("usb_not_connected")], "\(missing).usb_not_connected", nil),
+            (missing, ["payload_missing": .string("busy")], "\(missing).busy", nil),
+            // A disk to replace: the USB one Samba is on says so.
+            ("disk_failing", [:], "disk_failing", nil),
+            ("disk_failing", ["samba_disk": .string("usb")], "disk_failing.usb", nil),
+            ("payload_unreadable_on_disk", [:], "payload_unreadable_on_disk", nil),
+            ("payload_unreadable_on_disk", ["samba_disk": .string("usb")], "payload_unreadable_on_disk.usb", nil),
+            ("rsync_unreadable_on_disk", ["samba_disk": .string("usb")], "rsync_unreadable_on_disk", nil),
+            // A restart waits for the work on the disk.
+            ("kernel_memory_low", [:], "kernel_memory_low", nil),
+            ("kernel_memory_low", ["disk_work": .bool(true)], "kernel_memory_low.disk_work", nil),
+            (missing, ["payload_missing": .string("usb_disk"), "disks": .array([.string("Backups")])],
+             "\(missing).usb_disk", "Backups"),
+            // Nothing says the files were erased.
+            (missing, ["payload_missing": .string("unknown")], "\(missing).unknown", nil),
+        ]
+        for language in [AppLanguage.english, .german] {
+            L10n.apply(language: language)
+            let wipe = L10n.string("maintenance.action.wipe_disk")
+            for item in cases {
+                let payload = try testDoctorPayload(checks: [
+                    testDoctorCheck(status: "FAIL", message: "the helper's English line", domain: "device",
+                                    code: item.code, extraDetails: item.details)
+                ]).decode(DoctorPayload.self)
+                let row = try XCTUnwrap(CheckupPresentation(summary: DoctorSummary(payload: payload), state: .failed)
+                    .domains.first?.rows.first)
+
+                let key = "doctor.check.\(item.key)"
+                XCTAssertNotEqual(L10n.string(key), key)
+                XCTAssertEqual(row.message, item.argument.map { L10n.format(key, $0) } ?? L10n.string(key))
+                XCTAssertEqual(row.message.contains(wipe), item.key == "disk_no_hfs_partition", key)
+            }
+        }
+    }
+
+    func testAnInternalDiskThatIsOutNamesItselfAndNeverOffersInstall() throws {
+        var profile = try makeProfile(payloadFamily: "netbsd6_samba4")
+        for code in DoctorSummary.internalDiskResultCodes {
+            profile.runtimeState = testRuntimeState(
+                state: .unhealthy, source: .doctor, payloadFamily: "netbsd6_samba4", verified: false,
+                summary: "", errorCode: code)
+            let shown = try row(.runtime, in: DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(
+                profile: profile, passwordState: .available, displayStatus: .readyToInstall,
+                primaryAction: .viewCheckup, hostWarning: nil
+            )))
+            XCTAssertEqual(shown.detail, L10n.string("doctor.check.\(code)"))
+            XCTAssertEqual(shown.status, .failed)
+            XCTAssertEqual(shown.action, .viewCheckup)
+        }
+        // Files no mounted disk holds, without an Erase to blame. The disk may
+        // only be unplugged, which needs no install.
+        for (code, key) in [
+            (DoctorSummary.payloadNotFoundResultCode, "backend.recovery.payload_missing_from_disk.message"),
+            (DoctorSummary.payloadNotConnectedResultCode, "doctor.check.payload_missing_from_disk.not_connected"),
+        ] {
+            profile.runtimeState = testRuntimeState(
+                state: .notInstalled, source: .doctor, payloadFamily: "netbsd6_samba4", verified: false,
+                summary: "", errorCode: code)
+            let missing = try row(.runtime, in: DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(
+                profile: profile, passwordState: .available, displayStatus: .readyToInstall,
+                primaryAction: .installSMB, hostWarning: nil
+            )))
+            XCTAssertNotEqual(L10n.string(key), key)
+            XCTAssertEqual(missing.detail, L10n.string(key))
+            XCTAssertEqual(missing.action, .installUpdate)
+        }
+        // An install that ended without its files on any disk does not know why
+        // either, so it blames no Erase.
+        profile.runtimeState = testRuntimeState(
+            state: .installFailed, source: .deploy, payloadFamily: "netbsd6_samba4", verified: false,
+            summary: "", errorCode: DoctorSummary.payloadMissingFromDiskResultCode)
+        let failed = try row(.runtime, in: DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(
+            profile: profile, passwordState: .available, displayStatus: .readyToInstall,
+            primaryAction: .installSMB, hostWarning: nil
+        )))
+        XCTAssertEqual(failed.detail, L10n.string("backend.recovery.payload_missing_from_disk.message"))
+        XCTAssertEqual(failed.action, .installUpdate)
+    }
+
     func testCheckupPresentationLocalizesPayloadDamagedOnDiskCheck() throws {
         let originalLanguage = L10n.currentLanguage
         defer { L10n.apply(language: originalLanguage) }
@@ -346,18 +450,22 @@ final class DashboardPresentationTests: XCTestCase {
         XCTAssertNotEqual(detail, "doctor.check.disk_seagate_failed")
         var profile = try makeProfile(payloadFamily: "netbsd6_samba4")
 
-        // An install that stopped on it: no Checkup yet, so the row offers one.
-        profile.runtimeState = DeviceRuntimeStateSnapshot(
-            state: .installFailed, source: .deploy, stage: nil, payloadFamily: "netbsd6_samba4", verified: false,
-            summary: "", errorCode: DoctorSummary.diskSeagateFailedResultCode, errorMessage: nil, recovery: nil)
-        let installRow = try row(.runtime, in: DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(
-            profile: profile, passwordState: .available, displayStatus: .readyToInstall,
-            primaryAction: .installSMB, hostWarning: nil
-        )))
-        XCTAssertEqual(installRow.id, "runtime-disk-seagate-failed")
-        XCTAssertEqual(installRow.detail, detail)
-        XCTAssertEqual(installRow.status, .failed)
-        XCTAssertEqual(installRow.action, .runCheckup)
+        // An install that stopped on it, or on another disk to replace: no
+        // Checkup yet, so the row offers one.
+        XCTAssertTrue(DoctorSummary.replaceDiskResultCodes.contains("internal_disk_failing"))
+        for code in DoctorSummary.replaceDiskResultCodes {
+            profile.runtimeState = DeviceRuntimeStateSnapshot(
+                state: .installFailed, source: .deploy, stage: nil, payloadFamily: "netbsd6_samba4", verified: false,
+                summary: "", errorCode: code, errorMessage: nil, recovery: nil)
+            let installRow = try row(.runtime, in: DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(
+                profile: profile, passwordState: .available, displayStatus: .readyToInstall,
+                primaryAction: .installSMB, hostWarning: nil
+            )))
+            XCTAssertEqual(installRow.id, "runtime-" + code.replacingOccurrences(of: "_", with: "-"))
+            XCTAssertEqual(installRow.detail, L10n.string("doctor.check.\(code)"))
+            XCTAssertEqual(installRow.status, .failed)
+            XCTAssertEqual(installRow.action, .runCheckup)
+        }
 
         // A Checkup that found it beside the missing install: the row sends
         // the user to the Checkup's lines, not to Install.
@@ -1493,7 +1601,7 @@ final class DashboardPresentationTests: XCTestCase {
         XCTAssertEqual(try row(.runtime, in: activation).status, .warning)
         XCTAssertEqual(try row(.runtime, in: activation).action, .startSMB)
 
-        // Checkup found the installed files gone from every disk: say so, and
+        // Checkup found the installed files gone: say so, and
         // offer Install rather than the generic "not installed" text.
         var erasedProfile = netbsd4Profile
         erasedProfile.runtimeState = testRuntimeState(

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from timecapsulesmb.checks.doctor_state import DoctorSink, DoctorTarget, RemoteAccess
-from timecapsulesmb.checks.doctor_steps import _doctor_check_diskd_handoff
+from timecapsulesmb.checks.doctor_steps import _doctor_check_diskd_handoff, _doctor_refresh_diskd_handoff
 from timecapsulesmb.checks.models import CheckResult
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device.diskd import (
@@ -556,7 +556,7 @@ class DoctorHandoffTests(unittest.TestCase):
         manager = ManagerStartupAgeProbeResult(1.0, "m", now_monotonic_ms=now_ms, handoff=before)
         fresh = ManagerStartupAgeProbeResult(1.0, "m", now_monotonic_ms=now_ms, handoff=after)
         with mock.patch("timecapsulesmb.checks.doctor_steps.probe_manager_startup_age_conn", return_value=fresh) as read:
-            _doctor_check_diskd_handoff(self.TARGET, self.REMOTE, manager, sink)
+            _doctor_check_diskd_handoff(_doctor_refresh_diskd_handoff(self.TARGET, self.REMOTE, manager, sink), sink)
         return sink.results[len(earlier):], read, sink.debug_fields
 
     def test_a_handoff_still_pending_after_the_startup_wait_fails(self) -> None:
@@ -572,9 +572,17 @@ class DoctorHandoffTests(unittest.TestCase):
         fresh = ManagerStartupAgeProbeResult(1.0, "m", 50, 10**6, handoff=STARTING, handoff_log=(
             "TERM old uptime=20", "acpd reads ms=1", "TERM new uptime=60", "acpd reads ms= timeout=1"))
         with mock.patch("timecapsulesmb.checks.doctor_steps.probe_manager_startup_age_conn", return_value=fresh):
-            _doctor_check_diskd_handoff(self.TARGET, self.REMOTE, manager, sink)
+            _doctor_check_diskd_handoff(_doctor_refresh_diskd_handoff(self.TARGET, self.REMOTE, manager, sink), sink)
         self.assertEqual(sink.debug_fields["diskd_term"], "TERM new uptime=60")
         self.assertEqual(sink.debug_fields["acpd_reads"], "acpd reads ms= timeout=1")
+
+    def test_a_second_read_without_an_answer_leaves_the_first_word_standing(self) -> None:
+        sink = DoctorSink(on_result=None, debug_fields={})
+        manager = ManagerStartupAgeProbeResult(1.0, "m", now_monotonic_ms=10**6, handoff=STARTING)
+        with mock.patch("timecapsulesmb.checks.doctor_steps.probe_manager_startup_age_conn",
+                        return_value=ManagerStartupAgeProbeResult(None, "timed out", answered=False)):
+            _doctor_check_diskd_handoff(_doctor_refresh_diskd_handoff(self.TARGET, self.REMOTE, manager, sink), sink)
+        self.assertEqual([r.details["code"] for r in sink.results], [ErrorCode.DISKD_HANDOFF_PENDING])
 
     def test_a_ready_handoff_reads_nothing_more(self) -> None:
         results, read, debug = self.check(READY)

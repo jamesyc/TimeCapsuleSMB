@@ -7,14 +7,13 @@ from pathlib import Path
 from dataclasses import replace
 from unittest import mock
 
-from timecapsulesmb.app.stage_policy import stage_policy
-
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from timecapsulesmb.app.stage_policy import stage_policy
 from timecapsulesmb.services.reboot import unplug_if_on_network_note
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.core.summaries import Summary

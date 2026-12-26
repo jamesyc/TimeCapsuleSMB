@@ -234,8 +234,9 @@ until delivered, then never sent again; the manager remembers 24 of them
 list is full it logs once and sends no new one rather than resending one it
 cannot record). Time diskd spends in `fsck_hfs` or `newfs_hfs` does not count
 towards the 10 minutes; any other disk that does not mount, or one beside
-Samba files that are known to be gone (`payload=missing`), is left to doctor's
-share checks. Doctor reads both words from the
+Samba files that are known to be gone (`payload=missing`), is left to doctor,
+which compares MaSt with the mount table and names an internal disk that is
+out (`checks/internal_disk.py`). Doctor reads both words from the
 title; `unmounted=` is its whole verdict. A restart of smbd with an emptied lock directory
 (`/mnt/Locks` past 4 MiB, DETAIL.md) sends a `locks_reset:<KiB>` heartbeat.
 
@@ -356,12 +357,12 @@ has just arrived MaSt does not answer, so the last list lacks it. Until there is
 such a list no recheck is due. A pass less than 30 s after the first, for a
 settings change or a disk event, confirms nothing. While such a volume is listed
 but not mounted, read-only, or gives an error when the files are looked up, they
-may still be on it, so Samba stays off without that verdict. Checkup then says
-why for the internal disk; for a USB disk only once it has not mounted for 10
-minutes (the title's `unmounted=`). The pass that rechecks waits for a disk
-still settling, and a pass that reaches the verdict by itself (it started before
-the recheck time and ended after it) leaves no recheck to run. The start gate
-and the select deadline both take the due time from the schedule.
+may still be on it, so Samba stays off without that verdict, and Checkup says
+why. For a volume that does not mount the title does too, after 10 minutes
+(`unmounted=`). The pass that rechecks waits for a disk still settling, and a
+pass that reaches the verdict by itself (it started before the recheck time and
+ended after it) leaves no recheck to run. The start gate and the select deadline
+both take the due time from the schedule.
 
 ## MaSt schedule
 

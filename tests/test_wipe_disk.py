@@ -17,21 +17,14 @@ from unittest import mock
 
 from tests.acp_replies import acp_key, acp_ran, ended_at_deadline, failed_get, plist, program_ran
 from tests.disk_lists import (
-    USB_BLANK,
-    copies_output,
-    found_text,
-    list_of,
-    listed_disk,
-    mast_text,
-    read_of,
-    read_text,
+    IDLE_PS, USB_BLANK, copies_output, found_text, list_of, listed_disk, mast_text, read_of, read_text,
 )
-
 from tests.device_ps import ps_row, stuck_stop_output
 from timecapsulesmb.app.confirmations import build_confirmation
 from timecapsulesmb.app.ops import OPERATION_PARAMS
 from timecapsulesmb.app.recovery import recovery_for
 from timecapsulesmb.app.stage_policy import stage_policy
+from timecapsulesmb.checks.doctor_state import ProcessSnapshotState
 from timecapsulesmb.core.error_codes import ErrorCode
 from timecapsulesmb.device import wipe
 from timecapsulesmb.device.command import SSH_MARGIN_SECONDS, ProgramNotStarted
@@ -675,7 +668,8 @@ class InMemoryVolumeTests(unittest.TestCase):
         self.log, self.mast = log, plist(mast)
         sink = DoctorSink(on_result=None, debug_fields={})
         doctor_steps._doctor_check_disk_health(SimpleNamespace(connection=CONNECTION),
-                                               SimpleNamespace(remote_checks_enabled=True), sink)
+                                               SimpleNamespace(remote_checks_enabled=True),
+                                               ProcessSnapshotState(snapshot=IDLE_PS), sink)
         return [result for result in sink.results if result.status == "FAIL"], sink.debug_fields
 
     def test_doctor_fails_each_in_memory_volume_and_offers_the_wipe_only_for_the_internal_disk(self) -> None:
@@ -715,11 +709,12 @@ class InMemoryVolumeTests(unittest.TestCase):
         from timecapsulesmb.checks import doctor_steps
         from timecapsulesmb.checks.doctor_state import DoctorSink
         self.mast = mast_text(USB_BLANK)
-        with mock.patch.object(doctor_steps, "_doctor_check_disks_without_hfs") as without_hfs:
+        with mock.patch.object(doctor_steps, "read_gpt_verdict_conn", return_value=wipe.GptVerdict("blank")) as table:
             doctor_steps._doctor_check_disk_health(SimpleNamespace(connection=CONNECTION),
                                                    SimpleNamespace(remote_checks_enabled=True),
+                                                   ProcessSnapshotState(snapshot=IDLE_PS),
                                                    DoctorSink(on_result=None, debug_fields={}))
-        without_hfs.assert_called_once()
+        table.assert_called_once()
         self.assertEqual([acp_key(command) for command in self.device_commands], ["MaSt"])
 
     def test_a_disk_that_now_holds_a_table_gpt_reads_is_not_in_memory(self) -> None:
@@ -919,6 +914,7 @@ class InMemoryVolumeTests(unittest.TestCase):
         from types import SimpleNamespace
         from timecapsulesmb.checks import doctor_steps
         from timecapsulesmb.checks.doctor_state import DoctorSink
+        from timecapsulesmb.checks.internal_disk import InternalDiskCheck
         from timecapsulesmb.device.probe import DISK_PAYLOAD_PROBLEMS
         from timecapsulesmb.checks.doctor import CheckResult
         missing = next(problem for problem in DISK_PAYLOAD_PROBLEMS if problem.token == "payload=missing")
@@ -930,7 +926,8 @@ class InMemoryVolumeTests(unittest.TestCase):
                 for result in others:
                     sink.add(result)
                 manager = SimpleNamespace(payload_problems=(problem,))
-                self.assertTrue(doctor_steps._doctor_check_disk_payload(manager, sink).stop)
+                internal = InternalDiskCheck(mock.Mock(), sink)
+                self.assertTrue(doctor_steps._doctor_check_disk_payload(manager, internal, sink).stop)
                 self.assertEqual(any(r.details.get("code") == problem.code for r in sink.results), shown)
 
     def test_every_restarting_command_gets_the_same_recovery_with_the_wipe_only_for_the_internal_disk(self) -> None:
@@ -2181,19 +2178,31 @@ class KernelDiskLineTests(unittest.TestCase):
 class DoctorDiskVerdictTests(unittest.TestCase):
     def results(self, disks, verdict=wipe.GptVerdict("blank")):
         """Checkup's disk lines past the SMART ones, from a MaSt listing
-        `disks`, with `gpt show` finding `verdict` on each disk."""
+        `disks`, all mounted, with `gpt show` finding `verdict` on each disk."""
         from types import SimpleNamespace
-        from timecapsulesmb.checks import doctor_steps
+        from timecapsulesmb.checks import doctor_steps, internal_disk
+        from timecapsulesmb.device import disk_state
+        from timecapsulesmb.device.probe import ManagerStartupAgeProbeResult
+        from timecapsulesmb.device.storage import PayloadCopies
         from timecapsulesmb.checks.doctor_state import DoctorSink
         sink = DoctorSink(on_result=None, debug_fields={})
         with (
             mock.patch("timecapsulesmb.device.command.run_ssh", return_value=acp_ran(mast_xml(disks))),
             mock.patch.object(doctor_steps, "read_gpt_verdict_conn", return_value=verdict) as gpt,
+            mock.patch.object(disk_state, "read_gpt_verdict_conn", gpt),
+            mock.patch.object(disk_state, "probe_remote_airport_identity_conn",
+                              return_value=AirportIdentityProbeResult("AirPort7,120", "120", "")),
+            mock.patch.object(internal_disk, "read_payload_copies_conn", return_value=PayloadCopies(writable={
+                f"/Volumes/{partition.device}": True for item in disks for partition in item.partitions})),
             mock.patch.object(doctor_steps, "read_in_memory_volumes_conn",
                               return_value=wipe.InMemoryCheck(wipe.EraseLog())) as in_memory,
         ):
-            doctor_steps._doctor_check_disk_health(SimpleNamespace(connection=CONNECTION),
-                                                   SimpleNamespace(remote_checks_enabled=True), sink)
+            target = SimpleNamespace(connection=CONNECTION)
+            listed = doctor_steps._doctor_check_disk_health(
+                target, SimpleNamespace(remote_checks_enabled=True), ProcessSnapshotState(snapshot=IDLE_PS), sink)
+            check = internal_disk.InternalDiskCheck(target, sink)
+            check.look(listed, ManagerStartupAgeProbeResult(600.0, ""))
+            check.report()
         self.gpt_disks = [call.args[1] for call in gpt.call_args_list]
         self.in_memory_read = in_memory.called
         return [(result.status, result.details["code"], result.message) for result in sink.results
@@ -2237,7 +2246,7 @@ class DoctorDiskVerdictTests(unittest.TestCase):
         self.assertEqual(self.gpt_disks, [])
 
     def test_a_foreign_disk_fails_with_what_gpt_found(self) -> None:
-        from timecapsulesmb.checks.doctor_steps import DOCTOR_CODE_DISK_NO_HFS_PARTITION
+        from timecapsulesmb.checks.internal_disk import DOCTOR_CODE_DISK_NO_HFS_PARTITION
         [(status, code, message)] = self.results((disk(partitions=()),))
         self.assertEqual((status, code), ("FAIL", DOCTOR_CODE_DISK_NO_HFS_PARTITION))
         self.assertIn("This disk has no partitions.", message)
@@ -2252,15 +2261,18 @@ class DoctorDiskVerdictTests(unittest.TestCase):
         self.assertNotIn("Wipe Internal Disk", message)
 
     def test_a_failed_seagate_and_a_blank_usb_disk_each_get_their_line(self) -> None:
-        from timecapsulesmb.checks.doctor_steps import DOCTOR_CODE_DISK_NO_HFS_PARTITION
+        from timecapsulesmb.checks.internal_disk import DOCTOR_CODE_DISK_NO_HFS_PARTITION
         usb = disk(device="sd1", builtin=False, label="Disk 2", uuid=USB_UUID, partitions=())
         found = self.results((disk(size=3950, partitions=()), usb))
-        self.assertEqual([(status, code) for status, code, _ in found],
-                         [("FAIL", ErrorCode.DISK_SEAGATE_FAILED), ("FAIL", DOCTOR_CODE_DISK_NO_HFS_PARTITION)])
+        self.assertCountEqual([(status, code) for status, code, _ in found],
+                              [("FAIL", ErrorCode.DISK_SEAGATE_FAILED), ("FAIL", DOCTOR_CODE_DISK_NO_HFS_PARTITION)])
         self.assertEqual(self.gpt_disks, ["sd1"])
 
     def test_an_apple_hfs_partition_that_has_not_mounted_is_not_offered_a_wipe(self) -> None:
-        self.assertEqual(self.results((disk(partitions=()),), wipe.GptVerdict("apple_hfs", ("apple_hfs",))), [])
+        [(status, code, message)] = self.results((disk(partitions=()),), wipe.GptVerdict("apple_hfs", ("apple_hfs",)))
+        self.assertEqual((status, code), ("FAIL", "internal_disk_not_in_use"))
+        self.assertIn("unplug the device", message)
+        self.assertNotIn("Wipe Internal Disk", message)
 
 
 class WipeDiskOperationTests(unittest.TestCase):

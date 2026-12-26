@@ -254,12 +254,40 @@ extension DoctorCheckPayload {
 
     /// `localNetworkFacts` is looked up only for the block line.
     func localizedMessage(localNetworkFacts: @autoclosure () -> LocalNetworkAppFacts = .empty) -> String {
+        switch details.stringValue(for: "payload_missing") {
+        case "usb_disk"?:
+            if case .object(let values) = details, case .array(let disks)? = values["disks"] {
+                let names = disks.compactMap { disk -> String? in
+                    guard case .string(let name) = disk else { return nil }
+                    return name
+                }
+                return L10n.format("doctor.check.payload_missing_from_disk.usb_disk", names.joined(separator: ", "))
+            }
+        case let why? where ["not_connected", "usb_not_connected", "busy"].contains(why):
+            return L10n.string("doctor.check.payload_missing_from_disk.\(why)")
+        case nil:
+            break
+        default:
+            // The disks do not say why: no cause is named.
+            return L10n.string("doctor.check.payload_missing_from_disk.unknown")
+        }
+        // The disk to replace is the USB one Samba is on.
+        if details.stringValue(for: "samba_disk") == "usb",
+           let line = code.flatMap({ L10n.stringIfPresent("doctor.check.\($0).usb") }) {
+            return line
+        }
         if let problem = DoctorSummary.payloadProblem(code: code) {
             return L10n.string(problem.detailKey)
         }
         switch code {
         case "disk_no_hfs_partition":
-            return L10n.string("doctor.check.disk_no_hfs_partition")
+            // Only the internal disk can be wiped from here.
+            if case .object(let values) = details, values["builtin"] == .bool(true) {
+                return L10n.string("doctor.check.disk_no_hfs_partition")
+            }
+            // One the device could not read may well hold files: no erase.
+            return L10n.string(details.stringValue(for: "gpt_verdict") == "unreadable"
+                ? "doctor.check.disk_no_hfs_partition.usb_unreadable" : "doctor.check.disk_no_hfs_partition.usb")
         // This Mac's settings differ from the device's installed ones: the helper's
         // line gives both values of each; the catalog's names them by their
         // labels in the device's settings.

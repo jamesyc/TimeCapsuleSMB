@@ -537,12 +537,12 @@ struct DeviceDashboardOverviewPresentation: Equatable {
         }
         switch runtimeState.state {
         case .notInstalled:
-            // Installed files missing from every disk, or damaged: say which,
+            // The installed files missing or damaged: say which,
             // and offer Install rather than the generic "not installed" text.
             guard let problem = DoctorSummary.payloadProblem(code: runtimeState.errorCode) else {
                 return runtimeNotInstalledRow()
             }
-            return payloadProblemRow(problem, newDiskAction: .viewCheckup)
+            return payloadProblemRow(problem, otherAction: .viewCheckup)
         case .unknown:
             return runtimeNotInstalledRow()
         case .installing:
@@ -572,13 +572,16 @@ struct DeviceDashboardOverviewPresentation: Equatable {
         case .installFailed, .installInterrupted:
             // Installing again would not help a failing disk: the Checkup
             // says what does.
-            if let code = runtimeState.errorCode, replaceDiskCodes.contains(code) {
+            if let code = runtimeState.errorCode, DoctorSummary.replaceDiskResultCodes.contains(code) {
                 return checkupRow(code: code, action: .runCheckup)
             }
             // A deploy that ended on a damaged rsync: name it, with Install
-            // (or, for one the disk could not read, a Checkup).
-            if let problem = DoctorSummary.payloadProblem(code: runtimeState.errorCode) {
-                return payloadProblemRow(problem, newDiskAction: .runCheckup)
+            // (or, for one the disk could not read, a Checkup). Missing files
+            // name no Erase: the install's error does not say why.
+            let code = runtimeState.errorCode == DoctorSummary.payloadMissingFromDiskResultCode
+                ? DoctorSummary.payloadNotFoundResultCode : runtimeState.errorCode
+            if let problem = DoctorSummary.payloadProblem(code: code) {
+                return payloadProblemRow(problem, otherAction: .runCheckup)
             }
             return DashboardHealthRow(
                 id: "runtime-install-failed",
@@ -609,7 +612,7 @@ struct DeviceDashboardOverviewPresentation: Equatable {
             // A damaged rsync, and nothing else failed: Install is the fix
             // (a new disk for one the disk could not read).
             if let problem = DoctorSummary.payloadProblem(code: runtimeState.errorCode) {
-                return payloadProblemRow(problem, newDiskAction: .viewCheckup)
+                return payloadProblemRow(problem, otherAction: .viewCheckup)
             }
             return DashboardHealthRow(
                 id: "runtime-unhealthy",
@@ -621,17 +624,12 @@ struct DeviceDashboardOverviewPresentation: Equatable {
         }
     }
 
-    /// Disks only a new disk fixes: one that reported errors it could not
-    /// recover from, and a failed Seagate.
-    private static let replaceDiskCodes: Set<String> = [
-        DoctorSummary.diskFailingResultCode, DoctorSummary.diskSeagateFailedResultCode,
-    ]
-
-    /// The causes whose Checkup line the row shows: a disk to replace, a volume
-    /// only in memory or one that will not mount, and what holds the device up
-    /// until it passes or the device restarts (a stuck disk or disk check, or
-    /// too little memory or room for programs).
-    private static let checkupLineCodes = replaceDiskCodes.union([
+    /// The causes whose Checkup line the row shows: a disk to replace, the
+    /// internal disk out, a volume only in memory or one that will not mount,
+    /// and what holds the device up until it passes or the device restarts (a
+    /// stuck disk or disk check, or too little memory or room for programs).
+    private static let checkupLineCodes = DoctorSummary.replaceDiskResultCodes.union(DoctorSummary.internalDiskResultCodes).union([
+        DoctorSummary.diskFailingUsbResultCode,
         DoctorSummary.diskVolumesInMemoryResultCode, DoctorSummary.diskNotMountingResultCode,
         DoctorSummary.diskNotRespondingResultCode, DoctorSummary.diskCheckNotRespondingResultCode,
         DoctorSummary.kernelMemoryLowResultCode, DoctorSummary.deviceCannotStartProgramsResultCode,
@@ -649,19 +647,20 @@ struct DeviceDashboardOverviewPresentation: Equatable {
     }
 
     /// A reinstall fixes it, so the row offers Install; for files the disk
-    /// could not read, a new disk does, which the text explains, and the row
-    /// offers newDiskAction instead (never Install). A damaged or unreadable
+    /// could not read, a new disk does, and for a USB disk that is gone,
+    /// connecting it, which the text explains, and the row offers
+    /// otherAction instead (never Install). A damaged or unreadable
     /// rsync fails the Checkup like anything else, though its text says file
     /// sharing keeps working.
     private static func payloadProblemRow(
-        _ problem: PayloadProblem, newDiskAction: DashboardSecondaryAction
+        _ problem: PayloadProblem, otherAction: DashboardSecondaryAction
     ) -> DashboardHealthRow {
         DashboardHealthRow(
             id: problem.rowID,
             title: DashboardHealthDomain.runtime.title,
             detail: L10n.string(problem.detailKey),
             status: .failed,
-            action: problem.replacesDisk ? newDiskAction : .installUpdate
+            action: problem.installFixes ? .installUpdate : otherAction
         )
     }
 

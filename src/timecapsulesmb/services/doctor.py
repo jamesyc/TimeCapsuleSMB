@@ -87,6 +87,19 @@ def doctor_finished_fields(
         # Each disk MaSt lists, with its SMART status, label and volumes, or
         # why MaSt could not be read, on passing runs too.
         "disk_health": debug_fields.get("disk_health"),
+        # The internal disk's state (device.disk_state), as last looked at, on
+        # passing runs too; None on an AirPort Extreme, without a list of disks
+        # and while something kept it from being read (disk_state.DiskHold).
+        "internal_disk_state": debug_fields.get("internal_disk_state"),
+        # Why the manager found no Samba files to run: "not_connected" (the
+        # volume they were installed on is not listed), "gone" (an install that
+        # names no volume, and no disk has a copy), "busy" (a disk is being
+        # checked or formatted, whatever the manager says of them), "usb_disk"
+        # (the internal disk is out, and a USB disk could take them),
+        # "usb_not_connected" (the USB disk they are on is not listed, and no
+        # other could take them) or "unknown". None when it found them, or
+        # the internal disk is out and no other could take them.
+        "payload_missing_reason": debug_fields.get("payload_missing_reason"),
         # What the manager's log shows of AirPort Utility erases (bytes read,
         # wedges formatted, which gpt rejected), on passing runs too, so "no
         # evidence" can be told from "nothing in memory".

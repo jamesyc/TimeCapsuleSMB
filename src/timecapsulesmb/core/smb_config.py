@@ -151,10 +151,6 @@ def parse_active_share_names(smb_conf: str) -> list[str]:
     return [share.name for share in parse_active_shares(smb_conf)]
 
 
-def parse_active_share_paths(smb_conf: str) -> list[str]:
-    return [share.path for share in parse_active_shares(smb_conf) if share.path]
-
-
 def parse_payload_dir_from_log_file(log_file: str) -> Optional[str]:
     normalized = log_file.strip()
     if not normalized:

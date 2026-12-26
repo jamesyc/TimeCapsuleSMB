@@ -17,7 +17,6 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from timecapsulesmb.app.recovery import cli_steps
-from timecapsulesmb.device.held_up import DISK_CHECK_STALL_WAIT, KERNEL_MEMORY_LOW_MESSAGE
 from timecapsulesmb.cli.runtime import (
     DEVICE_PASSWORD_NONINTERACTIVE_MESSAGE,
     TERMINAL_INPUT_ATTEMPTS,
@@ -57,6 +56,7 @@ from timecapsulesmb.checks.network import PORT_CHECK_TIMEOUT_SECONDS
 from timecapsulesmb.services.credentials import overlay_request_airport_mac, saved_airport_mac
 from timecapsulesmb.services.locate import LocateResult
 from timecapsulesmb.device.acpd import RestartVerdict
+from timecapsulesmb.device.held_up import DISK_CHECK_STALL_WAIT, KERNEL_MEMORY_LOW_MESSAGE
 from tests.release_world import Release, ReleaseWorld
 from tests.reboot_support import DEVICE_AIRPORT_MAC, RecordingCallbacks, acp_password_answer, acp_reading, ssh_off_connect
 

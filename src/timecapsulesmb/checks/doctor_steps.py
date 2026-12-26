@@ -28,6 +28,7 @@ from timecapsulesmb.checks.bonjour import (
 )
 from timecapsulesmb.checks.doctor_debug import _add_remote_service_socket_debug
 from timecapsulesmb.checks.doctor_state import (
+    DOCTOR_STARTUP_WINDOW_SECONDS,
     DirectSmbState,
     DoctorBonjourResult,
     DoctorInputs,
@@ -43,6 +44,19 @@ from timecapsulesmb.checks.doctor_state import (
     DoctorSettingsState,
 )
 from timecapsulesmb.checks import smb as local_smb
+from timecapsulesmb.checks.internal_disk import (
+    DOCTOR_CODE_DISK_CHECK_RUNNING,
+    DOCTOR_CODE_DISK_SMART_FAILING,
+    DOCTOR_CODE_PAYLOAD_MISSING_FROM_DISK,
+    InternalDiskCheck,
+    disk_errors_logged_result,
+    disk_busy,
+    disk_errors_result,
+    disk_name,
+    disk_not_mounting_result,
+    no_volume_result,
+    usb_details,
+)
 from timecapsulesmb.checks.local_tools import check_required_artifacts, check_required_local_tools
 from timecapsulesmb.checks.models import DEVICE_NOT_CHECKED_CODE, DOMAIN_COMPUTER, DOMAIN_DEVICE, CheckResult
 from timecapsulesmb.checks.nsmb_conf import check_nsmb_conf
@@ -106,18 +120,13 @@ from timecapsulesmb.device.compat import render_compatibility_message
 from timecapsulesmb.device.disk_errors import (
     disk_errors_explain,
     disk_errors_in,
-    DISK_FAILING_WAY_OUT,
     disk_check_running_message,
-    disk_failing_message,
-    kernel_evidence,
+    kernel_evidence_by_disk,
     read_disk_errors_conn,
     read_disk_inventory_conn,
 )
+from timecapsulesmb.device.disk_state import DiskHold
 from timecapsulesmb.device.wipe import (
-    SEAGATE_FAILED_GUIDE_URL,
-    SEAGATE_FAILED_MESSAGE,
-    decimal_size,
-    gpt_verdict_description,
     in_memory_volume_message,
     read_gpt_verdict_conn,
     read_in_memory_volumes_conn,
@@ -125,9 +134,7 @@ from timecapsulesmb.device.wipe import (
 from timecapsulesmb.device.storage import (
     MaStDiskSnapshot,
     diskd_rpc_status_conn,
-    disk_size_misreported,
     read_mast_conn,
-    seagate_disk_failed,
 )
 from timecapsulesmb.device.migration_jobs import find_legacy_databases, probe_migration_activity
 from timecapsulesmb.device import acpd, dhcp6_release
@@ -195,7 +202,9 @@ from timecapsulesmb.device.probe import (
     probe_managed_smbd_conn,
     manager_payload_problems,
     probe_manager_startup_age_conn,
+    DISK_PAYLOAD_MISSING,
     DISK_PAYLOAD_PROBLEMS,
+    DiskPayloadProblem,
     ManagerStartupAgeProbeResult,
     ManagerVerdicts,
     probe_remote_runtime_naming_identity_conn,
@@ -315,25 +324,6 @@ DOCTOR_CODE_RUNTIME_NOT_STARTED = "runtime_not_started"
 DOCTOR_CODE_METADATA_MIGRATION_IN_PROGRESS = "metadata_migration_in_progress"
 # A legacy xattr.tdb that a deploy has not finished migrating.
 DOCTOR_CODE_LEGACY_METADATA_PENDING = "legacy_metadata_pending"
-DOCTOR_CODE_PAYLOAD_MISSING_FROM_DISK = "payload_missing_from_disk"
-# The manager's title says a disk MaSt lists has not mounted for 10 minutes
-# and no other holds the Samba files, so Samba is off: Apple's diskd can hang
-# on a disk that stopped answering, which a restart clears; a damaged volume
-# diskd will not mount needs Disk Repair.
-DOCTOR_CODE_DISK_NOT_MOUNTING = "disk_not_mounting"
-# A disk checker is running (processes.disk_jobs_running), as a Disk Repair
-# that went on after its session ended: the volume it checks stays unmounted
-# until it finishes, which explains a missing volume in the same Checkup.
-DOCTOR_CODE_DISK_CHECK_RUNNING = "disk_check_running"
-DISK_NOT_MOUNTING_MESSAGE = (
-    "a disk on the device will not mount, so file sharing and Time Machine are off; restart the device, "
-    "unplugging it for 10 seconds if it does not come back. If the disk still does not mount, run "
-    '"Disk Repair" in the macOS app, or tcapsule fsck from the command line; if this keeps happening, '
-    "the disk may need replacing"
-)
-# A disk's own SMART check says it is failing. Samba still serves, so it is a
-# warning, as AirPort Utility's amber status is.
-DOCTOR_CODE_DISK_SMART_FAILING = "disk_smart_failing"
 # Samba is writing a level 10 log to the data disk. It still serves, so the app
 # keeps the runtime verified, as for a failing SMART status.
 DOCTOR_CODE_DEBUG_LOGGING_ON = "debug_logging_on"
@@ -345,23 +335,10 @@ DOCTOR_CODE_SETTINGS_NOT_APPLIED = "settings_not_applied"
 # this Mac still sees it after asking for a recheck (_recheck_stale_adisk).
 DOCTOR_CODE_ADISK_ADVERTISES_AFP = "adisk_advertises_afp"
 DOCTOR_CODE_ADISK_ADVERTISES_SMB_ONLY = "adisk_advertises_smb_only"
-# This boot's kernel disk errors (device.disk_errors) while Samba still
-# serves: the disk may be failing, but file sharing works, so a warning that
-# says to copy the files off. A restart clears the lines, and the failing-disk
-# preflight says to run Checkup afterwards to see whether they come back. One
-# code per disk MaSt names, as the app shows a fixed sentence for each.
-# Samba serves, so the app keeps the runtime verified, as for SMART.
-DOCTOR_CODE_DISK_ERRORS_LOGGED = "disk_errors_logged"
-DOCTOR_CODE_DISK_ERRORS_LOGGED_INTERNAL = "disk_errors_logged_internal"
-DOCTOR_CODE_DISK_ERRORS_LOGGED_USB = "disk_errors_logged_usb"
 # Any other disk: its SMART status, or that it reports none, and its space.
 DOCTOR_CODE_DISK_INFO = "disk_info"
 # INFO, not WARN: a WARN would mark the runtime unverified in the app.
 DOCTOR_CODE_DISK_INFO_UNAVAILABLE = "disk_info_unavailable"
-# No disk has an HFS volume: a disk holds a table or a format the device
-# cannot use (Wipe Internal Disk formats the internal one). A failed Seagate
-# and another misreported size use their ErrorCode.
-DOCTOR_CODE_DISK_NO_HFS_PARTITION = "disk_no_hfs_partition"
 DOCTOR_CODE_HOSTNAME_WAITING = "hostname_waiting"
 DOCTOR_CODE_HOSTNAME_UNMAPPED = "hostname_unmapped"
 # This computer is only on networks where the device does not share its disks
@@ -402,7 +379,6 @@ SMB_LOGIN_REJECTED_TOKENS = ("NT_STATUS_LOGON_FAILURE", "NT_STATUS_WRONG_PASSWOR
 # EHOSTUNREACH.
 SMB_LOCAL_ROUTE_FAILURE_TOKENS = ("NT_STATUS_HOST_UNREACHABLE", "No route to host")
 DOCTOR_PAYLOAD_MISSING_FROM_DISK_MESSAGE = "active smb.conf xattr_tdb:file parent is missing"
-DOCTOR_STARTUP_WINDOW_SECONDS = 180
 
 
 def cannot_start_programs_result(exc: SshCannotForkError) -> CheckResult:
@@ -2717,10 +2693,40 @@ def _stuck_list(stuck: Iterable[StuckProcess], more: str = "") -> str:
     return "; ".join(process.describe() for process in stuck) + more
 
 
-# The codes of _held_up_result for stuck processes: a verdict whose restart
-# comes before the disk-not-mounting and diskd handoff verdicts.
-_STALL_RESULT_CODES = (ErrorCode.DISK_NOT_RESPONDING, ErrorCode.KERNEL_MEMORY_LOW)
+# The codes of _held_up_result for stuck processes, and Apple's diskd stuck on
+# ACPd: a verdict whose restart comes before the disk-not-mounting and diskd
+# handoff verdicts.
+_STALL_RESULT_CODES = (ErrorCode.DISK_NOT_RESPONDING, ErrorCode.KERNEL_MEMORY_LOW, ErrorCode.DISKD_STUCK)
 AFTER_DISK_WORK = "Once the device has finished its work on the disk, "
+
+
+def _disk_hold(
+    processes: ProcessSnapshotState, manager: ManagerStartupAgeProbeResult | None, sink: DoctorSink,
+) -> DiskHold | None:
+    """Why no disk is read and nothing advised about one now, the strongest
+    first (disk_state.DiskHold): what the lines so far and the manager's title
+    say. Each has its own line; the handoff's comes after the startup wait
+    (_doctor_check_diskd_handoff)."""
+    if sink.told(*_STALL_RESULT_CODES):
+        return "stuck"
+    if sink.told(ErrorCode.DISK_VOLUMES_IN_MEMORY):
+        return "in_memory"
+    if disk_busy(sink):
+        return "busy"
+    if not processes.complete:
+        return "unseen"
+    return "diskd" if _diskd_waits(manager) else None
+
+
+def _diskd_waits(manager: ManagerStartupAgeProbeResult | None) -> bool:
+    return manager is not None and manager.handoff is not None and not manager.handoff.ready
+
+
+def _disk_must_stay(sink: DoctorSink) -> bool:
+    """A restart, or taking a failing disk out of the device, would cut off a
+    check or a format, or lose a volume that exists only until the next
+    restart. Each has its own line, which comes first."""
+    return disk_busy(sink) or sink.told(ErrorCode.DISK_VOLUMES_IN_MEMORY)
 
 
 def _add_process_list_unreadable(sink: DoctorSink) -> None:
@@ -2872,7 +2878,9 @@ def _doctor_check_apple_acpd(
     on diskd, which waits for the disk), so that silence is not blamed on
     ACPd: the disk's verdict says it, from the stuck-process step, or from a
     second listing here when ACPd's slow reads let a disk process pass the
-    stall threshold after the first.
+    stall threshold after the first. A disk check or a format that runs may
+    explain it the same way, and an unplug for an ACPd broken beside one waits
+    until it has finished.
     An ACPd that is gone, or Apple's diskd stuck on it, while Samba is off
     (AcpdProblem.sharing_off) is the whole verdict: without it the manager
     reads no disk and no setting, so every check after it would only restate
@@ -2910,13 +2918,30 @@ def _doctor_check_apple_acpd(
             if sink.debug_fields is not None:
                 sink.debug_fields["remote_process_snapshot_after_acpd"] = limit_remote_log_tail(listing.rstrip())
             held = replace(held, disk_check=True)
-            sink.add(_held_up_result(held, held.stalls, _stuck_details(held.stalls) if held.stalls else None))
+            sink.add(_held_up_result(held, held.stalls, _stuck_details(held.stalls) if held.stalls else None,
+                                     disk_work=disk_busy(sink)))
             if held.cannot_fork:
                 return StepDecision(stop=True)
             disk_stalls = held.stalls
+    busy = disk_busy(sink)
     if disk_stalls:
         problems = [problem for problem in problems if problem.code not in acpd.DISK_STALL_PROBLEMS]
+    explained = False
     for problem in problems:
+        # Whichever of these it is, the disk work may explain it, so it is said
+        # once. Not a held release, whose cause was seen.
+        if (busy and problem.code in acpd.DISK_STALL_PROBLEMS
+                and problem.error_code != ErrorCode.ACPD_RELEASE_HELD):
+            if explained:
+                continue
+            explained = True
+            sink.add(CheckResult(
+                "FAIL", "Apple's AirPort service on the device does not answer, which its work on the disk may explain; "
+                "run Checkup again once that finishes",
+                {"code": acpd.APPLE_ACPD_BROKEN_CODE, "acpd_problem": problem.code, "acpd_gone": False,
+                 **problem.details},
+            ))
+            continue
         if problem.error_code == ErrorCode.DISKD_STUCK:
             # Not ACPd's own problem, and no slow link explains it: its own
             # code. Only an unplug ends it; Activate starts the runtime after.
@@ -2932,8 +2957,9 @@ def _doctor_check_apple_acpd(
             ))
             continue
         # A problem a slow link can also cause puts the unplug after the link.
-        fix = (f"If the connection to the device is not slow, {acpd.ACPD_FIX[0].lower()}{acpd.ACPD_FIX[1:]}"
-               if problem.sentence else acpd.ACPD_FIX)
+        unplug = f"{acpd.ACPD_FIX[0].lower()}{acpd.ACPD_FIX[1:]}"
+        fix = (f"If the connection to the device is not slow, {unplug}" if problem.sentence
+               else f"{AFTER_DISK_WORK}{unplug}" if busy else acpd.ACPD_FIX)
         message = f"{acpd.problem_message(problem, note=problem.note)} {fix}, then check again"
         if problem.gone:
             message = f"{message}. {ACPD_GONE_ACTIVATE_NOTE}"
@@ -3002,6 +3028,11 @@ def _doctor_check_running_migration(target: DoctorTarget, remote: RemoteAccess, 
     return StepDecision(stop=True)
 
 
+def _flash_unread_result(what: str, exc: Exception, sink: DoctorSink) -> CheckResult:
+    fix = "run Checkup again" if _disk_must_stay(sink) else "reboot the device and rerun doctor"
+    return CheckResult("FAIL", f"deployed payload {what} probe failed; {fix}: {exc}")
+
+
 def _doctor_check_deployed_config(target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> StepDecision:
     if not remote.remote_checks_enabled:
         return StepDecision()
@@ -3011,7 +3042,7 @@ def _doctor_check_deployed_config(target: DoctorTarget, remote: RemoteAccess, si
     except (SshCannotForkError, SshConnectionLostError):
         raise
     except Exception as e:
-        sink.add(CheckResult("FAIL", f"deployed payload config probe failed; reboot the device and rerun doctor: {e}"))
+        sink.add(_flash_unread_result("config", e, sink))
         return StepDecision(stop=True)
 
     if sink.debug_fields is not None:
@@ -3041,7 +3072,7 @@ def _doctor_check_deployed_version(target: DoctorTarget, remote: RemoteAccess, s
     except (SshCannotForkError, SshConnectionLostError):
         raise
     except Exception as e:
-        sink.add(CheckResult("FAIL", f"deployed payload version probe failed; reboot the device and rerun doctor: {e}"))
+        sink.add(_flash_unread_result("version", e, sink))
         return DeployedVersionDecision(stop=True)
 
     if sink.debug_fields is not None:
@@ -3137,7 +3168,9 @@ def _doctor_settings_state(inputs: DoctorInputs, deployed: DeployedVersionDecisi
     return DoctorSettingsState(afp=afp)
 
 
-def _doctor_check_runtime_ram_root(target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> StepDecision:
+def _doctor_check_runtime_ram_root(
+    target: DoctorTarget, remote: RemoteAccess, internal: InternalDiskCheck, sink: DoctorSink,
+) -> StepDecision:
     if not remote.remote_checks_enabled:
         return StepDecision()
 
@@ -3150,13 +3183,11 @@ def _doctor_check_runtime_ram_root(target: DoctorTarget, remote: RemoteAccess, s
         return StepDecision(stop=True)
 
     if not runtime_ram_root_present:
-        sink.add(
-            CheckResult(
-                "FAIL",
-                f"managed runtime directory {RUNTIME_RAM_ROOT} is missing; run deploy or activate to start the managed runtime",
-                details={"code": DOCTOR_CODE_RUNTIME_NOT_STARTED},
-            )
-        )
+        internal.tell(internal.samba_off_result() or CheckResult(
+            "FAIL",
+            f"managed runtime directory {RUNTIME_RAM_ROOT} is missing; run deploy or activate to start the managed runtime",
+            details={"code": DOCTOR_CODE_RUNTIME_NOT_STARTED},
+        ))
         return StepDecision(stop=True)
 
     sink.add(CheckResult("PASS", f"managed runtime directory {RUNTIME_RAM_ROOT} exists"))
@@ -3216,12 +3247,36 @@ def _doctor_manager_starting(manager: ManagerStartupAgeProbeResult | None) -> bo
     return age is not None and age < DOCTOR_STARTUP_WINDOW_SECONDS
 
 
-def _doctor_check_diskd_handoff(
+def _doctor_refresh_diskd_handoff(
     target: DoctorTarget, remote: RemoteAccess, manager: ManagerStartupAgeProbeResult | None, sink: DoctorSink,
-) -> None:
+) -> ManagerStartupAgeProbeResult | None:
+    """The manager read again when its handoff was still pending before the
+    startup wait, which it may have finished in: whether the disks are the
+    manager's to mount decides what an unmounted volume says. The title's
+    verdicts stay those the wait ended with."""
+    if manager is None or manager.handoff is None or manager.handoff.ready or not remote.remote_checks_enabled:
+        return manager
+    try:
+        fresh = probe_manager_startup_age_conn(target.connection)
+    except Exception as e:
+        if sink.debug_fields is not None:
+            sink.debug_fields["diskd_handoff_error"] = f"{type(e).__name__}: {e}"
+        fresh = manager
+    if not fresh.answered:
+        fresh = manager
+    if sink.debug_fields is not None:
+        sink.debug_fields["diskd_handoff"] = (
+            fresh.handoff.detail if fresh.handoff is not None else "no readable diskd= word")
+        # This manager's TERM of a stock diskd and the acpd reads after it
+        # (README F19): a device wedged by the TERM reaches Checkup first.
+        sink.debug_fields.update(handoff_log_fields(fresh.handoff_log, fresh.started_monotonic_s))
+    return replace(fresh, payload_problems=manager.payload_problems, listener_waits=manager.listener_waits)
+
+
+def _doctor_check_diskd_handoff(manager: ManagerStartupAgeProbeResult | None, sink: DoctorSink) -> None:
     """The manager has not taken over the disks from Apple's diskd, so file
-    sharing waits (build/native/README.md, "Disk owner handoff"). Read after
-    the startup wait, which the handoff may have finished in. A process stuck
+    sharing waits (build/native/README.md, "Disk owner handoff"). `manager` is
+    the reading after the startup wait. A process stuck
     on the disk, which _doctor_check_stuck_processes reported first, is the
     better explanation: Apple's disk work waits on it, so nothing is added.
     So is a broken ACPd, which _doctor_check_apple_acpd reported first: its
@@ -3234,147 +3289,175 @@ def _doctor_check_diskd_handoff(
     to report. A DHCPv6 release that holds ACPd's listener
     (acpd_release_held) is no better explanation, so both are said, and their
     advice agrees: the install that stops the release restarts the device."""
-    if manager is None or manager.handoff is None or manager.handoff.ready or not remote.remote_checks_enabled:
-        return
-    try:
-        fresh = probe_manager_startup_age_conn(target.connection)
-    except Exception as e:
-        if sink.debug_fields is not None:
-            sink.debug_fields["diskd_handoff_error"] = f"{type(e).__name__}: {e}"
-        fresh = manager
-    handoff = fresh.handoff
-    if sink.debug_fields is not None:
-        sink.debug_fields["diskd_handoff"] = handoff.detail if handoff is not None else "no readable diskd= word"
-        # This manager's TERM of a stock diskd and the acpd reads after it
-        # (README F19): a device wedged by the TERM reaches Checkup first.
-        sink.debug_fields.update(handoff_log_fields(fresh.handoff_log, fresh.started_monotonic_s))
-    verdict = handoff.verdict(fresh.now_monotonic_ms) if handoff is not None else None
-    if verdict is None or any(
-            result.details.get("code") in (*_STALL_RESULT_CODES, ErrorCode.DISK_FAILING,
-                                           acpd.APPLE_ACPD_BROKEN_CODE, ErrorCode.DISKD_STUCK)
-            for result in sink.results):
+    handoff = manager.handoff if manager is not None else None
+    verdict = handoff.verdict(manager.now_monotonic_ms) if manager is not None and handoff is not None else None
+    if handoff is None or verdict is None or sink.told(
+            *_STALL_RESULT_CODES, acpd.APPLE_ACPD_BROKEN_CODE):
         return
     code, message = verdict
     sink.add(CheckResult("FAIL", message, {"code": code, "diskd_handoff": handoff.detail}))
 
 
+def _doctor_look_at_internal_disk(
+    internal: InternalDiskCheck, disks: tuple[MaStDiskSnapshot, ...] | None,
+    manager: ManagerStartupAgeProbeResult | None, processes: ProcessSnapshotState, sink: DoctorSink, *,
+    window_over: bool | None = None,
+) -> None:
+    internal.look(disks, manager, hold=_disk_hold(processes, manager, sink), window_over=window_over)
+
+
 def _doctor_check_disk_payload(
-    manager: ManagerStartupAgeProbeResult | None, sink: DoctorSink, *, final: bool = True,
+    manager: ManagerStartupAgeProbeResult | None, internal: InternalDiskCheck, sink: DoctorSink, *, final: bool = True,
 ) -> StepDecision:
-    """The manager found no payload on any disk, a damaged one, or one the
+    """The manager found no payload on its volume, a damaged one, or one the
     disk could not read: Samba stays off until a reinstall or, for the last,
-    a new disk, so this is the whole verdict. Before the startup wait (final
-    False), files the disk could not read wait for it: the manager reads them
-    again within seconds and may clear the verdict (ManagerVerdicts.lasting)."""
+    a new disk, so this is the whole verdict. So is a disk of Samba's that is
+    gone or cannot be used, of which the manager says nothing beside no other
+    volume it can use (InternalDiskCheck.samba_off_result). Before the startup
+    wait (final False), files the disk could not read wait for it: the manager
+    reads them again within seconds and may clear the verdict
+    (ManagerVerdicts.lasting)."""
     verdicts = ManagerVerdicts(manager.payload_problems if manager is not None else ())
     problem = (verdicts if final else verdicts.lasting()).samba_off
     if problem is None:
-        return StepDecision()
-    if problem.code == DOCTOR_CODE_PAYLOAD_MISSING_FROM_DISK and any(
-            result.details.get("code") == ErrorCode.DISK_VOLUMES_IN_MEMORY for result in sink.results):
-        # An erase left the volumes only in memory: Install would stop on
-        # them, and their FAIL says what fixes it.
+        samba_off = internal.samba_off_result()
+        if samba_off is None:
+            return StepDecision()
+        internal.report()
+        internal.tell(samba_off)
         return StepDecision(stop=True)
-    sink.add(CheckResult("FAIL", problem.message, details={"code": problem.code}))
+    if (problem == DISK_PAYLOAD_MISSING or problem.replaces_disk) and sink.told(ErrorCode.DISK_VOLUMES_IN_MEMORY):
+        # An erase left the volumes only in memory: Install would stop on
+        # them, taking the disk out would lose them, and their FAIL says what
+        # fixes it.
+        return StepDecision(stop=True)
+    busy = internal.work_explains(problem)
+    if problem == DISK_PAYLOAD_MISSING or busy:
+        if internal.hold == "diskd" and _diskd_waits(manager):
+            # The manager's last list of the disks may be an empty one: the
+            # handoff's own line says why file sharing waits.
+            return StepDecision()
+        # An internal disk that is out explains it, so its line comes first.
+        internal.report()
+        missing = internal.missing_payload_result(busy=busy)
+        if missing is not None:
+            internal.tell(missing)
+    else:
+        sink.add(_payload_problem_result(problem, internal))
     return StepDecision(stop=True)
 
 
-def _doctor_disk_failing_reported(sink: DoctorSink) -> bool:
-    return any(result.details.get("code") == ErrorCode.DISK_FAILING for result in sink.results)
+def _payload_problem_result(problem: DiskPayloadProblem, internal: InternalDiskCheck) -> CheckResult:
+    usb = internal.samba_on_usb
+    return CheckResult("FAIL", problem.usb_message if usb else problem.message,
+                       details={"code": problem.code, **usb_details(usb and problem.replaces_disk)})
 
 
-def _doctor_report_disk_errors(errors: tuple[str, ...], sink: DoctorSink) -> None:
-    sink.add(CheckResult(
-        "FAIL", f"{disk_failing_message(errors)} {DISK_FAILING_WAY_OUT}", details={"code": ErrorCode.DISK_FAILING},
-    ))
+def _doctor_report_disk_errors(errors: tuple[str, ...], internal: InternalDiskCheck | None, sink: DoctorSink) -> None:
+    sink.add(disk_errors_result(errors, usb=internal is not None and internal.samba_on_usb))
     if sink.debug_fields is not None:
         sink.debug_fields["disk_error_lines"] = list(errors[-5:])
 
 
 def _doctor_check_disk_errors_under_verdict(
-    target: DoctorTarget, remote: RemoteAccess, manager: ManagerStartupAgeProbeResult | None, sink: DoctorSink,
+    target: DoctorTarget, remote: RemoteAccess, manager: ManagerStartupAgeProbeResult | None,
+    internal: InternalDiskCheck, sink: DoctorSink,
 ) -> StepDecision:
     """The manager keeps Samba off (a payload verdict, or a disk that will not
-    mount): this boot's disk errors, when they explain it, are the cause and
-    come first. They replace a payload verdict, whose fix (a reinstall) the
-    disk would undo; a disk that will not mount still says to restart."""
-    if manager is None or not remote.remote_checks_enabled or _doctor_disk_failing_reported(sink):
+    mount), or the device cannot write to Samba's USB disk: this boot's errors
+    of Samba's disk, when they explain it, are the cause and the whole verdict.
+    They replace a payload verdict, whose fix (a reinstall) the disk would undo,
+    and a disk that will not mount or is read-only, whose restart and Disk
+    Repair could cost the files on a failing one."""
+    if manager is None or not remote.remote_checks_enabled or sink.told(ErrorCode.DISK_FAILING) or _disk_must_stay(sink):
+        return StepDecision()
+    if internal.usb_unplugged:
+        # Disconnecting a disk in use logs errors too: connecting it again
+        # comes first (_doctor_check_disk_payload).
         return StepDecision()
     problems = tuple(problem for problem in manager.payload_problems if problem.samba_off)
-    if not problems and manager.unmounted_since is None:
+    if not problems and manager.unmounted_since is None and internal.usb_fault is None:
         return StepDecision()
-    errors = read_disk_errors_conn(target.connection)
+    errors = internal.install_errors(read_disk_errors_conn(target.connection))
     if not disk_errors_explain(errors, problems):
         return StepDecision()
-    _doctor_report_disk_errors(errors, sink)
-    return StepDecision(stop=bool(problems))
+    _doctor_report_disk_errors(errors, internal, sink)
+    return StepDecision(stop=True)
 
 
 def _doctor_check_disk_errors_after_failure(
-    target: DoctorTarget, remote: RemoteAccess, manager: ManagerStartupAgeProbeResult | None, sink: DoctorSink,
-    *, samba_serving: bool,
+    target: DoctorTarget, remote: RemoteAccess, manager: ManagerStartupAgeProbeResult | None,
+    internal: InternalDiskCheck | None, sink: DoctorSink, *, samba_serving: bool,
 ) -> None:
     """A run that failed without a manager verdict, as when diskd keeps
-    exiting before anything is staged: this boot's disk errors say why Samba
-    is off. A run that failed for another reason while Samba serves (this
-    Mac's network, its smbclient) is not blamed on them. The kernel lines a
-    disk-failure probe already read are reused."""
-    if samba_serving or not sink.fatal() or not remote.remote_checks_enabled or _doctor_disk_failing_reported(sink):
+    exiting before anything is staged: this boot's errors of Samba's disk say
+    why it is off (every disk's without `internal`, when ACPd is gone). A run
+    that failed for another reason while Samba serves (this Mac's network, its
+    smbclient) is not blamed on them. The kernel lines a disk-failure probe
+    already read are reused."""
+    if (samba_serving or not sink.fatal() or not remote.remote_checks_enabled
+            or sink.told(ErrorCode.DISK_FAILING) or _disk_must_stay(sink)):
         return
     read = (sink.debug_fields or {}).get("remote_kernel_disk_messages")
     errors = disk_errors_in(read) if isinstance(read, str) else read_disk_errors_conn(target.connection)
+    if internal is not None:
+        errors = internal.install_errors(errors)
     if disk_errors_explain(errors, manager.payload_problems if manager is not None else ()):
-        _doctor_report_disk_errors(errors, sink)
+        _doctor_report_disk_errors(errors, internal, sink)
 
 
-_DISK_ERRORS_LOGGED = {
-    "internal": (DOCTOR_CODE_DISK_ERRORS_LOGGED_INTERNAL, "The internal disk"),
-    "usb": (DOCTOR_CODE_DISK_ERRORS_LOGGED_USB, "A USB disk on the device"),
-    "unknown": (DOCTOR_CODE_DISK_ERRORS_LOGGED, "The device's disk"),
-}
-
-
-def _doctor_check_disk_errors_while_serving(
-    target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink, *, samba_serving: bool,
-) -> None:
-    """Samba serves, yet the disk reported errors this boot that it could not
-    recover from: a warning naming the disk (MaSt's inventory says whose lines
-    they are; unread, it stays "the device's disk"). A disk already reported
-    as failing is not reported twice. The kernel lines a disk-failure probe
-    already read are reused; MaSt is read only when there are lines, and not
-    beside an ACPd already reported broken, which would only wait it out."""
-    if not samba_serving or not remote.remote_checks_enabled or _doctor_disk_failing_reported(sink):
+def _doctor_check_disk_errors_logged(target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> None:
+    """Errors this boot that a disk could not recover from and that made no
+    verdict, since Samba serves or does not run from that disk: a warning for
+    the internal disk and one for the others (MaSt's inventory says whose lines
+    they are; unread, it stays "the device's disk"). A disk already reported as failing, by its own
+    SMART check too, or as failed, is not reported twice. The kernel lines a disk-failure
+    probe already read are reused; MaSt is read only when there are lines, and
+    not beside an ACPd already reported broken, which would only wait it
+    out."""
+    if not remote.remote_checks_enabled or sink.told(ErrorCode.DISK_FAILING):
         return
     read = (sink.debug_fields or {}).get("remote_kernel_disk_messages")
     errors = disk_errors_in(read) if isinstance(read, str) else read_disk_errors_conn(target.connection)
     if not errors:
         return
-    acpd_broken = any(result.details.get("code") == acpd.APPLE_ACPD_BROKEN_CODE for result in sink.results)
-    evidence = kernel_evidence(errors, disks=None if acpd_broken else read_disk_inventory_conn(target.connection))
-    code, subject = _DISK_ERRORS_LOGGED[evidence.disk]
-    seen = evidence.text.replace("from (", "from this boot (", 1)
-    sink.add(CheckResult(
-        "WARN",
-        f"{subject} {seen}, so it may be failing. File sharing still works for now. Copy off the files you need.",
-        details={"code": code},
-    ))
+    acpd_broken = sink.told(acpd.APPLE_ACPD_BROKEN_CODE)
+    logged = kernel_evidence_by_disk(
+        errors, disks=None if acpd_broken else read_disk_inventory_conn(target.connection))
+    internal_told = sink.told(ErrorCode.DISK_SEAGATE_FAILED) or any(
+        result.details.get("code") == DOCTOR_CODE_DISK_SMART_FAILING and result.details.get("builtin")
+        for result in sink.results)
+    for evidence in logged:
+        if not (internal_told and evidence.disk == "internal"):
+            sink.add(disk_errors_logged_result(evidence))
     if sink.debug_fields is not None:
-        sink.debug_fields["disk_errors_logged_disk"] = evidence.disk
+        sink.debug_fields["disk_errors_logged_disk"] = ",".join(evidence.disk for evidence in logged)
         sink.debug_fields["disk_error_lines"] = list(errors[-5:])
 
 
-def _doctor_check_disk_mounting(manager: ManagerStartupAgeProbeResult | None, sink: DoctorSink) -> StepDecision:
-    """A disk has not mounted for 10 minutes and no other holds the Samba
-    files: file sharing is off until a restart, so this is the whole verdict;
-    what follows only restates it. A disk already reported as not responding,
-    or a process waiting for kernel memory (_held_up_result), comes first: this
-    one's Disk Repair refuses to start beside either, and that verdict's
-    restart is the way out to follow."""
+def _doctor_check_disk_mounting(
+    manager: ManagerStartupAgeProbeResult | None, internal: InternalDiskCheck, sink: DoctorSink,
+) -> StepDecision:
+    """A disk has kept Samba off for 10 minutes by not mounting
+    (DOCTOR_CODE_DISK_NOT_MOUNTING): file sharing is off until a restart, so
+    this is the whole verdict; what follows only restates it. A disk already
+    reported as not responding, or a process waiting for kernel memory
+    (_held_up_result), comes first: this one's Disk Repair refuses to start
+    beside either, and that verdict's restart is the way out to follow. Volumes
+    that exist only in memory were reported too, and this one's restart would
+    destroy them. A disk being checked or formatted is unmounted meanwhile, so
+    that is all it says. When it is the internal disk, its own line says it, or
+    that the disk is failing (InternalDiskCheck.report)."""
     if manager is None or manager.unmounted_since is None:
         return StepDecision()
-    if any(result.details.get("code") in _STALL_RESULT_CODES for result in sink.results):
-        return StepDecision(stop=True)
-    sink.add(CheckResult("FAIL", DISK_NOT_MOUNTING_MESSAGE, details={"code": DOCTOR_CODE_DISK_NOT_MOUNTING}))
+    if not sink.told(*_STALL_RESULT_CODES, ErrorCode.DISK_VOLUMES_IN_MEMORY):
+        internal.report()
+        if disk_busy(sink):
+            verdict = internal.missing_payload_result(busy=True)
+        else:
+            verdict = None if internal.does_not_mount else disk_not_mounting_result()
+        if verdict is not None:
+            internal.tell(verdict)
     return StepDecision(stop=True)
 
 
@@ -3393,7 +3476,7 @@ def _disk_health_result(disk: MaStDiskSnapshot) -> CheckResult:
     AirPort Utility shows) and the space on each of its volumes, whatever
     their format. Only `builtin` marks the internal disk: it is sd0 on
     NetBSD 4, where a USB disk is sd0 on NetBSD 6."""
-    name = _disk_name(disk)
+    name = disk_name(disk)
     volumes = "; ".join(
         f"{partition.name or partition.device}: {_decimal_size(partition.used_mib)} used, "
         f"{_decimal_size(partition.free_mib)} free of {_decimal_size(partition.size_mib)}"
@@ -3431,14 +3514,15 @@ def _acpd_silent(sink: DoctorSink) -> bool:
 
 
 def _doctor_check_disk_health(
-    target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink,
-) -> tuple[MaStDiskSnapshot, ...]:
+    target: DoctorTarget, remote: RemoteAccess, processes: ProcessSnapshotState, sink: DoctorSink,
+) -> tuple[MaStDiskSnapshot, ...] | None:
     """Each disk's SMART verdict and space from MaSt, which never wakes a
     sleeping disk, so it runs on every check, even when what follows stops
     early. An ACPd the check before found silent is not asked: acp would
-    wait out the read's timeout to say the same. Returns the disks it read."""
+    wait out the read's timeout to say the same. Returns the disks, None when
+    the device gave no list."""
     if not remote.remote_checks_enabled:
-        return ()
+        return None
     listed: tuple[MaStDiskSnapshot, ...] | None = None
     reason = ACPD_SILENT_REASON
     if not _acpd_silent(sink):
@@ -3463,23 +3547,23 @@ def _doctor_check_disk_health(
     for disk in disks:
         sink.add(_disk_health_result(disk))
     serving = any(partition.format == "hfs" for disk in disks for partition in disk.partitions)
-    _doctor_check_seagate_failed(disks, serving, sink)
     if serving:
         _doctor_check_in_memory_volumes(target, disks, sink)
-    elif disks:
-        _doctor_check_disks_without_hfs(target, disks, sink)
-    return disks
+    # The table is read from the disk itself, whatever Apple's diskd is doing.
+    elif _disk_hold(processes, None, sink) is None:
+        _doctor_check_usb_disks(target, disks, sink)
+    return listed
 
 
 def _doctor_check_legacy_metadata(
-    target: DoctorTarget, remote: RemoteAccess, disks: tuple[MaStDiskSnapshot, ...], sink: DoctorSink,
+    target: DoctorTarget, remote: RemoteAccess, disks: tuple[MaStDiskSnapshot, ...] | None, sink: DoctorSink,
 ) -> None:
     """A legacy Samba database still on a mounted volume holds metadata no
     deploy has migrated yet. INFO, not a warning: a disk that held some of its
     rows may be gone for good, and Samba works without it."""
     if not remote.remote_checks_enabled:
         return
-    roots = [f"/Volumes/{partition.device}" for disk in disks for partition in disk.partitions
+    roots = [f"/Volumes/{partition.device}" for disk in disks or () for partition in disk.partitions
              if partition.format == "hfs"]
     try:
         found = find_legacy_databases(target.connection, roots)
@@ -3523,62 +3607,19 @@ def _doctor_check_in_memory_volumes(target: DoctorTarget, disks: tuple[MaStDiskS
         ))
 
 
-def _disk_name(disk: MaStDiskSnapshot) -> str:
-    return f"{disk.label or disk.device} ({'internal' if disk.builtin else 'USB'})"
-
-
-def _doctor_check_seagate_failed(disks: tuple[MaStDiskSnapshot, ...], serving: bool, sink: DoctorSink) -> None:
-    """A failed Seagate internal disk (device.storage.seagate_disk_failed),
-    whatever the other disks hold: FAIL when no disk has an HFS volume (deploy
-    stops on it too), WARN when a USB disk serves in its place, since nothing
-    else would ever name the dead disk."""
+def _doctor_check_usb_disks(target: DoctorTarget, disks: tuple[MaStDiskSnapshot, ...], sink: DoctorSink) -> None:
+    """Why no USB disk has a volume Samba can use, when no disk has one:
+    Install stops on it too. The internal disk is checks.internal_disk's. Not
+    while a disk is being checked or formatted, which may be this one, or
+    while no disk can be read (_disk_hold)."""
     for disk in disks:
-        if not seagate_disk_failed(disk):
+        if disk.builtin:
             continue
-        sink.add(CheckResult(
-            "WARN" if serving else "FAIL",
-            f"{SEAGATE_FAILED_MESSAGE} Restarting or reinstalling will not fix it. If you need its files, do not "
-            "erase the disk: a data recovery service may be able to get them back. Otherwise replace the disk "
-            f"(replacement guide: {SEAGATE_FAILED_GUIDE_URL})",
-            details={"code": ErrorCode.DISK_SEAGATE_FAILED, "disk": disk.device, "builtin": disk.builtin,
-                     "size_mib": disk.size_mib, "model": disk.model},
-        ))
-
-
-def _doctor_check_disks_without_hfs(target: DoctorTarget, disks: tuple[MaStDiskSnapshot, ...], sink: DoctorSink) -> None:
-    """Why no disk has an HFS volume, the way deploy explains it
-    (services.deploy.mast_no_volume_error): the internal disk reporting the
-    wrong size, or what `gpt show` (read-only) finds on each disk. A failed
-    Seagate has its own line (_doctor_check_seagate_failed). A disk whose
-    table has an Apple HFS partition only has not mounted yet."""
-    for disk in disks:
-        if seagate_disk_failed(disk):
-            continue
-        name = _disk_name(disk)
-        details: dict[str, object] = {"disk": disk.device, "builtin": disk.builtin}
-        if disk_size_misreported(disk):
-            size = decimal_size(disk.size_mib or 0)
-            sink.add(CheckResult(
-                "FAIL",
-                f"{name} reports only {size}, much smaller than it is; restart the device, and if it keeps "
-                f"reporting {size}, the disk needs replacing",
-                details={"code": ErrorCode.DISK_SIZE_MISREPORTED, **details, "size_mib": disk.size_mib},
-            ))
-            continue
+        # What `gpt show` (read-only) finds on the disk itself. An Apple
+        # volume that is not listed may only be slow to mount.
         verdict = acpd.ask_twice(lambda: read_gpt_verdict_conn(target.connection, disk.device))
-        if verdict.kind == "apple_hfs":
-            continue
-        found = gpt_verdict_description(verdict)
-        sink.add(CheckResult(
-            "FAIL",
-            f"{name} has no HFS volume TimeCapsuleSMB can use." + (f" {found}" if found else "")
-            # Doctor's text reaches the CLI too: it names the command beside the
-            # app's label (the app shows its own catalog line for the code).
-            + (" If it holds nothing you need, Wipe Internal Disk (`tcapsule wipe-internal-disk`) formats it for "
-               "the device" if disk.builtin else ""),
-            details={"code": DOCTOR_CODE_DISK_NO_HFS_PARTITION, **details, "gpt_verdict": verdict.kind,
-                     "gpt_formats": list(verdict.formats)},
-        ))
+        if verdict.kind != "apple_hfs":
+            sink.add(no_volume_result(disk, verdict, "FAIL"))
 
 
 def _doctor_check_runtime_naming_identity(target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> RuntimeNamingState:
@@ -3607,7 +3648,7 @@ def _doctor_check_runtime_naming_identity(target: DoctorTarget, remote: RemoteAc
         return RuntimeNamingState(identity=None)
 
 
-def _doctor_check_device_compatibility(inputs: DoctorInputs, target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> str | None:
+def _doctor_check_device_compatibility(target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink) -> str | None:
     """Report whether the device is supported; return the MAC the probe read.
     A device that could not start the probe's commands, or lost the session,
     twice says nothing about its model: that is raised (run_doctor_checks)."""
@@ -3626,7 +3667,7 @@ def _doctor_check_device_compatibility(inputs: DoctorInputs, target: DoctorTarge
         return state
 
     try:
-        probed_state = inputs.precomputed_probe_state or acpd.ask_twice(probe)
+        probed_state = acpd.ask_twice(probe)
         probe_result = probed_state.probe_result
         compatibility = probed_state.compatibility
         if sink.debug_fields is not None and probe_result.ssh_authenticated:
@@ -3836,6 +3877,9 @@ class StartupReadiness:
     smbd: ReadinessProbeResult | None = None
     mdns: ReadinessProbeResult | None = None
     rsync: ReadinessProbeResult | None = None
+    # Whether the startup window ended with something still starting: the
+    # device is no longer starting then.
+    outlasted: bool = False
 
 
 def _readiness_broken(probe: ReadinessProbeResult, transient: set[str]) -> bool:
@@ -3961,7 +4005,7 @@ def _doctor_wait_for_startup(
             "probes": rounds,
             "outcome": outcome,
         }
-    return StartupReadiness(smbd=smbd, mdns=mdns, rsync=rsync)
+    return StartupReadiness(smbd=smbd, mdns=mdns, rsync=rsync, outlasted=outcome == "outlasted")
 
 
 def _doctor_check_managed_mdns(
@@ -4141,7 +4185,7 @@ def _doctor_check_usb_printer(
 
 def _doctor_check_managed_rsync(
     target: DoctorTarget, remote: RemoteAccess, sink: DoctorSink, manager: ManagerStartupAgeProbeResult | None,
-    waited_probe: ReadinessProbeResult | None = None,
+    internal: InternalDiskCheck, waited_probe: ReadinessProbeResult | None = None,
 ) -> None:
     """`waited_probe` is the startup wait's last one (StartupReadiness);
     without it, the usual retries."""
@@ -4152,7 +4196,7 @@ def _doctor_check_managed_rsync(
     # would only end in a vaguer failure.
     problem = ManagerVerdicts(manager.payload_problems if manager is not None else ()).rsync
     if problem is not None:
-        sink.add(CheckResult("FAIL", problem.message, details={"code": problem.code}))
+        sink.add(_payload_problem_result(problem, internal))
         return
 
     rsync_probe = waited_probe if waited_probe is not None else _run_doctor_retryable_check(

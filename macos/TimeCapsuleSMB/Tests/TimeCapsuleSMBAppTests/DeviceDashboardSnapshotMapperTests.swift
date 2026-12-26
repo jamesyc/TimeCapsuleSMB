@@ -123,6 +123,153 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
         }
     }
 
+    func testAnInternalDiskThatIsOutBesideAServingUsbDiskKeepsTheRuntimeVerified() throws {
+        let profile = try makeProfile(payloadFamily: "netbsd6_samba4")
+        for code in DoctorSummary.internalDiskResultCodes {
+            let summary = try makeDoctorSummary(checks: [
+                testDoctorCheck(status: "PASS", message: "managed smbd is ready", domain: "device"),
+                testDoctorCheck(status: "WARN", message: "the internal disk is out", domain: "device", code: code)
+            ])
+
+            XCTAssertNil(summary.internalDiskProblemCode, code)
+            XCTAssertEqual(DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                profile: profile, skipSSH: false, state: .passed, summary: summary)?.state, .installedVerified, code)
+        }
+    }
+
+    func testAnInternalDiskThatIsOutWithNothingServingNeverAsksForInstallOrActivate() throws {
+        for family in ["netbsd6_samba4", "netbsd4le_samba4"] {
+            let profile = try makeProfile(payloadFamily: family)
+            let disks = DoctorSummary.replaceDiskResultCodes.union(DoctorSummary.internalDiskResultCodes)
+            for code in disks {
+                for samba in [DoctorSummary.runtimeNotStartedResultCode, DoctorSummary.runtimeNotInstalledResultCode] {
+                    let summary = try makeDoctorSummary(checks: [
+                        testDoctorCheck(status: "FAIL", message: "the internal disk is out", domain: "device", code: code),
+                        testDoctorCheck(status: "FAIL", message: "Samba is off", domain: "device", code: samba)
+                    ])
+
+                    let state = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                        profile: profile, skipSSH: false, state: .failed, summary: summary)
+                    XCTAssertEqual(state?.state, .unhealthy, "\(family) \(code) \(samba)")
+                    XCTAssertEqual(state?.errorCode, code, "\(family) \(samba)")
+                }
+            }
+        }
+    }
+
+    func testMissingFilesOfferInstallOnUsbOnlyWhenTheInternalDiskIsGoneForGood() throws {
+        // A failed Seagate is a warning then; a disk that may come back is
+        // the failure, and its own fix comes before a reinstall.
+        let missing = testDoctorCheck(status: "FAIL", message: "no mounted disk holds the files", domain: "device",
+                                      code: DoctorSummary.payloadMissingFromDiskResultCode,
+                                      extraDetails: ["payload_missing": .string("usb_disk"),
+                                                     "disks": .array([.string("Backups")])])
+        for family in ["netbsd6_samba4", "netbsd4le_samba4"] {
+            let profile = try makeProfile(payloadFamily: family)
+            let failed = try makeDoctorSummary(checks: [
+                testDoctorCheck(status: "WARN", message: "the internal disk has failed", domain: "device",
+                                code: DoctorSummary.diskSeagateFailedResultCode),
+                missing
+            ])
+            let state = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                profile: profile, skipSSH: false, state: .failed, summary: failed)
+            XCTAssertEqual(state?.state, .notInstalled, family)
+            XCTAssertEqual(state?.errorCode, DoctorSummary.payloadNotFoundResultCode, family)
+
+            // Kernel errors on the internal disk: with a USB disk Install can
+            // use they are the warning. As the failure, no install helps.
+            for (status, expected, code) in [
+                ("WARN", DeviceRuntimeState.notInstalled, DoctorSummary.payloadNotFoundResultCode),
+                ("FAIL", .unhealthy, DoctorSummary.diskFailingResultCode)
+            ] {
+                let failing = try makeDoctorSummary(checks: [
+                    testDoctorCheck(status: status, message: "the kernel logged disk errors", domain: "device",
+                                    code: DoctorSummary.diskFailingResultCode),
+                    missing
+                ])
+                let state = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                    profile: profile, skipSSH: false, state: .failed, summary: failing)
+                XCTAssertEqual(state?.state, expected, status)
+                XCTAssertEqual(state?.errorCode, code, status)
+            }
+
+            for code in DoctorSummary.internalDiskResultCodes {
+                let out = try makeDoctorSummary(checks: [
+                    testDoctorCheck(status: "FAIL", message: "the internal disk is out", domain: "device", code: code),
+                    missing
+                ])
+                let state = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                    profile: profile, skipSSH: false, state: .failed, summary: out)
+                XCTAssertEqual(state?.state, .unhealthy, code)
+                XCTAssertEqual(state?.errorCode, code)
+            }
+        }
+    }
+
+    func testADeviceNotActivatedYetKeepsActivateWhileSomethingMayStillServe() throws {
+        // A USB disk Samba may start from (a warning), or a device that has
+        // only just started (information).
+        let profile = try makeProfile(payloadFamily: "netbsd4le_samba4")
+        for (status, code) in [("WARN", "internal_disk_not_detected"), ("INFO", "internal_disk_not_in_use_yet")] {
+            let summary = try makeDoctorSummary(checks: [
+                testDoctorCheck(status: status, message: "the internal disk is out", domain: "device", code: code),
+                testDoctorCheck(status: "FAIL", message: "Samba is not running", domain: "device",
+                                code: DoctorSummary.runtimeNotStartedResultCode)
+            ])
+
+            XCTAssertEqual(DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                profile: profile, skipSSH: false, state: .failed, summary: summary)?.state, .activationNeeded, code)
+        }
+    }
+
+    func testABlankUsbDiskIsNoInternalDiskProblem() throws {
+        let profile = try makeProfile(payloadFamily: "netbsd4le_samba4")
+        let summary = try makeDoctorSummary(checks: [
+            testDoctorCheck(status: "FAIL", message: "a USB disk has no HFS volume", domain: "device",
+                            code: "disk_no_hfs_partition", extraDetails: ["builtin": .bool(false)]),
+            testDoctorCheck(status: "FAIL", message: "Samba is not running", domain: "device",
+                            code: DoctorSummary.runtimeNotStartedResultCode)
+        ])
+
+        XCTAssertNil(summary.internalDiskProblemCode)
+        XCTAssertEqual(DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+            profile: profile, skipSSH: false, state: .failed, summary: summary)?.state, .activationNeeded)
+    }
+
+    func testSambaFilesTheDisksDoNotShowErasedStillNeedInstallUnderTheirOwnCode() throws {
+        let profile = try makeProfile(payloadFamily: "netbsd4le_samba4")
+        for (why, code) in [("not_connected", DoctorSummary.payloadNotConnectedResultCode),
+                            ("unknown", DoctorSummary.payloadNotFoundResultCode)] {
+            let summary = try makeDoctorSummary(checks: [
+                testDoctorCheck(status: "FAIL", message: "no mounted disk holds the files", domain: "device",
+                                code: DoctorSummary.payloadMissingFromDiskResultCode,
+                                extraDetails: ["payload_missing": .string(why)])
+            ])
+
+            let state = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                profile: profile, skipSSH: false, state: .failed, summary: summary)
+            XCTAssertEqual(state?.state, .notInstalled, why)
+            XCTAssertEqual(state?.errorCode, code, why)
+        }
+    }
+
+    func testSambaFilesMissingWhileADiskIsBusyOfferNoInstall() throws {
+        let profile = try makeProfile(payloadFamily: "netbsd6_samba4")
+        let summary = try makeDoctorSummary(checks: [
+            testDoctorCheck(status: "INFO", message: "the device is formatting a disk", domain: "device",
+                            code: "disk_format_running"),
+            testDoctorCheck(status: "FAIL", message: "no mounted disk holds the files", domain: "device",
+                            code: DoctorSummary.payloadMissingFromDiskResultCode,
+                            extraDetails: ["payload_missing": .string("busy")])
+        ])
+
+        XCTAssertNil(summary.payloadProblemCode)
+        let state = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+            profile: profile, skipSSH: false, state: .failed, summary: summary)
+        XCTAssertEqual(state?.state, .unhealthy)
+        XCTAssertEqual(state?.errorCode, "doctor_failed")
+    }
+
     func testWorkOnADiskHoldsBackInstallAndActivate() throws {
         // Each of these alone offers Install, or Activate on NetBSD 4; both
         // would cut off a disk check or a format, so the row then sends the
@@ -182,6 +329,44 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
         }
     }
 
+    func testTheUsbDiskSambaIsOnNamesItselfAndNeverOffersInstall() throws {
+        let missing = DoctorSummary.payloadMissingFromDiskResultCode
+        let usb: [String: JSONValue] = ["samba_disk": .string("usb")]
+        let cases: [(code: String, details: [String: JSONValue], shown: String, text: String)] = [
+            (missing, ["payload_missing": .string("usb_not_connected")],
+             DoctorSummary.payloadUsbNotConnectedResultCode, "payload_missing_from_disk.usb_not_connected"),
+            (DoctorSummary.payloadUnreadableOnDiskResultCode, usb,
+             DoctorSummary.payloadUnreadableOnUsbResultCode, "payload_unreadable_on_disk.usb"),
+            (DoctorSummary.diskFailingResultCode, usb, DoctorSummary.diskFailingUsbResultCode, "disk_failing.usb"),
+            ("usb_disk_read_only", usb, "usb_disk_read_only", "usb_disk_read_only"),
+            // The optional rsync has no line of its own for a USB disk.
+            (DoctorSummary.rsyncUnreadableOnDiskResultCode, usb,
+             DoctorSummary.rsyncUnreadableOnDiskResultCode, "rsync_unreadable_on_disk"),
+        ]
+        for item in cases {
+            var profile = try makeProfile(payloadFamily: "netbsd6_samba4")
+            let summary = try makeDoctorSummary(checks: [
+                // The internal disk's own line beside it is a warning.
+                testDoctorCheck(status: "WARN", message: "no internal disk", domain: "device",
+                                code: "internal_disk_not_detected"),
+                testDoctorCheck(status: "FAIL", message: "the helper's line", domain: "device",
+                                code: item.code, extraDetails: item.details)
+            ])
+            profile.runtimeState = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                profile: profile, skipSSH: false, state: .failed, summary: summary)
+            XCTAssertEqual(profile.runtimeState?.state, .unhealthy, item.code)
+            XCTAssertEqual(profile.runtimeState?.errorCode, item.shown)
+
+            let row = try XCTUnwrap(DeviceDashboardOverviewPresentation(summary: DeviceDashboardSummary(
+                profile: profile, passwordState: .available, displayStatus: .readyToInstall,
+                primaryAction: .viewCheckup, hostWarning: nil
+            )).healthSections.first { $0.domain == .runtime }?.rows.first)
+            XCTAssertNotEqual(L10n.string("doctor.check.\(item.text)"), "doctor.check.\(item.text)")
+            XCTAssertEqual(row.detail, L10n.string("doctor.check.\(item.text)"))
+            XCTAssertEqual(row.action, .viewCheckup)
+        }
+    }
+
     func testAFailedCheckupWithoutAPayloadCodeHasNoPayloadProblem() throws {
         let summary = try makeDoctorSummary(checks: [
             testDoctorCheck(status: "FAIL", message: "managed smbd parent process is not running", domain: "device")
@@ -212,6 +397,36 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
         XCTAssertEqual(stuckState?.errorCode, DoctorSummary.diskNotMountingResultCode)
         XCTAssertEqual(otherState?.state, .unhealthy)
         XCTAssertEqual(otherState?.errorCode, "doctor_failed")
+    }
+
+    func testTheInternalDisksOwnLineOutranksADiskThatDoesNotMount() throws {
+        // The one that does not mount may be a USB disk Samba does not need. An
+        // internal disk that is only warned of leaves the failure to the other.
+        let mounting = testDoctorCheck(status: "FAIL", message: "a disk on the device will not mount",
+                                       domain: "device", code: DoctorSummary.diskNotMountingResultCode)
+        func internalDisk(_ status: String) -> JSONValue {
+            testDoctorCheck(status: status, message: "the internal disk is not detected", domain: "device",
+                            code: "internal_disk_not_detected")
+        }
+        // Install would not help while the disk stays unmounted.
+        let missing = testDoctorCheck(status: "FAIL", message: "Samba is not on any disk that works", domain: "device",
+                                      code: DoctorSummary.payloadNotFoundResultCode,
+                                      extraDetails: ["payload_missing": .string("usb_disk")])
+        let cases: [([JSONValue], String)] = [
+            ([internalDisk("FAIL"), mounting], "internal_disk_not_detected"),
+            ([mounting, internalDisk("FAIL")], "internal_disk_not_detected"),
+            ([internalDisk("WARN"), mounting], DoctorSummary.diskNotMountingResultCode),
+            ([mounting, missing], DoctorSummary.diskNotMountingResultCode),
+        ]
+        for family in ["netbsd6_samba4", "netbsd4le_samba4"] {
+            for (checks, code) in cases {
+                let state = DeviceDashboardSnapshotMapper.runtimeStateFromCheckup(
+                    profile: try makeProfile(payloadFamily: family), skipSSH: false, state: .failed,
+                    summary: try makeDoctorSummary(checks: checks))
+                XCTAssertEqual(state?.state, .unhealthy, code)
+                XCTAssertEqual(state?.errorCode, code)
+            }
+        }
     }
 
     func testADiskThatStoppedRespondingOutranksTheACPdAndMountFailuresItCauses() throws {
@@ -604,6 +819,8 @@ final class DeviceDashboardSnapshotMapperTests: XCTestCase {
         for code in [
             "metadata_migration_in_progress", "legacy_metadata_pending", "disk_not_mounting", "diskd_handoff_pending",
             "diskd_restart_needed", "diskd_stuck", "acpd_release_held", "disk_seagate_failed", "disk_size_misreported",
+            "internal_disk_not_detected", "internal_disk_not_in_use_yet", "internal_disk_not_in_use",
+            "internal_disk_read_only", "usb_disk_read_only", "internal_disk_failing", "no_disk_detected", "samba_on_usb_disk",
             "disk_volumes_in_memory", "disk_failing", "disk_errors_logged", "disk_errors_logged_internal",
             "disk_errors_logged_usb", "debug_logging_on", "wifi_client", "kernel_memory_low", "process_list_unreadable",
             "device_cannot_start_programs", "disk_format_running", "client_on_unshared_network", "ssh_disabled",

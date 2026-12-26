@@ -42,7 +42,8 @@ enum DeviceDashboardSnapshotMapper {
         )
         let payloadFamily = profile.runtimeState?.payloadFamily ?? profile.payloadFamily
         // A disk whose SMART check says it is failing, a failed Seagate beside
-        // a USB disk that serves, debug logging left on, or a setting changed
+        // a USB disk that serves, an internal disk that is out beside one,
+        // debug logging left on, or a setting changed
         // since the last install, leaves Samba serving: the Checkup row shows
         // the warning, the runtime stays verified.
         let status = device.status == .warn && onlyWarningsThatLeaveSambaServing(summary) ? .pass : device.status
@@ -76,18 +77,20 @@ enum DeviceDashboardSnapshotMapper {
                 recovery: nil
             )
         case .fail:
-            // Installed files gone from every disk, or Samba's damaged: only
-            // Install brings Samba back, unless the disk itself is failing
-            // (its kernel errors, a failed Seagate, or files it could not read).
-            let replacesDisk = summary.diskFailing || summary.diskSeagateFailed
-                || (summary.payloadProblem?.replacesDisk ?? false)
-            let installFixes = summary.payloadProblem.map { $0.stopsSamba && !$0.replacesDisk } ?? false
+            // Nothing installed, the installed files gone, or Samba's
+            // damaged: only Install brings Samba back, unless the disk
+            // needs replacing (files it could not read included) or
+            // connecting, or the internal disk may still come back, which its
+            // own line says how to try first.
+            let diskIsOut = summary.replacesDisk || summary.internalDiskProblemCode != nil || summary.diskNotMounting
+            let otherFix = summary.payloadProblem.map { !$0.installFixes } ?? false
+            let installFixes = summary.payloadProblem?.stopsSamba ?? false
             // The device refuses Install meanwhile, and Activate could not help
             // or is refused too: the cause comes first. A disk check that
             // stopped responding counts as its disk.
             let refusesWork = summary.diskNotResponding || summary.deviceShortageCode != nil || summary.diskVolumesInMemory
                 || summary.diskBusy
-            if !replacesDisk && !refusesWork && (summary.runtimeNotInstalled || installFixes) {
+            if !diskIsOut && !otherFix && !refusesWork && (summary.runtimeNotInstalled || installFixes) {
                 return DeviceRuntimeStateSnapshot(
                     state: .notInstalled,
                     source: .doctor,
@@ -105,9 +108,10 @@ enum DeviceDashboardSnapshotMapper {
                 // Installed but not running: on NetBSD4 that is what Activate
                 // fixes, unless ACPd is gone, which refuses Activate until the
                 // device is unplugged, or the disk is failing, which Activate
-                // cannot start Samba from.
+                // cannot start Samba from, or the internal disk is out and
+                // nothing else holds Samba.
                 state: summary.runtimeNotStarted && profile.traits.isNetBSD4 && !summary.acpdGone
-                    && !summary.diskFailing && !summary.diskSeagateFailed && !refusesWork
+                    && !diskIsOut && !refusesWork
                     ? .activationNeeded : .unhealthy,
                 source: .doctor,
                 stage: nil,
@@ -127,16 +131,20 @@ enum DeviceDashboardSnapshotMapper {
                 // unplug the device, which would cut off a check or erase of a
                 // disk: the Checkup says what to wait for first.
                 errorCode: summary.diskSeagateFailed ? DoctorSummary.diskSeagateFailedResultCode
+                    : summary.diskFailing && summary.replacesSambaUsbDisk ? DoctorSummary.diskFailingUsbResultCode
                     : summary.diskFailing ? DoctorSummary.diskFailingResultCode
                     : summary.diskCheckNotResponding ? DoctorSummary.diskCheckNotRespondingResultCode
                     : summary.diskNotResponding ? DoctorSummary.diskNotRespondingResultCode
                     : summary.diskBusy && (summary.deviceShortageCode != nil || summary.acpdGone) ? "doctor_failed"
                     : summary.deviceShortageCode != nil ? summary.deviceShortageCode
                     : summary.acpdGone ? DoctorSummary.acpdBrokenResultCode
-                    : summary.diskNotMounting ? DoctorSummary.diskNotMountingResultCode
                     // Files saved now vanish at the next restart: before any
                     // other fix, which may restart the device.
                     : summary.diskVolumesInMemory ? DoctorSummary.diskVolumesInMemoryResultCode
+                    // The internal disk's own line comes before the one that
+                    // may be about a USB disk Samba does not need.
+                    : summary.internalDiskProblemCode != nil ? summary.internalDiskProblemCode
+                    : summary.diskNotMounting ? DoctorSummary.diskNotMountingResultCode
                     // Work on a disk holds back Install, which a payload
                     // problem's row may offer.
                     : device.failCount == 1 && !summary.diskBusy ? summary.payloadProblemCode ?? "doctor_failed"
@@ -157,6 +165,7 @@ enum DeviceDashboardSnapshotMapper {
                 || $0.code == DoctorSummary.diskSeagateFailedResultCode
                 || $0.code == DoctorSummary.settingsNotAppliedResultCode
                 || DoctorSummary.diskErrorsLoggedResultCodes.contains($0.code ?? "")
+                || DoctorSummary.internalDiskResultCodes.contains($0.code ?? "")
         }
     }
 

@@ -29,6 +29,8 @@ from timecapsulesmb.device.probe import (
     DISK_EVIDENCE_COMMANDS,
     DISK_REPLACE,
     DISK_UNREADABLE_PROBLEMS,
+    SAMBA_USB_DISK,
+    USB_DISK_REPLACE,
     DiskPayloadProblem,
     manager_payload_problems,
     read_remote_command_conn,
@@ -94,6 +96,7 @@ def disk_errors_explain(
 
 # Checkup's result says the way out; an error's next steps come from its code.
 DISK_FAILING_WAY_OUT = f"{DISK_REPLACE[:1].upper()}{DISK_REPLACE[1:]}."
+USB_DISK_FAILING_WAY_OUT = f"{USB_DISK_REPLACE[:1].upper()}{USB_DISK_REPLACE[1:]}."
 
 
 DISK_FAILING_MESSAGE = (
@@ -103,9 +106,11 @@ DISK_FAILING_MESSAGE = (
 )
 
 
-def disk_failing_message(errors: tuple[str, ...]) -> str:
-    """Checkup's line for why Samba is off, naming the kernel's last disk error."""
-    return DISK_FAILING_MESSAGE.replace("from,", f"from ({errors[-1]}),", 1)
+def disk_failing_message(errors: tuple[str, ...], *, usb: bool = False) -> str:
+    """Checkup's line for why Samba is off, naming the kernel's last disk
+    error, and the disk when it is the USB one Samba runs from."""
+    message = DISK_FAILING_MESSAGE.replace("from,", f"from ({errors[-1]}),", 1)
+    return message.replace("The device's disk", f"{SAMBA_USB_DISK[:1].upper()}{SAMBA_USB_DISK[1:]}", 1) if usb else message
 
 
 # A strict check (services.runtime.require_no_disk_check) refuses a process
@@ -233,6 +238,18 @@ def kernel_evidence(errors: tuple[str, ...], *, disks: tuple[MaStDiskSnapshot, .
     # no disk either.
     usb = tuple(line for line in errors if any(disk_errors_for((line,), disk.device, builtin=False) for disk in disks))
     return _kernel_line_evidence(usb[-1], disk="usb") if usb else _kernel_line_evidence(errors[-1])
+
+
+def kernel_evidence_by_disk(
+    errors: tuple[str, ...], *, disks: tuple[MaStDiskSnapshot, ...] | None,
+) -> list[DiskFailingEvidence]:
+    """kernel_evidence of the internal disk's lines and of the rest: one each
+    for those that have any, and one in all when `disks` was not read."""
+    if disks is None:
+        return [kernel_evidence(errors)]
+    own = internal_disk_logged_errors(errors, disks)
+    others = tuple(line for line in errors if line not in own)
+    return [kernel_evidence(lines, disks=disks) for lines in (own, others) if lines]
 
 
 # The manager's title saying it could not read its files from the disk

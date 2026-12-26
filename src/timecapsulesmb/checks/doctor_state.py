@@ -12,11 +12,14 @@ from timecapsulesmb.core.runtime_settings import SettingsSource
 from timecapsulesmb.device.probe import (
     AirportAcpReading,
     DeployedVersionProbeResult,
-    ProbedDeviceState,
     RuntimeNamingIdentityProbeResult,
 )
 from timecapsulesmb.device.processes import StuckProcess, listing_complete
 from timecapsulesmb.transport.ssh import SshConnection
+
+# How long after its start a device may still be bringing up its disks and
+# services.
+DOCTOR_STARTUP_WINDOW_SECONDS = 180
 
 
 @dataclass(frozen=True)
@@ -46,7 +49,6 @@ class DoctorInputs:
     config: AppConfig
     repo_root: Path
     connection: SshConnection | None
-    precomputed_probe_state: ProbedDeviceState | None
     options: DoctorOptions
     # The app's start-of-command read of the device at this connection's
     # address; the password check uses it instead of reading again.

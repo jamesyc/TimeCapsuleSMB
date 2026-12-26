@@ -501,26 +501,6 @@ class CliDoctorTests(CliTestCase):
         checks_kwargs = checks_mock.call_args.kwargs
         self.assertIs(checks_kwargs["connection"], command_context.connection)
 
-    def test_doctor_passes_its_connection_and_probe_state_to_checks(self) -> None:
-        output = io.StringIO()
-        values = self.make_valid_env()
-        command_context = FakeCommandContext()
-        probe_state = self.make_probe_state(self.make_probe_result_netbsd6())
-        command_context.probe_state = probe_state
-
-        with tempfile.NamedTemporaryFile() as env_file:
-            env_path = Path(env_file.name)
-            with mock.patch("timecapsulesmb.cli.doctor.load_env_config", return_value=self.make_app_config(values, path=env_path)):
-                with mock.patch("timecapsulesmb.cli.doctor.CommandContext", side_effect=command_context.opened_as):
-                    with mock.patch("timecapsulesmb.cli.doctor.run_doctor_checks", return_value=([], False)) as checks_mock:
-                        with redirect_stdout(output):
-                            rc = doctor.main([])
-
-        self.assertEqual(rc, 0)
-        checks_kwargs = checks_mock.call_args.kwargs
-        self.assertIs(checks_kwargs["connection"], command_context.connection)
-        self.assertIs(checks_kwargs["precomputed_probe_state"], probe_state)
-
     def test_doctor_checks_a_moved_device_where_ssh_reaches_it(self) -> None:
         # Bonjour and SMB checks read TC_HOST from the config doctor passes:
         # the followed one, so they look where SSH finds the device now.

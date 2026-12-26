@@ -40,20 +40,35 @@ enum DoctorSectionStatus: String, Equatable, Codable {
 /// A manager verdict a Checkup result reports, with the dashboard row and the
 /// Checkup text it shows. DoctorSummary.payloadProblems is the one list.
 /// stopsSamba: file sharing is off for it; otherwise Samba serves and only
-/// rsync, which is optional, is off. replacesDisk: the disk could not read
-/// the files, so a new disk fixes it, not Install.
+/// rsync, which is optional, is off. Install fixes it, but for replacesDisk
+/// (the disk could not read the files: a new one does) and reconnectsDisk
+/// (their USB disk is gone, and Install would find no other).
 struct PayloadProblem: Equatable {
     let code: String
     let rowID: String
     let detailKey: String
     let stopsSamba: Bool
     var replacesDisk = false
+    var reconnectsDisk = false
+    var installFixes: Bool { !replacesDisk && !reconnectsDisk }
 }
 
 struct DoctorSummary: Equatable {
     static let runtimeNotInstalledResultCode = "runtime_not_installed"
     static let runtimeNotStartedResultCode = "runtime_not_started"
     static let payloadMissingFromDiskResultCode = "payload_missing_from_disk"
+    /// The dashboard's codes for the same verdict when the disks do not show an
+    /// Erase (the check's `payload_missing` detail): Samba's disk is not
+    /// connected, which needs no install once it is again, or the disks do not
+    /// say why, as after an install that ended on it.
+    static let payloadNotConnectedResultCode = "payload_not_connected"
+    static let payloadNotFoundResultCode = "payload_not_found"
+    /// The dashboard's codes when the disk is the USB one Samba is installed
+    /// on: it is not connected and Install has no other disk to use, it could
+    /// not read the files, or it reported errors.
+    static let payloadUsbNotConnectedResultCode = "payload_usb_not_connected"
+    static let payloadUnreadableOnUsbResultCode = "payload_unreadable_on_disk.usb"
+    static let diskFailingUsbResultCode = "disk_failing.usb"
     static let payloadDamagedOnDiskResultCode = "payload_damaged_on_disk"
     static let payloadUnreadableOnDiskResultCode = "payload_unreadable_on_disk"
     static let rsyncMissingFromDiskResultCode = "rsync_missing_from_disk"
@@ -95,15 +110,32 @@ struct DoctorSummary: Equatable {
     static let diskErrorsLoggedResultCodes: Set<String> = [
         "disk_errors_logged", "disk_errors_logged_internal", "disk_errors_logged_usb",
     ]
+    /// The internal disk is out: not detected, not used by the device,
+    /// mounted read-only, without a volume to share, of the wrong size, or
+    /// failing by its own SMART check. A FAIL when nothing else serves, a WARN
+    /// beside a USB disk that does. An AirPort Extreme without any disk, and
+    /// the USB disk Samba is installed on when it is mounted read-only, count
+    /// too: neither Install nor Activate brings a disk back.
+    static let internalDiskFailingResultCode = "internal_disk_failing"
+    static let internalDiskResultCodes = [
+        "internal_disk_not_detected", "internal_disk_not_in_use", "internal_disk_read_only",
+        "disk_no_hfs_partition", "disk_size_misreported", internalDiskFailingResultCode, "no_disk_detected",
+        "usb_disk_read_only",
+    ]
+    /// What only a new disk fixes: errors the disk could not recover from, a
+    /// failed Seagate, and an internal disk that is out and failing.
+    static let replaceDiskResultCodes: Set<String> = [
+        diskFailingResultCode, diskSeagateFailedResultCode, internalDiskFailingResultCode,
+    ]
     static let acpdBrokenResultCode = "apple_acpd_broken"
     /// A restart TimeCapsuleSMB asked for, often from another operation, was
     /// under way: the Checkup stopped before checking the device.
     static let deviceRestartingResultCode = "device_restarting"
-    /// The installed files are missing from every disk, as after an Erase in
-    /// AirPort Utility, the disk's copy of Samba is damaged, or the disk could
-    /// not read it (a failing disk); or rsync's files are missing,
-    /// damaged or unreadable, which leaves Samba serving. Those that stop
-    /// Samba come first.
+    /// The volume Samba runs from is gone or lost its files, as after an Erase
+    /// in AirPort Utility, its copy of Samba is damaged, or the disk could not
+    /// read it (a failing disk); or rsync's files are missing, damaged or
+    /// unreadable, which leaves Samba serving. Those that stop Samba come
+    /// first.
     static let payloadProblems = [
         PayloadProblem(code: payloadMissingFromDiskResultCode, rowID: "runtime-payload-missing",
                        detailKey: "doctor.check.payload_missing_from_disk", stopsSamba: true),
@@ -119,8 +151,22 @@ struct DoctorSummary: Equatable {
                        detailKey: "doctor.check.rsync_unreadable_on_disk", stopsSamba: false, replacesDisk: true),
     ]
 
+    /// The dashboard's own, which the helper's `payload_missing` and
+    /// `samba_disk` details choose.
+    private static let dashboardPayloadProblems = [
+        PayloadProblem(code: payloadNotConnectedResultCode, rowID: "runtime-payload-missing",
+                       detailKey: "doctor.check.payload_missing_from_disk.not_connected", stopsSamba: true),
+        PayloadProblem(code: payloadNotFoundResultCode, rowID: "runtime-payload-missing",
+                       detailKey: "backend.recovery.payload_missing_from_disk.message", stopsSamba: true),
+        PayloadProblem(code: payloadUsbNotConnectedResultCode, rowID: "runtime-payload-missing",
+                       detailKey: "doctor.check.payload_missing_from_disk.usb_not_connected", stopsSamba: true,
+                       reconnectsDisk: true),
+        PayloadProblem(code: payloadUnreadableOnUsbResultCode, rowID: "runtime-payload-unreadable",
+                       detailKey: "doctor.check.payload_unreadable_on_disk.usb", stopsSamba: true, replacesDisk: true),
+    ]
+
     static func payloadProblem(code: String?) -> PayloadProblem? {
-        payloadProblems.first { $0.code == code }
+        (payloadProblems + dashboardPayloadProblems).first { $0.code == code }
     }
 
     let passCount: Int
@@ -130,19 +176,28 @@ struct DoctorSummary: Equatable {
     let runtimeNotInstalled: Bool
     let runtimeNotStarted: Bool
     /// The check code of a manager verdict (payloadProblems), the first in
-    /// that list when there are several. nil when none.
+    /// that list when there are several. nil when none, and while a disk is
+    /// checked or formatted ("busy"), which Install must not interrupt.
     let payloadProblemCode: String?
     var payloadProblem: PayloadProblem? { Self.payloadProblem(code: payloadProblemCode) }
     /// A disk will not mount and no other holds the Samba files, as when
     /// diskd hangs on a disk that stopped answering.
     let diskNotMounting: Bool
     /// The disk reported errors it could not recover from: it outranks the
-    /// payload problems, whose fix (Install) it would undo.
+    /// payload problems, whose fix (Install) it would undo. Its WARN, beside a
+    /// USB disk Install can use, leaves Install the fix.
     let diskFailing: Bool
+    /// The disk a line says to replace is the USB one Samba is installed on.
+    let replacesSambaUsbDisk: Bool
     /// The internal disk is a failed Seagate and no other disk serves (its
     /// line is a FAIL): only a new disk helps. Its WARN, beside a USB disk
     /// that serves, leaves Install and Activate the fixes for anything else.
     let diskSeagateFailed: Bool
+    /// One of replaceDiskResultCodes failed the Checkup.
+    let replacesDisk: Bool
+    /// The first of internalDiskResultCodes that failed the Checkup: neither
+    /// Install nor Activate brings the disk back.
+    let internalDiskProblemCode: String?
     /// The disk has stopped responding (diskNotRespondingResultCode). It
     /// explains a silent ACPd and a disk that will not mount.
     let diskNotResponding: Bool
@@ -181,12 +236,29 @@ struct DoctorSummary: Equatable {
         self.infoCount = Self.count(status: "INFO", in: payload)
         self.runtimeNotInstalled = Self.containsResultCode(Self.runtimeNotInstalledResultCode, in: payload)
         self.runtimeNotStarted = Self.containsResultCode(Self.runtimeNotStartedResultCode, in: payload)
-        self.payloadProblemCode = Self.payloadProblems.first { Self.containsResultCode($0.code, in: payload) }?.code
+        let whyMissing = payload.results.compactMap { $0.details.stringValue(for: "payload_missing") }.first
+        let replacesSambaUsbDisk = payload.results.contains { $0.details.stringValue(for: "samba_disk") == "usb" }
+        self.replacesSambaUsbDisk = replacesSambaUsbDisk
+        self.payloadProblemCode = switch whyMissing {
+        case "busy": nil
+        case "not_connected": Self.payloadNotConnectedResultCode
+        case "usb_not_connected": Self.payloadUsbNotConnectedResultCode
+        case .some: Self.payloadNotFoundResultCode
+        case nil: Self.payloadProblems.first { Self.containsResultCode($0.code, in: payload) }.map {
+            replacesSambaUsbDisk && $0.code == Self.payloadUnreadableOnDiskResultCode
+                ? Self.payloadUnreadableOnUsbResultCode : $0.code
+        }
+        }
         self.diskNotMounting = Self.containsResultCode(Self.diskNotMountingResultCode, in: payload)
-        self.diskFailing = Self.containsResultCode(Self.diskFailingResultCode, in: payload)
-        self.diskSeagateFailed = payload.results.contains { check in
-            check.details.stringValue(for: "code") == Self.diskSeagateFailedResultCode
-                && DoctorCheckDomainPolicy.normalizedStatus(check.status) == "FAIL"
+        self.diskFailing = Self.containsFailure(Self.diskFailingResultCode, in: payload)
+        self.diskSeagateFailed = Self.containsFailure(Self.diskSeagateFailedResultCode, in: payload)
+        self.replacesDisk = Self.replaceDiskResultCodes.contains { Self.containsFailure($0, in: payload) }
+        self.internalDiskProblemCode = Self.internalDiskResultCodes.first { code in
+            payload.results.contains { check in
+                // disk_no_hfs_partition names a USB disk too.
+                if case .object(let details) = check.details, details["builtin"] == .bool(false) { return false }
+                return check.code == code && DoctorCheckDomainPolicy.normalizedStatus(check.status) == "FAIL"
+            }
         }
         self.diskNotResponding = Self.containsResultCode(Self.diskNotRespondingResultCode, in: payload)
         self.diskCheckNotResponding = payload.results.contains { check in
@@ -212,6 +284,13 @@ struct DoctorSummary: Equatable {
 
     private static func count(status: String, in payload: DoctorPayload) -> Int {
         payload.counts[status] ?? payload.results.filter { $0.status == status }.count
+    }
+
+    private static func containsFailure(_ code: String, in payload: DoctorPayload) -> Bool {
+        payload.results.contains { check in
+            check.details.stringValue(for: "code") == code
+                && DoctorCheckDomainPolicy.normalizedStatus(check.status) == "FAIL"
+        }
     }
 
     private static func containsResultCode(_ code: String, in payload: DoctorPayload) -> Bool {

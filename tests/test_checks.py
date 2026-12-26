@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import copy
 import ipaddress
+import itertools
 import json
 import signal
 import re
@@ -44,19 +46,16 @@ from timecapsulesmb.checks.bonjour import (
 from timecapsulesmb.checks.doctor import run_doctor_checks
 from timecapsulesmb.checks.doctor_steps import _add_bonjour_results, _terminal_app_hint, check_xattr_tdb_persistence
 from timecapsulesmb.checks.doctor_debug import _data_disk_unresponsive_result
-from timecapsulesmb.checks.doctor_state import DoctorSink
+from timecapsulesmb.checks.doctor_state import DoctorSink, ProcessSnapshotState
 from timecapsulesmb.checks import doctor_steps as doctor_steps_module
 from timecapsulesmb.checks.doctor_steps import (
-    DOCTOR_CODE_DISK_ERRORS_LOGGED_INTERNAL,
     _add_admin_password_result,
     DEVICE_SMB_PASSED,
     DOCTOR_CODE_HOSTNAME_UNMAPPED,
     DOCTOR_STARTUP_WINDOW_SECONDS,
-    DISK_NOT_MOUNTING_MESSAGE,
     DOCTOR_CODE_DEBUG_LOGGING_ON,
     DOCTOR_CODE_DISK_INFO,
     DOCTOR_CODE_DISK_INFO_UNAVAILABLE,
-    DOCTOR_CODE_DISK_NOT_MOUNTING,
     DOCTOR_CODE_DISK_SMART_FAILING,
     _decimal_size,
     _disk_health_result,
@@ -73,6 +72,7 @@ from timecapsulesmb.checks.doctor_steps import (
     NATIVE_NBNS_STILL_STARTING,
 )
 from timecapsulesmb.checks.home import HomeNetwork
+from timecapsulesmb.checks.internal_disk import DISK_NOT_MOUNTING_MESSAGE, DOCTOR_CODE_DISK_NOT_MOUNTING, InternalDiskCheck
 from timecapsulesmb.checks.local_tools import check_required_local_tools
 from timecapsulesmb.install_validation import validate_ssh_askpass
 from timecapsulesmb.checks.doctor_steps import BONJOUR_OFF_LINK_CODE, DOCTOR_CODE_CLIENT_ON_UNSHARED_NETWORK
@@ -113,11 +113,15 @@ from timecapsulesmb.device.compat import (
 )
 from timecapsulesmb.device.migration_jobs import MigrationActivity, MigrationProgress, RunningMigration
 from timecapsulesmb.core.error_codes import ErrorCode
+from timecapsulesmb.device.diskd import DiskdHandoff
 from timecapsulesmb.device.disk_errors import DISK_FAILING_WAY_OUT, disk_failing_message
 from timecapsulesmb.device.probe import (
     lock_waiters_command,
     ListenerWait,
     DISK_PAYLOAD_PROBLEMS,
+    DISK_PAYLOAD_DAMAGED,
+    DISK_PAYLOAD_UNREADABLE,
+    RSYNC_UNREADABLE,
     FILE_LOCKS_DISK_TDBS,
     FILE_LOCKS_RAM_TDBS,
     FOREIGN_WCIFSND_RUNNING,
@@ -151,11 +155,12 @@ from timecapsulesmb.device.probe import (
     SshAccessStatus,
     _parse_link_plan,
 )
-from timecapsulesmb.device.acpd import APPLE_ACPD_BROKEN_CODE
-from timecapsulesmb.device.wipe import EraseLog, InMemoryCheck
+from timecapsulesmb.device.acpd import APPLE_ACPD_BROKEN_CODE, AcpdProblem
+from timecapsulesmb.device.wipe import EraseLog, GptVerdict, InMemoryCheck
 from timecapsulesmb.device.storage import (
     MaStDiskSnapshot,
     MaStPartitionSnapshot,
+    PayloadCopies,
 )
 from tests import disk_lists
 from tests.acp_replies import acp_key, acp_ran, failed_get, plist
@@ -176,6 +181,7 @@ from timecapsulesmb.transport.errors import (
     SshConnectionLostError,
     SshLocalNetworkFilteredError,
     SshNetworkError,
+    TransportError,
 )
 from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection, SshError, parse_ssh_client_diagnostics
 from timecapsulesmb.device import probe as device_probe
@@ -184,6 +190,7 @@ from tests.release_world import Release, ReleaseWorld
 
 
 DEFAULT_SMB_PORT_CHECK = object()
+IDLE_PROCESSES = ProcessSnapshotState(snapshot=disk_lists.IDLE_PS)
 # The device the Doctor harness talks to: bridge0 on 10.0.0.0/24.
 SAME_SUBNET_DEVICE_PROBE = DeviceIpv4SubnetsProbeResult(
     (DeviceIpv4Entry("bridge0", "10.0.0.2", "255.255.255.0", "10.0.0.255"),)
@@ -338,7 +345,6 @@ class CheckTests(unittest.TestCase):
         smbd_probe=None,
         mdns_probe=None,
         connection=None,
-        precomputed_probe_state=None,
         device_reading=None,
         skip_ssh: bool = False,
         skip_bonjour: bool = False,
@@ -535,7 +541,6 @@ class CheckTests(unittest.TestCase):
                 self.doctor_config(resolved_values, exists=exists),
                 repo_root=REPO_ROOT,
                 connection=connection,
-                precomputed_probe_state=precomputed_probe_state,
                 device_reading=device_reading,
                 skip_ssh=skip_ssh,
                 skip_bonjour=skip_bonjour,
@@ -669,6 +674,18 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(acp_key(command), "prni")
             return acp_ran(plist({"printers": []}))
         self._exit_stack.enter_context(mock.patch("timecapsulesmb.device.command.run_ssh", side_effect=acp))
+        # A device that did not tell its model: an empty list alone would say
+        # the internal disk is missing.
+        self._exit_stack.enter_context(mock.patch(
+            "timecapsulesmb.device.disk_state.probe_remote_airport_identity_conn",
+            return_value=mock.Mock(model=None, syap=None)))
+        self._exit_stack.enter_context(mock.patch(
+            "timecapsulesmb.checks.internal_disk.read_payload_copies_conn", return_value=PayloadCopies()))
+        # The list read for the kernel's disk errors, and again after the
+        # startup wait: no answer.
+        for module in ("doctor", "doctor_steps"):
+            self._exit_stack.enter_context(mock.patch(
+                f"timecapsulesmb.checks.{module}.read_disk_inventory_conn", return_value=None))
         # The manager's log shows no erase unless a case gives it one.
         self._erase_log = self._exit_stack.enter_context(mock.patch(
             "timecapsulesmb.checks.doctor_steps.read_in_memory_volumes_conn", return_value=InMemoryCheck(EraseLog()),
@@ -969,6 +986,26 @@ class CheckTests(unittest.TestCase):
         self.assertIn("reboot the device and rerun doctor", run.results[-1].message)
         self.assertIn("/mnt/Flash/tcapsulesmb.conf", run.results[-1].message)
         managed_smbd.assert_not_called()
+
+    def test_flash_that_could_not_be_read_asks_for_no_reboot_that_would_cost_a_disk(self) -> None:
+        def said(code):
+            def step(_target, _remote, sink):
+                sink.add(CheckResult("INFO", "said", details={"code": code}))
+                return doctor_steps_module.ProcessSnapshotState()
+            return step
+        failed = mock.Mock(side_effect=SshCommandTimeout("Timed out"))
+        for probe, name in (("flash_runtime_config_present_conn", "config"), ("read_deployed_version_conn", "version")):
+            for code, reboots in (("disk_check_running", False), ("disk_format_running", False),
+                                  ("disk_volumes_in_memory", False), ("something_else", True)):
+                with self.subTest(name, code=code):
+                    run = self.run_doctor_with_mocks(
+                        ssh_login=mock.Mock(status="PASS", message="ssh ok"),
+                        extra_patches={f"timecapsulesmb.checks.doctor_steps.{probe}": failed,
+                                       "timecapsulesmb.checks.doctor._doctor_check_stuck_processes": said(code)})
+                    line = run.results[-1]
+                    self.assertTrue(line.message.startswith(f"deployed payload {name} probe failed; "), line.message)
+                    self.assertEqual("reboot the device" in line.message, reboots)
+                    self.assertEqual("; run Checkup again: Timed out" in line.message, not reboots)
 
     def test_run_doctor_checks_stops_when_deployed_version_is_older(self) -> None:
         managed_smbd = mock.Mock()
@@ -1653,7 +1690,7 @@ class CheckTests(unittest.TestCase):
         from timecapsulesmb.checks.doctor_state import DeployedVersionDecision, DoctorInputs, DoctorOptions
 
         inputs = DoctorInputs(
-            config=AppConfig.from_values(values), repo_root=REPO_ROOT, connection=None, precomputed_probe_state=None,
+            config=AppConfig.from_values(values), repo_root=REPO_ROOT, connection=None,
             options=DoctorOptions(skip_ssh=False, skip_bonjour=False, skip_smb=False), settings_source=source,
         )
         sink = DoctorSink(on_result=None, debug_fields={})
@@ -3492,6 +3529,48 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(debug_fields["remote_payload_log_dir"], "/Volumes/dk2/.samba4")
         log_tail_mock.assert_called_once()
 
+    def unanswered_logs(self) -> dict[str, object]:
+        """The data disk did not answer for a log; the RAM disk did."""
+        return {"timecapsulesmb.checks.doctor_debug.read_runtime_log_tails_conn":
+                mock.Mock(return_value=self.data_disk_log_tails())}
+
+    def test_a_log_the_disk_did_not_answer_for_adds_nothing_to_a_line_about_a_disk(self) -> None:
+        # That line says what to do. "Run disk repair, then power-cycle the
+        # device" would contradict it: a repair cannot start beside a stuck
+        # process, and unplugging would cut off a disk check or an erase.
+        smbd_down = mock.Mock(ready=False, detail="managed smbd is not running")
+        stuck = "\n".join((self.HEALTHY_SMBD_ROW, self.STUCK_SMBD_ROW))
+        checking = f"{self.HEALTHY_SMBD_ROW}\n 990 1 990 D 2 biowait 0:09.00 fsck_hfs"
+        logged = {"timecapsulesmb.checks.doctor_steps.read_disk_errors_conn": mock.Mock(return_value=self.WD_ERRORS)}
+
+        def beside(rows):
+            return self.run_doctor_with_process_snapshot(rows, smbd_probe=smbd_down, log_tails=self.data_disk_log_tails())
+
+        def of_disks(*disks, **options):
+            extra = {**self.unanswered_logs(), **options.pop("extra", {})}
+            return self.checkup_of_disks(disks, smbd=smbd_down, extra=extra, **options)
+
+        for code, checkup in (
+            (None, lambda: beside(self.HEALTHY_SMBD_ROW)),
+            (None, lambda: of_disks(disk_lists.INTERNAL)),
+            ("disk_not_responding", lambda: beside(stuck)),
+            ("disk_not_responding", lambda: beside(self.STALLED_DISK_ROWS)),
+            ("disk_check_running", lambda: beside(checking)),
+            ("disk_smart_failing", lambda: of_disks(*self.smart_failing((disk_lists.INTERNAL,)))),
+            ("disk_errors_logged", lambda: of_disks(disk_lists.INTERNAL, extra=logged)),
+            ("payload_unreadable_on_disk", lambda: of_disks(
+                disk_lists.INTERNAL, manager={"payload_problems": (DISK_PAYLOAD_UNREADABLE,)})),
+            ("disk_not_mounting", lambda: of_disks(disk_lists.INTERNAL, manager={"unmounted_since": 900.0})),
+        ):
+            with self.subTest(code=code):
+                run = checkup()
+                self.assertTrue(run.fatal)
+                codes = {result.details.get("code") for result in run.results}
+                if code is not None:
+                    self.assertIn(code, codes)
+                said = [result for result in run.results if "data disk appears unresponsive" in result.message]
+                self.assertEqual(len(said), code is None)
+
     def test_run_doctor_checks_does_not_add_data_disk_fail_when_log_tails_read_fine(self) -> None:
         debug_fields: dict[str, object] = {}
         log_tail_mock = mock.Mock(
@@ -4587,6 +4666,30 @@ class CheckTests(unittest.TestCase):
                         self.assertIs(run.results[-1], failures[0])
                         self.assertEqual("closed by remote host" in failures[0].message, login is works)
 
+    def test_a_checkup_cut_short_still_says_once_what_it_found_of_the_internal_disk(self) -> None:
+        lost = mock.Mock(side_effect=SshConnectionLostError("closed"))
+        refused = mock.Mock(side_effect=SshCannotForkError("sh: Cannot fork"))
+        login = {"timecapsulesmb.checks.doctor.check_ssh_login": mock.Mock(return_value=CheckResult("PASS", "ok"))}
+        disks = {"mounted": {"/Volumes/dk2": False, "/Volumes/dk5": True}, "installed": "dk5"}
+        line = ("WARN", "internal_disk_read_only")
+        for name, read, code in (("lost", lost, "ssh_unreachable"), ("refused", refused, "device_cannot_start_programs")):
+            for when, broken, lines in (
+                ("before the look", "checks.doctor._doctor_look_at_internal_disk", []),
+                # Reported ahead of these, and held back for the startup wait.
+                ("after its line", "checks.doctor_steps.read_active_smb_conf_conn", [line]),
+                ("after the look", "checks.doctor_steps.flash_runtime_config_present_conn", [line]),
+            ):
+                with self.subTest(name, when=when), mock.patch("timecapsulesmb.device.acpd.pause"):
+                    run = self.checkup_of_disks((disk_lists.INTERNAL, disk_lists.USB), **disks,
+                                                extra={**login, f"timecapsulesmb.{broken}": read})
+                    self.assertEqual(self.disk_lines(run), lines)
+                    self.assertEqual(self.fail_codes(run), [code])
+        with mock.patch("timecapsulesmb.device.acpd.pause"):
+            run = self.checkup_of_disks((disk_lists.USB,), age=5.0, extra={
+                **login, "timecapsulesmb.checks.doctor_steps.runtime_ram_root_present_conn": lost})
+        self.assertEqual(self.disk_lines(run), [("INFO", "internal_disk_not_in_use_yet")])
+        self.assertEqual(self.fail_codes(run), ["ssh_unreachable"])
+
     @staticmethod
     def probed_device(*, ssh_authenticated: bool, failure: Exception | None = None):
         return mock.Mock(
@@ -4711,6 +4814,21 @@ class CheckTests(unittest.TestCase):
 
         idle = self.run_doctor_with_process_snapshot(self.finished_listing(self.HEALTHY_SMBD_ROW))
         self.assertFalse(any(result.details.get("code") == "disk_check_running" for result in idle.results))
+
+    def test_a_disk_being_formatted_is_the_only_thing_said_about_the_disks(self) -> None:
+        # MaSt lists it blank meanwhile, which would offer a wipe, and a
+        # restart could leave it unusable.
+        formatting = "  501   379   379 D      2 biowait       0:03.00 newfs_hfs"
+        for (row, code), disk in itertools.product(
+                ((formatting, "disk_format_running"), (None, "disk_no_hfs_partition")),
+                (disk_lists.INTERNAL_BLANK, disk_lists.USB_BLANK)):
+            self._mast_read.return_value = acp_ran(disk_lists.mast_text(disk))
+            with self.subTest(code, builtin=disk["builtin"]), mock.patch(
+                    "timecapsulesmb.checks.doctor_steps.read_gpt_verdict_conn", return_value=GptVerdict("blank")), mock.patch(
+                    "timecapsulesmb.device.disk_state.read_gpt_verdict_conn", return_value=GptVerdict("blank")):
+                run = self.run_doctor_with_process_snapshot(
+                    self.finished_listing(*((row,) if row else ()), self.HEALTHY_SMBD_ROW))
+                self.assertEqual([line.details["code"] for line in self.lines_about_disks(run)], [code])
 
     def test_run_doctor_checks_adds_the_disk_line_when_the_second_listing_finds_the_disk(self) -> None:
         # The first listing showed only a stuck name lookup; the second shows
@@ -5083,6 +5201,1280 @@ class CheckTests(unittest.TestCase):
     def fail_codes(run) -> list[str]:
         return [result.details.get("code") or result.message for result in run.results if result.status == "FAIL"]
 
+    MISSING = next(problem for problem in DISK_PAYLOAD_PROBLEMS if problem.token == "payload=missing")
+
+    def checkup_of_disks(self, *lists, installed="dk2", copies=(), mounted=None, missing=False, age=600.0, model="AirPortTimeCapsule8,119",
+                         gpt="blank", manager=None, smbd=None, extra=None):
+        """A Checkup of a device whose MaSt lists `lists[0]`, then `lists[1]`
+        when it is read again (None: no answer). `installed`: the volume the
+        config names, on a USB disk but for dk2; "" for an install that names
+        none. `copies`: where the files are when no listed volume is the one
+        named. `mounted`: whether each mounted volume is writable, or "not
+        read". `manager`: more of what its title says."""
+        def stored(_connection, listed, *, look):
+            named = disk_lists.UUIDS.get(installed, "")
+            looked = {volume.partition_device for volume in listed
+                      if volume.builtin == (installed == "dk2") or not installed}
+            nobody_looked = named in {volume.adisk_uuid for volume in listed} if named else not look
+            return PayloadCopies(
+                named,
+                None if nobody_looked or not listed else frozenset(f"/Volumes/{part}" for part in copies if part in looked),
+                {"/Volumes/dk2": True, "/Volumes/dk5": True} if mounted is None
+                else None if mounted == "not read" else mounted,
+                on_usb=installed != "dk2" if installed else None)
+
+        first = lists[0]
+        self._mast_read.return_value = acp_ran(failed_get("MaSt") if first is None else disk_lists.mast_text(*first))
+        again = None if len(lists) < 2 or lists[1] is None else disk_lists.read_of(*lists[1]).disks
+        self.copies_read = mock.Mock(side_effect=stored)
+        self.table_read = mock.Mock(return_value=GptVerdict(gpt))
+        self.read_again = mock.Mock(return_value=again)
+        self.disk_fields: dict[str, object] = {}
+        with mock.patch("timecapsulesmb.device.disk_state.probe_remote_airport_identity_conn",
+                        return_value=mock.Mock(model=model, syap=None)), \
+                mock.patch("timecapsulesmb.device.disk_state.read_gpt_verdict_conn", self.table_read):
+            run, _smbd = self.run_doctor_with_manager(
+                ManagerStartupAgeProbeResult(
+                    age, "manager started", **{"payload_problems": (self.MISSING,) if missing else (), **(manager or {})}),
+                debug_fields=self.disk_fields,
+                extra_patches={
+                    "timecapsulesmb.checks.doctor_steps.read_gpt_verdict_conn": self.table_read,
+                    "timecapsulesmb.checks.internal_disk.read_payload_copies_conn": self.copies_read,
+                    "timecapsulesmb.checks.doctor.read_disk_inventory_conn": self.read_again,
+                    "timecapsulesmb.checks.doctor_steps.probe_managed_smbd_conn": mock.Mock(return_value=smbd or self.SMBD_UP),
+                    **(extra or {}),
+                },
+            )
+        return run
+
+    UNUSABLE_DISK_CODES = frozenset((
+        "internal_disk_not_detected", "internal_disk_not_in_use_yet", "internal_disk_read_only",
+        "internal_disk_not_in_use", "samba_on_usb_disk", "payload_missing_from_disk", "disk_no_hfs_partition",
+        "disk_seagate_failed", "disk_size_misreported", "usb_disk_read_only",
+    ))
+
+    # Every way the internal disk can be out, beside no other disk.
+    OUT_DISKS = (
+        ("not listed", (), {}),
+        ("mounted read-only", (disk_lists.INTERNAL,), {"mounted": {"/Volumes/dk2": False}}),
+        ("its volume not mounted", (disk_lists.INTERNAL,), {"mounted": {}}),
+        ("blank", (disk_lists.INTERNAL_BLANK,), {}),
+        ("Apple's layout, no volume listed", (disk_lists.INTERNAL_BLANK,), {"gpt": "apple_hfs"}),
+        ("its table could not be read", (disk_lists.INTERNAL_BLANK,), {"gpt": "unreadable"}),
+        ("disconnected by the firmware", (disk_lists.INTERNAL_LOST,), {}),
+        ("the wrong size", (disk_lists.INTERNAL_WRONG_SIZE,), {}),
+    )
+    WD_ERRORS = ("wd0: (uncorrectable data error)",)
+    SD_ERROR = "sd1a: error reading fsbn 64 of 64-79 (sd1 bn 64; cn 0 tn 2 sn 0)"
+
+    @staticmethod
+    def smart_failing(disks):
+        return tuple(dict(disk, smartStatus="failing") if disk["builtin"] else disk for disk in disks)
+
+    def internal_errors(self, errors=WD_ERRORS):
+        return {"timecapsulesmb.checks.internal_disk.read_disk_errors_conn": mock.Mock(return_value=errors)}
+
+    def lines_about_disks(self, run, *, but=()) -> list[CheckResult]:
+        """What a Checkup says of the disks; `but`: the codes of the lines a
+        case put there."""
+        return [result for result in run.results if result.status in ("FAIL", "WARN", "INFO")
+                and str(result.details.get("code", "")).startswith((
+                    "disk_", "internal_disk", "usb_disk", "payload_missing", "samba_on"))
+                and result.details["code"] not in ("disk_info", *but)]
+
+    def disk_lines(self, run) -> list[tuple[str, str]]:
+        return [(result.status, result.details["code"]) for result in run.results
+                if result.details.get("code") in self.UNUSABLE_DISK_CODES]
+
+    def test_checkup_names_an_internal_disk_that_is_out(self) -> None:
+        # Each beside a USB disk that serves: a warning, since Samba runs.
+        INTERNAL, USB, BLANK = disk_lists.INTERNAL, disk_lists.USB, disk_lists.INTERNAL_BLANK
+        read_only = {"/Volumes/dk2": False, "/Volumes/dk5": True}
+        gone = dict(INTERNAL, softDisconnected=True, partitions=[])
+        cases = (
+            ("not listed", (USB,), {}, "internal_disk_not_detected", "not_listed"),
+            ("mounted read-only", (INTERNAL, USB), {"mounted": read_only}, "internal_disk_read_only", "read_only"),
+            ("blank", (BLANK, USB), {}, "disk_no_hfs_partition", "blank"),
+            ("Apple's layout, no volume listed", (BLANK, USB), {"gpt": "apple_hfs"}, "internal_disk_not_in_use",
+             "volume_not_listed"),
+            ("disconnected by the firmware", (gone, USB), {}, "internal_disk_not_in_use", "soft_disconnected"),
+            # The manager mounts every volume MaSt lists.
+            ("its volume not mounted", (INTERNAL, USB), {"mounted": {"/Volumes/dk5": True}}, "internal_disk_not_in_use",
+             "not_mounted"),
+            ("a failed Seagate", (disk_lists.INTERNAL_FAILED, USB), {}, "disk_seagate_failed", "seagate_failed"),
+            ("the wrong size", (disk_lists.INTERNAL_WRONG_SIZE, USB), {}, "disk_size_misreported", "size_misreported"),
+            # Nothing was read from it, so nothing says it may be wiped.
+            ("its table could not be read", (BLANK, USB), {"gpt": "unreadable"}, "internal_disk_not_in_use",
+             "table_unreadable"),
+        )
+        for name, disks, device, code, state in cases:
+            with self.subTest(name):
+                run = self.checkup_of_disks(disks, installed="dk5", **device)
+                self.assertEqual(self.disk_lines(run), [("WARN", code)])
+                self.assertEqual(self.disk_fields["internal_disk_state"], state)
+                self.assertFalse(run.fatal)
+
+    def test_checkup_fails_an_internal_disk_that_is_out_when_nothing_serves(self) -> None:
+        # The manager's title says nothing here: it calls the files missing
+        # only when it had a writable volume to look at.
+        INTERNAL, USB = disk_lists.INTERNAL, disk_lists.USB
+        for name, disks, mounted, line in (
+            ("nothing listed", (), {}, ("FAIL", "internal_disk_not_detected")),
+            ("a USB disk that did not mount", (USB,), {}, ("FAIL", "internal_disk_not_detected")),
+            ("mounted read-only alone", (INTERNAL,), {"/Volumes/dk2": False}, ("FAIL", "internal_disk_read_only")),
+            ("both read-only", (INTERNAL, USB), {"/Volumes/dk2": False, "/Volumes/dk5": False},
+             ("FAIL", "internal_disk_read_only")),
+            ("a table that could not be read", (disk_lists.INTERNAL_BLANK,), {}, ("FAIL", "internal_disk_not_in_use")),
+            ("its volume not mounted", (INTERNAL,), {}, ("FAIL", "internal_disk_not_in_use")),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.disk_lines(self.checkup_of_disks(disks, mounted=mounted, gpt="unreadable")), [line])
+
+    def test_checkup_blames_no_disk_for_a_volume_something_else_keeps_unmounted(self) -> None:
+        INTERNAL, USB = disk_lists.INTERNAL, disk_lists.USB
+        on_usb = {"/Volumes/dk5": True}
+        def repairing(_target, _remote, sink):
+            sink.add(CheckResult("WARN", "a disk check is running", details={"code": "disk_check_running"}))
+            return doctor_steps_module.ProcessSnapshotState()
+        for name, device in (
+            ("a disk check holds it", {"extra": {"timecapsulesmb.checks.doctor._doctor_check_stuck_processes": repairing}}),
+            ("Apple's diskd still has the disks", {"manager": {"handoff": DiskdHandoff("stopping", 1, "none")}}),
+            ("no manager runs to mount it", {"age": None}),
+        ):
+            with self.subTest(name):
+                run = self.checkup_of_disks((INTERNAL, USB), mounted=on_usb, **device)
+                self.assertEqual(self.disk_lines(run), [])
+                self.assertNotIn("internal_disk_state", self.disk_fields)
+        # The mount table still counts: a read-only volume is one.
+        read_only = {"/Volumes/dk2": False, "/Volumes/dk5": True}
+        run = self.checkup_of_disks((INTERNAL, USB), installed="dk5", mounted=read_only,
+                                    age=None)
+        self.assertEqual(self.disk_lines(run), [("WARN", "internal_disk_read_only")])
+        # A USB disk nobody mounted: without a manager, Activate may serve
+        # from it; a manager that runs would have mounted it.
+        for age, failures in ((None, []), (600.0, ["disk_not_mounting"])):
+            run = self.checkup_of_disks((INTERNAL, USB), installed="dk5", mounted={"/Volumes/dk2": False}, age=age)
+            self.assertEqual(self.disk_lines(run), [("WARN", "internal_disk_read_only")])
+            self.assertEqual(self.fail_codes(run), failures)
+        run = self.checkup_of_disks((INTERNAL, USB), installed="dk5", mounted=on_usb,
+                                    manager={"handoff": DiskdHandoff("ready", 1, "none")})
+        self.assertEqual(self.disk_lines(run), [("WARN", "internal_disk_not_in_use")])
+
+    def test_an_internal_disk_that_never_mounts_keeps_its_own_line(self) -> None:
+        # Told as not in use at first, and as not mounting once the manager has
+        # waited 10 minutes for it. What Install could do about it stays.
+        INTERNAL, USB = disk_lists.INTERNAL, disk_lists.USB
+        on_usb, move = {"/Volumes/dk5": True}, ("FAIL", "payload_missing_from_disk")
+        for name, disks, mounted, beside in (("alone", (INTERNAL,), {}, []), ("beside a USB disk", (INTERNAL, USB), on_usb, [move]),
+                                             ("beside a USB disk that does not mount", (INTERNAL, USB), {}, [])):
+            for waited, code in ((None, "internal_disk_not_in_use"), (1260, "disk_not_mounting")):
+                with self.subTest(name, waited=waited), mock.patch("time.sleep"):
+                    run = self.checkup_of_disks(disks, mounted=mounted, manager={"unmounted_since": waited}, smbd=self.SMBD_DOWN)
+                    self.assertEqual([(line.status, line.details["code"]) for line in self.lines_about_disks(run)],
+                                     [("FAIL", code), *beside])
+                    self.assertEqual(self.disk_fields["internal_disk_state"], "not_mounted")
+                    if beside:
+                        self.assertEqual(run.results[-1].details["payload_missing"], "usb_disk")
+
+    def test_a_usb_disk_whose_volume_never_appears_does_not_mount(self) -> None:
+        # Its table has an Apple volume, and the device lists none.
+        BLANK, does_not_mount = disk_lists.USB_BLANK, ("FAIL", "disk_not_mounting")
+        extreme = {"model": "AirPort7,120"}
+        for name, disks, device, lines in (
+            ("an Extreme's", (BLANK,), extreme, [does_not_mount]),
+            ("an Extreme's, by an install that names no volume", (BLANK,), {**extreme, "installed": ""}, [does_not_mount]),
+            ("beside no internal disk", (BLANK,), {}, [("WARN", "internal_disk_not_detected"), does_not_mount]),
+            ("not Samba's", (BLANK,), {"installed": "dk2"}, [("FAIL", "internal_disk_not_detected")]),
+            ("its table has none", (BLANK,), {**extreme, "gpt": "blank"}, [("FAIL", "disk_no_hfs_partition")]),
+            ("the device is starting", (BLANK,), {**extreme, "age": 5.0, "extra": self.EARLY_STOPS["another version"]}, []),
+            ("its errors were logged", (BLANK,), {**extreme, "extra": self.logged_errors(self.SD_ERROR)},
+             [("FAIL", "disk_failing")]),
+        ):
+            with self.subTest(name), mock.patch("time.sleep"):
+                run = self.checkup_of_disks(
+                    disks, disks, **{"installed": "dk5", "mounted": {}, "gpt": "apple_hfs", "smbd": self.SMBD_DOWN, **device})
+                self.assertEqual([(line.status, line.details["code"]) for line in self.lines_about_disks(run)], lines)
+
+    def test_no_copy_is_looked_for_on_a_disk_the_device_is_working_on(self) -> None:
+        both, on_both = (disk_lists.INTERNAL, disk_lists.USB), {"/Volumes/dk2": True, "/Volumes/dk5": True}
+        for name, extra, volumes, look in (("none", {}, 2, True), ("a disk check", self.holds()["a disk check"]["extra"], 0, False)):
+            with self.subTest(name):
+                self.checkup_of_disks(both, mounted=on_both, extra=extra)
+                for call in self.copies_read.call_args_list:
+                    self.assertEqual((len(call.args[1]), call.kwargs), (volumes, {"look": look}))
+
+    def test_checkup_gives_no_advice_a_volume_in_memory_or_a_busy_disk_forbids(self) -> None:
+        # A restart or an unplug would destroy the volume, or ruin the disk
+        # being formatted; a wipe or a repair would get in the way.
+        def said(code):
+            def step(_target, _remote, sink):
+                sink.add(CheckResult("FAIL" if code == "disk_volumes_in_memory" else "INFO", "said", details={"code": code}))
+                return doctor_steps_module.ProcessSnapshotState()
+            return {"timecapsulesmb.checks.doctor._doctor_check_stuck_processes": step}
+        for code in ("disk_volumes_in_memory", "disk_format_running", "disk_check_running"):
+            for name, disks, device in self.OUT_DISKS:
+                for missing, smart in itertools.product((False, True), (False, True)):
+                    with self.subTest(code, disk=name, missing=missing, smart=smart):
+                        run = self.checkup_of_disks(self.smart_failing(disks) if smart else disks, missing=missing,
+                                                    extra=said(code), **device)
+                        # The SMART line stands on its own: it says to copy the files off.
+                        rest = self.lines_about_disks(run, but=(code, "disk_smart_failing"))
+                        busy = code != "disk_volumes_in_memory"
+                        self.assertEqual([line.details["code"] for line in rest],
+                                         ["payload_missing_from_disk"] if missing and busy else [])
+                        for line in rest:
+                            self.assertEqual(line.details["payload_missing"], "busy")
+                            self.assertNotRegex(line.message, r"(?i)restart|unplug|wipe|repair|install /")
+
+    def holds(self) -> dict[str, dict[str, object]]:
+        """What keeps a Checkup from judging the disks (disk_state.DiskHold)."""
+        def said(code, step, **details):
+            def add(_target, _remote, *rest):
+                rest[-2 if step == "acpd" else -1].add(CheckResult("FAIL", "said", details={"code": code, **details}))
+                return SimpleNamespace(stop=False, restarting=False) if step == "acpd" else (
+                    doctor_steps_module.ProcessSnapshotState())
+            name = "_doctor_check_apple_acpd" if step == "acpd" else "_doctor_check_stuck_processes"
+            return {"extra": {f"timecapsulesmb.checks.doctor.{name}": add}}
+        return {
+            "a process stuck on the disk": said("disk_not_responding", "processes"),
+            "Apple's disk service is stuck": said("diskd_stuck", "acpd"),
+            "too little kernel memory": said("kernel_memory_low", "processes"),
+            "volumes only in memory": said("disk_volumes_in_memory", "processes"),
+            "a disk check": said("disk_check_running", "processes"),
+            "a process list that was not read": {"extra": {
+                "timecapsulesmb.checks.doctor_steps.read_process_snapshot_conn": mock.Mock(side_effect=SshError("failed")),
+                "timecapsulesmb.checks.doctor_steps.read_uninterruptible_processes_conn": mock.Mock(return_value=("", ""))}},
+            "Apple's diskd still has the disks": {
+                "manager": {"handoff": DiskdHandoff("starting", 1, "none"), "now_monotonic_ms": 600_000}},
+        }
+
+    def test_checkup_judges_no_disk_under_a_hold(self) -> None:
+        # MaSt may list nothing, or a disk without its volume, while the device
+        # is in any of these, and "unplug it" or a wipe could make it worse.
+        USB = disk_lists.USB
+        for hold, held in self.holds().items():
+            for name, disks, device in self.OUT_DISKS:
+                for beside, installed in (((), "dk2"), ((USB,), "dk5")):
+                    mounted = {**device.get("mounted", {}), **({"/Volumes/dk5": True} if beside else {})}
+                    with self.subTest(hold, disk=name, installed=installed):
+                        run = self.checkup_of_disks((*disks, *beside), installed=installed, **{**device, **held, "mounted": mounted})
+                        self.assertEqual(self.disk_lines(run), [])
+                        self.table_read.assert_not_called()
+            with self.subTest(hold, disk="Samba's USB disk is not listed"):
+                run = self.checkup_of_disks((disk_lists.INTERNAL,), installed="dk5", **held)
+                self.assertEqual(self.disk_lines(run), [])
+
+    @staticmethod
+    def logged_errors(line):
+        """The kernel's disk errors this boot, for every step that reads them."""
+        read = mock.Mock(return_value=(line,))
+        return {"timecapsulesmb.checks.internal_disk.read_disk_errors_conn": read,
+                "timecapsulesmb.checks.doctor_steps.read_disk_errors_conn": read}
+
+    def test_a_disk_that_must_stay_where_it_is_gets_no_advice_to_take_it_out(self) -> None:
+        # A check or a format would be cut off, and a volume that is only in
+        # memory lost, by what a failing disk's line says to do.
+        busy, in_memory = self.holds()["a disk check"]["extra"], self.holds()["volumes only in memory"]["extra"]
+        works = [("FAIL", "payload_missing_from_disk")]
+        for name, manager, plain, during in (
+            ("no disk mounts", {"unmounted_since": 1260}, "disk_failing", works),
+            ("the files could not be read", {"payload_problems": (DISK_PAYLOAD_UNREADABLE,)}, "disk_failing", works),
+            ("the files are damaged", {"payload_problems": (DISK_PAYLOAD_DAMAGED,)}, "disk_failing", works),
+            ("no verdict", {}, "disk_failing", []),
+        ):
+            for hold, extra, lines in (("neither", {}, None), ("a disk check", busy, during), ("only in memory", in_memory, [])):
+                with self.subTest(name, hold=hold), mock.patch("time.sleep"):
+                    run = self.checkup_of_disks((disk_lists.INTERNAL,), mounted={}, manager=manager, smbd=self.SMBD_DOWN,
+                                                extra={**self.logged_errors(self.WD_ERRORS[0]), **extra})
+                    codes = self.fail_codes(run)
+                    self.assertEqual(plain in codes, lines is None)
+                    if lines is None:
+                        continue
+                    self.assertNotIn("payload_unreadable_on_disk", codes)
+                    self.assertEqual(self.disk_lines(run), lines)
+                    if lines:
+                        self.assertEqual(run.results[-1].details["payload_missing"], "busy")
+                        self.assertNotIn("payload_damaged_on_disk", codes)
+
+    def test_a_disk_check_explains_only_its_own_disk(self) -> None:
+        # The internal disk is mounted for writing, so the check is on the USB
+        # one: missing or damaged files need the reinstall either way.
+        both = (disk_lists.INTERNAL, disk_lists.USB)
+        checking = self.holds()["a disk check"]["extra"]
+        damaged = {"payload_problems": (DISK_PAYLOAD_DAMAGED,)}
+        unreadable = {"payload_problems": (DISK_PAYLOAD_UNREADABLE,)}
+        here, away = {"/Volumes/dk2": True}, {"/Volumes/dk5": True}
+        for name, mounted, device, code, why in (
+            ("missing", here, {"missing": True}, "payload_missing_from_disk", None),
+            ("damaged", here, {"manager": damaged}, "payload_damaged_on_disk", None),
+            # A check on one disk may slow the reads of another.
+            ("unreadable", here, {"manager": unreadable}, "payload_missing_from_disk", "busy"),
+            ("missing from the disk being checked", away, {"missing": True}, "payload_missing_from_disk", "busy"),
+            ("damaged on the disk being checked", away, {"manager": damaged}, "payload_missing_from_disk", "busy"),
+            ("the mount table was not read", "not read", {"missing": True}, "payload_missing_from_disk", "busy"),
+        ):
+            with self.subTest(name):
+                run = self.checkup_of_disks(both, mounted=mounted, smbd=self.SMBD_DOWN, extra=checking, **device)
+                [line] = [result for result in run.results
+                          if result.status == "FAIL" and result.details.get("code") != "disk_check_running"]
+                self.assertEqual(line.details["code"], code, line.message)
+                if why is not None:
+                    self.assertEqual(line.details["payload_missing"], why)
+                else:
+                    self.assertNotEqual(line.details.get("payload_missing"), "busy")
+                    self.assertIn("Install / Update Samba", line.message)
+
+    def test_a_failed_seagate_is_not_also_said_to_be_failing(self) -> None:
+        # Its line says that the files need a data recovery service.
+        def lines(error, *disks, installed):
+            run = self.checkup_of_disks(disks, installed=installed, mounted={"/Volumes/dk5": True}, extra={
+                **self.logged_errors(error),
+                "timecapsulesmb.checks.doctor_steps.read_disk_inventory_conn":
+                    mock.Mock(return_value=disk_lists.read_of(*disks).disks)})
+            return [str(line.details["code"]) for line in self.lines_about_disks(run)]
+        failed, usb = disk_lists.INTERNAL_FAILED, disk_lists.USB
+        self.assertEqual(lines(self.WD_ERRORS[0], failed, installed="dk2"), ["disk_seagate_failed"])
+        self.assertEqual(lines(self.WD_ERRORS[0], failed, usb, installed="dk5"), ["disk_seagate_failed"])
+        # Another disk's errors are still told.
+        self.assertEqual(lines(self.SD_ERROR, failed, usb, installed="dk5"), ["disk_seagate_failed", "disk_errors_logged_usb"])
+
+    def test_checkup_reports_a_failed_seagate_under_every_hold(self) -> None:
+        # The list alone shows it, and nothing that holds the disks helps it.
+        for hold, held in self.holds().items():
+            for disks, installed, status in (((disk_lists.INTERNAL_FAILED,), "dk2", "FAIL"),
+                                             ((disk_lists.INTERNAL_FAILED, disk_lists.USB), "dk5", "WARN")):
+                with self.subTest(hold, installed=installed):
+                    run = self.checkup_of_disks(disks, installed=installed, **held)
+                    self.assertEqual(self.disk_lines(run), [(status, "disk_seagate_failed")])
+
+    def test_files_called_missing_before_the_handoff_do_not_hide_it(self) -> None:
+        # The manager's last list may be an empty one from before Apple's diskd
+        # gave the disks up. A reinstall would restart the device beside it.
+        for since, now, code in ((1, 60, "diskd_handoff_pending"), (1, 9000, "diskd_restart_needed")):
+            with self.subTest(code), mock.patch("time.sleep"):
+                run = self.checkup_of_disks(
+                    (disk_lists.USB,), missing=True, mounted={"/Volumes/dk5": True}, smbd=self.SMBD_DOWN,
+                    manager={"handoff": DiskdHandoff("stopping", since, "none"), "now_monotonic_ms": now * 1000})
+                self.assertIn(code, self.fail_codes(run))
+                self.assertNotIn("payload_missing_from_disk", self.fail_codes(run))
+
+    def handed_over(self, *disks, **device):
+        """A Checkup during which Apple's diskd gives the disks up."""
+        def word(state):
+            return ManagerStartupAgeProbeResult(
+                600.0, "manager started", now_monotonic_ms=600_000, handoff=DiskdHandoff(state, 1, "none"),
+                payload_problems=(self.MISSING,) if device.get("missing") else ())
+        answers = itertools.chain([word("starting")], itertools.repeat(word("ready")))
+        with mock.patch("time.sleep"):
+            return self.checkup_of_disks(*disks, mounted={}, smbd=self.SMBD_DOWN, **device, extra={
+                "timecapsulesmb.checks.doctor_steps.probe_manager_startup_age_conn": mock.Mock(side_effect=answers)})
+
+    def test_a_handoff_that_ends_during_the_wait_lets_the_disks_be_judged(self) -> None:
+        run = self.handed_over((), ())
+        self.assertEqual(self.disk_lines(run), [("FAIL", "internal_disk_not_detected")])
+        # The second list did not come: the first says nothing of any disk, but
+        # the manager's own word that the files are missing still stands.
+        run = self.handed_over((), None, missing=True)
+        self.assertEqual(self.disk_lines(run), [("FAIL", "payload_missing_from_disk")])
+
+    def test_a_disk_that_does_not_mount_while_the_device_works_on_it_gets_no_restart(self) -> None:
+        # The manager's title says so after 10 minutes, which a repair or a
+        # format takes; the restart its verdict asks for would cut it off, or
+        # destroy a volume that is only in memory.
+        def said(code):
+            def step(_target, _remote, sink):
+                sink.add(CheckResult("INFO" if code in busy else "FAIL", "said", details={"code": code}))
+                return doctor_steps_module.ProcessSnapshotState()
+            return {"timecapsulesmb.checks.doctor._doctor_check_stuck_processes": step}
+        busy = ("disk_format_running", "disk_check_running")
+        for code, lines in (
+            *((code, [("FAIL", "payload_missing_from_disk")]) for code in busy),
+            ("disk_volumes_in_memory", []),
+            ("disk_not_responding", []),
+            ("something_else", [("FAIL", "disk_not_mounting")]),
+        ):
+            for disks in ((disk_lists.INTERNAL,), (disk_lists.INTERNAL, disk_lists.USB)):
+                with self.subTest(code, disks=len(disks)):
+                    run = self.checkup_of_disks(disks, mounted={}, manager={"unmounted_since": 1260}, extra=said(code))
+                    rest = self.lines_about_disks(run, but=(code,))
+                    self.assertEqual([(line.status, line.details["code"]) for line in rest], lines)
+                    # It is the whole verdict: Samba's absence is not told again.
+                    self.assertEqual([result for result in run.results if result.status == "FAIL"
+                                      and result not in rest and result.details.get("code") != code], [])
+                    if code in busy:
+                        self.assertEqual(rest[0].details["payload_missing"], "busy")
+                        self.assertNotRegex(rest[0].message, r"(?i)restart|unplug|repair")
+
+    def test_checkup_says_of_a_failing_disk_only_that_it_is_failing(self) -> None:
+        # Disk Repair, a wipe, a restart or an unplug could cost the files on it.
+        unwanted = r"(?i)restart|unplug|plug it|wipe|disk repair"
+        for name, disks, device in self.OUT_DISKS:
+            if not disks:
+                continue
+            with self.subTest(name, cause="smart"):
+                run = self.checkup_of_disks(self.smart_failing(disks), **device)
+                [line] = [line for line in self.lines_about_disks(run) if line.details["code"] != "disk_smart_failing"]
+                self.assertEqual((line.status, line.details["code"]), ("FAIL", "internal_disk_failing"))
+                self.assertNotRegex(line.message, unwanted)
+                self.assertRegex(line.message, r"(?i)copy off the files")
+        for name, disks, device in self.OUT_DISKS:
+            with self.subTest(name, cause="errors"):
+                run = self.checkup_of_disks(disks, extra=self.internal_errors(), **device)
+                [line] = self.lines_about_disks(run)
+                self.assertEqual((line.status, line.details["code"]), ("FAIL", "disk_failing"))
+                self.assertNotRegex(line.message, unwanted)
+
+    def test_checkup_says_once_that_a_disk_fails_while_samba_serves_from_usb(self) -> None:
+        for name, disks, device in self.OUT_DISKS:
+            mounted = {**device.get("mounted", {}), "/Volumes/dk5": True}
+            listed = (*self.smart_failing(disks), disk_lists.USB)
+            # The last step reads the log and the disks once more.
+            again = {"timecapsulesmb.checks.doctor_steps.read_disk_errors_conn": mock.Mock(return_value=self.WD_ERRORS),
+                     "timecapsulesmb.checks.doctor_steps.read_disk_inventory_conn":
+                         mock.Mock(return_value=disk_lists.read_of(*listed).disks)}
+            with self.subTest(name):
+                run = self.checkup_of_disks(listed, **{**device, "mounted": mounted},
+                                            installed="dk5", extra={**self.internal_errors(), **again})
+                self.assertEqual([line.details["code"] for line in self.lines_about_disks(run)],
+                                 # A disk that is not listed has no SMART line.
+                                 ["disk_smart_failing"] if disks else ["disk_errors_logged_internal"])
+                self.assertFalse(run.fatal)
+
+    def test_a_failing_usb_disk_does_not_hide_the_internal_disk_s_errors(self) -> None:
+        listed = (disk_lists.INTERNAL, dict(disk_lists.USB, smartStatus="failing"))
+        run = self.checkup_of_disks(listed, extra={
+            "timecapsulesmb.checks.doctor_steps.read_disk_errors_conn": mock.Mock(return_value=self.WD_ERRORS),
+            "timecapsulesmb.checks.doctor_steps.read_disk_inventory_conn":
+                mock.Mock(return_value=disk_lists.read_of(*listed).disks)})
+        self.assertEqual([line.details["code"] for line in self.lines_about_disks(run)],
+                         ["disk_smart_failing", "disk_errors_logged_internal"])
+
+    def test_checkup_warns_of_a_failing_disk_when_install_can_use_the_usb_disk(self) -> None:
+        for name, disks, device in self.OUT_DISKS:
+            mounted = {**device.get("mounted", {}), "/Volumes/dk5": True}
+            with self.subTest(name):
+                run = self.checkup_of_disks((*disks, disk_lists.USB), **{**device, "mounted": mounted}, missing=True,
+                                            extra=self.internal_errors())
+                self.assertEqual([(line.status, line.details["code"]) for line in self.lines_about_disks(run)],
+                                 [("WARN", "disk_failing"), ("FAIL", "payload_missing_from_disk")])
+
+    def test_checkup_never_calls_a_failing_disk_one_that_works(self) -> None:
+        # The install lives on USB: nobody is told that the next one moves it back.
+        both = (disk_lists.INTERNAL, disk_lists.USB)
+        self.assertEqual(self.disk_lines(self.checkup_of_disks(both, installed="dk5")), [("INFO", "samba_on_usb_disk")])
+        for name, disks, extra in (
+            ("smart", self.smart_failing(both), {}),
+            ("errors", both, self.internal_errors()),
+        ):
+            with self.subTest(name):
+                run = self.checkup_of_disks(disks, installed="dk5", extra=extra)
+                self.assertEqual(self.disk_lines(run), [])
+        # The USB disk's errors say nothing about the internal one.
+        run = self.checkup_of_disks(both, installed="dk5", extra=self.internal_errors(
+            ("sd1c: error reading fsbn 64 of 64-71 (sd1 bn 64; cn 0 tn 1 sn 1)",)))
+        self.assertEqual(self.disk_lines(run), [("INFO", "samba_on_usb_disk")])
+
+    def test_checkup_sends_nobody_to_unplug_a_device_whose_age_it_could_not_read(self) -> None:
+        USB, read = disk_lists.USB, ManagerStartupAgeProbeResult(5.0, "manager started 5s ago")
+        for name, answers, lines in (
+            ("one failed read", [TransportError("closed"), read, read], [("INFO", "internal_disk_not_in_use_yet")]),
+            ("every read failed", TransportError("closed"), [("INFO", "internal_disk_not_in_use_yet")]),
+        ):
+            with self.subTest(name):
+                probe = mock.Mock(side_effect=answers)
+                run = self.checkup_of_disks((USB,), (USB,), installed="dk5", extra={
+                    "timecapsulesmb.checks.doctor_steps.probe_manager_startup_age_conn": probe})
+                self.assertEqual(self.disk_lines(run), lines)
+                self.assertGreater(probe.call_count, 1)
+
+    def test_checkup_sends_nobody_to_unplug_a_device_that_did_not_answer_for_its_manager(self) -> None:
+        # The probe came back without an answer: it is not a device without a
+        # manager, whose uptime would say that the start is over.
+        yet = [("INFO", "internal_disk_not_in_use_yet")]
+        unread = ManagerStartupAgeProbeResult(None, "manager startup age probe timed out", answered=False)
+        for name, disks, device in (("a USB disk serves", (disk_lists.USB,), {"installed": "dk5"}),
+                                    ("nothing listed", (), {"mounted": {}}),
+                                    ("no volume listed yet", (disk_lists.INTERNAL_BLANK,), {"mounted": {}})):
+            with self.subTest(name):
+                run = self.checkup_of_disks(disks, disks, **device, extra={
+                    "timecapsulesmb.checks.doctor_steps.probe_manager_startup_age_conn": mock.Mock(return_value=unread)})
+                self.assertEqual(self.disk_lines(run), yet)
+
+    def test_a_second_list_that_was_not_read_settles_nothing(self) -> None:
+        # Nothing served in spite of the wait, but the wait showed nothing.
+        for name, disks in (("nothing listed", ()), ("no volume listed yet", (disk_lists.INTERNAL_BLANK,))):
+            with self.subTest(name), mock.patch("time.sleep"):
+                run = self.checkup_of_disks(disks, None, mounted={}, age=100.0, smbd=self.SMBD_DOWN)
+                self.assertEqual(self.disk_lines(run), [("INFO", "internal_disk_not_in_use_yet")])
+                self.read_again.assert_called_once()
+
+    def test_checkup_says_to_connect_the_usb_disk_samba_is_on(self) -> None:
+        INTERNAL, BLANK, FAILED = disk_lists.INTERNAL, disk_lists.INTERNAL_BLANK, disk_lists.INTERNAL_FAILED
+        reconnect = ("FAIL", "payload_missing_from_disk")
+        out = "internal_disk_not_detected"
+        for name, disks, device, lines, why in (
+            ("no disk is listed", (), {}, [("WARN", out), reconnect], "usb_not_connected"),
+            ("a blank internal disk", (BLANK,), {}, [("WARN", "disk_no_hfs_partition"), reconnect], "usb_not_connected"),
+            ("a failed Seagate", (FAILED,), {}, [("WARN", "disk_seagate_failed"), reconnect], "usb_not_connected"),
+            ("a read-only internal disk", (INTERNAL,), {"mounted": {"/Volumes/dk2": False}},
+             [("WARN", "internal_disk_read_only"), reconnect], "usb_not_connected"),
+            # Install could put Samba on a disk that is there.
+            ("the internal disk works", (INTERNAL,), {"mounted": {"/Volumes/dk2": True}}, [reconnect], "not_connected"),
+            ("another USB disk", (disk_lists.USB2,), {"mounted": {"/Volumes/dk6": True}}, [("WARN", out), reconnect],
+             "not_connected"),
+            # It may be that disk, erased or not read, which has its own line.
+            ("a USB disk without a volume", (disk_lists.USB_BLANK,), {}, [("FAIL", out), ("FAIL", "disk_no_hfs_partition")],
+             None),
+            # That line comes only when no disk has a volume.
+            ("a USB disk without a volume, the internal disk works", (INTERNAL, disk_lists.USB_BLANK),
+             {"mounted": {"/Volumes/dk2": True}}, [reconnect], "not_connected"),
+            ("a USB disk without a volume, a read-only internal disk", (INTERNAL, disk_lists.USB_BLANK),
+             {"mounted": {"/Volumes/dk2": False}}, [("WARN", "internal_disk_read_only"), reconnect], "not_connected"),
+            ("the internal disk has not mounted for 10 minutes", (INTERNAL,), {"manager": {"unmounted_since": 1260}},
+             [("WARN", "internal_disk_not_in_use"), reconnect], "usb_not_connected"),
+            # Disconnecting it logs errors too.
+            ("its errors were logged", (INTERNAL,),
+             {"manager": {"unmounted_since": 1260}, "extra": self.logged_errors(self.SD_ERROR)},
+             [("WARN", "internal_disk_not_in_use"), reconnect], "usb_not_connected"),
+            ("another USB disk did not mount", (disk_lists.USB2,), {}, [("WARN", out), reconnect], "usb_not_connected"),
+        ):
+            # The manager calls the files missing only beside a volume it can use.
+            for missing in (False, True) if why == "not_connected" else (False,):
+                with self.subTest(name, missing=missing), mock.patch("time.sleep"):
+                    run = self.checkup_of_disks(
+                        disks, missing=missing, smbd=self.SMBD_DOWN, **{"installed": "dk5", "mounted": {}, **device})
+                    self.assertEqual(sorted(self.disk_lines(run)), sorted(lines))
+                    self.assertEqual(self.disk_fields.get("payload_missing_reason"), why)
+                    if why is None:
+                        continue
+                    line = run.results[-1]
+                    self.assertEqual(line.details["payload_missing"], why)
+                    self.assertRegex(line.message, "onnect it again")
+                    self.assertEqual("Install / Update Samba" in line.message, why == "not_connected")
+
+    def test_a_usb_disk_that_came_back_under_another_id_is_still_the_one_samba_is_on(self) -> None:
+        # The config names dk5's volume; the files are on dk6's, listed instead.
+        mounted = {"/Volumes/dk2": True, "/Volumes/dk6": True}
+        moved = {"installed": "dk5", "copies": ("dk2", "dk6"), "mounted": mounted}
+        for name, disks, device, lines in (
+            ("beside the internal disk", (disk_lists.INTERNAL, disk_lists.USB2), {}, [("INFO", "samba_on_usb_disk")]),
+            ("beside none", (disk_lists.USB2,), {}, [("WARN", "internal_disk_not_detected")]),
+            # The manager reads the files, and found another release's.
+            ("not the files deployed", (disk_lists.INTERNAL, disk_lists.USB2), {"missing": True, "smbd": self.SMBD_DOWN},
+             [("FAIL", "payload_missing_from_disk")]),
+            ("read-only", (disk_lists.INTERNAL, disk_lists.USB2),
+             {"mounted": {**mounted, "/Volumes/dk6": False}, "smbd": self.SMBD_DOWN},
+             [("INFO", "samba_on_usb_disk"), ("FAIL", "usb_disk_read_only")]),
+        ):
+            with self.subTest(name), mock.patch("time.sleep"):
+                run = self.checkup_of_disks(disks, **{**moved, **device})
+                self.assertEqual(self.disk_lines(run), lines)
+
+    def test_a_failing_internal_disk_is_a_warning_beside_the_usb_disk_to_connect(self) -> None:
+        run = self.checkup_of_disks(self.smart_failing((disk_lists.INTERNAL,)), installed="dk5",
+                                    mounted={"/Volumes/dk2": False}, smbd=self.SMBD_DOWN)
+        lines = [(line.status, line.details["code"]) for line in self.lines_about_disks(run, but=("disk_smart_failing",))]
+        self.assertEqual(lines, [("WARN", "internal_disk_failing"), ("FAIL", "payload_missing_from_disk")])
+
+    # The USB volume in the mount table, and the failure when Samba is on it.
+    USB_VOLUMES = (
+        ("writable", {"/Volumes/dk5": True}, []),
+        ("read-only", {"/Volumes/dk5": False}, ["usb_disk_read_only"]),
+        ("not mounted", {}, ["disk_not_mounting"]),
+    )
+
+    def test_a_usb_disk_samba_cannot_run_from_is_the_failure_whatever_the_internal_disk_is(self) -> None:
+        # The internal disk is not why Samba is off, so its own line, which
+        # may say to unplug the device or to wipe the disk, only warns.
+        works = ("works", (disk_lists.INTERNAL,), {"mounted": {"/Volumes/dk2": True}})
+        failed = ("a failed Seagate", (disk_lists.INTERNAL_FAILED,), {})
+        for volume, mounted, failures in self.USB_VOLUMES:
+            for name, disks, device in (works, failed, *self.OUT_DISKS):
+                device = {**device, "mounted": {**device.get("mounted", {}), **mounted}}
+                for cause in ("healthy", "smart", "errors"):
+                    if cause == "smart" and not disks:
+                        continue
+                    with self.subTest(internal=name, usb=volume, cause=cause), mock.patch("time.sleep"):
+                        listed = self.smart_failing(disks) if cause == "smart" else disks
+                        run = self.checkup_of_disks(
+                            (*listed, disk_lists.USB), installed="dk5", **device,
+                            smbd=self.SMBD_DOWN if failures else None,
+                            extra=self.internal_errors() if cause == "errors" else {})
+                        self.assertEqual(self.fail_codes(run), failures)
+
+    def test_an_extreme_names_what_is_wrong_with_its_usb_disk(self) -> None:
+        for volume, mounted, failures in self.USB_VOLUMES:
+            with self.subTest(volume), mock.patch("time.sleep"):
+                run = self.checkup_of_disks((disk_lists.USB,), installed="dk5", mounted=mounted, model="AirPort7,120",
+                                            smbd=self.SMBD_DOWN if failures else None)
+                self.assertEqual([(line.status, line.details["code"]) for line in self.lines_about_disks(run)],
+                                 [("FAIL", code) for code in failures])
+                self.assertEqual(self.fail_codes(run), failures)
+
+    def test_a_usb_disk_samba_cannot_run_from_sends_what_the_device_says_of_its_disks(self) -> None:
+        # Before the startup wait, and when only the wait showed that the disk
+        # stays as it is.
+        evidence = mock.Mock()
+        extra = {"timecapsulesmb.checks.doctor._doctor_add_disk_evidence_on_failure": evidence}
+        both = (disk_lists.INTERNAL, disk_lists.USB)
+        for volume, mounted, failures in self.USB_VOLUMES:
+            for age in (600.0, 5.0) if failures else ():
+                with self.subTest(volume, age=age), mock.patch("time.sleep"):
+                    evidence.reset_mock()
+                    run = self.checkup_of_disks(both, both, installed="dk5", mounted={"/Volumes/dk2": True, **mounted}, age=age,
+                                                smbd=self.SMBD_DOWN, extra=extra)
+                    self.assertEqual(self.fail_codes(run), failures)
+                    self.assertEqual([call.kwargs for call in evidence.call_args_list], [{"always": True}])
+
+    def test_a_usb_disk_that_logged_errors_is_failing_rather_than_read_only_or_unmounted(self) -> None:
+        # A restart or a Disk Repair could cost the files on it.
+        for volume, mounted, failures in self.USB_VOLUMES:
+            if not failures:
+                continue
+            for name, line, expected in (("its own errors", self.SD_ERROR, ["disk_failing"]),
+                                         ("the internal disk's", self.WD_ERRORS[0], failures)):
+                with self.subTest(volume, errors=name), mock.patch("time.sleep"):
+                    run = self.checkup_of_disks(
+                        (disk_lists.INTERNAL, disk_lists.USB), installed="dk5", mounted={"/Volumes/dk2": True, **mounted},
+                        smbd=self.SMBD_DOWN, extra=self.logged_errors(line))
+                    self.assertEqual(self.fail_codes(run), expected)
+
+    def test_nothing_is_said_of_samba_s_usb_disk_before_it_can_be_known(self) -> None:
+        both = (disk_lists.INTERNAL, disk_lists.USB)
+        told = {"usb_disk_read_only", "disk_not_mounting"}
+        for volume, mounted, _failures in self.USB_VOLUMES:
+            for name, device in (
+                *self.holds().items(),
+                ("the device is starting", {"age": 5.0, "extra": self.EARLY_STOPS["another version"]}),
+                ("the mount table was not read", {"mounted": "not read"}),
+            ):
+                with self.subTest(name, usb=volume), mock.patch("time.sleep"):
+                    run = self.checkup_of_disks(both, both, installed="dk5", smbd=self.SMBD_DOWN, **{"mounted": mounted, **device})
+                    self.assertFalse(told & set(self.fail_codes(run)))
+        # A disk that mounts, or becomes writable, during the startup wait.
+        for volume, mounted, _failures in self.USB_VOLUMES:
+            with self.subTest("it works after the wait", usb=volume), mock.patch("time.sleep"):
+                looks = mock.Mock(side_effect=[
+                    PayloadCopies(disk_lists.UUIDS["dk5"], None, writable, on_usb=True) for writable in (mounted, {"/Volumes/dk5": True})])
+                run = self.checkup_of_disks((disk_lists.USB,), (disk_lists.USB,), installed="dk5", age=5.0, model="AirPort7,120", extra={
+                    "timecapsulesmb.checks.internal_disk.read_payload_copies_conn": looks})
+                self.assertEqual((looks.call_count, self.fail_codes(run)), (2, []))
+        # Without a manager nothing mounts a volume, but one mounted read-only
+        # stays so: Activate would not help.
+        for mounted, code in (({}, "runtime_not_started"), ({"/Volumes/dk5": False}, "usb_disk_read_only")):
+            run = self.checkup_of_disks(both, installed="dk5", age=None, mounted=mounted, extra=self.EARLY_STOPS["not activated"])
+            self.assertEqual(self.fail_codes(run), [code])
+
+    def test_an_internal_disk_that_is_out_only_warns_beside_a_line_that_says_what_to_do(self) -> None:
+        # Samba is on it. The files can go to a USB disk that works, whether or
+        # not the manager calls them missing yet; beside one that does not, or
+        # none, its own line is the only one, and must be the failure.
+        elsewhere = ("FAIL", "payload_missing_from_disk")
+        failed = ("a failed Seagate", (disk_lists.INTERNAL_FAILED,), {})
+        for volume, mounted, failures in self.USB_VOLUMES:
+            for name, disks, device in (failed, *self.OUT_DISKS):
+                device = {**device, "mounted": {**device.get("mounted", {}), **mounted}}
+                for errors in (False, True):
+                    # The one missing=True case the manager reports itself.
+                    for missing in (False, True) if not failures else (False,):
+                        with self.subTest(internal=name, usb=volume, errors=errors, missing=missing), mock.patch("time.sleep"):
+                            run = self.checkup_of_disks(
+                                (*disks, disk_lists.USB), missing=missing, smbd=self.SMBD_DOWN, **device,
+                                extra=self.internal_errors() if errors else {})
+                            [own, *rest] = [(line.status, line.details["code"]) for line in self.lines_about_disks(run)]
+                            to_replace = errors or name == "a failed Seagate"
+                            self.assertEqual(own[0], "WARN" if to_replace and not failures else "FAIL")
+                            self.assertEqual(rest, [] if failures else [elsewhere])
+
+    def test_a_second_look_that_fails_leaves_the_first_to_be_reported(self) -> None:
+        # The connection drops during the look after the startup wait, which
+        # ends the Checkup. What it had read by then, a device up for long that
+        # lists no disk, was never settled.
+        module = "timecapsulesmb.checks.internal_disk."
+        copies = PayloadCopies(disk_lists.UUIDS["dk5"], None, {"/Volumes/dk5": True}, on_usb=True)
+        for step in ("settle_internal_disk_conn", "read_disk_errors_conn"):
+            with self.subTest(step), \
+                    mock.patch(module + "read_payload_copies_conn", return_value=copies), \
+                    mock.patch("timecapsulesmb.device.disk_state.probe_remote_airport_identity_conn",
+                               return_value=mock.Mock(model="AirPortTimeCapsule8,119", syap=None)), \
+                    mock.patch(module + "read_disk_errors_conn", return_value=()):
+                sink = DoctorSink(None, {})
+                check = InternalDiskCheck(mock.Mock(), sink)
+                check.look(disk_lists.read_of(disk_lists.USB).disks, ManagerStartupAgeProbeResult(5.0, "manager started"))
+                with mock.patch(module + step, side_effect=SshConnectionLostError("closed")), \
+                        self.assertRaises(SshConnectionLostError):
+                    check.look((), ManagerStartupAgeProbeResult(600.0, "manager started"), window_over=True)
+                check.report()
+                self.assertEqual([(line.status, line.details["code"]) for line in sink.results],
+                                 [("INFO", "internal_disk_not_in_use_yet")])
+
+    def test_an_extreme_whose_usb_disk_is_gone_gets_one_line(self) -> None:
+        for name, disks, mounted, why in (("no disk", (), {}, "usb_not_connected"),
+                                          ("another disk", (disk_lists.USB2,), {"/Volumes/dk6": True}, "not_connected")):
+            with self.subTest(name), mock.patch("time.sleep"):
+                run = self.checkup_of_disks(disks, installed="dk5", mounted=mounted, model="AirPort7,120", smbd=self.SMBD_DOWN)
+                self.assertEqual(self.fail_codes(run), ["payload_missing_from_disk"])
+                self.assertEqual(run.results[-1].details["payload_missing"], why)
+
+    def test_a_device_that_is_not_activated_can_install_on_its_own_disk(self) -> None:
+        # Its USB disk is gone, and nothing has mounted the internal one yet.
+        for name, disks, why in (("not mounted", (disk_lists.INTERNAL,), "not_connected"),
+                                 ("no volume", (disk_lists.INTERNAL_BLANK,), "usb_not_connected")):
+            with self.subTest(name):
+                run = self.checkup_of_disks(disks, installed="dk5", age=None, mounted={}, extra=self.EARLY_STOPS["not activated"])
+                self.assertEqual(run.results[-1].details.get("payload_missing"), why)
+
+    def test_checkup_calls_no_usb_disk_unplugged_that_may_only_be_late(self) -> None:
+        # Nor one the install never used, or one it cannot tell.
+        for name, disks, device in (
+            ("the device is starting", (), {"installed": "dk5", "age": 5.0, "mounted": {}}),
+            ("the disks did not list", (None,), {"installed": "dk5"}),
+            ("installed on the internal disk", (disk_lists.USB,), {"installed": "dk2"}),
+            ("the install names no volume", (disk_lists.USB,), {"installed": "", "copies": ()}),
+        ):
+            with self.subTest(name):
+                run = self.checkup_of_disks(*((None,) if disks == (None,) else (disks, disks)), **device,
+                                            extra=self.EARLY_STOPS["another version"])
+                self.assertNotIn("payload_missing_from_disk", self.fail_codes(run))
+
+    def test_checkup_names_the_usb_disk_to_replace(self) -> None:
+        both, logged = (disk_lists.INTERNAL, disk_lists.USB), self.logged_errors
+        unreadable = {"manager": {"payload_problems": (DISK_PAYLOAD_UNREADABLE,)}}
+        for name, device, code in (
+            ("its errors", {"extra": logged(self.SD_ERROR), "smbd": self.SMBD_DOWN}, "disk_failing"),
+            ("the files on it", unreadable, "payload_unreadable_on_disk"),
+            ("the rsync file on it", {"manager": {"payload_problems": (RSYNC_UNREADABLE,)}}, "rsync_unreadable_on_disk"),
+        ):
+            for installed, usb in (("dk5", True), ("dk2", False), ("", False)):
+                if not usb and "extra" in device:
+                    device = {**device, "extra": logged(self.WD_ERRORS[0])}
+                with self.subTest(name, installed=installed), mock.patch("time.sleep"):
+                    run = self.checkup_of_disks(both, installed=installed, copies=("dk5",), **device)
+                    [line] = [result for result in run.results if result.details.get("code") == code]
+                    self.assertEqual(line.status, "FAIL")
+                    self.assertEqual(line.details.get("samba_disk"), "usb" if usb else None)
+                    self.assertEqual("USB disk Samba is installed on" in line.message, usb)
+                    self.assertEqual("connect the USB disk to a Mac and copy off" in line.message.replace("Connect", "connect"), usb)
+                    self.assertIn("replace the disk", line.message)
+        # It may drop off the list while Apple's diskd still has the disks.
+        with mock.patch("time.sleep"):
+            run = self.checkup_of_disks((disk_lists.INTERNAL,), installed="dk5", smbd=self.SMBD_DOWN, extra=logged(self.SD_ERROR),
+                                        **self.holds()["Apple's diskd still has the disks"])
+        [line] = [result for result in run.results if result.details.get("code") == "disk_failing"]
+        self.assertEqual(line.details.get("samba_disk"), "usb")
+
+    def test_a_disk_whose_own_check_says_it_is_failing_and_does_not_mount_is_only_failing(self) -> None:
+        unmounted = {"manager": {"unmounted_since": 900.0}, "smbd": self.SMBD_DOWN}
+        both = (disk_lists.INTERNAL, disk_lists.USB)
+        for name, disks, device, codes in (
+            ("Samba's internal disk", (disk_lists.INTERNAL,), {}, ["internal_disk_failing"]),
+            # Samba can move there: the failing disk is why, and a warning.
+            ("beside a USB disk", both, {"mounted": {"/Volumes/dk5": True}}, ["payload_missing_from_disk"]),
+            # The disk that does not mount is the USB one.
+            ("Samba is on USB", both, {"installed": "dk5", "mounted": {"/Volumes/dk2": True}}, ["disk_not_mounting"]),
+            ("Samba is on USB, neither mounts", both, {"installed": "dk5"}, ["disk_not_mounting"]),
+        ):
+            with self.subTest(name):
+                run = self.checkup_of_disks(self.smart_failing(disks), **{"mounted": {}, **device}, **unmounted)
+                self.assertEqual(self.fail_codes(run), codes)
+                if codes != ["disk_not_mounting"]:
+                    [line] = [result for result in run.results if result.details.get("code") == "internal_disk_failing"]
+                    self.assertNotRegex(line.message, r"(?i)restart|unplug|disk repair")
+                    self.assertIn("remote_kernel_disk_messages", self.disk_fields)
+        # A healthy one still gets the restart.
+        run = self.checkup_of_disks((disk_lists.INTERNAL,), mounted={}, **unmounted)
+        self.assertEqual(self.fail_codes(run), ["disk_not_mounting"])
+
+    def test_a_device_that_is_not_activated_is_told_to_reinstall_when_no_start_would_help(self) -> None:
+        # Nothing mounts the volumes there, so one that is not mounted may
+        # still be the one to install on.
+        USB, stopped = disk_lists.USB, self.EARLY_STOPS["not activated"]
+        for name, disks, device, codes in (
+            # It may still come back, so its own line is a failure too.
+            ("the internal disk is gone", (USB,), {}, ["internal_disk_not_detected", "payload_missing_from_disk"]),
+            ("the internal disk failed", (disk_lists.INTERNAL_FAILED, USB), {}, ["payload_missing_from_disk"]),
+            ("nowhere else to install", (), {}, ["internal_disk_not_detected", "runtime_not_started"]),
+            ("the USB disk is read-only", (USB,), {"mounted": {"/Volumes/dk5": False}},
+             ["internal_disk_not_detected", "runtime_not_started"]),
+            ("Samba is on the USB disk", (USB,), {"installed": "dk5"}, ["runtime_not_started"]),
+            # A copy on any disk may be the one it runs.
+            ("no volume named", (USB,), {"installed": ""}, ["runtime_not_started"]),
+            ("the internal disk works", (disk_lists.INTERNAL, USB), {}, ["runtime_not_started"]),
+            ("just started", (USB,), {"manager": {"now_monotonic_ms": 60_000}}, ["runtime_not_started"]),
+        ):
+            with self.subTest(name):
+                run = self.checkup_of_disks(disks, **{"age": None, "mounted": {}, **device}, extra=stopped)
+                self.assertEqual(self.fail_codes(run), codes)
+                if "runtime_not_started" not in codes:
+                    self.assertEqual(run.results[-1].details["payload_missing"], "usb_disk")
+
+    def test_no_move_is_promised_to_an_internal_disk_without_room(self) -> None:
+        for free, told in ((0, False), (31, False), (32, True), (None, True)):
+            internal = copy.deepcopy(disk_lists.INTERNAL)
+            internal["partitions"][0].update({"size": 1000, "sizeUsed": 1000 - (free or 0)} if free is not None else {})
+            if free is not None:
+                internal["partitions"][0]["sizeFree"] = free
+            with self.subTest(free=free):
+                run = self.checkup_of_disks((internal, disk_lists.USB), installed="dk5")
+                self.assertEqual(self.disk_lines(run), [("INFO", "samba_on_usb_disk")] if told else [])
+
+    def test_checkup_says_when_an_extreme_has_no_disk(self) -> None:
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                run = self.checkup_of_disks((), missing=missing, model="AirPort7,120")
+                self.assertEqual([result.details["code"] for result in run.results if result.status == "FAIL"],
+                                 ["no_disk_detected"])
+
+        # A device that may still be starting may still find its disk.
+        run = self.checkup_of_disks((), (), model="AirPort7,120", extra={
+            "timecapsulesmb.checks.doctor_steps.probe_manager_startup_age_conn": mock.Mock(side_effect=TransportError("closed"))})
+        self.assertNotIn("no_disk_detected", [result.details.get("code") for result in run.results])
+
+    def test_checkup_gives_the_disks_errors_once_on_a_device_that_is_starting(self) -> None:
+        # The internal disk's line waits for the startup; the manager's verdict
+        # does not, and the errors behind both are the same.
+        errors = mock.Mock(return_value=self.WD_ERRORS)
+        for name, disks, device in self.OUT_DISKS:
+            with self.subTest(name):
+                run = self.checkup_of_disks(
+                    disks, age=5.0, manager={"payload_problems": (DISK_PAYLOAD_UNREADABLE,)}, **device, extra={
+                        "timecapsulesmb.checks.internal_disk.read_disk_errors_conn": errors,
+                        "timecapsulesmb.checks.doctor_steps.read_disk_errors_conn": errors})
+                self.assertEqual([(line.status, line.details["code"]) for line in self.lines_about_disks(run)],
+                                 [("FAIL", "disk_failing")])
+
+    def test_checkup_says_when_a_reinstall_on_the_usb_disk_would_help(self) -> None:
+        # Missing Samba files are on the internal disk, or have to go elsewhere
+        # because of it. Its line comes first: a disk that may come back is the
+        # failure, and one to replace leaves that to the files, so the app
+        # offers Install.
+        USB, BLANK, read_only = disk_lists.USB, disk_lists.INTERNAL_BLANK, {"/Volumes/dk2": False, "/Volumes/dk5": True}
+        for name, disks, device, status, code in (
+            ("not listed", (USB,), {}, "FAIL", "internal_disk_not_detected"),
+            ("blank", (BLANK, USB), {}, "FAIL", "disk_no_hfs_partition"),
+            ("Apple's layout, no volume listed", (BLANK, USB), {"gpt": "apple_hfs"}, "FAIL", "internal_disk_not_in_use"),
+            ("its volume not mounted", (disk_lists.INTERNAL, USB), {"mounted": {"/Volumes/dk5": True}},
+             "FAIL", "internal_disk_not_in_use"),
+            ("read-only", (disk_lists.INTERNAL, USB), {"mounted": read_only}, "FAIL", "internal_disk_read_only"),
+            ("the wrong size", (disk_lists.INTERNAL_WRONG_SIZE, USB), {}, "FAIL", "disk_size_misreported"),
+            ("a failed Seagate", (disk_lists.INTERNAL_FAILED, USB), {}, "WARN", "disk_seagate_failed"),
+        ):
+            for installed in ("dk2", ""):
+                with self.subTest(name, installed=installed):
+                    run = self.checkup_of_disks(disks, missing=True, installed=installed, **device)
+                    self.assertEqual(self.disk_lines(run), [(status, code), ("FAIL", "payload_missing_from_disk")])
+                    self.assertTrue(run.fatal)
+                    missing = run.results[-1]
+                    self.assertEqual((missing.details["payload_missing"], missing.details["disks"]), ("usb_disk", ["Backups"]))
+                    self.assertIn("puts the files on the USB disk “Backups”", missing.message)
+                    self.assertEqual(self.disk_fields["payload_missing_reason"], "usb_disk")
+
+    def test_checkup_gives_an_internal_disk_that_is_out_as_the_whole_verdict_with_nowhere_to_reinstall(self) -> None:
+        USB, FAILED = disk_lists.USB, disk_lists.INTERNAL_FAILED
+        for name, disks, mounted, code in (
+            ("no other disk", (), {}, "internal_disk_not_detected"),
+            ("the USB disk is read-only", (USB,), {"/Volumes/dk5": False}, "internal_disk_not_detected"),
+            ("the USB disk did not mount", (USB,), {}, "internal_disk_not_detected"),
+            ("the USB disk has no volume", (disk_lists.USB_BLANK,), {}, "internal_disk_not_detected"),
+            ("a failed Seagate alone", (FAILED,), {}, "disk_seagate_failed"),
+            ("a failed Seagate, a read-only USB disk", (FAILED, USB), {"/Volumes/dk5": False}, "disk_seagate_failed"),
+        ):
+            with self.subTest(name):
+                run = self.checkup_of_disks(disks, missing=True, mounted=mounted)
+                self.assertEqual([line for line in self.disk_lines(run) if line[1] == code], [("FAIL", code)])
+                self.assertNotIn("payload_missing_from_disk", self.fail_codes(run))
+                self.assertNotIn("payload_missing_reason", self.disk_fields)
+
+    # What stops a Checkup before its second look at the disks.
+    EARLY_STOPS = {
+        "a migration is running": {"timecapsulesmb.checks.doctor._doctor_check_running_migration":
+                                   mock.Mock(return_value=doctor_steps_module.StepDecision(stop=True))},
+        "no settings on Flash": {"timecapsulesmb.checks.doctor_steps.flash_runtime_config_present_conn":
+                                 mock.Mock(return_value=False)},
+        "another version": {"timecapsulesmb.checks.doctor_steps.read_deployed_version_conn":
+                            mock.Mock(return_value=DeployedVersionProbeResult("v3.0.0", 30000, "ok"))},
+        "not activated": {"timecapsulesmb.checks.doctor_steps.runtime_ram_root_present_conn":
+                          mock.Mock(return_value=False)},
+    }
+
+    def test_checkup_that_stops_early_still_reports_the_internal_disk_once(self) -> None:
+        # A device that has only just started may still find the disk, so
+        # nobody is sent to unplug it.
+        USB, yet = disk_lists.USB, ("INFO", "internal_disk_not_in_use_yet")
+        for stop, extra in self.EARLY_STOPS.items():
+            for name, disks, device, line in (
+                ("starting", (USB,), {"age": 5.0}, yet),
+                ("starting, nothing listed yet", (), {"age": 5.0}, yet),
+                ("the last second of the start", (USB,), {"age": 179.9}, yet),
+                ("the start is over", (USB,), {"age": 180.0}, ("WARN", "internal_disk_not_detected")),
+                ("up for a while", (USB,), {"age": 600.0}, ("WARN", "internal_disk_not_detected")),
+                ("up for a while, nothing listed", (), {"age": 600.0, "installed": "dk2"},
+                 ("FAIL", "internal_disk_not_detected")),
+                ("a failed Seagate, starting", (disk_lists.INTERNAL_FAILED, USB), {"age": 5.0},
+                 ("WARN", "disk_seagate_failed")),
+                # The manager says so only after it looked twice.
+                ("starting, and no disk holds the files", (USB,), {"age": 40.0, "missing": True},
+                 ("FAIL", "internal_disk_not_detected")),
+            ):
+                if stop == "not activated" and "missing" in device:
+                    continue  # no manager runs there to say so
+                with self.subTest(stop=stop, device=name):
+                    run = self.checkup_of_disks(disks, extra=extra, **{"installed": "dk5", **device})
+                    self.assertEqual(self.disk_lines(run), [line])
+                    self.read_again.assert_not_called()
+
+    def test_checkup_that_stops_early_still_warns_of_the_internal_disks_errors(self) -> None:
+        # Samba runs from USB, so they are not why it is off, and the step that
+        # warns of a disk's errors is never reached.
+        for stop, extra in self.EARLY_STOPS.items():
+            for name, disks, smart in (("not listed", (disk_lists.USB,), False),
+                                       ("listed", (disk_lists.INTERNAL, disk_lists.USB), False),
+                                       ("its SMART line says so", (disk_lists.INTERNAL, disk_lists.USB), True)):
+                with self.subTest(stop=stop, disk=name):
+                    run = self.checkup_of_disks(self.smart_failing(disks) if smart else disks, installed="dk5",
+                                                extra={**extra, **self.internal_errors()})
+                    [line] = self.lines_about_disks(run)
+                    self.assertEqual((line.status, line.details["code"]),
+                                     ("WARN", "disk_smart_failing" if smart else "disk_errors_logged_internal"))
+                    if not smart:
+                        self.assertIn(f"The internal disk reported errors it could not recover from this boot "
+                                      f"({self.WD_ERRORS[0]})", line.message)
+
+    def test_errors_of_a_disk_samba_does_not_run_from_do_not_say_why_it_is_off(self) -> None:
+        damaged = next(problem for problem in DISK_PAYLOAD_PROBLEMS if problem.token == "payload=damaged")
+        sd1 = "sd1a: error reading fsbn 64 of 64-79 (sd1 bn 64; cn 0 tn 2 sn 0)"
+        for off, device, runs_on in (
+            ("its files are damaged", {"manager": {"payload_problems": (damaged,)}}, False),
+            ("smbd does not run", {"smbd": self.SMBD_DOWN}, True),
+        ):
+            for name, line, installed, blamed in (
+                ("the internal disk's, Samba on USB", self.WD_ERRORS[0], "dk5", False),
+                ("the USB disk's, Samba on it", sd1, "dk5", True),
+                ("the USB disk's, Samba on the internal one", sd1, "dk2", False),
+                # Nobody knows which disk it runs from: any may be why.
+                ("the USB disk's, the install names no volume", sd1, "", True),
+            ):
+                read = mock.Mock(return_value=(line,))
+                with self.subTest(off=off, errors=name), mock.patch("time.sleep"):
+                    run = self.checkup_of_disks((disk_lists.INTERNAL, disk_lists.USB), installed=installed, **device, extra={
+                        "timecapsulesmb.checks.internal_disk.read_disk_errors_conn": read,
+                        "timecapsulesmb.checks.doctor_steps.read_disk_errors_conn": read})
+                    self.assertEqual("disk_failing" in self.fail_codes(run), blamed)
+                    # The disk's failure replaces the manager's verdict.
+                    self.assertEqual("payload_damaged_on_disk" in self.fail_codes(run), not runs_on and not blamed)
+                    logged = [code for code in self.warn_codes(run) if str(code).startswith("disk_errors_logged")]
+                    # A USB disk's are read last, after a verdict ended the run.
+                    self.assertEqual(len(logged), int(not blamed and (runs_on or line != sd1)))
+
+    def test_checkup_reads_no_disk_when_the_process_list_is_not_whole(self) -> None:
+        # A disk check that it did not show would make the internal volume look
+        # like one that does not mount, and "unplug the device" would cut it off.
+        repairing = disk_lists.ps_listing(self.HEALTHY_SMBD_ROW, self.RUNNING_REPAIR_ROW)
+        cut = "\n".join(repairing.splitlines()[:3])
+        both = {"installed": "dk5", "mounted": {"/Volumes/dk5": True}}
+        for name, answers, codes, reads in (
+            ("whole", (repairing,), ["disk_check_running"], 1),
+            ("cut short once", (cut, repairing), ["disk_check_running"], 2),
+            ("cut short twice", (cut, cut), ["process_list_unreadable"], 2),
+            ("nothing twice", ("", ""), ["process_list_unreadable"], 2),
+            ("timed out", (SshCommandTimeout("timed out"),), ["process_listing_timed_out"], 1),
+            ("not read", (SshError("failed"),), ["process_list_unreadable"], 1),
+        ):
+            with self.subTest(name):
+                listing = mock.Mock(side_effect=answers)
+                run = self.checkup_of_disks((disk_lists.INTERNAL, disk_lists.USB_BLANK), **both, extra={
+                    "timecapsulesmb.checks.doctor_steps.read_process_snapshot_conn": listing,
+                    "timecapsulesmb.checks.doctor_steps.read_uninterruptible_processes_conn": mock.Mock(return_value=("", ""))})
+                about = ("disk_check_running", "process_list", "disk_no_hfs", "internal_disk")
+                self.assertEqual([r.details["code"] for r in run.results if str(r.details.get("code", "")).startswith(about)], codes)
+                self.assertEqual(listing.call_count, reads)
+                self.table_read.assert_not_called()
+
+    def test_checkup_waits_for_a_disks_work_before_any_restart_or_unplug(self) -> None:
+        # Beside a running disk check or format, both would cut it off.
+        formatting = "  501   379   379 D      2 biowait       0:03.00 newfs_hfs"
+        after = "Once the device has finished its work on the disk, "
+        for name, row in (("a disk check", self.RUNNING_REPAIR_ROW), ("a format", formatting)):
+            with self.subTest(name, beside="an ACPd that does not answer"), \
+                    mock.patch("timecapsulesmb.device.acpd.acpd_answers", return_value=False):
+                run = self.run_doctor_with_process_snapshot(self.finished_listing(self.HEALTHY_SMBD_ROW, row))
+                [failure] = self.apple_acpd_failures(run)
+                self.assertEqual(failure.details["acpd_problem"], "syut_silent")
+                self.assertNotRegex(failure.message, r"(?i)unplug|broken")
+                self.assertIn("run Checkup again once that finishes", failure.message)
+            with self.subTest(name, beside="an ACPd that quit"), \
+                    mock.patch("timecapsulesmb.device.acpd.read_processes", return_value=self.QUIT_LISTING):
+                run = self.run_doctor_with_process_snapshot(self.finished_listing(self.HEALTHY_SMBD_ROW, row))
+                [failure] = self.apple_acpd_failures(run)
+                self.assertIn(f"{after}unplug the device", failure.message)
+            with self.subTest(name, beside="an ACPd with several problems"), \
+                    mock.patch("timecapsulesmb.device.acpd.acpd_problems", return_value=[
+                        AcpdProblem("syut_silent", "the AirPort service is stuck"),
+                        AcpdProblem("diskd_stuck", "Apple's disk service is stuck", error_code=ErrorCode.DISKD_STUCK),
+                        AcpdProblem("release_held", "", sentence="It waits for its own helper.",
+                                    error_code=ErrorCode.ACPD_RELEASE_HELD)]):
+                # Said once, but for a held release, whose cause was seen.
+                run = self.run_doctor_with_process_snapshot(self.finished_listing(self.HEALTHY_SMBD_ROW, row))
+                self.assertEqual(len([line for line in run.results if "run Checkup again once that finishes" in line.message]), 1)
+                self.assertIn("acpd_release_held", self.fail_codes(run))
+                self.assertNotIn("diskd_stuck", self.fail_codes(run))
+            with self.subTest(name, beside="a wait for kernel memory that the second listing shows"), \
+                    mock.patch("timecapsulesmb.device.acpd.acpd_problems", return_value=[
+                        AcpdProblem("syut_silent", "the AirPort service is stuck")]), \
+                    mock.patch("timecapsulesmb.device.acpd.read_processes",
+                               return_value=self.finished_listing(self.MEMORY_DISKD_ROW, row)):
+                run = self.run_doctor_with_process_snapshot(self.finished_listing(self.HEALTHY_SMBD_ROW, row))
+                [line] = [result for result in run.results if result.details.get("code") == "kernel_memory_low"]
+                self.assertIs(line.details["disk_work"], True)
+            with self.subTest(name, beside="too little kernel memory"):
+                run = self.run_doctor_with_process_snapshot(self.finished_listing(self.MEMORY_DISKD_ROW, row))
+                [line] = [result for result in run.results if result.details.get("code") == "kernel_memory_low"]
+                self.assertIn(f"{after}try restarting the device", line.message)
+                self.assertIs(line.details["disk_work"], True)
+            with self.subTest(name, beside="a held file lock"):
+                run = self.run_doctor_with_process_snapshot(self.finished_listing(self.LOCKF_SMBD_ROW, row))
+                [line] = [result for result in run.results if "file lock" in result.message and result.status == "FAIL"]
+                self.assertIn(f"{after}restart the device", line.message)
+
+    def test_checkup_reads_the_age_of_a_device_without_a_manager_from_its_uptime(self) -> None:
+        # A NetBSD 4 device not activated since it started: nothing mounts its
+        # volumes, so one that is not mounted does not say that Samba cannot
+        # run from it, and Activate may start it.
+        INTERNAL, USB = disk_lists.INTERNAL, disk_lists.USB
+        missing, yet = "internal_disk_not_detected", "internal_disk_not_in_use_yet"
+        # Its USB disk is gone, so no start would help.
+        gone = [("WARN", missing), ("FAIL", "payload_missing_from_disk")]
+        for name, disks, up, mounted, lines in (
+            ("up for hours, its USB volume not mounted", (USB,), 7200, {}, [("WARN", missing)]),
+            ("up for hours, its USB volume mounted", (USB,), 7200, {"/Volumes/dk5": True}, [("WARN", missing)]),
+            ("up for hours, its USB volume read-only", (USB,), 7200, {"/Volumes/dk5": False},
+             [("WARN", missing), ("FAIL", "usb_disk_read_only")]),
+            ("up for hours, no disk", (), 7200, {}, gone),
+            ("just started, no disk", (), 60, {}, [("INFO", yet)]),
+            ("just started, a USB disk", (USB,), 60, {}, [("INFO", yet)]),
+            ("the start is over", (), 180, {}, gone),
+            # Nothing of ours is on Flash to read the clock.
+            ("the uptime is not known", (), None, {}, gone),
+            ("read-only, no other disk", (INTERNAL,), 7200, {"/Volumes/dk2": False},
+             [("WARN", "internal_disk_read_only"), ("FAIL", "payload_missing_from_disk")]),
+        ):
+            with self.subTest(name):
+                run = self.checkup_of_disks(
+                    disks, installed="dk5", age=None, mounted=mounted, manager={"now_monotonic_ms": None if up is None else up * 1000},
+                    extra=self.EARLY_STOPS["not activated"])
+                self.assertEqual(self.disk_lines(run), lines)
+                self.assertEqual("runtime_not_started" in self.fail_codes(run), lines is not gone and len(lines) == 1)
+
+    def test_checkup_counts_only_a_disk_samba_can_run_from_as_serving(self) -> None:
+        # The internal disk cannot be used, so a USB disk Samba does not run
+        # from leaves file sharing off.
+        INTERNAL, USB = disk_lists.INTERNAL, disk_lists.USB
+        read_only = {"/Volumes/dk2": False, "/Volumes/dk5": True}
+        elsewhere = [("FAIL", "payload_missing_from_disk")]
+        for name, install, status, more in (
+            ("installed on the internal disk", {"installed": "dk2"}, "FAIL", elsewhere),
+            ("installed on the USB disk", {"installed": "dk5"}, "WARN", []),
+            ("installed on a disk that is not connected", {"installed": "dk6"}, "WARN", elsewhere),
+            ("no volume named, a copy on the internal disk", {"installed": "", "copies": ("dk2",)}, "FAIL", elsewhere),
+            ("no volume named, a copy on the USB disk", {"installed": "", "copies": ("dk2", "dk5")}, "WARN", []),
+        ):
+            with self.subTest(name):
+                run = self.checkup_of_disks((INTERNAL, USB), mounted=read_only, **install)
+                self.assertEqual(self.disk_lines(run), [(status, "internal_disk_read_only"), *more])
+
+    def test_checkup_looks_again_after_the_wait_with_what_changed_meanwhile(self) -> None:
+        INTERNAL, USB = disk_lists.INTERNAL, disk_lists.USB
+        yet = [("INFO", "internal_disk_not_in_use_yet")]
+        with self.subTest("the first list was not read"):
+            run = self.checkup_of_disks(None, (USB,), installed="dk5", age=5.0)
+            self.assertEqual(self.disk_lines(run), yet)
+            self.read_again.assert_called_once()
+        with self.subTest("neither list was read"):
+            run = self.checkup_of_disks(None, None, age=5.0)
+            self.assertEqual(self.disk_lines(run), [])
+        with self.subTest("ACPd was silent"):
+            silent = CheckResult("FAIL", "ACPd does not answer", details={
+                "code": "apple_acpd_broken", "acpd_problem": "syut_silent"})
+            def broken(_target, _remote, _processes, sink, _reading):
+                sink.add(silent)
+                return SimpleNamespace(stop=False, restarting=False)
+            run = self.checkup_of_disks(None, (USB,), age=5.0, extra={
+                "timecapsulesmb.checks.doctor._doctor_check_apple_acpd": broken})
+            self.read_again.assert_not_called()
+            self.assertEqual(self.disk_lines(run), [])
+        # Whether the disks are the manager's to mount decides what an
+        # unmounted volume says.
+        waiting, ready = DiskdHandoff("stopping", 1, "none"), DiskdHandoff("ready", 9, "none")
+        for name, handoff, lines, codes in (
+            ("the handoff finished", ready, yet, []),
+            ("the handoff is still pending", waiting, [], ["diskd_handoff_pending"]),
+        ):
+            with self.subTest(name):
+                probe = mock.Mock(side_effect=[
+                    ManagerStartupAgeProbeResult(20.0, "manager started", handoff=waiting),
+                    ManagerStartupAgeProbeResult(30.0, "manager started", handoff=handoff),
+                ])
+                run = self.checkup_of_disks(
+                    (INTERNAL, USB), (INTERNAL, USB), mounted={"/Volumes/dk5": True},
+                    installed="dk5",
+                    extra={"timecapsulesmb.checks.doctor_steps.probe_manager_startup_age_conn": probe})
+                self.assertEqual(self.disk_lines(run), lines)
+                self.assertEqual(self.fail_codes(run), codes)
+                self.assertEqual(probe.call_count, 2)
+
+    def test_checkup_warns_when_the_device_did_not_give_its_mount_table(self) -> None:
+        run = self.checkup_of_disks((disk_lists.USB,), mounted="not read")
+        self.assertEqual(self.disk_lines(run), [("WARN", "internal_disk_not_detected")])
+
+    def test_checkup_says_nothing_of_an_internal_disk_when_the_model_was_not_read(self) -> None:
+        self.assertEqual(self.disk_lines(self.checkup_of_disks((disk_lists.USB,), model=None)), [])
+        self.assertNotIn("internal_disk_state", self.disk_fields)
+
+    def test_checkup_reads_no_table_beside_a_process_stuck_on_the_disk(self) -> None:
+        # The read would wait on the same disk; the stall has its own line.
+        stuck = CheckResult("FAIL", "a process is waiting on the disk", details={"code": "disk_not_responding"})
+        def stalled(_target, _remote, sink):
+            sink.add(stuck)
+            return doctor_steps_module.ProcessSnapshotState()
+        with mock.patch("timecapsulesmb.checks.doctor._doctor_check_stuck_processes", side_effect=stalled):
+            run = self.checkup_of_disks((disk_lists.INTERNAL_BLANK, disk_lists.USB))
+        self.assertIn(stuck.details["code"], [result.details.get("code") for result in run.results])
+        self.assertEqual(self.disk_lines(run), [])
+        self.table_read.assert_not_called()
+
+    def test_checkup_reads_the_table_of_a_usb_disk_the_firmware_lost(self) -> None:
+        lost = dict(disk_lists.USB, softDisconnected=True, partitions=[])
+        for gpt, lines in (("apple_hfs", []), ("blank", [("FAIL", "disk_no_hfs_partition")])):
+            with self.subTest(gpt):
+                run = self.checkup_of_disks((lost,), gpt=gpt, model="AirPort7,120")
+                self.assertEqual(self.disk_lines(run), lines)
+                self.table_read.assert_called_once()
+
+    def test_checkup_offers_no_erase_for_a_usb_disk_it_could_not_read(self) -> None:
+        # Nothing is known of what is on it.
+        for gpt, erase in (("unreadable", False), ("blank", True), ("foreign", True)):
+            with self.subTest(gpt):
+                run = self.checkup_of_disks((disk_lists.USB_BLANK,), gpt=gpt, model="AirPort7,120")
+                [line] = [line for line in self.lines_about_disks(run) if line.details["code"] == "disk_no_hfs_partition"]
+                self.assertEqual("erase" in line.message, erase)
+                self.assertEqual("Check its power and cable" in line.message, not erase)
+                self.assertEqual(line.details["gpt_verdict"], gpt)
+
+    def test_checkup_says_why_the_samba_files_are_missing(self) -> None:
+        both, named_none = (disk_lists.INTERNAL, disk_lists.USB), {"installed": ""}
+        cases = (
+            # A disk Samba was installed on is unplugged, or was erased: its
+            # volume has another UUID.
+            ("its disk is not connected", both, {"installed": "dk6"}, "not_connected", "connect it again"),
+            ("its disk is not connected, another did not mount", both,
+             {"installed": "dk6", "mounted": {"/Volumes/dk2": True}}, "not_connected", "connect it again"),
+            ("its disk has another format now", (disk_lists.USB_BLANK,), {"installed": "dk5", "model": "AirPort7,120"},
+             "not_connected", "or it was erased"),
+            # Connected, so nobody is sent to look for a cable.
+            ("deleted from its disk", both, {"installed": "dk5"}, "unknown", "Install / Update Samba"),
+            # An install that names no volume can be on any disk.
+            ("no copy anywhere", both, named_none, "gone", "Erase in AirPort Utility"),
+            ("no copy on the only disk", (disk_lists.INTERNAL,), named_none, "gone", "Erase in AirPort Utility"),
+            ("a volume that did not mount", both, {**named_none, "mounted": {"/Volumes/dk2": True}}, "unknown",
+             "Install / Update Samba"),
+        )
+        for name, disks, device, why, said in cases:
+            with self.subTest(name):
+                run = self.checkup_of_disks(disks, missing=True, **device)
+                [failure] = [result for result in run.results
+                             if result.details.get("code") == "payload_missing_from_disk"]
+                self.assertEqual(failure.details.get("payload_missing"), None if why == "gone" else why)
+                self.assertEqual(self.disk_fields["payload_missing_reason"], why)
+                self.assertIn(said, failure.message)
+                # Only a device whose every disk was looked at says "erased" alone.
+                self.assertEqual("every disk" in failure.message, why == "gone")
+                # And nothing says where Samba is, which has none.
+                self.assertNotIn(("INFO", "samba_on_usb_disk"), self.disk_lines(run))
+
+    def test_checkup_does_not_blame_a_disk_when_the_device_gave_no_list(self) -> None:
+        run = self.checkup_of_disks(None, missing=True)
+
+        [failure] = [result for result in run.results if result.status == "FAIL"]
+        self.assertEqual((failure.message, failure.details),
+                         (self.MISSING.message, {"code": self.MISSING.code, "payload_missing": "unknown"}))
+        self.copies_read.assert_not_called()
+        self.assertNotIn("internal_disk_state", self.disk_fields)
+        self.assertEqual(self.disk_fields["payload_missing_reason"], "unknown")
+
+    def test_checkup_of_an_extreme_never_mentions_an_internal_disk(self) -> None:
+        for missing, lines in ((False, []), (True, [("FAIL", "payload_missing_from_disk")])):
+            with self.subTest(missing=missing):
+                run = self.checkup_of_disks((disk_lists.USB,), missing=missing, model="AirPort7,120")
+                self.assertEqual(self.disk_lines(run), lines)
+                self.assertNotIn("internal_disk_state", self.disk_fields)
+
+    def test_checkup_says_an_install_is_on_usb_beside_an_internal_disk_that_works(self) -> None:
+        both = (disk_lists.INTERNAL, disk_lists.USB)
+        on_usb = [("INFO", "samba_on_usb_disk")]
+        for install, lines in (
+            ({"installed": "dk5"}, on_usb),
+            ({"installed": "dk2"}, []),
+            # An install that names no volume runs from the internal disk's copy.
+            ({"installed": "", "copies": ("dk5",)}, on_usb),
+            ({"installed": "", "copies": ("dk2", "dk5")}, []),
+        ):
+            with self.subTest(install=install):
+                self.assertEqual(self.disk_lines(self.checkup_of_disks(both, **install)), lines)
+
+    def test_checkup_reads_no_disk_when_only_the_internal_one_can_serve(self) -> None:
+        run = self.checkup_of_disks((disk_lists.INTERNAL,))
+
+        self.assertEqual(self.disk_lines(run), [])
+        # The config and the mount table alone, of an install that names a
+        # listed volume or none.
+        self.assertEqual(self.copies_read.call_args_list, [
+            mock.call(mock.ANY, disk_lists.read_of(disk_lists.INTERNAL).volumes, look=False)])
+        self.table_read.assert_not_called()
+        self.read_again.assert_not_called()
+        self.assertEqual(self.disk_fields["internal_disk_state"], "usable")
+
+    def test_checkup_waits_with_the_unplug_advice_while_the_device_starts(self) -> None:
+        USB, INTERNAL, BLANK = disk_lists.USB, disk_lists.INTERNAL, disk_lists.INTERNAL_BLANK
+        yet, on_usb = [("INFO", "internal_disk_not_in_use_yet")], [("INFO", "samba_on_usb_disk")]
+        for name, first, again, lines, state in (
+            ("still out", (USB,), (USB,), yet, "not_listed"),
+            ("back", (USB,), (INTERNAL, USB), on_usb, "usable"),
+            ("the second read failed", (USB,), None, yet, "not_listed"),
+            # A healthy disk is listed without partitions for a while.
+            ("listed, then its volume too", (BLANK, USB), (INTERNAL, USB), on_usb, "usable"),
+            ("still without a volume", (BLANK, USB), (BLANK, USB), yet, "blank"),
+            # No wait helps these.
+            ("a failed Seagate", (disk_lists.INTERNAL_FAILED, USB), (disk_lists.INTERNAL_FAILED, USB),
+             [("WARN", "disk_seagate_failed")], "seagate_failed"),
+            ("the wrong size", (disk_lists.INTERNAL_WRONG_SIZE, USB), (disk_lists.INTERNAL_WRONG_SIZE, USB),
+             [("WARN", "disk_size_misreported")], "size_misreported"),
+            # Nothing serves, and the startup wait is over.
+            ("nothing listed", (), (), [("WARN", "internal_disk_not_detected"), ("FAIL", "payload_missing_from_disk")],
+             "not_listed"),
+        ):
+            with self.subTest(name):
+                run = self.checkup_of_disks(first, again, installed="dk5", age=5.0)
+                self.assertEqual(self.disk_lines(run), lines)
+                self.read_again.assert_called_once()
+                self.assertEqual(self.disk_fields["internal_disk_state"], state)
+
+    def test_the_disk_s_state_in_telemetry_is_that_of_the_last_look(self) -> None:
+        # The disk dropped off the list during the startup wait, and without
+        # the model nothing says that the device has one.
+        BLANK, USB = disk_lists.INTERNAL_BLANK, disk_lists.USB
+        for model, state in (("AirPortTimeCapsule8,119", "not_listed"), (None, None)):
+            with self.subTest(model=model):
+                self.checkup_of_disks((BLANK, USB), (USB,), installed="dk5", age=5.0, model=model)
+                self.read_again.assert_called_once()
+                self.assertEqual(self.disk_fields.get("internal_disk_state"), state)
+
+    def test_checkup_calls_the_disk_out_once_the_startup_window_is_over(self) -> None:
+        # Samba never came up in it: "still starting" would no longer be true.
+        with mock.patch("time.sleep"):
+            run = self.checkup_of_disks((disk_lists.USB,), (disk_lists.USB,), installed="dk5", age=100.0, smbd=self.SMBD_DOWN)
+        self.assertEqual(self.disk_fields["startup_wait"]["outcome"], "outlasted")
+        self.assertEqual(self.disk_lines(run), [("WARN", "internal_disk_not_detected")])
+
     def test_disk_errors_replace_a_payload_verdict_whose_fix_they_would_undo(self) -> None:
         # The manager says smbd is damaged; the disk says why, and a reinstall
         # would not help. One line, and doctor stops there as before.
@@ -5100,14 +6492,17 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(failure.domain, "device")
         self.assertEqual(debug_fields["disk_error_lines"], list(self.DISK_ERRORS))
 
-    def test_disk_errors_come_before_a_disk_that_will_not_mount(self) -> None:
-        # Its fix (a restart) still applies, so both lines stay.
+    def test_disk_errors_replace_a_disk_that_will_not_mount(self) -> None:
+        # Its restart and Disk Repair could cost the files on a failing disk.
+        debug_fields: dict[str, object] = {}
         run, _read = self.run_doctor_with_disk_errors(
             ManagerStartupAgeProbeResult(14400.0, "manager started 14400s ago", unmounted_since=1260),
-            self.DISK_ERRORS,
+            self.DISK_ERRORS, debug_fields=debug_fields,
         )
 
-        self.assertEqual(self.fail_codes(run), ["disk_failing", "disk_not_mounting"])
+        self.assertEqual(self.fail_codes(run), ["disk_failing"])
+        # What shows why it did not mount is kept.
+        self.assertIn("remote_kernel_disk_messages", debug_fields)
 
     def test_an_erased_disk_is_not_blamed_on_errors_logged_before_the_erase(self) -> None:
         missing = next(problem for problem in DISK_PAYLOAD_PROBLEMS if problem.token == "payload=missing")
@@ -5191,8 +6586,7 @@ class CheckTests(unittest.TestCase):
         )
         return run, read, inventory
 
-    def test_serving_samba_warns_about_the_internal_disks_errors_and_quotes_its_line(self) -> None:
-        # The internal disk's own line is quoted, not the USB disk's after it.
+    def test_serving_samba_warns_about_each_disk_s_errors_and_quotes_its_line(self) -> None:
         debug_fields: dict[str, object] = {}
         run, read, inventory = self.serving_run_with_disk_errors(
             (self.WD0_ERROR, self.SD1_ERROR), self.mast_disks((True, "wd0"), (False, "sd1")), debug_fields=debug_fields,
@@ -5200,17 +6594,19 @@ class CheckTests(unittest.TestCase):
 
         self.assertFalse(run.fatal)
         self.assertEqual(self.fail_codes(run), [])
-        [warning] = [result for result in run.results if result.status == "WARN"]
-        self.assertEqual(warning.details, {"code": DOCTOR_CODE_DISK_ERRORS_LOGGED_INTERNAL})
+        [warning, usb] = [result for result in run.results if result.status == "WARN"]
+        self.assertEqual(usb.details, {"code": "disk_errors_logged_usb"})
+        self.assertIn(self.SD1_ERROR, usb.message)
+        self.assertEqual(warning.details, {"code": "disk_errors_logged_internal"})
         self.assertEqual(warning.domain, "device")
         self.assertEqual(
             warning.message,
             f"The internal disk reported errors it could not recover from this boot ({self.WD0_ERROR}), so it may "
-            "be failing. File sharing still works for now. Copy off the files you need.",
+            "be failing. Copy off the files you need.",
         )
         read.assert_called_once()
         inventory.assert_called_once()
-        self.assertEqual(debug_fields["disk_errors_logged_disk"], "internal")
+        self.assertEqual(debug_fields["disk_errors_logged_disk"], "internal,usb")
         self.assertEqual(debug_fields["disk_error_lines"], [self.WD0_ERROR, self.SD1_ERROR])
 
     def test_serving_samba_warns_about_a_usb_disks_errors(self) -> None:
@@ -7302,44 +8698,6 @@ class CheckTests(unittest.TestCase):
         )
         self.assertFalse(run.fatal)
         self.assertTrue(any(result.status == "PASS" and "Detected supported device: NetBSD 6.0" in result.message for result in run.results))
-
-    def test_run_doctor_checks_uses_precomputed_probe_state_without_reprobing(self) -> None:
-        precomputed = mock.Mock(
-            probe_result=mock.Mock(
-                ssh_authenticated=True,
-                error=None,
-                os_name="NetBSD",
-                os_release="6.0",
-                arch="earmv4",
-                elf_endianness="little",
-            ),
-            compatibility=DeviceCompatibility(
-                os_name="NetBSD",
-                os_release="6.0",
-                arch="earmv4",
-                elf_endianness="little",
-                payload_family="netbsd6_samba4",
-                device_generation="gen5",
-                supported=True,
-                reason_code="supported_netbsd6",
-            ),
-        )
-        run = self.run_doctor_with_mocks(
-            ssh_login=mock.Mock(status="PASS", message="ssh ok"),
-            smb_port=mock.Mock(status="PASS", message="445 ok"),
-            smb_instance=[],
-            smb_listing=self.smb_listing_result(),
-            smb_file_ops=[],
-            mdns_probe=mock.Mock(ready=True, detail="managed mDNS registrant active"),
-            precomputed_probe_state=precomputed,
-            extra_patches={
-                "timecapsulesmb.checks.doctor_steps.probe_connection_state": mock.Mock(
-                    side_effect=AssertionError("should not reprobe")
-                )
-            },
-        )
-        self.assertFalse(run.fatal)
-        self.assertTrue(any("Detected supported device: NetBSD 6.0" in result.message for result in run.results))
 
     def test_run_doctor_checks_reports_unsupported_device_compatibility(self) -> None:
         probe_state = mock.Mock(
@@ -11115,7 +12473,7 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
                     "code": APPLE_ACPD_BROKEN_CODE, "acpd_problem": problem, "acpd_gone": gone,
                 }))
 
-                _doctor_check_disk_health(target, remote, sink)
+                _doctor_check_disk_health(target, remote, IDLE_PROCESSES, sink)
 
                 self.assertEqual(self._mast_read.called, asked)
                 codes = [result.details["code"] for result in sink.results[1:]]
@@ -11124,7 +12482,7 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
         sink = DoctorSink(on_result=None, debug_fields={})
         sink.add(CheckResult("FAIL", "other", {"code": "other", "acpd_problem": "syut_silent", "acpd_gone": True}))
         self._mast_read.reset_mock()
-        _doctor_check_disk_health(target, remote, sink)
+        _doctor_check_disk_health(target, remote, IDLE_PROCESSES, sink)
         self._mast_read.assert_called_once()
 
     def test_only_an_acpd_that_can_answer_acp_is_asked_by_the_later_checks(self) -> None:
@@ -11133,8 +12491,7 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
         remote = SimpleNamespace(remote_checks_enabled=True)
         checks = {
             "probe_remote_runtime_naming_identity_conn": _doctor_check_runtime_naming_identity,
-            "probe_connection_state": lambda *args: _doctor_check_device_compatibility(
-                SimpleNamespace(precomputed_probe_state=None), *args),
+            "probe_connection_state": _doctor_check_device_compatibility,
             "diskd_rpc_status_conn": _doctor_check_diskd_rpc,
             "probe_usb_printer_conn": lambda *args: _doctor_check_usb_printer(
                 args[0], args[1], SimpleNamespace(target=None), args[2]),
@@ -11159,14 +12516,16 @@ bridge1: flags=e002<BROADCAST,LINK1,LINK2,MULTICAST> metric 0 mtu 1500
 
     def test_disk_health_reads_nothing_without_remote_checks(self) -> None:
         sink = DoctorSink(on_result=None, debug_fields={})
-        _doctor_check_disk_health(SimpleNamespace(connection=None), SimpleNamespace(remote_checks_enabled=False), sink)
+        _doctor_check_disk_health(
+            SimpleNamespace(connection=None), SimpleNamespace(remote_checks_enabled=False), IDLE_PROCESSES, sink)
         self._mast_read.assert_not_called()
         self.assertEqual((sink.results, sink.debug_fields), ([], {}))
 
     def test_disk_health_keeps_no_telemetry_without_debug_fields(self) -> None:
         self.give_mast(disk_lists.mast_text(*disk_lists.netbsd6_internal_and_usb()))
         sink = DoctorSink(on_result=None, debug_fields=None)
-        _doctor_check_disk_health(SimpleNamespace(connection=None), SimpleNamespace(remote_checks_enabled=True), sink)
+        _doctor_check_disk_health(
+            SimpleNamespace(connection=None), SimpleNamespace(remote_checks_enabled=True), IDLE_PROCESSES, sink)
         self.assertEqual(len(sink.results), 2)
 
 if __name__ == "__main__":

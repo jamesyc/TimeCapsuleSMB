@@ -2223,6 +2223,13 @@ DISK_REPLACE = (
     "SATA-to-USB adapter), replace the disk, then erase the new disk in AirPort Utility and "
     f"{_PAYLOAD_REINSTALL}"
 )
+# The same for the USB disk Samba runs from, which these words name where the
+# others say "the device's disk".
+SAMBA_USB_DISK = "the USB disk Samba is installed on"
+USB_DISK_REPLACE = (
+    "connect the USB disk to a Mac and copy off the files you need, replace the disk, then erase the new disk in "
+    f"AirPort Utility and {_PAYLOAD_REINSTALL}"
+)
 
 
 @dataclass(frozen=True)
@@ -2258,6 +2265,14 @@ class DiskPayloadProblem:
     def message(self) -> str:
         """A check result's line."""
         return f"{self.cause}; {self.fix}"
+
+    @property
+    def usb_message(self) -> str:
+        """The same when the files are on a USB disk, named where the disk
+        matters: a disk to replace."""
+        if not self.replaces_disk:
+            return self.message
+        return self.message.replace("the device's disk", SAMBA_USB_DISK, 1).replace(DISK_REPLACE, USB_DISK_REPLACE)
 
     @property
     def error(self) -> str:

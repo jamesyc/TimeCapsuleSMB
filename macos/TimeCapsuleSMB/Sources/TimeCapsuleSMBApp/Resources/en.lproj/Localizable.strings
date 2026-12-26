@@ -375,6 +375,11 @@
 "dialog.forget.message" = "Remove %@ from this Mac? This does not uninstall Samba from the device.";
 "dialog.forget.title" = "Forget This Device?";
 "doctor.check.payload_missing_from_disk" = "The Samba files are missing from every disk, as after an Erase in AirPort Utility. Run “Install / Update Samba” to reinstall.";
+"doctor.check.payload_missing_from_disk.not_connected" = "The disk Samba was installed on is not connected, or it was erased. If you disconnected it, connect it again. Otherwise run “Install / Update Samba”.";
+"doctor.check.payload_missing_from_disk.usb_not_connected" = "The device does not see the USB disk Samba is installed on, so file sharing is off. Connect it again, or check its power and cable, then run “Checkup” again.";
+"doctor.check.payload_missing_from_disk.usb_disk" = "No disk the device can use holds this install's Samba files. If the internal disk can no longer be used, “Install / Update Samba” puts the files on the USB disk “%@”.";
+"doctor.check.payload_missing_from_disk.busy" = "File sharing is off, which may be because the device is checking or formatting a disk. Run “Checkup” again once that finishes.";
+"doctor.check.payload_missing_from_disk.unknown" = "No mounted disk on the device holds this install's Samba files. Run “Install / Update Samba”.";
 "doctor.check.payload_damaged_on_disk" = "The Samba files on the disk are damaged and no longer match what was installed. Run “Install / Update Samba” to reinstall.";
 // payload_unreadable_on_disk and rsync_unreadable_on_disk (Checkup, recovery and
 // confirm.<operation>.disk_unreadable): the disk returned an error or stalled while TimeCapsuleSMB
@@ -384,6 +389,7 @@
 // confirmation for it: the same title and button as disk_failing, with this first sentence instead
 // of the kernel's errors.
 "doctor.check.payload_unreadable_on_disk" = "The device's disk could not read the Samba files, or only too slowly, so it is probably failing and file sharing is off. Reinstalling will not fix the disk, and AirPort Utility may still show it as OK. Copy off the files you need, replace the disk, then erase the new disk in AirPort Utility and run “Install / Update Samba”.";
+"doctor.check.payload_unreadable_on_disk.usb" = "The USB disk Samba is installed on could not read the Samba files, or only too slowly, so it is probably failing and file sharing is off. Reinstalling will not fix the disk, and AirPort Utility may still show it as OK. Connect the disk to a Mac and copy off the files you need, replace the disk, then erase the new disk in AirPort Utility and run “Install / Update Samba”.";
 "doctor.check.rsync_missing_from_disk" = "The rsync files are missing from the disk, so rsync is off. File sharing and Time Machine keep working. Run “Install / Update Samba” to reinstall.";
 "doctor.check.rsync_damaged_on_disk" = "The rsync file on the disk is damaged and no longer matches what was installed, so rsync is off. File sharing and Time Machine keep working. Run “Install / Update Samba” to reinstall.";
 "doctor.check.rsync_unreadable_on_disk" = "The device's disk could not read the rsync file, or only too slowly, so rsync is off and the disk is probably failing. File sharing and Time Machine keep working for now. Reinstalling will not fix the disk: copy off the files you need, replace the disk, then erase the new disk in AirPort Utility and run “Install / Update Samba”.";
@@ -394,7 +400,17 @@
 // See the note above backend.recovery.disk_seagate_failed.title.
 "doctor.check.disk_seagate_failed" = "The device's internal Seagate disk reports itself as 3.86 GB, as a Seagate disk does when it cannot load its own firmware, so it has failed and nothing can be installed on it. Restarting or reinstalling will not fix it. If you need its files, do not erase the disk: a data recovery service may be able to get them back. Otherwise replace the disk (replacement guide: https://github.com/jamesyc/TimeCapsuleSMB/blob/main/FAQ.md#a-seagate-disk-reports-386-gb).";
 "doctor.check.disk_size_misreported" = "The device reports its internal disk as far smaller than it is, so nothing can be installed on it. Restart the device; if it keeps reporting the wrong size, the disk needs replacing.";
-"doctor.check.disk_no_hfs_partition" = "A disk on the device has no HFS volume TimeCapsuleSMB can use. If it is the internal disk and holds nothing you need, use “Wipe Internal Disk” to format it for the device.";
+"doctor.check.disk_no_hfs_partition" = "The device's internal disk has no volume TimeCapsuleSMB can use. Restart the device and run “Checkup” again first. If that does not help and the disk holds nothing you need, “Wipe Internal Disk” formats it.";
+"doctor.check.disk_no_hfs_partition.usb" = "A USB disk on the device has no HFS volume TimeCapsuleSMB can use. If the USB disk holds nothing you need, erase it on a Mac in Disk Utility as “Mac OS Extended (Journaled)”. This deletes everything on it. Connect it to the device, then run “Install / Update Samba”.";
+"doctor.check.disk_no_hfs_partition.usb_unreadable" = "The device found a USB disk but could not read it. Check its power and cable, then run “Checkup” again. If this keeps happening, the disk may be failing.";
+"doctor.check.internal_disk_not_detected" = "The device did not detect its internal disk. Unplug the device, wait 10 seconds and plug it back in, then run “Checkup” again. If this keeps happening, the disk may be failing.";
+"doctor.check.internal_disk_not_in_use_yet" = "The device is not using its internal disk yet, and it may still be starting. Run “Checkup” again in a few minutes.";
+"doctor.check.internal_disk_read_only" = "The device mounted its internal disk read-only, so Samba cannot use it. Run “Disk Repair”.";
+"doctor.check.usb_disk_read_only" = "The device mounted the USB disk Samba is installed on read-only, so file sharing is off. Run “Disk Repair”.";
+"doctor.check.internal_disk_not_in_use" = "The device is not using its internal disk. Unplug the device, wait 10 seconds and plug it back in, then run “Checkup” again. If this keeps happening, the disk may be failing.";
+"doctor.check.internal_disk_failing" = "The internal disk's own health check (SMART) says it is failing, and the device cannot use it. Copy off the files you need, replace the disk, then erase the new disk in AirPort Utility and run “Install / Update Samba”.";
+"doctor.check.no_disk_detected" = "An AirPort Extreme has no internal disk, and the device reported no USB disk. Connect a USB disk formatted for Mac (HFS+). If a disk is connected, check its power and cable, then retry.";
+"doctor.check.samba_on_usb_disk" = "Samba is installed on a USB disk, although the internal disk works. “Install / Update Samba” moves it to the internal disk.";
 "doctor.check.debug_logging_on" = "Debug logging is on, which slows the device down. Disable debug logging unless you are troubleshooting a problem.";
 // doctor.check.settings_not_applied: %@ is the settings that differ, each by its label in the device settings, joined as the language lists them. They may have changed on this Mac, or the device may have been installed from another Mac or the command line, so the line does not say which. A warning: nothing is broken until the next install.
 "doctor.check.settings_not_applied" = "This Mac's settings differ from the ones installed on the device: %@. The device keeps the installed ones until you run “Install / Update Samba”.";
@@ -410,17 +426,19 @@
 // acpd_release_held: ACPd waits for `dhclient -6 -r`, which never exits (build/native/README.md, F25). Seen, not guessed, so no other cause is named. No unplug: the install ends it. No Ethernet cable either: plugging one in can bring the next one.
 "doctor.check.acpd_release_held" = "Apple's AirPort service is waiting for one of its own programs, which is stuck, and does not answer over the network (a bug in Apple's firmware). File sharing may still work. Run “Install / Update Samba”: it stops that program and installs a version that does so by itself.";
 "doctor.check.disk_failing" = "The device's disk reported errors it could not recover from, so it is probably failing and file sharing is off. Reinstalling will not fix the disk, and AirPort Utility may still show it as OK. Copy off the files you need, replace the disk, then erase the new disk in AirPort Utility and run “Install / Update Samba”.";
+"doctor.check.disk_failing.usb" = "The USB disk Samba is installed on reported errors it could not recover from, so it is probably failing and file sharing is off. Reinstalling will not fix the disk, and AirPort Utility may still show it as OK. Connect the disk to a Mac and copy off the files you need, replace the disk, then erase the new disk in AirPort Utility and run “Install / Update Samba”.";
 // doctor.check.disk_errors_logged, .disk_errors_logged_internal and .disk_errors_logged_usb: Checkup's
-// warning when the kernel logged disk errors this boot that the disk could not recover from while Samba
-// still serves (with file sharing off, doctor.check.disk_failing reports them instead). A restart clears
+// warning when the kernel logged disk errors this boot that the disk could not recover from, unless they
+// are on Samba's disk with file sharing off, which doctor.check.disk_failing reports instead. It never says
+// whether file sharing works: another disk may be why it does not. A restart clears
 // the kernel's lines, so the warning shows until the next restart, and again if the errors come back,
 // which is what the failing-disk preflight's “Checkup” step looks for. “So it may be failing”, as in the
-// preflight's first sentence, never “probably”: file sharing still works. The subject names the disk only
+// preflight's first sentence, never “probably”: nothing else is wrong yet. The subject names the disk only
 // when MaSt did: “The internal disk” in _internal, “A USB disk on the device” in _usb, otherwise “The
 // device's disk”. The helper's English also quotes the kernel's line; the catalog leaves it out.
-"doctor.check.disk_errors_logged" = "The device's disk reported errors it could not recover from, so it may be failing. File sharing still works for now. Copy off the files you need.";
-"doctor.check.disk_errors_logged_internal" = "The internal disk reported errors it could not recover from, so it may be failing. File sharing still works for now. Copy off the files you need.";
-"doctor.check.disk_errors_logged_usb" = "A USB disk on the device reported errors it could not recover from, so it may be failing. File sharing still works for now. Copy off the files you need.";
+"doctor.check.disk_errors_logged" = "The device's disk reported errors it could not recover from, so it may be failing. Copy off the files you need.";
+"doctor.check.disk_errors_logged_internal" = "The internal disk reported errors it could not recover from, so it may be failing. Copy off the files you need.";
+"doctor.check.disk_errors_logged_usb" = "A USB disk on the device reported errors it could not recover from, so it may be failing. Copy off the files you need.";
 "doctor.check.disk_not_responding" = "A disk on the device has stopped responding: a disk operation has waited for minutes without finishing, and Apple's AirPort service waits for the disk too. Unplug the device, wait 10 seconds and plug it back in. If the disk stops responding again, it may be failing: copy off the files you need, replace the disk, then erase the new disk in AirPort Utility and run “Install / Update Samba”.";
 "doctor.check.disk_check_not_responding" = "A disk check on the device, such as a disk repair, has waited for minutes on the disk without finishing. Apple's AirPort service waits for the disk too, so the device cannot be updated or restarted over the network. On a failing disk, a repair can wait that long on one read and still finish. If a disk repair is running, give it a few more minutes first: unplugging the device stops it. Unplug the device, wait 10 seconds and plug it back in. If the disk stops responding again, it may be failing: copy off the files you need, replace the disk, then erase the new disk in AirPort Utility and run “Install / Update Samba”.";
 "doctor.check.kernel_memory_low" = "The device has run short of memory: a process on it has waited for minutes for kernel memory and cannot be stopped while it waits. Try restarting the device in AirPort Utility, or unplug it for 10 seconds and plug it back in.";
