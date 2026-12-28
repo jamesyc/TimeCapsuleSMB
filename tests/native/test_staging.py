@@ -118,6 +118,25 @@ def test_stage_copies_then_publishes_config_and_private_auth(stage):
     assert not list((root / "ram").rglob("*.next"))
 
 
+def test_cores_beside_the_ram_log_land_on_the_payload(stage):
+    # smbd makes cores/smbd beside its log unless it is there, and dumps into
+    # it; the RAM disk cannot hold a core.
+    root, payload, run = stage
+    (root / "ram/var/cores").mkdir(parents=True)  # as boot.sh leaves it
+    cores = root / "ram/var/cores/smbd"
+    for target in (root / "old payload", None):
+        if target:
+            cores.symlink_to(target)  # another disk held the payload before
+        result = run()
+        assert result.returncode == 0, result.stderr
+        assert cores.is_symlink() and cores.resolve() == (payload / "logs/cores/smbd").resolve()
+    (cores / "smbd.core").write_bytes(b"core")
+    assert (payload / "logs/cores/smbd/smbd.core").read_bytes() == b"core"
+    # The disk gone, there is no folder to dump into, and none in RAM.
+    shutil.rmtree(payload)
+    assert cores.is_symlink() and not cores.exists()
+
+
 @pytest.mark.parametrize("builtin,disk_root,whole", [
     (True, False, False),
     (False, False, True),

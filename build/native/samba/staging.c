@@ -123,6 +123,18 @@ static int finish(FILE *file) {
         failed = 1;
     return failed ? -1 : 0;
 }
+/* smbd dumps core in cores/smbd beside its log (source3/lib/dumpcore.c). The
+ * log is in RAM, which cannot hold a core, so the name there leads to the
+ * payload's folder. With that disk gone smbd finds no folder and writes none. */
+static int link_cores(const char *directory) {
+    static const char link[] = TC_RAM_ROOT "/var/cores/smbd", next[] = TC_RAM_ROOT "/var/cores/smbd.next";
+    if ((unlink(next) && errno != ENOENT) || symlink(directory, next) || rename(next, link)) {
+        fprintf(stderr, "link core folder failed: %s: %s\n", link, strerror(errno));
+        (void)unlink(next);
+        return -1;
+    }
+    return 0;
+}
 /* rsync's modules are the SMB shares, each under the share's name serving the
  * share's folder (tc_shares_build), so rsync://host/ lists what Finder shows.
  * Anyone on the network writes to every module as root, so each module keeps
@@ -527,14 +539,15 @@ int tc_samba_stage(const struct tc_storage_snapshot *storage, const struct tc_sa
     int failed = 1;
     FILE *file;
     static const char *directories[] = {TC_RAM_ROOT, TC_RAM_ROOT "/sbin", TC_RAM_ROOT "/etc",
-                                        TC_RAM_ROOT "/var", TC_RAM_ROOT "/private"};
+                                        TC_RAM_ROOT "/var", TC_RAM_ROOT "/private",
+                                        TC_RAM_ROOT "/var/cores"};
     size_t i;
     if (stage_open(&run, storage, result))
         return -1;
     if (strlen(settings->nt_hash) != 32 || strspn(settings->nt_hash, "0123456789ABCDEF") != 32)
         goto out;
     for (i = 0; i < sizeof(directories) / sizeof(directories[0]); i++)
-        if (tc_make_dir(directories[i], i == 4 ? 0700 : 0755))
+        if (tc_make_dir(directories[i], i >= 4 ? 0700 : 0755))
             goto out;
     snprintf(path, sizeof(path), "%s/logs", storage->payload);
     if (tc_make_dir(path, 0755))
@@ -543,7 +556,7 @@ int tc_samba_stage(const struct tc_storage_snapshot *storage, const struct tc_sa
     if (tc_make_dir(path, 0700))
         goto out;
     snprintf(path, sizeof(path), "%s/logs/cores/smbd", storage->payload);
-    if (tc_make_dir(path, 0700))
+    if (tc_make_dir(path, 0700) || link_cores(path))
         goto out;
     if (config->netbsd4) {
         snprintf(path, sizeof(path), "%s/cache", storage->payload);

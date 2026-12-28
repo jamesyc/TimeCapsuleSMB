@@ -825,6 +825,8 @@ class ProbeTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="discovery log\n", stderr="")
             if "smbd-console.log" in remote_cmd:
                 return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="smbd console\n", stderr="")
+            if "/mnt/Memory/samba4/var/log.smbd" in remote_cmd:
+                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="ram smbd log\n", stderr="")
             if "log.smbd" in remote_cmd:
                 return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="smbd log\n", stderr="")
             self.fail(f"unexpected remote command: {remote_cmd}")
@@ -842,8 +844,9 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(logs["remote_discovery_log_tail"], "discovery log")
         self.assertEqual(logs["remote_diskless_discovery_log_tail"], "ram discovery log")
         self.assertEqual(logs["remote_smbd_log_tail"], "smbd log")
+        self.assertEqual(logs["remote_smbd_ram_log_tail"], "ram smbd log")
         self.assertEqual(logs["remote_smbd_console_log_tail"], "smbd console")
-        self.assertEqual(run_ssh_mock.call_count, 9)
+        self.assertEqual(run_ssh_mock.call_count, 10)
         for call in run_ssh_mock.call_args_list:
             args, kwargs = call
             self.assertEqual(args[0], connection)
@@ -930,6 +933,8 @@ class ProbeTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="[global]\n[Data]\n    path = /Volumes/dk2/ShareRoot\n", stderr="")
             if "/mnt/Memory/samba4/var/discovery.log" in remote_cmd:
                 return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="ram discovery log\n", stderr="")
+            if "/mnt/Memory/samba4/var/log.smbd" in remote_cmd:
+                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="ram smbd log\n", stderr="")
             self.fail(f"unexpected remote command: {remote_cmd}")
 
         with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=fake_run_ssh) as run_ssh_mock:
@@ -941,7 +946,8 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(logs["remote_diskless_discovery_log_tail"], "ram discovery log")
         self.assertNotIn("remote_discovery_log_tail", logs)
         self.assertNotIn("remote_smbd_log_tail", logs)
-        self.assertEqual(run_ssh_mock.call_count, 6)
+        self.assertEqual(logs["remote_smbd_ram_log_tail"], "ram smbd log")
+        self.assertEqual(run_ssh_mock.call_count, 7)
 
     def test_read_remote_service_socket_diagnostics_conn_scopes_fstat_to_service_processes(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o StrictHostKeyChecking=no")

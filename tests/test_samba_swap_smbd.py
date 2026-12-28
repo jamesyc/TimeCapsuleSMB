@@ -23,8 +23,8 @@ PS = "\n".join([
 # The runtime's smb.conf on a device with an internal disk (dk2, holding the
 # payload) and a USB disk, each shared.
 TWO_SHARES = """[global]
-    log file = /Volumes/dk2/.samba4/logs/log.smbd
-    max log size = 128
+    log file = /mnt/Memory/samba4/var/log.smbd
+    max log size = 64
 
 [4TB]
     path = /Volumes/dk3/ShareRoot
@@ -38,8 +38,10 @@ ENV = {"TC_HOST": "root@10.0.0.2", "TC_PASSWORD": "x"}
 
 
 class ParseTest(unittest.TestCase):
-    def test_the_payload_disk_is_where_smbd_logs(self) -> None:
+    def test_the_payload_disk_holds_every_shares_xattr_database(self) -> None:
         self.assertEqual(payload_disk(TWO_SHARES), "/Volumes/dk2")
+        # A debug log, and the logs of releases up to v3.9.1, are on it too.
+        self.assertEqual(payload_disk("[global]\n    log file = /Volumes/dk4/.samba4/logs/log.smbd\n"), "/Volumes/dk4")
         with self.assertRaises(RuntimeError):
             payload_disk("[global]\n    log file = /mnt/Memory/log.smbd\n")
 

@@ -109,6 +109,9 @@ REMOTE_RUNTIME_RAM_LOG_PATHS = {
     "remote_telemetry_log_tail": "/mnt/Memory/samba4/var/telemetry.log",
     # Discovery logs here, not to the payload, whenever smbd is not ready.
     "remote_diskless_discovery_log_tail": "/mnt/Memory/samba4/var/discovery.log",
+    # smbd logs here, and to the payload only with debug logging (or a release
+    # up to v3.9.1).
+    "remote_smbd_ram_log_tail": "/mnt/Memory/samba4/var/log.smbd",
 }
 REMOTE_PAYLOAD_LOG_FILENAMES = {
     "remote_smbd_log_tail": "log.smbd",

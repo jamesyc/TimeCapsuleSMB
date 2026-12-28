@@ -468,6 +468,18 @@ class DoctorHelperTests(unittest.TestCase):
 
         self.assertEqual(parse_active_payload_dir(smb_conf), "/Volumes/dk2/.samba4")
 
+    def test_parse_active_payload_dir_with_the_log_in_ram(self) -> None:
+        smb_conf = """
+        [global]
+          log file = /mnt/Memory/samba4/var/log.smbd
+        [Data]
+          path = /Volumes/dk3/ShareRoot
+          xattr_tdb:file = /Volumes/dk2/.samba4/private/xattr.tdb
+        """
+
+        self.assertEqual(parse_active_payload_dir(smb_conf), "/Volumes/dk2/.samba4")
+        self.assertIsNone(parse_active_payload_dir("[global]\n  log file = /mnt/Memory/samba4/var/log.smbd\n"))
+
     def runtime_identity(self, host_label: str = "timecapsulesamba4") -> RuntimeNamingIdentityProbeResult:
         return RuntimeNamingIdentityProbeResult(
             system_name="Time Capsule",

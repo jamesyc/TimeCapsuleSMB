@@ -288,6 +288,7 @@ def load(out: Path) -> list[dict]:
 
 def run(args) -> int:
     from timecapsulesmb.core.config import parse_env_file
+    from timecapsulesmb.core.smb_config import parse_global_option
     from tests.samba.durable_device import _smbd_log_since
     from tests.samba.links_device import Device, mount, unmount
     from tests.samba.swap_smbd import Swapper
@@ -296,7 +297,7 @@ def run(args) -> int:
     out.mkdir(parents=True, exist_ok=True)
     logf = open(out / "run.log", "a", buffering=1)
     dev = Device(parse_env_file(Path(args.env)), args.share)
-    smbd_log = dev.sh("ls /Volumes/*/.samba4/logs/log.smbd").split()[0]
+    smbd_log = parse_global_option(dev.smb_conf(), "log file")
     t0 = time.time()
 
     def p(*a) -> None:

@@ -75,9 +75,12 @@ int tc_runtime_config_load(struct tc_runtime_config *config) {
 int tc_samba_render(FILE *file, const struct tc_runtime_config *config,
                     const struct tc_samba_identity *identity, const char *payload,
                     const struct tc_share_set *shares) {
+    char log_dir[512];
     size_t i;
     if (!file || !payload || !*payload || !identity->netbios[0] || !shares->count)
         return -1;
+    snprintf(log_dir, sizeof(log_dir), "%s%s", config->debug ? payload : TC_RAM_ROOT,
+             config->debug ? "/logs" : "/var");
     fprintf(file,
             "[global]\n    netbios name = %s\n    workgroup = WORKGROUP\n"
             "    server string = %s\n"
@@ -112,17 +115,21 @@ int tc_samba_render(FILE *file, const struct tc_runtime_config *config,
      * it; "off" stops offering it, so a client that insists cannot connect. */
     if (config->disable_encryption)
         fputs("    server smb encrypt = off\n", file);
-    /* A debug log rotates at about 2 GiB, so log.smbd and log.smbd.old take
-     * about 4 GiB of the data disk. 2097151 KiB is the most Samba's 32-bit
-     * "max log size" * 1024 holds (lib/util/debug.c). */
+    /* Every smbd stops at a log write its disk does not answer, the ones a Mac
+     * reconnects to included, so the log is in RAM: log.smbd and log.smbd.old
+     * take 64 KiB each of a disk with 1 to 2 MiB free, a little more until an
+     * smbd next checks the size (every 100 messages, and every minute).
+     * A debug log is too large for that and stays on the data disk. It rotates
+     * at about 2 GiB, so the two take about 4 GiB there. 2097151 KiB is the
+     * most Samba's 32-bit "max log size" * 1024 holds (lib/util/debug.c). */
     fprintf(file,
             "    server multi channel support = no\n    load printers = no\n    disable spoolss = yes\n"
             "    dfree command = /mnt/Flash/dfree.sh\n    pid directory = " TC_RAM_ROOT "/var\n"
             "    lock directory = " TC_LOCKS_ROOT "\n    state directory = " TC_RAM_ROOT "/var\n"
             "    cache directory = %s%s\n    private dir = " TC_RAM_ROOT "/private\n"
-            "    dbwrap_tdb_max_dead:* = 0\n    log file = %s/logs/log.smbd\n    max log size = %d\n",
-            config->netbsd4 ? payload : TC_RAM_ROOT, config->netbsd4 ? "/cache" : "/var", payload,
-            config->debug ? 2097151 : 128);
+            "    dbwrap_tdb_max_dead:* = 0\n    log file = %s/log.smbd\n    max log size = %d\n",
+            config->netbsd4 ? payload : TC_RAM_ROOT, config->netbsd4 ? "/cache" : "/var", log_dir,
+            config->debug ? 2097151 : 64);
     if (config->debug)
         fputs("    log level = 10\n", file);
     fputs("    smb ports = 445\n", file);

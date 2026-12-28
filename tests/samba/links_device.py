@@ -24,6 +24,7 @@ import urllib.parse
 import uuid
 
 from timecapsulesmb.core.config import DEFAULTS, parse_env_file
+from timecapsulesmb.core.smb_config import parse_active_payload_dir
 from timecapsulesmb.transport.ssh import SshConnection, run_ssh, run_ssh_capture_bytes, run_ssh_input
 
 TEST_DIR = "__tc_links_test__"
@@ -102,7 +103,7 @@ class Remote:
 
     def payload_disk(self) -> str:
         """/Volumes/dkN, the disk whose .samba4 the runtime runs smbd from
-        (smbd logs to <payload>/logs/log.smbd)."""
+        (every share names <payload>/private/xattr.tdb)."""
         return payload_disk(self.smb_conf())
 
 
@@ -144,11 +145,10 @@ class Device(Remote):
 
 
 def payload_disk(conf: str) -> str:
-    for line in conf.splitlines():
-        key, _, value = line.partition("=")
-        if key.strip() == "log file" and value.strip().startswith("/Volumes/"):
-            return "/" + "/".join(value.strip().strip("/").split("/")[:2])
-    raise RuntimeError("the running smb.conf has no log file on a /Volumes disk")
+    payload = parse_active_payload_dir(conf)
+    if payload is None or not payload.startswith("/Volumes/"):
+        raise RuntimeError("the running smb.conf names no payload on a /Volumes disk")
+    return "/".join(payload.split("/")[:3])
 
 
 def mount(url_scheme: str, device: Device, mountpoint: Path, server: str | None = None,

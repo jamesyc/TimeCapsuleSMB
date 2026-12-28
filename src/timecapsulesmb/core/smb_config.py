@@ -167,6 +167,12 @@ def parse_payload_dir_from_log_file(log_file: str) -> Optional[str]:
 
 
 def parse_active_payload_dir(smb_conf: str) -> Optional[str]:
+    """The payload folder the running smb.conf uses, from <payload>/private/xattr.tdb,
+    which every share names; else from a log file on the payload (debug logging)."""
+    for path in parse_xattr_tdb_paths(smb_conf):
+        private_dir = posixpath.dirname(path)
+        if path.startswith("/Volumes/") and posixpath.basename(private_dir) == "private":
+            return posixpath.dirname(private_dir)
     log_file = parse_global_option(smb_conf, "log file")
     if log_file is None:
         return None
