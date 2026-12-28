@@ -149,6 +149,10 @@ class Samba4XBuildScriptTests(unittest.TestCase):
                        "static void smbd_smb2_session_setup_previous_done(struct tevent_req *subreq)\n{\n}\n")
         with (src_dir / "source3/smbd/smb2_process.c").open("a") as stream:
             stream.write("static bool deadtime_fn(void)\n{\n}\n")
+        # When a create sends STATUS_PENDING.
+        self.make_file(src_dir / "source3/smbd/smb2_create.c",
+                       "struct smbd_smb2_create_state {\n};\n\n#define TC_LIVE_RECONNECT_INTERIM_USEC 1\n\n"
+                       "static uint32_t tc_create_interim_usec(struct tevent_req *req)\n{\n}\n")
         # The durable driver also compiles the production rename helpers.
         self.make_file(src_dir / "source3/smbd/smb2_reply.c",
                        "static void rename_open_files(void)\n{\n}\n\n"

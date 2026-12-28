@@ -478,7 +478,10 @@
 # deferral, made callable from smb2_create.c), instead of reporting the handle
 # as missing. Deferring rather than sleeping keeps this smbd reading its
 # socket: a sleeping smbd lets its TCP window close, and macOS answers that
-# with short WRITEs (0072). FILE_NOT_AVAILABLE is only the internal "still
+# with short WRITEs (0072). Such a create sends its one STATUS_PENDING after 30
+# seconds, not at once: macOS sends no ECHO while it reconnects and gives up 35
+# seconds (45 with leases) after the last reply, so an early one left half of
+# the 90 seconds unused. FILE_NOT_AVAILABLE is only the internal "still
 # busy" signal: once the 90 seconds run out the client gets
 # OBJECT_NAME_NOT_FOUND, as upstream and MS-SMB2 3.3.5.9.12 give for an open
 # still attached to a session (macOS revokes the file on any reconnect error).

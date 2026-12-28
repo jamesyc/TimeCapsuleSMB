@@ -48,7 +48,7 @@ DURABLE_CASES = (
     "rename_message", "rename_message_other_share", "rename_message_chdir_failure", "rename_case_only",
     "rename_message_reused_path", "rename_stat_failure",
     "previous_released", "previous_late", "previous_failed", "previous_idle_check",
-   
+    "create_interim",
     "scavenger_hello_sent", "scavenger_hello_exited", "scavenger_hello_half", "scavenger_hello_silent",
     "rescan_dead_owners", "rescan_nothing_dead", "cleanup_dead_owner", "cleanup_live_owner",
     "cleanup_file_id", "cleanup_zero_file_id",
@@ -136,7 +136,8 @@ def stage(source: Path) -> None:
     callers = [cut((source / filename).read_text(), first, last) for filename, first, last in GROWTH_CALLERS]
     (modules / "tc_file_growth_callers.inc").write_text("\n\n".join(callers) + "\n")
     # The end of a session setup's wait for the session it names (patch 0074),
-    # with its limit and state, for tc_durable_reconnect_test.
+    # with its limit, and how long a create waits before STATUS_PENDING (patch
+    # 0024), each with the state it reads, for tc_durable_reconnect_test.
     setup = (source / "source3/smbd/smb2_sesssetup.c").read_text()
     limit = next(line for line in setup.splitlines() if line.startswith("#define TC_CLOSE_PREVIOUS_SECONDS "))
     start = setup.index("struct smbd_smb2_session_setup_state {")
@@ -149,6 +150,11 @@ def stage(source: Path) -> None:
     process = (source / "source3/smbd/smb2_process.c").read_text()
     head = "static bool deadtime_fn("
     (modules / "tc_deadtime.inc").write_text(cut(process, head, head) + "\n")
+    create = (source / "source3/smbd/smb2_create.c").read_text()
+    start = create.index("struct smbd_smb2_create_state {")
+    (modules / "tc_create_interim.inc").write_text(
+        create[start:create.index("\n};", start) + 3] + "\n\n"
+        + cut(create, "#define TC_LIVE_RECONNECT_INTERIM_USEC", "static uint32_t tc_create_interim_usec(") + "\n")
     # The smbd parent's wait for a scavenger's hello, with its timeout, for
     # tc_durable_reconnect_test (patch 0075).
     scavenger = (source / "source3/smbd/scavenger.c").read_text()

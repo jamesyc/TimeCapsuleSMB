@@ -14,7 +14,7 @@ diff --git a/source3/smbd/close.c b/source3/smbd/close.c
 diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
 --- a/source3/smbd/smb2_create.c
 +++ b/source3/smbd/smb2_create.c
-@@ -1132,6 +1132,21 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
+@@ -1157,6 +1157,21 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
  		 */
  		SMB_ASSERT(state->op == NULL);
  
@@ -36,7 +36,7 @@ diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
  		if (state->lease_ptr != NULL) {
  			lease_key = &state->lease_ptr->lease_key;
  		}
-@@ -1238,10 +1253,16 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
+@@ -1264,10 +1279,16 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
  		status = smbd_smb2_create_durable_lease_check(
  			smb1req, state->fname, state->result, state->lease_ptr);
  		if (tevent_req_nterror(req, status)) {

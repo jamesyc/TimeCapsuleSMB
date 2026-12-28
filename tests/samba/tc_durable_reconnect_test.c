@@ -255,6 +255,33 @@ static int session_previous(const char *name)
 }
 
 /*
+ * How long a create waits before STATUS_PENDING (patch 0024), cut from the
+ * patched smb2_create.c. A deferred reconnect sends its only one late, but
+ * before macOS's 35 s; any other create sends it when upstream does.
+ */
+#include "tc_create_interim.inc"
+
+static int create_interim(void)
+{
+	TALLOC_CTX *frame = talloc_stackframe();
+	struct smbd_smb2_create_state *state = NULL;
+	struct tevent_req *req = tevent_req_create(frame, &state, struct smbd_smb2_create_state);
+
+	CHECK(req != NULL);
+	CHECK(tc_create_interim_usec(req) == 500);
+	/* An ordinary deferred open, such as one waiting for an oplock break. */
+	state->open_was_deferred = true;
+	state->do_durable_reconnect = true;
+	CHECK(tc_create_interim_usec(req) == 500);
+	state->tc_live_reconnect = true;
+	CHECK(tc_create_interim_usec(req) >= 25 * 1000000);
+	CHECK(tc_create_interim_usec(req) <= (MACOS_REQUEST_SECONDS - 5) * 1000000);
+	TALLOC_FREE(frame);
+	printf("PASS create_interim\n");
+	return 0;
+}
+
+/*
  * The smbd parent's wait for a new scavenger's hello (patch 0075), cut from
  * the patched scavenger.c (tests/samba/run.py stage): it must not block the
  * parent for good, so a child that never says hello is killed after the
@@ -871,6 +898,7 @@ int main(int argc, char **argv)
 	if (!strncmp(argv[1], "rename_", 7)) return rename_descendants(argv[1]);
 	if (!strcmp(argv[1], "previous_idle_check")) return previous_idle_check();
 	if (!strncmp(argv[1], "previous_", 9)) return session_previous(argv[1]);
+	if (!strcmp(argv[1], "create_interim")) return create_interim();
 	if (!strncmp(argv[1], "scavenger_hello_", 16)) {
 		return scavenger_hello(argv[1]);
 	}

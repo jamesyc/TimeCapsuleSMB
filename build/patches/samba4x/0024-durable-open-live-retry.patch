@@ -25,7 +25,33 @@ diff --git a/source3/smbd/proto.h b/source3/smbd/proto.h
 diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
 --- a/source3/smbd/smb2_create.c
 +++ b/source3/smbd/smb2_create.c
-@@ -701,6 +701,7 @@ struct smbd_smb2_create_state {
+@@ -125,6 +125,7 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
+ 			uint32_t _in_create_options,
+ 			const char *in_name,
+ 			struct smb2_create_blobs in_context_blobs);
++static uint32_t tc_create_interim_usec(struct tevent_req *req);
+ static NTSTATUS smbd_smb2_create_recv(struct tevent_req *req,
+ 			TALLOC_CTX *mem_ctx,
+ 			uint8_t *out_oplock_level,
+@@ -311,7 +312,8 @@ NTSTATUS smbd_smb2_request_process_create(struct smbd_smb2_request *smb2req)
+ 	}
+ 	tevent_req_set_callback(tsubreq, smbd_smb2_request_create_done, smb2req);
+ 
+-	return smbd_smb2_request_pending_queue(smb2req, tsubreq, 500);
++	return smbd_smb2_request_pending_queue(smb2req, tsubreq,
++					       tc_create_interim_usec(tsubreq));
+ }
+ 
+ static uint64_t get_mid_from_smb2req(struct smbd_smb2_request *smb2req)
+@@ -678,6 +680,7 @@ struct smbd_smb2_create_state {
+ 	struct GUID req_guid;
+ 	struct smb_request *smb1req;
+ 	bool open_was_deferred;
++	bool tc_live_reconnect;	/* waits for another smbd to release it */
+ 	struct tevent_immediate *im;
+ 	struct timeval request_time;
+ 	struct file_id id;
+@@ -701,6 +704,7 @@ struct smbd_smb2_create_state {
  	bool update_open;
  	bool durable_requested;
  	uint32_t durable_timeout_msec;
@@ -33,7 +59,36 @@ diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
  	bool do_durable_reconnect;
  	uint64_t persistent_id;
  	bool persistent_requested;
-@@ -1142,6 +1143,32 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
+@@ -890,6 +894,28 @@ static void smbd_smb2_create_before_exec(struct tevent_req *req);
+ static void smbd_smb2_create_after_exec(struct tevent_req *req);
+ static void smbd_smb2_create_finish(struct tevent_req *req);
+ 
++/*
++ * How long a create that is still running waits before it sends STATUS_PENDING.
++ *
++ * On a reconnect macOS sends no ECHO and gives a request 35 s without a reply,
++ * 45 s where leases are offered; a STATUS_PENDING starts that over. smbd sends
++ * one per request, and right away it buys nothing: a Mac then gave up on a
++ * deferred durable reconnect after 45 s of the 90 s smbd waits. Sent at 30 s
++ * it gives the old smbd 65 to 75 s. A client that waits longer sees no
++ * difference.
++ */
++#define TC_LIVE_RECONNECT_INTERIM_USEC (30 * 1000 * 1000)
++#define TC_CREATE_INTERIM_USEC 500	/* upstream's */
++
++static uint32_t tc_create_interim_usec(struct tevent_req *req)
++{
++	struct smbd_smb2_create_state *state = tevent_req_data(
++		req, struct smbd_smb2_create_state);
++
++	return state->tc_live_reconnect ? TC_LIVE_RECONNECT_INTERIM_USEC
++					: TC_CREATE_INTERIM_USEC;
++}
++
+ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
+ 			struct tevent_context *ev,
+ 			struct smbd_smb2_request *smb2req,
+@@ -1142,6 +1168,33 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
  					       lease_key,
  					       now,
  					       &state->op);
@@ -56,6 +111,7 @@ diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
 +					   state->fname);
 +			}
 +			TALLOC_FREE(state->open_rec); /* the previous try's */
++			state->tc_live_reconnect = true;
 +			if (setup_poll_open(smb1req, NULL,
 +					    tevent_timeval_set(90, 0),
 +					    tevent_timeval_set(0, 150000))) {
@@ -66,7 +122,7 @@ diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
  		if (tevent_req_nterror(req, status)) {
  			DBG_NOTICE("smb2srv_open_recreate failed: %s\n",
  				   nt_errstr(status));
-@@ -1527,6 +1554,16 @@ static void smbd_smb2_cc_before_exec_dhc2q(struct tevent_req *req)
+@@ -1527,6 +1580,16 @@ static void smbd_smb2_cc_before_exec_dhc2q(struct tevent_req *req)
  		 */
  		state->durable_timeout_msec = (60*1000);
  	}
@@ -83,7 +139,7 @@ diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
  
  	if ((durable_v2_flags & SMB2_DHANDLE_FLAG_PERSISTENT) &&
  	    (server_caps & SMB2_CAP_PERSISTENT_HANDLES) &&
-@@ -2049,7 +2086,7 @@ static void smbd_smb2_create_after_exec(struct tevent_req *req)
+@@ -2049,7 +2112,7 @@ static void smbd_smb2_create_after_exec(struct tevent_req *req)
  			durable_v2_response_flags = SMB2_DHANDLE_FLAG_PERSISTENT;
  		}
  

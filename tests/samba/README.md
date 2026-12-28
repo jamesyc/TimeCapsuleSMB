@@ -81,7 +81,8 @@ smb2_create.c does the waiting), one of this smbd answers OBJECT_NAME_NOT_FOUND
 (`live_self`), and client, create GUID, owner and durability mismatches are
 refused. The `previous_*` cases run the end of a session setup's wait for the
 session it names (patch 0074): a late one is answered, and logged only after the
-reply, and smbd's 60 s check for connections without a share spares it. The
+reply, and smbd's 60 s check for connections without a share spares it. `create_interim` checks when a create sends STATUS_PENDING (patch 0024):
+at 30 s for a deferred reconnect, as upstream otherwise. The
 `scavenger_hello_*` cases run the smbd
 parent's wait for a new scavenger's hello (patch 0075) against a forked child
 that says hello, exits without one, or stays silent: only the silent child is
