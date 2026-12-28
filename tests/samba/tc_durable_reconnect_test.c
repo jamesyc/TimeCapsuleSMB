@@ -99,6 +99,162 @@ static struct server_id current_process(const struct messaging_context *ctx)
 #undef messaging_server_id
 
 /*
+ * The end of a session setup's wait for the session it names (patch 0074), cut
+ * from the patched smb2_sesssetup.c (tests/samba/run.py stage). The log can be
+ * on the disk the old smbd waits for, so a write to it can block for as long:
+ * nothing may be logged before the reply. The reply frees the request, as the
+ * real one does, so that a use of its state afterwards fails under ASan.
+ */
+#include "lib/util/tevent_ntstatus.h"
+#undef DBGC_CLASS
+#define DBGC_CLASS DBGC_SMB2
+/* macOS: SMB_SEND_WAIT_TIMO, and a tree connect's shortest limit. */
+#define MACOS_SESSION_SETUP_SECONDS 120
+#define MACOS_REQUEST_SECONDS 35
+static NTSTATUS previous_status;
+static NTSTATUS recorded_close_previous_recv(struct tevent_req *req)
+{
+	(void)req;
+	return previous_status;
+}
+#define smb2srv_session_close_previous_recv recorded_close_previous_recv
+#include "tc_session_previous.inc"
+#undef smb2srv_session_close_previous_recv
+
+static unsigned previous_replies, previous_failures, previous_logs;
+
+/* The idle check, cut from smb2_process.c, on a connection with one share or
+ * none; its shutdown message is counted. */
+static int deadtime_shares;
+static bool deadtime_idle;
+static unsigned deadtime_shutdowns;
+static int counted_shares(struct smbd_server_connection *sconn)
+{
+	(void)sconn;
+	return deadtime_shares;
+}
+static bool counted_idle(struct smbd_server_connection *sconn, time_t t)
+{
+	(void)sconn;
+	(void)t;
+	return deadtime_idle;
+}
+static NTSTATUS counted_send(struct messaging_context *ctx, struct server_id id,
+			     uint32_t type, const DATA_BLOB *data)
+{
+	(void)ctx;
+	(void)id;
+	(void)data;
+	CHECK(type == MSG_SHUTDOWN);
+	deadtime_shutdowns++;
+	return NT_STATUS_OK;
+}
+#define conn_num_open counted_shares
+#define conn_idle_all counted_idle
+#define messaging_send counted_send
+#define messaging_server_id current_process
+#include "tc_deadtime.inc"
+#undef conn_num_open
+#undef conn_idle_all
+#undef messaging_send
+#undef messaging_server_id
+
+static bool idle_check_keeps(struct smbd_server_connection *sconn)
+{
+	struct timeval now = timeval_current();
+	unsigned before = deadtime_shutdowns;
+	bool kept = deadtime_fn(&now, sconn);
+
+	CHECK(deadtime_shutdowns == before + (kept ? 0 : 1));
+	return kept;
+}
+
+/* A connection without a share is closed at the 60 s check, except while its
+ * session setup waits for the previous session and just after the answer. */
+static int previous_idle_check(void)
+{
+	struct smbd_server_connection sconn = {0};
+
+	CHECK(!idle_check_keeps(&sconn));
+	sconn.tc_no_share_until = time_mono(NULL) + 30;
+	CHECK(idle_check_keeps(&sconn));
+	sconn.tc_no_share_until = time_mono(NULL) - 1;
+	CHECK(!idle_check_keeps(&sconn));
+	/* With a share, deadtime alone decides, as before. */
+	sconn.tc_no_share_until = time_mono(NULL) + 30;
+	deadtime_shares = 1;
+	CHECK(idle_check_keeps(&sconn));
+	deadtime_idle = true;
+	CHECK(!idle_check_keeps(&sconn));
+	printf("PASS previous_idle_check\n");
+	return 0;
+}
+
+static void previous_log(void *private_data, int level, const char *message)
+{
+	(void)private_data;
+	(void)level;
+	if (strstr(message, "previous session") == NULL) return;
+	CHECK(previous_replies == 1);
+	CHECK(strstr(message, "0x1234") != NULL);
+	previous_logs++;
+}
+
+static void smbd_smb2_session_setup_auth_return(struct tevent_req *req)
+{
+	previous_replies++;
+	TALLOC_FREE(req);
+}
+
+static void previous_error(struct tevent_req *req)
+{
+	CHECK(NT_STATUS_EQUAL(tevent_req_simple_recv_ntstatus(req), NT_STATUS_NO_MEMORY));
+	previous_failures++;
+}
+
+struct previous_wait { uint8_t dummy; };
+
+static int session_previous(const char *name)
+{
+	TALLOC_CTX *frame = talloc_stackframe();
+	struct smbd_smb2_session_setup_state *state = NULL;
+	struct previous_wait *wait = NULL;
+	struct tevent_req *req = tevent_req_create(frame, &state, struct smbd_smb2_session_setup_state);
+	struct tevent_req *subreq = NULL;
+	struct smbd_server_connection sconn = {0};
+	struct smbd_smb2_request smb2req = {.sconn = &sconn};
+	time_t left;
+	bool late = !strcmp(name, "previous_late"), failed = !strcmp(name, "previous_failed");
+
+	CHECK(late || failed || !strcmp(name, "previous_released"));
+	/* Answered well within macOS's limit, yet waiting for most of it. */
+	CHECK(TC_CLOSE_PREVIOUS_SECONDS <= MACOS_SESSION_SETUP_SECONDS - 10);
+	CHECK(TC_CLOSE_PREVIOUS_SECONDS >= MACOS_SESSION_SETUP_SECONDS - MACOS_REQUEST_SECONDS);
+	setup_logging(name, DEBUG_CALLBACK);
+	debug_set_callback(NULL, previous_log);
+	CHECK(req != NULL);
+	state->in_previous_session_id = 0x1234;
+	state->smb2req = &smb2req;
+	tevent_req_set_callback(req, previous_error, NULL);
+	subreq = tevent_req_create(state, &wait, struct previous_wait);
+	CHECK(subreq != NULL);
+	previous_status = late ? NT_STATUS_IO_TIMEOUT : failed ? NT_STATUS_NO_MEMORY : NT_STATUS_OK;
+	tevent_req_set_callback(subreq, smbd_smb2_session_setup_previous_done, req);
+	tevent_req_done(subreq);
+	CHECK(previous_replies == (failed ? 0 : 1));
+	CHECK(previous_failures == (failed ? 1 : 0));
+	CHECK(previous_logs == (late ? 1 : 0));
+	/* Answered: the tree connect has as long as on a new connection. */
+	left = sconn.tc_no_share_until - time_mono(NULL);
+	CHECK(failed ? sconn.tc_no_share_until == 0
+		     : left > IDLE_CLOSED_TIMEOUT - 10 && left <= IDLE_CLOSED_TIMEOUT);
+	debug_set_callback(NULL, NULL);
+	TALLOC_FREE(frame);
+	printf("PASS %s\n", name);
+	return 0;
+}
+
+/*
  * The smbd parent's wait for a new scavenger's hello (patch 0075), cut from
  * the patched scavenger.c (tests/samba/run.py stage): it must not block the
  * parent for good, so a child that never says hello is killed after the
@@ -713,6 +869,8 @@ int main(int argc, char **argv)
 	const struct GUID *guid = NULL;
 	CHECK(argc == 2 && frame && table);
 	if (!strncmp(argv[1], "rename_", 7)) return rename_descendants(argv[1]);
+	if (!strcmp(argv[1], "previous_idle_check")) return previous_idle_check();
+	if (!strncmp(argv[1], "previous_", 9)) return session_previous(argv[1]);
 	if (!strncmp(argv[1], "scavenger_hello_", 16)) {
 		return scavenger_hello(argv[1]);
 	}

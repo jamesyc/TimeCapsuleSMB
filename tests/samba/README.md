@@ -79,7 +79,10 @@ still works. Only those cases take the suffix. The durable recreate cases run
 of another smbd answers FILE_NOT_AVAILABLE at once (0024's deferral in
 smb2_create.c does the waiting), one of this smbd answers OBJECT_NAME_NOT_FOUND
 (`live_self`), and client, create GUID, owner and durability mismatches are
-refused. The `scavenger_hello_*` cases run the smbd
+refused. The `previous_*` cases run the end of a session setup's wait for the
+session it names (patch 0074): a late one is answered, and logged only after the
+reply, and smbd's 60 s check for connections without a share spares it. The
+`scavenger_hello_*` cases run the smbd
 parent's wait for a new scavenger's hello (patch 0075) against a forked child
 that says hello, exits without one, or stays silent: only the silent child is
 waited out and killed, with the limit set to 3 s for that case alone. The
@@ -397,8 +400,8 @@ deferral runs out (the case checks the full wait too, as an immediate refusal
 has the same status) unless the new session names the old one;
 `half-open+reset` resets the old connection after 15 s (past the old 10 s
 limit), which must then take the open over. `stopped+previous` names the old
-session from a new one while the old smbd is stopped for 70 s: 0074 must answer
-the session setup within macOS's 60 s (it waits 50 s for the old session), and
+session from a new one while the old smbd is stopped for 125 s: 0074 must answer
+the session setup within macOS's 120 s (it waits 105 s for the old session), and
 the reconnect must wait until the old smbd is resumed, then take the open over.
 A durable-v2 request is granted the timeout it asks for, at most 300 s, and
 60 s when it asks for none, since macOS's Time Machine setting fails on any

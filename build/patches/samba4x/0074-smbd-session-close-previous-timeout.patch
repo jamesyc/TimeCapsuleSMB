@@ -1,24 +1,70 @@
+diff --git a/source3/smbd/globals.h b/source3/smbd/globals.h
+--- a/source3/smbd/globals.h
++++ b/source3/smbd/globals.h
+@@ -826,6 +826,13 @@ struct smbd_server_connection {
+ 	struct pthreadpool_tevent *pool;
+ 
+ 	struct smbXsrv_client *client;
++
++	/*
++	 * Until this time_mono() deadtime_fn() keeps a connection that has no
++	 * share: its session setup waits for the previous session to close, or
++	 * was just answered.
++	 */
++	time_t tc_no_share_until;
+ };
+ 
+ extern struct smbXsrv_client *global_smbXsrv_client;
+diff --git a/source3/smbd/smb2_process.c b/source3/smbd/smb2_process.c
+--- a/source3/smbd/smb2_process.c
++++ b/source3/smbd/smb2_process.c
+@@ -1611,6 +1611,11 @@ static bool deadtime_fn(const struct timeval *now, void *private_data)
+ 	struct smbd_server_connection *sconn =
+ 		(struct smbd_server_connection *)private_data;
+ 
++	if (conn_num_open(sconn) == 0 &&
++	    time_mono(NULL) < sconn->tc_no_share_until) {
++		return True;
++	}
++
+ 	if ((conn_num_open(sconn) == 0)
+ 	    || (conn_idle_all(sconn, now->tv_sec))) {
+ 		DEBUG( 2, ( "Closing idle connection\n" ) );
 diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
 --- a/source3/smbd/smb2_sesssetup.c
 +++ b/source3/smbd/smb2_sesssetup.c
-@@ -928,6 +928,16 @@ auth:
+@@ -928,6 +928,30 @@ auth:
  	return req;
  }
  
 +/*
 + * How long a session setup that names a previous session waits for the old
-+ * smbd to close it before answering anyway: macOS gives a session setup 60
-+ * seconds, and an smbd that cannot run its event loop (a long HFS close, a
-+ * wait for a lock) would otherwise keep the client from connecting at all.
++ * smbd to close it before answering anyway. An smbd that cannot run its event
++ * loop (a long HFS close, a wait for a lock) would otherwise keep the client
++ * from connecting at all.
++ *
++ * macOS fails a session setup it has waited 120 s for (SMB_SEND_WAIT_TIMO in
++ * every SMBClient release; the shorter time a request can carry is never
++ * read), and that ends a Time Machine backup. The tree connect that comes next
++ * gets only 35 to 45 s and stats the share's folder, so on a stalled disk it
++ * is safer to wait here: use most of the 120 s, less a margin for the request
++ * having waited before smbd read it.
++ *
++ * deadtime_fn() would end the wait after 60 s: it closes a connection that has
++ * no share, and this one gets its share only once it is answered. So it leaves
++ * the connection alone during the wait, and for as long again as it gives a new
++ * connection after the answer, since a check that fell due while smbd was
++ * blocked would otherwise run before the tree connect is read.
++ *
 + * The old smbd closes the session when it runs again, and a durable reconnect
 + * that arrives meanwhile is deferred until the open is released (patch 0024).
 + */
-+#define TC_CLOSE_PREVIOUS_SECONDS 50
++#define TC_CLOSE_PREVIOUS_SECONDS 105
 +
  static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
  {
  	struct tevent_req *req =
-@@ -975,6 +985,11 @@ static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
+@@ -975,6 +999,13 @@ static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
  		if (tevent_req_nomem(subreq, req)) {
  			return;
  		}
@@ -27,24 +73,47 @@ diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
 +			tevent_req_oom(req);
 +			return;
 +		}
++		state->smb2req->sconn->tc_no_share_until = time_mono(NULL) +
++			TC_CLOSE_PREVIOUS_SECONDS + IDLE_CLOSED_TIMEOUT;
  		tevent_req_set_callback(subreq,
  					smbd_smb2_session_setup_previous_done,
  					req);
-@@ -993,6 +1008,17 @@ static void smbd_smb2_session_setup_previous_done(struct tevent_req *subreq)
+@@ -989,15 +1020,38 @@ static void smbd_smb2_session_setup_previous_done(struct tevent_req *subreq)
+ 	struct tevent_req *req =
+ 		tevent_req_callback_data(subreq,
+ 		struct tevent_req);
++	struct smbd_smb2_session_setup_state *state =
++		tevent_req_data(req,
++		struct smbd_smb2_session_setup_state);
++	struct smbd_server_connection *sconn = state->smb2req->sconn;
++	uint64_t previous_session_id = state->in_previous_session_id;
++	bool timed_out;
+ 	NTSTATUS status;
  
  	status = smb2srv_session_close_previous_recv(subreq);
  	TALLOC_FREE(subreq);
-+	if (NT_STATUS_EQUAL(status, NT_STATUS_IO_TIMEOUT)) {
-+		struct smbd_smb2_session_setup_state *state =
-+			tevent_req_data(req,
-+			struct smbd_smb2_session_setup_state);
-+
-+		DBG_ERR("previous session %#" PRIx64 " not closed "
-+			"after %d seconds; answering\n",
-+			state->in_previous_session_id,
-+			TC_CLOSE_PREVIOUS_SECONDS);
++	timed_out = NT_STATUS_EQUAL(status, NT_STATUS_IO_TIMEOUT);
++	if (timed_out) {
 +		status = NT_STATUS_OK;
 +	}
  	if (tevent_req_nterror(req, status)) {
  		return;
  	}
+ 
+ 	smbd_smb2_session_setup_auth_return(req);
++
++	/*
++	 * Only now, with the reply sent and req gone: the log can be on the
++	 * disk the old smbd is waiting for, and writing to it would hold the
++	 * reply up for as long.
++	 */
++	if (timed_out) {
++		DBG_ERR("previous session %#" PRIx64 " not closed "
++			"after %d seconds; answered\n",
++			previous_session_id,
++			TC_CLOSE_PREVIOUS_SECONDS);
++	}
++	sconn->tc_no_share_until = time_mono(NULL) + IDLE_CLOSED_TIMEOUT;
+ }
+ 
+ static void smbd_smb2_session_setup_auth_return(struct tevent_req *req)

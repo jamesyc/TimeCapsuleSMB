@@ -220,8 +220,23 @@ def test_staged_targets_compile_current_fixtures_and_preserve_existing_rules(tmp
                    "static bool tc_desync_end_now(void)\n{\n\tif (1) {\n\t\treturn 0;\n\t}\n\treturn 1;\n}")
     (smbd / "smb2_server.c").write_text("static int before;\n" + length + "\n\nstatic int between;\n\n"
                                         + short_write + "\n\nstatic void after(void)\n{\n}\n")
+    # 0074's limit sits above the state and callback; the prototype is not cut.
+    setup_state = "struct smbd_smb2_session_setup_state {\n\tuint64_t id;\n};"
+    previous = ("static void smbd_smb2_session_setup_previous_done(struct tevent_req *subreq)\n{\n"
+                "\tif (1) {\n\t\treturn;\n\t}\n}")
+    (smbd / "smb2_sesssetup.c").write_text(
+        "#define TC_CLOSE_PREVIOUS_SECONDS 105\n\n" + setup_state
+        + "\n\nstatic void smbd_smb2_session_setup_previous_done(struct tevent_req *subreq);\n\n"
+        + previous + "\n\nstatic void after(void)\n{\n}\n")
+    deadtime = "static bool deadtime_fn(const struct timeval *now, void *private_data)\n{\n\treturn true;\n}"
+    with (smbd / "smb2_process.c").open("a") as stream:
+        stream.write("\n\n" + deadtime + "\n\nstatic void after(void)\n{\n}\n")
     run.stage(tmp_path)
     run.stage(tmp_path)
+    assert (modules / "tc_session_previous.inc").read_text() == "\n\n".join((
+        "#define TC_CLOSE_PREVIOUS_SECONDS 105", setup_state,
+        "static void smbd_smb2_session_setup_auth_return(struct tevent_req *req);", previous)) + "\n"
+    assert (modules / "tc_deadtime.inc").read_text() == deadtime + "\n"
     assert (modules / "tc_short_write.inc").read_text() == length + "\n\n" + short_write + "\n"
     assert (modules / "tc_reparse_tag.inc").read_text() == tag + "\n"
     assert (modules / "tc_file_growth_callers.inc").read_text() == "\n\n".join(regions) + "\n"

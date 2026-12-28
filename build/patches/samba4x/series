@@ -527,12 +527,17 @@
 # (0072's state is one per smbd; logged at startup).
 0072-smbd-short-write-desync.patch|refuse a short macOS WRITE, answer what follows, then end the connection
 # A Mac reconnecting names its lost session in the new session setup and
-# gives that request 60 seconds. Upstream answers only once the old session's
-# smbd has closed it, with no time limit, so an smbd that cannot run (a long
-# HFS close, a wait for a lock) kept the Mac from connecting at all. Wait at
-# most 50 seconds, then answer; 0024 then defers the durable reconnects that
-# follow until the old smbd releases the opens.
-0074-smbd-session-close-previous-timeout.patch|answer session setup after 50 seconds while the previous session still closes
+# gives that request 120 seconds. Upstream answers only once the old session's
+# smbd has closed it, and its idle check (deadtime_fn) meanwhile closes the new
+# connection after 60 seconds, as it has no share yet, so an smbd that cannot
+# run (a long HFS close, a wait for a lock) kept the Mac from connecting at all.
+# Spare the connection from that check until shortly after the answer, wait at
+# most 105 seconds, then answer; 0024 then defers the durable reconnects that
+# follow until the old smbd releases the opens. Answering earlier only moves
+# the Mac on to a tree connect with a 35 to 45 second limit, which needs the
+# same stalled disk. The late answer is logged only once it is sent, as the
+# log can be on that disk too.
+0074-smbd-session-close-previous-timeout.patch|answer session setup after 105 seconds while the previous session still closes
 
 # 7. Apple firmware coexistence.
 # Samba shares the disks with Apple's own servers and follows the firmware's

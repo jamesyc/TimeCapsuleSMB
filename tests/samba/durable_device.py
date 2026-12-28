@@ -23,8 +23,8 @@ it from a new connection with the same client GUID:
 - half-open+previous: naming the old session in the new session setup makes
   the old smbd close it.
 - stopped+previous: as half-open+previous, with the old smbd stopped for
-  70 s. The session setup must be answered within macOS's 60 s (0074 waits
-  50 s; upstream waited for the old smbd with no limit); the reconnect is
+  125 s. The session setup must be answered within macOS's 120 s (0074 waits
+  105 s; upstream waited for the old smbd with no limit); the reconnect is
   deferred until the old smbd is resumed and closes the session, then takes
   the open over.
 - rst+ipc-tdis: before the reset, IPC$ is connected and disconnected, as a Mac
@@ -190,12 +190,15 @@ REFUSED_RECONNECT_SECONDS = 20
 # A reset connection's smbd exits within this, even when closing its files
 # waits a minute for a slow disk.
 OLD_SMBD_EXIT_SECONDS = 120
-# macOS gives a session setup this long; 0074 answers one that names a
-# session its smbd has not closed after 50 s.
-SESSION_SETUP_SECONDS = 60
+# macOS gives a session setup this long (SMB_SEND_WAIT_TIMO); 0074 answers one
+# that names a session its smbd has not closed after 105 s.
+SESSION_SETUP_SECONDS = 120
 # stopped+previous resumes the old smbd after this: past 0074's wait, and
 # late enough that a server waiting for the old session misses macOS's limit.
-OLD_SMBD_STOP_SECONDS = 70
+OLD_SMBD_STOP_SECONDS = 125
+# The deferred reconnect asks again every 150 ms, so it takes the open over
+# soon after the old smbd is resumed and has closed it.
+OLD_SMBD_RELEASE_SECONDS = 20
 # An open that waits on a break waits out a timeout: an exclusive open
 # breaking a stale lease the break timeout (35 s), a deferred open's retry
 # OPLOCK_BREAK_TIMEOUT * 2 (70 s). One that finds the file free answers well
@@ -479,7 +482,8 @@ def stopped_previous_case(r: Results, device: Device) -> None:
                 waited = time.monotonic() - stopped
                 data = again.read(0, len(payload))
                 again.close()
-                return data == payload and OLD_SMBD_STOP_SECONDS <= waited < LIVE_WAIT_SECONDS
+                return data == payload and (OLD_SMBD_STOP_SECONDS <= waited
+                                            < OLD_SMBD_STOP_SECONDS + OLD_SMBD_RELEASE_SECONDS)
 
             r.check(f"{mode}: the reconnect waits for the old smbd, then takes the open over", taken_over)
         finally:

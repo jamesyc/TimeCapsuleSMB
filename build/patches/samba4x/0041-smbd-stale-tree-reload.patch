@@ -70,7 +70,7 @@ diff --git a/source3/smbd/server.c b/source3/smbd/server.c
 diff --git a/source3/smbd/smb2_process.c b/source3/smbd/smb2_process.c
 --- a/source3/smbd/smb2_process.c
 +++ b/source3/smbd/smb2_process.c
-@@ -1685,7 +1685,7 @@ static void smbd_sig_hup_handler(struct tevent_context *ev,
+@@ -1690,7 +1690,7 @@ static void smbd_sig_hup_handler(struct tevent_context *ev,
  
  	change_to_root_user();
  	DBG_NOTICE("Reloading services after SIGHUP\n");
@@ -79,7 +79,7 @@ diff --git a/source3/smbd/smb2_process.c b/source3/smbd/smb2_process.c
  }
  
  static void smbd_setup_sig_hup_handler(struct smbd_server_connection *sconn)
-@@ -1715,7 +1715,7 @@ static void smbd_conf_updated(struct messaging_context *msg,
+@@ -1720,7 +1720,7 @@ static void smbd_conf_updated(struct messaging_context *msg,
  	DEBUG(10,("smbd_conf_updated: Got message saying smb.conf was "
  		  "updated. Reloading.\n"));
  	change_to_root_user();
