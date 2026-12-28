@@ -398,8 +398,77 @@ static void read_from_table(const char *dir) {
     unlink(path);
 }
 
+static void stall_steps(void) {
+    static struct tc_stuck stuck;
+    struct tc_stall s;
+    long long t = 1000000, next;
+    int i;
+    memset(&s, 0, sizeof(s));
+    memset(&stuck, 0, sizeof(stuck));
+    assert(tc_stall_step(&s, &stuck, t) == TC_STALL_NONE);
+    stuck.count = 2;
+    stuck.entries[0].since = t;
+    stuck.entries[1].since = t - 1000;
+    assert(tc_stall_step(&s, &stuck, t + TC_STALL_MS - 1001) == TC_STALL_NONE);
+    t += TC_STALL_MS - 1000;
+    assert(tc_stall_step(&s, &stuck, t) == TC_STALL_SNAPSHOT && t - s.since == TC_STALL_MS);
+    /* A stall that goes on: after 5, 10, 20, 40, then every 60 minutes. */
+    for (i = 0; i < 6; i++) {
+        static const int minutes[] = {5, 10, 20, 40, 60, 60};
+        next = t + minutes[i] * 60000LL;
+        assert(tc_stall_step(&s, &stuck, next - 1) == TC_STALL_NONE);
+        assert(tc_stall_step(&s, &stuck, next) == TC_STALL_SNAPSHOT);
+        t = next;
+    }
+    stuck.count = 0;
+    assert(tc_stall_step(&s, &stuck, t + 1000) == TC_STALL_OVER);
+    assert(tc_stall_step(&s, &stuck, t + 2000) == TC_STALL_NONE);
+    /* Another stall soon after waits for the gap; one it never logged ends
+     * without a word; hours later the first is logged at once again. */
+    stuck.count = 1;
+    stuck.entries[0].since = t;
+    assert(tc_stall_step(&s, &stuck, t + 60000) == TC_STALL_NONE);
+    stuck.count = 0;
+    assert(tc_stall_step(&s, &stuck, t + 61000) == TC_STALL_NONE);
+    t += 2LL * TC_STALL_GAP_MAX_MS;
+    stuck.count = 1;
+    stuck.entries[0].since = t - TC_STALL_MS;
+    assert(tc_stall_step(&s, &stuck, t) == TC_STALL_SNAPSHOT && s.gap == TC_STALL_GAP_MS);
+}
+
+static void stall_lines(const char *dir) {
+    static struct tc_proctable t;
+    char path[512], line[1024], small[24];
+    FILE *f;
+    memset(&t, 0, sizeof(t));
+    proc(&t, 0, SLEEP, 0x204, 3, 127, "syncer", "system");
+    proc(&t, 9, SLEEP, 0x204, 1, 7, "pgdaemon", "pagedaemon"); /* NetBSD 4 */
+    proc(&t, 4242, SLEEP, 0x4, 1, 75, "biowait", "smbd");
+    proc(&t, 4243, SLEEP, 0x84, 1, 75, "select", "smbd");
+    proc(&t, 4244, RUN, 0, 1, 0, "", "dd");
+    proc(&t, 4245, TC_LSZOMB, 0, 1, 0, "", "sh");
+    proc(&t, 119, SLEEP, 0x80, 2, 0, "kqueue", "ACPd");
+    snprintf(path, sizeof(path), "%s/procs/stall", dir);
+    f = fopen(path, "w");
+    assert(f);
+    fprintf(f, "0 0 0 3 0x204 127 0 syncer system\n119 1 119 3 0x80 0 900 kqueue ACPd /sbin/ACPd\n");
+    fprintf(f, "lwp 0 2 3 0x0 4 biowait\nlwp 0 7 3 0x0 90 needbuf\n");
+    fprintf(f, "lwp 119 1 3 0x80 0 kqueue\nlwp 119 5 3 0x0 40 tstile\n");
+    fclose(f);
+    tc_stall_line(line, sizeof(line), &t, TC_STALL_BLOCKED);
+    assert(!strcmp(line, "4242 smbd biowait 75, 4244 dd running 0, 119.5 ACPd tstile 40"));
+    tc_stall_line(line, sizeof(line), &t, TC_STALL_KERNEL);
+    assert(!strcmp(line, "0.2 biowait 4, 0.7 needbuf 90, 9 pagedaemon pgdaemon 7"));
+    tc_stall_line(line, sizeof(line), &t, TC_STALL_WAITING);
+    assert(!strcmp(line, "4243 smbd select"));
+    tc_stall_line(small, sizeof(small), &t, TC_STALL_KERNEL);
+    assert(strlen(small) == sizeof(small) - 1 && !strncmp(small, "0.2 biowait 4, ", 15));
+    unlink(path);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
+    stall_steps();
     short_episode_is_not_reported();
     uninterruptible();
     single_sleep_crosses_the_threshold_once();
@@ -418,5 +487,6 @@ int main(int argc, char **argv) {
     words();
     manager_titles();
     read_from_table(argv[1]);
+    stall_lines(argv[1]);
     return 0;
 }

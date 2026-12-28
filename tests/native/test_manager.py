@@ -54,6 +54,8 @@ TIMINGS=dict(
     TC_BUFSTALL_REPORT_MS=8000,  # device 1 hour after delivery
     TC_STUCK_MS=1000,            # device 120 s
     TC_STUCK_REPORT_MS=3000,     # device 300 s
+    TC_STALL_MS=500,             # device 20 s; under TC_STUCK_MS as there
+    TC_STALL_GAP_MS=60000,       # device 300 s; one snapshot a test
     # A role that exits waits this, doubled per exit; repeated damage tests
     # go through several exits.
     TC_ROLE_RETRY_MS=100,        # device 1 s
@@ -4428,6 +4430,27 @@ def test_interruptible_sleepers_kernel_threads_and_running_processes_are_never_s
              (5002,5002,0,7,0,0,0,'-','dd'))                     # running
     time.sleep(3*STUCK_S)
     assert 'stuck:' not in stderr(root)
+
+
+def test_a_stall_logs_every_wait_once_and_its_end(manager):
+    root,start,events,wait,_,_=manager
+    start();wait(started('smbd'))
+    # A kernel thread alone never counts: the syncer always sleeps this way.
+    idle=[(0,0,0,LSSLEEP,0x200,127,0,'syncer','system'),(5001,5001,0,LSSLEEP,0x80,127,0,'select','sshd')]
+    sleepers(root,*idle)
+    time.sleep(2)
+    assert 'stall:' not in stderr(root)
+    sleepers(root,*idle,(4242,4242,0,LSSLEEP,0,21,1500,'biowait','smbd'),(4243,4242,0,LSSLEEP,0,3,900,'tstile','smbd'))
+    until(root,lambda:'stall: waiting:' in stderr(root))
+    log=stderr(root)
+    assert re.search(r'stall: a process has waited in the kernel for \d+ s',log)
+    assert re.search(r'stall: blocked: .*4242 smbd biowait 21, 4243 smbd tstile 3',log)
+    assert re.search(r'stall: kernel: 0 syncer 127',log)
+    assert re.search(r'stall: waiting: .*5001 sshd select',log)
+    time.sleep(2)
+    assert stderr(root).count('stall: blocked:')==1
+    sleepers(root,*idle)
+    until(root,lambda:re.search(r'stall: over after \d+ s',stderr(root)))
 
 
 def test_waiting_process_that_keeps_running_is_not_stuck(manager):

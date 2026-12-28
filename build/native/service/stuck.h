@@ -82,6 +82,39 @@ int tc_stuck_uninterruptible(int stat, int flag, const char *wmesg, size_t wmesg
  * then the sleepers that left. Returns the number of calls. */
 size_t tc_stuck_step(struct tc_stuck *state, const struct tc_stuck_sample *sample, long long now, tc_stuck_emit_fn fn,
                      void *context);
+/* A stall too short to be called stuck still outlasts a Mac's patience: it
+ * gives a request 35 s. Once any followed sleeper has waited this long, the
+ * manager logs what every process and kernel thread waits for, so the log says
+ * afterwards what held the disk (or the lock) up. */
+#ifndef TC_STALL_MS
+#define TC_STALL_MS 20000
+#endif
+/* The log keeps its last 16 KiB and one snapshot takes up to 3 KiB, so the
+ * next waits for this long, doubled each time up to the maximum: a stall that
+ * never ends must not push out its own beginning. Twice the maximum without a
+ * snapshot starts over. */
+#ifndef TC_STALL_GAP_MS
+#define TC_STALL_GAP_MS 300000
+#endif
+#ifndef TC_STALL_GAP_MAX_MS
+#define TC_STALL_GAP_MAX_MS 3600000
+#endif
+struct tc_stall {
+    long long last, gap, since; /* gap 0: no snapshot yet */
+    int open;                   /* the stall last snapshotted goes on */
+};
+enum tc_stall_change { TC_STALL_NONE, TC_STALL_SNAPSHOT, TC_STALL_OVER };
+/* Whether to log a snapshot now, or that the stall one was logged for is over
+ * (state->since is when it began, in both cases). */
+enum tc_stall_change tc_stall_step(struct tc_stall *state, const struct tc_stuck *stuck, long long now);
+/* One line of a snapshot, cut at size:
+ *   TC_STALL_BLOCKED  user threads that run or sleep uninterruptibly
+ *   TC_STALL_KERNEL   kernel threads (NetBSD 6: threads of process 0)
+ *   TC_STALL_WAITING  every other process, in the wait it is idle in
+ * as PID[.THREAD] COMMAND WAIT[ SECONDS], separated by commas. Reads the table and
+ * the thread list as tc_stuck_read() does: no fork, no allocation. */
+enum tc_stall_part { TC_STALL_BLOCKED, TC_STALL_KERNEL, TC_STALL_WAITING };
+void tc_stall_line(char *out, size_t size, const struct tc_proctable *table, enum tc_stall_part part);
 /* Copies text with every byte that is not a letter, digit, '.', '-' or '_'
  * replaced by '_', so it fits a process title or a heartbeat reason field. */
 void tc_stuck_word(char *out, size_t size, const char *text);

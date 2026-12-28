@@ -323,6 +323,7 @@ struct manager {
     char bufstall_token[17];
     /* Processes stuck in the kernel (stuck.h); process-local by design. */
     struct tc_stuck stuck;
+    struct tc_stall stall;
     int stuck_truncated_logged;
     /* Heartbeat reasons not yet sent, oldest first, and the one handed to
      * telemetry (empty when the handed report, if any, is a buffer-stall
@@ -1821,6 +1822,33 @@ static void sample_stuck(struct manager *m, long long now) {
     if (count || stuck)
         set_manager_title(m);
 }
+/* What everything waits for while something is stalled (stuck.h), to RAM only.
+ * Host tests shorten the times with the stuck ones. */
+static void sample_stall(struct manager *m, long long now) {
+    static const char *const names[] = {"blocked", "kernel", "waiting"};
+    static const size_t sizes[] = {1024, 1280, 768};
+    static char line[1280];
+    size_t i;
+    /* NetBSD 4's /mnt/Memory is MFS, whose writes need a buffer themselves:
+     * leave a buffer shortage to its own recovery and its own log lines. */
+    if (m->have_settings && m->settings.config.netbsd4 && m->bufstall.outcome != TC_BUFSTALL_NO_EPISODE)
+        return;
+    switch (tc_stall_step(&m->stall, &m->stuck, now)) {
+    case TC_STALL_NONE:
+        return;
+    case TC_STALL_OVER:
+        timestamped_fprintf(stderr, "manager: stall: over after %lld s\n", (now - m->stall.since) / 1000);
+        return;
+    case TC_STALL_SNAPSHOT:
+        break;
+    }
+    timestamped_fprintf(stderr, "manager: stall: a process has waited in the kernel for %lld s; every wait, in "
+                                "seconds:\n", (now - m->stall.since) / 1000);
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        tc_stall_line(line, sizes[i], &m->procs, (enum tc_stall_part)i);
+        timestamped_fprintf(stderr, "manager: stall: %s: %s\n", names[i], *line ? line : "none");
+    }
+}
 /* Detection, the raise, the wake and the restore are system calls in this
  * process: none of them forks, so they work with a full process table. They
  * also run while stopping, when stuck Samba workers would block the drain. */
@@ -2027,6 +2055,7 @@ static void pump_sample(struct manager *m, long long now) {
         tc_proc_facts(&m->procs, &context, &facts);
         sample_bufstall(m, now);
         sample_stuck(m, now);
+        sample_stall(m, now);
         sample_unmounted(m, now, facts.disk_repair);
         /* A stopping manager only drains its own, and leaves Apple's alone. */
         if (!m->stopping)

@@ -203,14 +203,21 @@ which is not done; real kernel-memory exhaustion is not fixed (the wake only
 lets waiters retry, and the manager's own wake could sleep in `buf_malloc` on
 NetBSD 4); on NetBSD 4 the manager's own log writes to MFS could block it;
 NetBSD 6 kernel threads (pagedaemon) waiting in `needbuf` belong to process 0
-and are not seen; a stall that never clears is never reported, and its stuck
+and start no recovery (a stall snapshot, below, lists them); a stall that never clears is never reported, and its stuck
 Samba workers still keep the manager from exiting.
 
 The manager also reports two states nothing in user space can clear; it
 never restarts the device for them. A process asleep uninterruptibly for 2
 minutes without running is named in the title (`stuck=PID:COMM:WAIT:SECONDS`)
 and, after 5 minutes, in a `stuck:<comm>:<wait>:<seconds>` heartbeat
-(`stuck-cleared:...` when a reported one ends). When a disk MaSt lists has
+(`stuck-cleared:...` when a reported one ends). Such a wait of 20 s, longer
+than a disk takes to spin up and shorter than the 35 s a Mac gives a request,
+already logs a stall snapshot to `runtime.log`: the wait channel and seconds of
+every blocked process (`stall: blocked:`) and kernel thread (`stall: kernel:`),
+and what the other processes idle in (`stall: waiting:`), then `stall: over
+after N s`. The next snapshot waits 5 minutes, doubled each time up to an hour,
+so that a stall that never ends does not push its start out of the log. On
+NetBSD 4 none is logged during a buffer stall. When a disk MaSt lists has
 not mounted for 10 minutes and no other holds the Samba files, so Samba is
 off (diskd can hang on a disk that stopped answering, which a restart
 clears), the title carries `unmounted=<start>` on the `started=` clock and one

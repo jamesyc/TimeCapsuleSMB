@@ -202,3 +202,77 @@ void tc_manager_title(char *out, size_t size, long long started_ms, int waiting,
             title_append(out, size, &used, "%s+%lu", shown ? "," : " stuck=", (unsigned long)more);
     }
 }
+
+enum tc_stall_change tc_stall_step(struct tc_stall *s, const struct tc_stuck *stuck, long long now) {
+    long long since = now;
+    size_t i;
+    for (i = 0; i < stuck->count; i++)
+        if (stuck->entries[i].since < since)
+            since = stuck->entries[i].since;
+    if (now - since < TC_STALL_MS) {
+        if (!s->open)
+            return TC_STALL_NONE;
+        s->open = 0;
+        return TC_STALL_OVER;
+    }
+    if (s->gap && now - s->last >= 2LL * TC_STALL_GAP_MAX_MS)
+        s->gap = 0;
+    if (s->gap && now - s->last < s->gap)
+        return TC_STALL_NONE;
+    s->gap = !s->gap ? TC_STALL_GAP_MS : s->gap * 2 < TC_STALL_GAP_MAX_MS ? s->gap * 2 : TC_STALL_GAP_MAX_MS;
+    s->last = now;
+    s->since = since;
+    s->open = 1;
+    return TC_STALL_SNAPSHOT;
+}
+
+static void stall_entry(char *out, size_t size, size_t *used, const struct tc_proc *p,
+                        const struct tc_proc_thread *t, int seconds) {
+    int stat = t ? t->stat : p->stat;
+    char comm[TC_PROC_COMM], wmesg[TC_PROC_WMESG];
+    tc_stuck_word(comm, sizeof(comm), p->comm);
+    tc_stuck_word(wmesg, sizeof(wmesg), t ? t->wmesg : p->wmesg);
+    title_append(out, size, used, "%s%ld", *used ? ", " : "", (long)p->pid);
+    if (t)
+        title_append(out, size, used, ".%d", t->lid);
+    /* Process 0's threads have no names of their own. */
+    if (p->pid)
+        title_append(out, size, used, " %s", comm);
+    title_append(out, size, used, " %s", stat == TC_LSRUN || stat == TC_LSONPROC ? "running" : *wmesg ? wmesg : "-");
+    if (seconds)
+        title_append(out, size, used, " %u", t ? t->slept : p->slept);
+}
+
+static int stall_blocked(int stat, int flag, const char *wmesg) {
+    return stat == TC_LSRUN || stat == TC_LSONPROC || tc_stuck_uninterruptible(stat, flag, wmesg, strlen(wmesg));
+}
+
+void tc_stall_line(char *out, size_t size, const struct tc_proctable *table, enum tc_stall_part part) {
+    static struct tc_proc_thread threads[TC_THREAD_MAX];
+    size_t used = 0, i;
+    if (!size)
+        return;
+    out[0] = 0;
+    for (i = 0; i < table->count; i++) {
+        const struct tc_proc *p = &table->procs[i];
+        int kernel = (p->flag & TC_P_SYSTEM) != 0, count = 0, blocked = 0, j;
+        if (tc_proc_exited(p) || kernel != (part == TC_STALL_KERNEL))
+            continue;
+        if (p->threads > 1)
+            count = tc_proctable_threads(p->pid, threads, TC_THREAD_MAX);
+        if (count <= 0) {
+            blocked = !kernel && stall_blocked(p->stat, p->flag, p->wmesg);
+            if (kernel || blocked == (part == TC_STALL_BLOCKED))
+                stall_entry(out, size, &used, p, NULL, part != TC_STALL_WAITING);
+            continue;
+        }
+        for (j = 0; j < count; j++) {
+            int now_blocked = !kernel && stall_blocked(threads[j].stat, threads[j].flag, threads[j].wmesg);
+            blocked |= now_blocked;
+            if (kernel || (part == TC_STALL_BLOCKED && now_blocked))
+                stall_entry(out, size, &used, p, &threads[j], 1);
+        }
+        if (part == TC_STALL_WAITING && !blocked)
+            stall_entry(out, size, &used, p, NULL, 0);
+    }
+}
