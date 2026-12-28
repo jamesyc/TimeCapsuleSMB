@@ -494,6 +494,17 @@
 # timeout setting unless the grant matches its request, and never uses the
 # grant to decide a reconnect.
 0024-durable-open-live-retry.patch|defer live durable-open reconnects for up to 90 seconds
+# Upstream, as MS-SMB2 3.3.7.1 says, keeps a lost connection's durable open only
+# while its lease has handle caching. An open that shares nothing loses that as
+# soon as anyone else tries to open the file, although that open is refused, and
+# macOS cannot get it back for an O_EXLOCK file. Time Machine holds the "lock"
+# file of its sparsebundle so for the whole backup: looking at the share in
+# Finder meanwhile left the file closed when the connection dropped, macOS could
+# not reopen it, and gave up the whole mount. Keep a durable open that shares
+# nothing while it has read and write caching. Nothing else can have the file
+# open for data then, and once disconnected it is like any other: the next open
+# that conflicts drops it, and the reconnect is then refused.
+0089-durable-exclusive-open-without-handle-lease.patch|keep an exclusive durable open that lost only its handle lease
 # Workaround for a macOS bug: macOS sends each request through a kernel call
 # with a 5 s send timeout that reports success when the timeout cuts the send
 # short, so after the server's TCP window has stayed shut a WRITE can arrive

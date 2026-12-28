@@ -1,0 +1,93 @@
+diff --git a/source3/smbd/durable.c b/source3/smbd/durable.c
+--- a/source3/smbd/durable.c
++++ b/source3/smbd/durable.c
+@@ -151,6 +151,56 @@ struct durable_disconnect_state {
+ 	struct files_struct *fsp;
+ };
+ 
++struct tc_exclusive_open_state {
++	struct files_struct *fsp;
++	struct server_id me;
++	bool exclusive;
++};
++
++static bool tc_exclusive_open_fn(struct share_mode_entry *e,
++				 bool *modified,
++				 void *private_data)
++{
++	struct tc_exclusive_open_state *state = private_data;
++
++	if (e->share_file_id != state->fsp->op->global->open_persistent_id ||
++	    !server_id_equal(&e->pid, &state->me))
++	{
++		return false;
++	}
++	state->exclusive = (e->share_access == FILE_SHARE_NONE);
++	return true;
++}
++
++/*
++ * Whether an open whose client is gone may wait for it to reconnect. Upstream
++ * and MS-SMB2 3.3.7.1 require handle caching. An open that shares nothing
++ * loses that as soon as anyone else tries to open the file, although that open
++ * is refused: Time Machine holds its sparsebundle's "lock" file so, and one
++ * look at the share in Finder cost it the backup when the connection dropped.
++ * Keep such an open while it has read and write caching, which nobody else can
++ * have. The next open that conflicts still drops it, as any disconnected open.
++ */
++static bool tc_durable_may_wait(struct share_mode_lock *lck,
++				struct files_struct *fsp)
++{
++	const uint32_t rw = SMB2_LEASE_READ | SMB2_LEASE_WRITE;
++	uint32_t type = fsp_lease_type(fsp);
++	struct tc_exclusive_open_state state = {
++		.fsp = fsp,
++		.me = messaging_server_id(fsp->conn->sconn->msg_ctx),
++	};
++
++	if (type & SMB2_LEASE_HANDLE) {
++		return true;
++	}
++	if ((type & rw) != rw) {
++		return false;
++	}
++	return share_mode_forall_entries(lck, tc_exclusive_open_fn, &state) &&
++	       state.exclusive;
++}
++
+ static void default_durable_disconnect_fn(struct share_mode_lock *lck,
+ 					  struct byte_range_lock *br_lck,
+ 					  void *private_data)
+@@ -159,6 +209,11 @@ static void default_durable_disconnect_fn(struct share_mode_lock *lck,
+ 	struct files_struct *fsp = state->fsp;
+ 	bool ok;
+ 
++	if (!tc_durable_may_wait(lck, fsp)) {
++		state->status = NT_STATUS_NOT_SUPPORTED;
++		return;
++	}
++
+ 	ok = mark_share_mode_disconnected(lck, fsp);
+ 	if (!ok) {
+ 		state->status = NT_STATUS_UNSUCCESSFUL;
+@@ -227,10 +282,6 @@ NTSTATUS vfs_default_durable_disconnect(struct files_struct *fsp,
+ 		goto do_close;
+ 	}
+ 
+-	if ((fsp_lease_type(fsp) & SMB2_LEASE_HANDLE) == 0) {
+-		return NT_STATUS_NOT_SUPPORTED;
+-	}
+-
+ 	if (fsp->current_lock_count != 0 &&
+ 	    (fsp_lease_type(fsp) & SMB2_LEASE_WRITE) == 0)
+ 	{
+@@ -268,6 +319,9 @@ NTSTATUS vfs_default_durable_disconnect(struct files_struct *fsp,
+ 			fsp_str_dbg(fsp), nt_errstr(status));
+ 		return status;
+ 	}
++	if (NT_STATUS_EQUAL(state.status, NT_STATUS_NOT_SUPPORTED)) {
++		return state.status; /* an ordinary close, as upstream */
++	}
+ 	if (!NT_STATUS_IS_OK(state.status)) {
+ 		DBG_ERR("default_durable_disconnect_fn [%s] failed: %s\n",
+ 			fsp_str_dbg(fsp), nt_errstr(state.status));

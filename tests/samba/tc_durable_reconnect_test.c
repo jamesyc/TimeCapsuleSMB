@@ -282,6 +282,117 @@ static int create_interim(void)
 }
 
 /*
+ * Which durable opens outlive their connection (patch 0089), cut from the
+ * patched durable.c. The share mode entries and the lease are the test's.
+ */
+static uint32_t disconnect_lease;
+static struct share_mode_entry disconnect_entries[2];
+static unsigned disconnect_marks;
+
+static uint32_t disconnect_lease_type(struct files_struct *fsp)
+{
+	(void)fsp;
+	return disconnect_lease;
+}
+
+static bool disconnect_forall(struct share_mode_lock *lck,
+	bool (*fn)(struct share_mode_entry *, bool *, void *), void *data)
+{
+	size_t i;
+
+	(void)lck;
+	for (i = 0; i < ARRAY_SIZE(disconnect_entries); i++) {
+		bool modified = false;
+
+		if (fn(&disconnect_entries[i], &modified, data)) break;
+		CHECK(!modified);
+	}
+	return true;
+}
+
+static bool disconnect_mark(struct share_mode_lock *lck, struct files_struct *fsp)
+{
+	(void)lck; (void)fsp;
+	disconnect_marks++;
+	return true;
+}
+
+static bool disconnect_mark_brl(struct files_struct *fsp, struct byte_range_lock *br_lck)
+{
+	(void)fsp; (void)br_lck;
+	return true;
+}
+
+#define fsp_lease_type disconnect_lease_type
+#define share_mode_forall_entries disconnect_forall
+#define mark_share_mode_disconnected disconnect_mark
+#define brl_mark_disconnected disconnect_mark_brl
+#define messaging_server_id current_process
+#include "tc_durable_disconnect.inc"
+#undef fsp_lease_type
+#undef share_mode_forall_entries
+#undef mark_share_mode_disconnected
+#undef brl_mark_disconnected
+#undef messaging_server_id
+
+static int disconnect_exclusive(void)
+{
+	struct smbXsrv_open_global global = {.open_persistent_id = 7, .durable = true};
+	struct smbXsrv_open op = {.global = &global};
+	struct smbd_server_connection sconn = {0};
+	struct connection_struct conn = {.sconn = &sconn};
+	struct files_struct fsp = {.op = &op, .conn = &conn};
+	const uint32_t r = SMB2_LEASE_READ, w = SMB2_LEASE_WRITE, h = SMB2_LEASE_HANDLE;
+	const struct {
+		uint32_t lease, share;
+		bool kept;
+	} cases[] = {
+		/* With handle caching, as upstream, whatever is shared. */
+		{r|w|h, FILE_SHARE_NONE, true}, {r|h, FILE_SHARE_READ, true},
+		/* Time Machine's lock file after a refused open. */
+		{r|w, FILE_SHARE_NONE, true},
+		/* Anything shared, or no write caching: closed, as upstream. */
+		{r|w, FILE_SHARE_READ, false}, {r|w, FILE_SHARE_WRITE, false},
+		{r|w, FILE_SHARE_DELETE, false},
+		{r, FILE_SHARE_NONE, false}, {0, FILE_SHARE_NONE, false},
+	};
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct durable_disconnect_state state = {.fsp = &fsp};
+
+		disconnect_lease = cases[i].lease;
+		/* Another smbd's entry comes first; its sharing must not count. */
+		disconnect_entries[0] = (struct share_mode_entry) {
+			.pid = {.pid = 123}, .share_file_id = 7,
+			.share_access = cases[i].share == FILE_SHARE_NONE ?
+				FILE_SHARE_READ : FILE_SHARE_NONE,
+		};
+		disconnect_entries[1] = (struct share_mode_entry) {
+			.pid = {.pid = 456}, .share_file_id = 7,
+			.share_access = cases[i].share,
+		};
+		disconnect_marks = 0;
+		default_durable_disconnect_fn(NULL, NULL, &state);
+		CHECK(disconnect_marks == (cases[i].kept ? 1 : 0));
+		CHECK(NT_STATUS_EQUAL(state.status, cases[i].kept ?
+				      NT_STATUS_OK : NT_STATUS_NOT_SUPPORTED));
+	}
+	/* Its own entry gone: nothing shows that it was exclusive. */
+	disconnect_lease = r|w;
+	disconnect_entries[1].share_file_id = 8;
+	disconnect_entries[1].share_access = FILE_SHARE_NONE;
+	{
+		struct durable_disconnect_state state = {.fsp = &fsp};
+
+		default_durable_disconnect_fn(NULL, NULL, &state);
+		CHECK(NT_STATUS_EQUAL(state.status, NT_STATUS_NOT_SUPPORTED));
+	}
+	printf("PASS disconnect_exclusive\n");
+	return 0;
+}
+
+/*
  * The smbd parent's wait for a new scavenger's hello (patch 0075), cut from
  * the patched scavenger.c (tests/samba/run.py stage): it must not block the
  * parent for good, so a child that never says hello is killed after the
@@ -899,6 +1010,7 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "previous_idle_check")) return previous_idle_check();
 	if (!strncmp(argv[1], "previous_", 9)) return session_previous(argv[1]);
 	if (!strcmp(argv[1], "create_interim")) return create_interim();
+	if (!strcmp(argv[1], "disconnect_exclusive")) return disconnect_exclusive();
 	if (!strncmp(argv[1], "scavenger_hello_", 16)) {
 		return scavenger_hello(argv[1]);
 	}

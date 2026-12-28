@@ -488,7 +488,12 @@ the lease break reaches the holder, the holder resets its connection, and its
 open becomes a disconnected durable one while the lease is still breaking. The
 waiting open must then be granted within 15 s; before patch 0078 it waited out
 its 70 s timeout (smbtorture's `smb2.durable-open.open2-lease` when the open
-won that race). The
+won that race).
+`lease:refused-open` holds a file open as Time Machine holds its sparsebundle's
+`lock` file, sharing nothing; a second client's refused open breaks the lease's
+handle caching, and the holder must still reconnect after a reset (patch 0089).
+Once the second client gets the file while the holder is gone, the holder's
+reconnect must be refused. The
 macOS case stops the smbd serving a mount for `--stall` seconds (default 60; 0 skips it) while a write is pending
 and checks that the Mac's reconnect keeps the handle and its data. It works in a
 `__tc_durable_test__` folder and removes it at the end.

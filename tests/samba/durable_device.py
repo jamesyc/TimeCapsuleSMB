@@ -1,5 +1,5 @@
 """Durable-handle, shutdown-close, short-WRITE and handle-time device suite
-(Samba patches 0019, 0024, 0029, 0062, 0072, 0074, 0078, NetBSD 4's futimens in
+(Samba patches 0019, 0024, 0029, 0062, 0072, 0074, 0078, 0089, NetBSD 4's futimens in
 0002, and the scavenger 0008 still forks), run from a Mac against a deployed
 device.
 
@@ -118,6 +118,15 @@ waiting open retries. That open must be granted at once: before patch 0078 the
 retry waited on the break no one would acknowledge, until its 70-second
 timeout.
 
+The lease:refused-open case holds a file as Time Machine holds its
+sparsebundle's "lock" file: a durable open with a read, write and handle lease
+that shares nothing. A second client tries to read it, as Finder does: it is
+refused, but breaks the lease's handle caching. After a reset the holder must
+still get its open back, twice over: before patch 0089 the reset closed it, and
+macOS gave up the whole Time Machine mount. Then the open is dropped once more
+and the second client opens the file, which must succeed at once; the holder's
+reconnect must now be refused, so that never two clients have the file.
+
 The macOS case holds a file open on a mount, stops the smbd serving it long
 enough for macOS to open a new session, resumes it, and checks the pending
 write and the data. It works inside a `__tc_durable_test__` folder that it
@@ -139,6 +148,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 from timecapsulesmb.core.config import parse_env_file
@@ -147,6 +157,7 @@ from tests.samba.links_device import Device, Results, mount, unmount
 
 TEST_DIR = "__tc_durable_test__"
 STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034
+STATUS_SHARING_VIOLATION = 0xC0000043
 # 0024 defers a reconnect to a live durable open until 90 s after it arrived.
 LIVE_WAIT_SECONDS = 90.0
 # Slack for the device's reply after the deferral: an answer much later than
@@ -167,7 +178,7 @@ ORPHAN_MODES = ("killed", "superseded", "failed-reconnect")
 CASES = (DROP_MODES + ("stopped+previous",) + WRITE_MODES + tuple(f"doc:{mode}" for mode in DELETE_ON_CLOSE_MODES)
          + tuple(f"settime:{mode}" for mode in SETTIME_MODES) + ("timemachine", "expiry")
          + tuple(f"rename:{mode}" for mode in RENAME_MODES)
-         + tuple(f"orphan:{mode}" for mode in ORPHAN_MODES) + ("lease:stale-break",))
+         + tuple(f"orphan:{mode}" for mode in ORPHAN_MODES) + ("lease:stale-break", "lease:refused-open"))
 # A dead smbd's records go as soon as the scavenger walks them; allow for
 # the parent forking a scavenger and waiting for its hello (0075's 30 s).
 ORPHAN_RELEASE_SECONDS = 60
@@ -213,6 +224,10 @@ SMB2_OPLOCK_BREAK = 0x12
 # asks for, and read and handle only, as smbtorture's open2-lease asks for.
 LEASE_RWH = 0x7
 LEASE_RH = 0x3
+# What an RWH lease is left with once an open is refused (patch 0089).
+LEASE_RW = 0x5
+FILE_SHARE_NONE = 0x0
+FILE_SHARE_READ = 0x1
 # 2001-02-03 04:05:06 UTC as an SMB FILETIME (100 ns units since 1601).
 SETTIME_FILETIME = (981173106 + 11644473600) * 10_000_000
 
@@ -262,14 +277,14 @@ class DurableClient:
         return contexts
 
     def open_durable(self, tree, path: str, timeout_msec: int = REQUESTED_TIMEOUT_MSEC,
-                     expected_msec: int = REQUESTED_TIMEOUT_MSEC):
+                     expected_msec: int = REQUESTED_TIMEOUT_MSEC, share: int = FILE_SHARE_READ):
         """Create path with a durable v2 request for timeout_msec; return (open,
         granted), where granted means the answer carries expected_msec. macOS
         fails Time Machine's reconnect timeout setting unless the answer is
         exactly what it asked for."""
         from smbprotocol.create_contexts import CreateContextName, SMB2CreateDurableHandleRequestV2
         from smbprotocol.open import (CreateDisposition, CreateOptions, FilePipePrinterAccessMask,
-                                      ImpersonationLevel, Open, ShareAccess)
+                                      ImpersonationLevel, Open)
 
         request = SMB2CreateDurableHandleRequestV2()
         request["timeout"] = timeout_msec
@@ -278,7 +293,7 @@ class DurableClient:
         response = handle.create(
             ImpersonationLevel.Impersonation,
             FilePipePrinterAccessMask.GENERIC_READ | FilePipePrinterAccessMask.GENERIC_WRITE,
-            0x80, ShareAccess.FILE_SHARE_READ, CreateDisposition.FILE_OVERWRITE_IF,
+            0x80, share, CreateDisposition.FILE_OVERWRITE_IF,
             CreateOptions.FILE_NON_DIRECTORY_FILE,
             create_contexts=self._contexts((CreateContextName.SMB2_CREATE_DURABLE_HANDLE_REQUEST_V2, request)),
             oplock_level=0xFF)
@@ -983,6 +998,107 @@ def stale_break_case(r: Results, device: Device) -> None:
                 c.disconnect()
 
 
+def _acknowledge_break(conn, sess, tree, answer) -> int:
+    """Accept the lease state a break asks for, as macOS does; return it.
+    MS-SMB2 2.2.23.2 and 2.2.24.2; smbprotocol has neither message."""
+    from smbprotocol.header import Commands
+    from smbprotocol.structure import BytesField, IntField, Structure
+
+    class LeaseBreakAcknowledgment(Structure):
+        COMMAND = Commands.SMB2_OPLOCK_BREAK
+
+        def __init__(self) -> None:
+            self.fields = OrderedDict([
+                ("structure_size", IntField(size=2, default=36)), ("reserved", IntField(size=2)),
+                ("flags", IntField(size=4)), ("lease_key", BytesField(size=16)),
+                ("lease_state", IntField(size=4)), ("lease_duration", IntField(size=8))])
+            super().__init__()
+
+    body = answer.response["data"].get_value()
+    state = struct.unpack_from("<I", body, 28)[0]
+    acknowledgment = LeaseBreakAcknowledgment()
+    acknowledgment["lease_key"] = body[8:24]
+    acknowledgment["lease_state"] = state
+    conn.send(acknowledgment, sess.session_id, tree.tree_connect_id)
+    return state
+
+
+def refused_open_case(r: Results, device: Device) -> None:
+    from smbprotocol.exceptions import SMBException, SMBResponseException
+
+    name = "lease:refused-open"
+    path = f"{TEST_DIR}\\refused-open.bin"
+    payload = b"exclusive\n"
+    holder = DurableClient(device)
+    conn, sess, tree = holder.connect()
+    conn2 = None
+    try:
+        handle, durable = holder.open_durable(tree, path, share=FILE_SHARE_NONE)
+        r.check(f"{name}: the holder gets a durable open", lambda: durable)
+        if not durable:
+            return
+        handle.write(payload, 0)
+        lease_break = _awaited_break(conn, sess.session_id)
+        conn2, sess2, tree2 = DurableClient(device).connect()
+        _, create = _plain_open(tree2, path, send=False, overwrite=False)
+        request = conn2.send(create, sess2.session_id, tree2.tree_connect_id)
+        broken = lease_break.response_event.wait(FREE_OPEN_SECONDS) and _is_break(lease_break)
+        r.check(f"{name}: the second open breaks only handle caching",
+                lambda: broken and _acknowledge_break(conn, sess, tree, lease_break) == LEASE_RW)
+        if not broken:
+            return
+
+        def refused() -> bool:
+            try:
+                conn2.receive(request, timeout=FREE_OPEN_SECONDS)
+            except SMBResponseException as error:
+                return error.status == STATUS_SHARING_VIOLATION
+            return False
+
+        r.check(f"{name}: the second open is refused", refused)
+        file_id = handle.file_id
+        for attempt in ("first", "second"):
+            _reset(conn)
+            conn, sess, tree = holder.connect(sess.session_id)
+
+            def restored() -> bool:
+                nonlocal file_id
+                try:
+                    again = holder.reconnect(tree, path, file_id)
+                except SMBException:
+                    return False
+                file_id = again.file_id
+                return again.read(0, len(payload)) == payload
+
+            r.check(f"{name}: the holder's {attempt} reconnect gets its open back", restored)
+        _reset(conn)
+        # Naming the session makes sure its smbd has let go of the open.
+        conn, sess, tree = holder.connect(sess.session_id)
+
+        def opened() -> bool:
+            started = time.monotonic()
+            try:
+                _plain_open(tree2, path, overwrite=False)
+            except SMBException:
+                return False
+            return time.monotonic() - started < FREE_OPEN_SECONDS
+
+        r.check(f"{name}: a disconnected open keeps nobody out", opened)
+
+        def lost() -> bool:
+            try:
+                holder.reconnect(tree, path, file_id)
+            except SMBResponseException as error:
+                return error.status == STATUS_OBJECT_NAME_NOT_FOUND
+            return False
+
+        r.check(f"{name}: the holder cannot reconnect once another client has the file", lost)
+    finally:
+        for c in (conn2, conn):
+            with contextlib.suppress(Exception):
+                c.disconnect()
+
+
 def _smb2_frame(conn, session_id: int, tree_id: int, message, mid: int) -> bytes:
     """One request as it goes on the wire: NBT session header, then the PDU."""
     from smbprotocol.header import SMB2HeaderRequest
@@ -1671,6 +1787,8 @@ def main() -> int:
                 orphan_case(results, device, mode)
         if "lease:stale-break" in wanted:
             stale_break_case(results, device)
+        if "lease:refused-open" in wanted:
+            refused_open_case(results, device)
         if args.stall and "mac" in wanted:
             mac_stall_case(results, device, work / "smb", args.stall)
     finally:

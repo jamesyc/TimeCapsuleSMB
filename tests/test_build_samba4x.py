@@ -153,6 +153,9 @@ class Samba4XBuildScriptTests(unittest.TestCase):
         self.make_file(src_dir / "source3/smbd/smb2_create.c",
                        "struct smbd_smb2_create_state {\n};\n\n#define TC_LIVE_RECONNECT_INTERIM_USEC 1\n\n"
                        "static uint32_t tc_create_interim_usec(struct tevent_req *req)\n{\n}\n")
+        # Which durable opens outlive their connection.
+        self.make_file(src_dir / "source3/smbd/durable.c",
+                       "struct durable_disconnect_state {\n};\n\nstatic void default_durable_disconnect_fn(void)\n{\n}\n")
         # The durable driver also compiles the production rename helpers.
         self.make_file(src_dir / "source3/smbd/smb2_reply.c",
                        "static void rename_open_files(void)\n{\n}\n\n"

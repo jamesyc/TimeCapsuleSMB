@@ -237,8 +237,12 @@ def test_staged_targets_compile_current_fixtures_and_preserve_existing_rules(tmp
     (smbd / "smb2_create.c").write_text(
         "static uint32_t tc_create_interim_usec(struct tevent_req *req);\n\n" + create_state
         + "\n\nstatic int between;\n\n" + interim + "\n\nstatic void after(void)\n{\n}\n")
+    disconnect = ("struct durable_disconnect_state {\n\tNTSTATUS status;\n};\n\n"
+                  "static void default_durable_disconnect_fn(struct share_mode_lock *lck)\n{\n\tif (1) {\n\t\treturn;\n\t}\n}")
+    (smbd / "durable.c").write_text("static int before;\n\n" + disconnect + "\n\nstatic void after(void)\n{\n}\n")
     run.stage(tmp_path)
     run.stage(tmp_path)
+    assert (modules / "tc_durable_disconnect.inc").read_text() == disconnect + "\n"
     assert (modules / "tc_session_previous.inc").read_text() == "\n\n".join((
         "#define TC_CLOSE_PREVIOUS_SECONDS 105", setup_state,
         "static void smbd_smb2_session_setup_auth_return(struct tevent_req *req);", previous)) + "\n"

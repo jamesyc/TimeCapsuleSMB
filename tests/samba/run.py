@@ -48,7 +48,7 @@ DURABLE_CASES = (
     "rename_message", "rename_message_other_share", "rename_message_chdir_failure", "rename_case_only",
     "rename_message_reused_path", "rename_stat_failure",
     "previous_released", "previous_late", "previous_failed", "previous_idle_check",
-    "create_interim",
+    "create_interim", "disconnect_exclusive",
     "scavenger_hello_sent", "scavenger_hello_exited", "scavenger_hello_half", "scavenger_hello_silent",
     "rescan_dead_owners", "rescan_nothing_dead", "cleanup_dead_owner", "cleanup_live_owner",
     "cleanup_file_id", "cleanup_zero_file_id",
@@ -155,6 +155,10 @@ def stage(source: Path) -> None:
     (modules / "tc_create_interim.inc").write_text(
         create[start:create.index("\n};", start) + 3] + "\n\n"
         + cut(create, "#define TC_LIVE_RECONNECT_INTERIM_USEC", "static uint32_t tc_create_interim_usec(") + "\n")
+    # Which durable opens outlive their connection (patch 0089).
+    durable = (source / "source3/smbd/durable.c").read_text()
+    (modules / "tc_durable_disconnect.inc").write_text(
+        cut(durable, "struct durable_disconnect_state {", "static void default_durable_disconnect_fn(") + "\n")
     # The smbd parent's wait for a scavenger's hello, with its timeout, for
     # tc_durable_reconnect_test (patch 0075).
     scavenger = (source / "source3/smbd/scavenger.c").read_text()
