@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal, Union
 
 from timecapsulesmb.transport import deadline as transport_deadline
 from timecapsulesmb.core.runtime_settings import COMPARED_FLASH_KEYS
-from timecapsulesmb.core.smb_config import parse_active_payload_dir
+from timecapsulesmb.core.smb_config import parse_active_payload_dir, parse_global_option
 from timecapsulesmb.device.acp import read_acp_conn
 from timecapsulesmb.device.command import ProgramNotStarted
 from timecapsulesmb.device.compat import compatibility_from_probe_result
@@ -120,6 +120,9 @@ REMOTE_RUNTIME_RAM_LOG_PATHS = {
     "remote_telemetry_log_tail": "/mnt/Memory/samba4/var/telemetry.log",
     # Discovery logs here, not to the payload, whenever smbd is not ready.
     "remote_diskless_discovery_log_tail": "/mnt/Memory/samba4/var/discovery.log",
+    # smbd logs here; with debug logging on, and in releases up to v3.9.1, to
+    # the payload.
+    "remote_smbd_ram_log_tail": "/mnt/Memory/samba4/var/log.smbd",
 }
 REMOTE_PAYLOAD_LOG_FILENAMES = {
     "remote_smbd_log_tail": "log.smbd",
@@ -3359,10 +3362,12 @@ def read_runtime_log_tails_conn(connection: SshConnection, *, skip_data_disk: st
         for key in REMOTE_PAYLOAD_LOG_FILENAMES:
             logs[key] = f"(skipped: {skip_data_disk})"
         return logs
+    payload_dir = smbd_log = None
     try:
-        payload_dir = read_runtime_payload_dir_conn(connection, timeout_seconds=REMOTE_LOG_TAIL_TIMEOUT_SECONDS)
+        smb_conf = read_active_smb_conf_conn(connection, timeout_seconds=REMOTE_LOG_TAIL_TIMEOUT_SECONDS)
+        payload_dir = parse_active_payload_dir(smb_conf)
+        smbd_log = parse_global_option(smb_conf, "log file")
     except Exception as e:
-        payload_dir = None
         logs["remote_payload_log_dir"] = f"(unavailable: {e})"
     if payload_dir:
         logs["remote_payload_log_dir"] = payload_dir
@@ -3372,6 +3377,10 @@ def read_runtime_log_tails_conn(connection: SshConnection, *, skip_data_disk: st
                 logs[key] = f"(skipped: reading {timed_out} timed out)"
                 continue
             path = f"{payload_dir.rstrip('/')}/logs/{filename}"
+            if key == "remote_smbd_log_tail" and smbd_log not in (None, path):
+                # Only a debug log is on the payload; its absence is no fault.
+                logs[key] = f"(not in use: smbd logs to {smbd_log})"
+                continue
             try:
                 logs[key] = read_remote_log_tail_conn(connection, path)
             except Exception as e:

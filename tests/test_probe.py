@@ -44,15 +44,20 @@ from timecapsulesmb.transport.ssh import SshCommandTimeout, SshConnection
 DEVICE_MAC = "02:00:00:00:00:01"
 # The real read: conftest replaces probe.read_airport_acp for every test.
 REAL_READ_AIRPORT_ACP = probe.read_airport_acp
+# Samba's normal log is in RAM; each share names the payload.
+SMB_CONF = ("[global]\n    log file = /mnt/Memory/samba4/var/log.smbd\n[Data]\n    path = /Volumes/dk2/ShareRoot\n"
+            "    xattr_tdb:file = /Volumes/dk2/.samba4/private/xattr.tdb\n")
+# With debug logging on, and in releases up to v3.9.1.
+PAYLOAD_LOG_SMB_CONF = SMB_CONF.replace("/mnt/Memory/samba4/var/log.smbd", "/Volumes/dk2/.samba4/logs/log.smbd")
 
 
 class ProbeTests(unittest.TestCase):
-    def test_read_runtime_payload_dir_conn_derives_payload_from_active_smb_conf_log_file(self) -> None:
+    def test_read_runtime_payload_dir_conn_derives_payload_from_active_smb_conf(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o StrictHostKeyChecking=no")
         proc = subprocess.CompletedProcess(
             args=["ssh"],
             returncode=0,
-            stdout="[global]\n    log file = /Volumes/dk2/.samba4/logs/log.smbd\n[Data]\n    path = /Volumes/dk2/ShareRoot\n",
+            stdout=SMB_CONF,
         )
 
         with mock.patch("timecapsulesmb.device.probe.run_ssh", return_value=proc) as run_ssh_mock:
@@ -798,42 +803,28 @@ class ProbeTests(unittest.TestCase):
         self.assertIsNone(result.manager_started_seconds_ago)
         self.assertEqual(result.detail, "manager startup age probe timed out")
 
-    def test_read_runtime_log_tails_conn_fetches_ram_and_payload_logs_with_short_timeout(self) -> None:
+    def read_every_log(self, smb_conf: str, smbd_log: str) -> dict[str, str]:
+        """read_runtime_log_tails_conn against a device that has each log but
+        the smbd one that is not smbd_log."""
         connection = SshConnection("root@10.0.0.2", "pw", "-o StrictHostKeyChecking=no")
+        ram, payload = "/mnt/Memory/samba4/var/", "/Volumes/dk2/.samba4/logs/"
+        files = {ram + "rc.local.log": "rc log", ram + "runtime.log": "manager log", ram + "rsync.log": "rsync log",
+                 ram + "telemetry.log": "telemetry log", ram + "discovery.log": "ram discovery log",
+                 payload + "discovery.log": "discovery log", payload + "smbd-console.log": "smbd console",
+                 smbd_log: "smbd log", probe.RUNTIME_SMB_CONF: smb_conf}
+        self.asked: list[str] = []
 
-        def fake_run_ssh(
-            _connection: SshConnection,
-            remote_cmd: str,
-            **_kwargs: object,
-        ) -> subprocess.CompletedProcess[str]:
-            if "rc.local.log" in remote_cmd:
-                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="rc log\n", stderr="")
-            if "runtime.log" in remote_cmd:
-                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="manager log\n", stderr="")
-            if "rsync.log" in remote_cmd:
-                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="rsync log\n", stderr="")
-            if "telemetry.log" in remote_cmd:
-                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="telemetry log\n", stderr="")
-            if probe.RUNTIME_SMB_CONF in remote_cmd:
-                return subprocess.CompletedProcess(
-                    args=["ssh"],
-                    returncode=0,
-                    stdout="[global]\n    log file = /Volumes/dk2/.samba4/logs/log.smbd\n[Data]\n    path = /Volumes/dk2/ShareRoot\n",
-                    stderr="",
-                )
-            if "/mnt/Memory/samba4/var/discovery.log" in remote_cmd:
-                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="ram discovery log\n", stderr="")
-            if "/Volumes/dk2/.samba4/logs/discovery.log" in remote_cmd:
-                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="discovery log\n", stderr="")
-            if "smbd-console.log" in remote_cmd:
-                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="smbd console\n", stderr="")
-            if "log.smbd" in remote_cmd:
-                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="smbd log\n", stderr="")
-            self.fail(f"unexpected remote command: {remote_cmd}")
+        def fake_run_ssh(_connection: SshConnection, remote_cmd: str, **_kwargs: object):
+            named = [path for path in (*files, ram + "log.smbd", payload + "log.smbd") if path in remote_cmd]
+            self.asked.append(named[0])
+            return subprocess.CompletedProcess(["ssh"], 0, files.get(named[0], f"(missing {named[0]})") + "\n", "")
 
         with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=fake_run_ssh) as run_ssh_mock:
             logs = read_runtime_log_tails_conn(connection)
-
+        for args, kwargs in run_ssh_mock.call_args_list:
+            self.assertEqual(args[0], connection)
+            self.assertFalse(kwargs["check"])
+            self.assertEqual(kwargs["timeout"], probe.REMOTE_LOG_TAIL_TIMEOUT_SECONDS)
         self.assertEqual(logs["remote_rc_local_log_tail"], "rc log")
         self.assertEqual(logs["remote_payload_log_dir"], "/Volumes/dk2/.samba4")
         self.assertEqual(logs["remote_manager_log_tail"], "manager log")
@@ -843,14 +834,22 @@ class ProbeTests(unittest.TestCase):
         # whenever smbd is not ready (the case a failure report cares about).
         self.assertEqual(logs["remote_discovery_log_tail"], "discovery log")
         self.assertEqual(logs["remote_diskless_discovery_log_tail"], "ram discovery log")
-        self.assertEqual(logs["remote_smbd_log_tail"], "smbd log")
         self.assertEqual(logs["remote_smbd_console_log_tail"], "smbd console")
-        self.assertEqual(run_ssh_mock.call_count, 9)
-        for call in run_ssh_mock.call_args_list:
-            args, kwargs = call
-            self.assertEqual(args[0], connection)
-            self.assertFalse(kwargs["check"])
-            self.assertEqual(kwargs["timeout"], probe.REMOTE_LOG_TAIL_TIMEOUT_SECONDS)
+        return logs
+
+    def test_read_runtime_log_tails_conn_does_not_call_the_debug_log_missing_when_it_is_off(self) -> None:
+        logs = self.read_every_log(SMB_CONF, "/mnt/Memory/samba4/var/log.smbd")
+
+        self.assertEqual(logs["remote_smbd_ram_log_tail"], "smbd log")
+        self.assertEqual(logs["remote_smbd_log_tail"], "(not in use: smbd logs to /mnt/Memory/samba4/var/log.smbd)")
+        self.assertNotIn("/Volumes/dk2/.samba4/logs/log.smbd", self.asked)
+        self.assertEqual(len(self.asked), 9)
+
+    def test_read_runtime_log_tails_conn_reads_a_log_smbd_keeps_on_the_payload(self) -> None:
+        logs = self.read_every_log(PAYLOAD_LOG_SMB_CONF, "/Volumes/dk2/.samba4/logs/log.smbd")
+
+        self.assertEqual(logs["remote_smbd_log_tail"], "smbd log")
+        self.assertEqual(len(self.asked), 10)
 
     def test_read_runtime_log_tails_conn_skips_data_disk_logs_when_asked(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o StrictHostKeyChecking=no")
@@ -887,9 +886,8 @@ class ProbeTests(unittest.TestCase):
                 if "/Volumes/" in remote_cmd:
                     asked.append(remote_cmd.rsplit("(missing ", 1)[-1].split("/")[-1].split(")")[0])
                     raise error
-                conf = "[global]\n    log file = /Volumes/dk2/.samba4/logs/log.smbd\n"
                 return subprocess.CompletedProcess(
-                    ["ssh"], 0, conf if probe.RUNTIME_SMB_CONF in remote_cmd else "ram log\n", "")
+                    ["ssh"], 0, PAYLOAD_LOG_SMB_CONF if probe.RUNTIME_SMB_CONF in remote_cmd else "ram log\n", "")
 
             with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=fake_run_ssh):
                 return read_runtime_log_tails_conn(SshConnection("root@10.0.0.2", "pw", "")), asked
@@ -961,6 +959,8 @@ class ProbeTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="[global]\n[Data]\n    path = /Volumes/dk2/ShareRoot\n", stderr="")
             if "/mnt/Memory/samba4/var/discovery.log" in remote_cmd:
                 return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="ram discovery log\n", stderr="")
+            if "/mnt/Memory/samba4/var/log.smbd" in remote_cmd:
+                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="ram smbd log\n", stderr="")
             self.fail(f"unexpected remote command: {remote_cmd}")
 
         with mock.patch("timecapsulesmb.device.probe.run_ssh", side_effect=fake_run_ssh) as run_ssh_mock:
@@ -971,8 +971,9 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(logs["remote_rsync_log_tail"], "rsync log")
         self.assertEqual(logs["remote_diskless_discovery_log_tail"], "ram discovery log")
         self.assertNotIn("remote_discovery_log_tail", logs)
+        self.assertEqual(logs["remote_smbd_ram_log_tail"], "ram smbd log")
         self.assertNotIn("remote_smbd_log_tail", logs)
-        self.assertEqual(run_ssh_mock.call_count, 6)
+        self.assertEqual(run_ssh_mock.call_count, 7)
 
     def test_read_remote_service_socket_diagnostics_conn_scopes_fstat_to_service_processes(self) -> None:
         connection = SshConnection("root@10.0.0.2", "pw", "-o StrictHostKeyChecking=no")

@@ -376,7 +376,7 @@ class ShortDeviceTests(unittest.TestCase):
         for path in (ram / "etc/rsyncd.conf", payload / "rsyncd.conf", ram / "private/smbpasswd", ram / "private/username.map"):
             path.write_text("x\n")
         (ram / "etc/smb.conf").write_text(
-            f"[global]\n    log file = {payload}/logs/log.smbd\n    passdb backend = smbpasswd:{ram}/private/smbpasswd\n"
+            f"[global]\n    log file = {ram}/var/log.smbd\n    passdb backend = smbpasswd:{ram}/private/smbpasswd\n"
             f"    username map = {ram}/private/username.map\n    xattr_tdb:file = {payload}/private/xattr.tdb\n"
             f"[Data]\n    path = {volumes}/dk2/ShareRoot\n")
         (self.root / "flash.conf").write_text("RSYNC_ENABLED=1\n")

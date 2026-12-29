@@ -71,7 +71,7 @@ CONNECTION = SshConnection("root@10.0.0.2", "pw", "")
 
 def runs_from(volume: str) -> str:
     """The smb.conf the manager wrote for the copy on `volume`."""
-    return f"[global]\n    log file = /Volumes/{volume}/.samba4/logs/log.smbd\n"
+    return f"[Data]\n    xattr_tdb:file = /Volumes/{volume}/.samba4/private/xattr.tdb\n"
 
 
 class Choosing(unittest.TestCase):

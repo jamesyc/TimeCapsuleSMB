@@ -340,7 +340,8 @@ Logs:
 
 - RAM: `var/rc.local.log`, `var/runtime.log`, `var/telemetry.log` and `var/rsync.log` under `/mnt/Memory/samba4`. Each keeps only its most recent lines.
 - Discovery: `<payload>/logs/discovery.log`, or a RAM copy while no payload is available.
-- Samba: `<payload>/logs/log.smbd` and `smbd-console.log`.
+- Samba: `/mnt/Memory/samba4/var/log.smbd`, in RAM. `smbd` opens and writes its log before it answers a login, and a stalled disk would hold the answer back until the Mac gives up on the share. A restart of the device empties it. With debug logging on, the log is `<payload>/logs/log.smbd` instead.
+- What `smbd` prints outside its log: `<payload>/logs/smbd-console.log`.
 
 ## Optional rsync daemon
 
@@ -388,8 +389,8 @@ Generated `smb.conf` settings:
 - `state directory = /mnt/Memory/samba4/var`
 - `cache directory = /mnt/Memory/samba4/var` on NetBSD 6, `/Volumes/dkX/.samba4/cache` on NetBSD 4
 - `private dir = /mnt/Memory/samba4/private`
-- `log file = /Volumes/dkX/.samba4/logs/log.smbd`
-- `max log size = 128`
+- `log file = /mnt/Memory/samba4/var/log.smbd`
+- `max log size = 128`: with `log.smbd.old` and older logs that `smbd` still has open, about 512 KiB of RAM at most
 - `deadtime = 720`
 - `max smbd processes = 12`: room for eight backup clients plus their reconnects. Twelve backups at once have not been tested.
 - `socket options` with larger receive buffers than the firmware default (and larger send buffers on NetBSD 4), so a Mac can keep sending Time Machine data while `smbd` waits for the disk
@@ -526,7 +527,7 @@ On by default. Selects `fruit:metadata = netatalk`; off selects `fruit:metadata 
 
 ### Enable debug logging
 
-Off by default. Sets Samba to `log level = 10`, rotates `log.smbd` at about 2 GiB and lets the other payload logs grow without limit. Use it only while troubleshooting: it slows the device down, and doctor warns while it is on.
+Off by default. Sets Samba to `log level = 10`, moves `log.smbd` from RAM to the payload disk, rotates it at about 2 GiB and lets the other payload logs grow without limit. Use it only while troubleshooting: it slows the device down, a login then waits for the disk whenever the log does, and doctor warns while it is on.
 
 ### Enable vfs_aio_fork
 
@@ -1065,8 +1066,8 @@ On NetBSD 4:
 Dry runs print the exact steps without changing the device.
 
 Debug logging:
-- `tcapsule deploy --debug-logging` writes `SMBD_DEBUG_LOGGING=1` and `MDNS_DEBUG_LOGGING=1` to the flash config, and sets Samba to `log level = 10` and `max log size = 2097151`, the largest value Samba's 32-bit arithmetic holds (about 2 GiB).
-- `log.smbd` is normally capped at `128 KiB`, and the other payload logs are cut to their last `16 KiB` once they pass `32 KiB`. With `--debug-logging`, Samba renames `log.smbd` to `log.smbd.old` at about 2 GiB and starts a new one, so the two take about 4 GiB, and the other payload logs grow without limit.
+- `tcapsule deploy --debug-logging` writes `SMBD_DEBUG_LOGGING=1` and `MDNS_DEBUG_LOGGING=1` to the flash config, and sets Samba to `log level = 10`, `log file = <payload>/logs/log.smbd` and `max log size = 2097151`, the largest value Samba's 32-bit arithmetic holds (about 2 GiB).
+- `log.smbd` is normally in RAM and capped at `128 KiB`, and the other payload logs are cut to their last `16 KiB` once they pass `32 KiB`. With `--debug-logging`, Samba renames `log.smbd` to `log.smbd.old` at about 2 GiB and starts a new one, so the two take about 4 GiB, and the other payload logs grow without limit.
 - Every deploy deletes `log.smbd` and `log.smbd.old` from each payload on the device. Under about 2 GiB free, each new block on an HFS volume takes 10 to 30 seconds, and deleting a large log makes writes fast again. A delete that fails does not stop the install; one that hangs for 5 minutes does.
 - `--no-debug-logging` turns it off for that deploy, and the next deploy goes back to the saved setting. `tcapsule configure --no-debug-logging` saves it.
 - The flag is left out of the command help because it is only for debugging.

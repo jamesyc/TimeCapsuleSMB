@@ -358,8 +358,9 @@ class RunDriversTest(unittest.TestCase):
 
     def test_a_device_with_several_shares_runs_them_on_its_payload_disk(self) -> None:
         conf = subprocess.CompletedProcess([], 0, stdout=(
-            "[global]\n    log file = /Volumes/dk2/.samba4/logs/log.smbd\n"
-            "[4TB]\n    path = /Volumes/dk3/ShareRoot\n[AirPort Disk]\n    path = /Volumes/dk2/ShareRoot\n"))
+            "[4TB]\n    path = /Volumes/dk3/ShareRoot\n    xattr_tdb:file = /Volumes/dk2/.samba4/private/xattr.tdb\n"
+            "[AirPort Disk]\n    path = /Volumes/dk2/ShareRoot\n"
+            "    xattr_tdb:file = /Volumes/dk2/.samba4/private/xattr.tdb\n"))
         device = FakeDevice()
         with mock.patch("tests.samba.links_device.run_ssh", return_value=conf), \
              mock.patch.object(Remote, "sh", device.sh), mock.patch.object(Remote, "put", device.put), \

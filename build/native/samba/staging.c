@@ -487,12 +487,6 @@ int tc_samba_stage(const struct tc_storage_snapshot *storage, const struct tc_sa
     snprintf(path, sizeof(path), "%s/logs", storage->payload);
     if (tc_make_dir(path, 0755))
         goto out;
-    snprintf(path, sizeof(path), "%s/logs/cores", storage->payload);
-    if (tc_make_dir(path, 0700))
-        goto out;
-    snprintf(path, sizeof(path), "%s/logs/cores/smbd", storage->payload);
-    if (tc_make_dir(path, 0700))
-        goto out;
     if (config->netbsd4) {
         snprintf(path, sizeof(path), "%s/cache", storage->payload);
         if (tc_make_dir(path, 0700))

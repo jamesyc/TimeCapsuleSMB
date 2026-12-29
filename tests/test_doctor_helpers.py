@@ -456,15 +456,22 @@ class DoctorHelperTests(unittest.TestCase):
             ],
         )
 
-    def test_parse_active_payload_dir_derives_parent_from_global_log_file(self) -> None:
-        smb_conf = """
-        [global]
-          log file = /Volumes/dk2/.samba4/logs/log.smbd
-        [Data]
-          path = /Volumes/dk2/ShareRoot
-        """
+    def test_the_payload_is_the_folder_that_holds_the_shares_xattr_database(self) -> None:
+        def parse(xattr_tdb: str, log_file: str = "/mnt/Memory/samba4/var/log.smbd") -> str | None:
+            return parse_active_payload_dir(
+                f"[global]\n  log file = {log_file}\n[Data]\n  path = /Volumes/dk3/ShareRoot\n  {xattr_tdb}\n")
 
-        self.assertEqual(parse_active_payload_dir(smb_conf), "/Volumes/dk2/.samba4")
+        # Wherever the log is: RAM, or the payload with debug logging on.
+        for log_file in ("/mnt/Memory/samba4/var/log.smbd", "/Volumes/dk2/.samba4/logs/log.smbd"):
+            self.assertEqual(parse("xattr_tdb:file = /Volumes/dk2/.samba4/private/xattr.tdb", log_file),
+                             "/Volumes/dk2/.samba4")
+        # Version 1 wrote the path relative to the share's folder.
+        self.assertEqual(parse("xattr_tdb:file = /Volumes/dk2/ShareRoot/../samba4/private/xattr.tdb"),
+                         "/Volumes/dk2/samba4")
+        for unknown in ("", "xattr_tdb:file =", "xattr_tdb:file = private/xattr.tdb",
+                        "xattr_tdb:file = /Volumes/dk2/.samba4/xattr.tdb",
+                        "# xattr_tdb:file = /Volumes/dk2/.samba4/private/xattr.tdb"):
+            self.assertIsNone(parse(unknown), unknown)
 
     def runtime_identity(self, host_label: str = "timecapsulesamba4") -> RuntimeNamingIdentityProbeResult:
         return RuntimeNamingIdentityProbeResult(

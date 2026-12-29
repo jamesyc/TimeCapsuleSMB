@@ -151,19 +151,12 @@ def parse_active_share_names(smb_conf: str) -> list[str]:
     return [share.name for share in parse_active_shares(smb_conf)]
 
 
-def parse_payload_dir_from_log_file(log_file: str) -> Optional[str]:
-    normalized = log_file.strip()
-    if not normalized:
-        return None
-    log_dir = posixpath.dirname(normalized.rstrip("/"))
-    if posixpath.basename(log_dir) != "logs":
-        return None
-    payload_dir = posixpath.dirname(log_dir)
-    return payload_dir or None
-
-
 def parse_active_payload_dir(smb_conf: str) -> Optional[str]:
-    log_file = parse_global_option(smb_conf, "log file")
-    if log_file is None:
-        return None
-    return parse_payload_dir_from_log_file(log_file)
+    """The payload folder smbd runs from. Every release names
+    <payload>/private/xattr.tdb in each share; the log file is there only with
+    debug logging on, or before the normal log moved to RAM."""
+    for path in parse_xattr_tdb_paths(smb_conf):
+        private_dir = posixpath.dirname(posixpath.normpath(path))
+        if posixpath.isabs(private_dir) and posixpath.basename(private_dir) == "private":
+            return posixpath.dirname(private_dir)
+    return None

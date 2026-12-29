@@ -114,7 +114,8 @@ def test_stage_copies_then_publishes_config_and_private_auth(stage):
     assert password.stat().st_mode & 0o777 == 0o600
     assert ":0123456789ABCDEF0123456789ABCDEF:" in password.read_text()
     assert (root / "ram/private/username.map").read_text() == "!root = root\nroot = *\n"
-    assert (payload / "logs/cores/smbd").is_dir()
+    # smbd makes its core folder itself, wherever its log is.
+    assert list((payload / "logs").iterdir()) == []
     assert not list((root / "ram").rglob("*.next"))
 
 
@@ -315,8 +316,8 @@ def test_failed_stage_keeps_applied_configuration_and_retries(stage, fault):
         command = "copy"
     elif fault == "bad_auth": env["FAIL_HASH"] = "1"
     else:
-        shutil.rmtree(payload / "logs/cores/smbd")
-        (payload / "logs/cores/smbd").symlink_to(root)
+        shutil.rmtree(payload / "logs")
+        (payload / "logs").symlink_to(root)
     assert run(command, **env).returncode != 0
     assert (root / "ram/etc/smb.conf").read_bytes() == applied
     assert not list((root / "ram").rglob("*.next"))
@@ -324,7 +325,7 @@ def test_failed_stage_keeps_applied_configuration_and_retries(stage, fault):
     (payload / "smbd").write_bytes(b"retry-image")
     deployed(root, payload)
     (payload / "rsyncd.conf").write_text("[Data]\npath = /old\n")
-    if fault == "symlink": (payload / "logs/cores/smbd").unlink()
+    if fault == "symlink": (payload / "logs").unlink()
     assert run().returncode == 0
     assert (root / "ram/sbin/smbd").read_bytes() == b"retry-image"
 

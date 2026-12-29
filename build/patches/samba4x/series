@@ -451,8 +451,8 @@
 # security descriptor paths see the forced root/wheel appliance identity. The
 # core-file directory setup calls lstat() directly, bypassing that
 # normalization, so on appliance builds it uses the non-strict create, which
-# skips both the owner and the 0700 checks; panics then produce disk-backed
-# cores under logs/cores/smbd.
+# skips both the owner and the 0700 checks. smbd makes that directory,
+# cores/smbd, beside its log: on HFS only with debug logging on, else in RAM.
 0023-stat-hfs-unknown-owner.patch|HFS unknown owner in corepath setup and stat metadata
 # Ignore st_blocks drift on every durable reconnect: Time Machine's sparsebundle
 # bands on HFS change their allocation-block count while the handle is

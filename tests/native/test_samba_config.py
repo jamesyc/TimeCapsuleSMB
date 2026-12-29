@@ -47,7 +47,8 @@ def test_default_config_preserves_the_working_shell_settings(renderer, args):
     assert global_["fruit:model"] == "TimeCapsule6,116"
     assert global_["lock directory"] == "/mnt/Locks"
     assert global_["cache directory"] == ("/Volumes/dk2/.samba4/cache" if args else "/mnt/Memory/samba4/var")
-    assert global_["log file"] == "/Volumes/dk2/.samba4/logs/log.smbd"
+    # In RAM: a login's reply must not wait for the data disk.
+    assert global_["log file"] == "/mnt/Memory/samba4/var/log.smbd"
     assert global_["max log size"] == "128" and "log level" not in global_
     assert global_["min protocol"] == "SMB2" and global_["max protocol"] == "SMB3"
     assert global_["deadtime"] == "720" and global_["smb3 directory leases"] == "no"
@@ -121,6 +122,8 @@ def test_tested_aio_and_debug_preferences(renderer):
     # A debug log rotates at 2 GiB: the largest size Samba's 32-bit KiB-to-bytes
     # product (lib/util/debug.c) holds, so it never overflows into no rotation.
     assert conf["global"]["max log size"] == "2097151" and conf["global"]["log level"] == "10"
+    # Too large for RAM, so it stays on the data disk.
+    assert conf["global"]["log file"] == "/Volumes/dk2/.samba4/logs/log.smbd"
     assert conf["Data"]["aio_fork:max_children"] == "2"
     assert conf["Data"]["vfs objects"].endswith(" aio_fork")
 

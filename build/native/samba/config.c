@@ -136,19 +136,30 @@ int tc_samba_render(FILE *file, const struct tc_runtime_config *config,
      * it; "off" stops offering it, so a client that insists cannot connect. */
     if (config->disable_encryption)
         fputs("    server smb encrypt = off\n", file);
-    /* A debug log rotates at about 2 GiB, so log.smbd and log.smbd.old take
-     * about 4 GiB of the data disk. 2097151 KiB is the most Samba's 32-bit
-     * "max log size" * 1024 holds (lib/util/debug.c). */
     fprintf(file,
             "    server multi channel support = no\n    load printers = no\n    disable spoolss = yes\n"
             "    dfree command = /mnt/Flash/dfree.sh\n    pid directory = " TC_RAM_ROOT "/var\n"
             "    lock directory = " TC_LOCKS_ROOT "\n    state directory = " TC_RAM_ROOT "/var\n"
             "    cache directory = %s%s\n    private dir = " TC_RAM_ROOT "/private\n"
-            "    dbwrap_tdb_max_dead:* = 0\n    log file = %s/logs/log.smbd\n    max log size = %d\n",
-            config->netbsd4 ? payload : TC_RAM_ROOT, config->netbsd4 ? "/cache" : "/var", payload,
-            config->debug ? 2097151 : 128);
+            "    dbwrap_tdb_max_dead:* = 0\n",
+            config->netbsd4 ? payload : TC_RAM_ROOT, config->netbsd4 ? "/cache" : "/var");
+    /* smbd writes its log from the loop that answers clients, and opens it
+     * again before it answers a new connection and each login. On the data
+     * disk a stall held those replies back until the Mac gave up on the mount,
+     * so the log is in RAM, where a restart of the device loses it. log.smbd
+     * and log.smbd.old take up to about 256 KiB there, and as much again can
+     * stay in use after they are replaced: smbd's parent, notifyd and cleanupd
+     * look for a new log only once every 100 messages of their own.
+     *
+     * A debug log is too large for RAM and stays on the disk, with that risk.
+     * It rotates at about 2 GiB, so the two files take about 4 GiB. 2097151
+     * KiB is the most Samba's 32-bit "max log size" * 1024 holds
+     * (lib/util/debug.c). */
     if (config->debug)
-        fputs("    log level = 10\n", file);
+        fprintf(file, "    log file = %s/logs/log.smbd\n    max log size = 2097151\n    log level = 10\n",
+                payload);
+    else
+        fputs("    log file = " TC_RAM_ROOT "/var/log.smbd\n    max log size = 128\n", file);
     fputs("    smb ports = 445\n", file);
     fputs("    socket options = TCP_NODELAY", file);
     /* NetBSD 6 autosizes sends; an explicit SO_SNDBUF would disable it. */
