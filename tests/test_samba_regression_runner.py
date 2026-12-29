@@ -8,6 +8,7 @@ import time
 import pytest
 
 from tests.samba import run
+from tests.samba.stall_clients import SMB_CONF
 
 
 @pytest.mark.parametrize("status", [0, 1, 2, 86, 90])
@@ -626,6 +627,55 @@ def test_the_stock_cli_starts_from_an_empty_tree(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["run.py", "stock", "--work", str(work), "--jobs", "4"])
     run.main()
     assert builds == [("url", "ref", False, 4, "1")]
+
+
+def test_the_smbd_build_has_every_patch_and_the_device_modules_linked_in(tmp_path, monkeypatch):
+    runs = RecordedRuns(monkeypatch)
+    flagged = []
+    monkeypatch.setattr(run, "host_flags", lambda source: flagged.append((source, len(runs.commands))))
+    source = tmp_path / "source"
+
+    built = run.build_smbd("url", "ref", source, 3, {})
+
+    [series] = runs.indexes("patch_apply_series")
+    [configure] = runs.indexes("./configure")
+    [build] = runs.indexes("waf")
+    assert runs.indexes("git clone") == [0] and 0 < series < configure < build
+    # The flags go into what configure wrote, before anything is compiled.
+    assert flagged == [(source, build)]
+    [static] = [word for word in runs.commands[configure] if word.startswith("--with-static-modules=")]
+    # What stall_clients.py's smb.conf loads must be in the binary.
+    served = {f"vfs_{name}" for line in SMB_CONF.splitlines() if line.strip().startswith("vfs objects =")
+              for name in line.partition("=")[2].split()}
+    assert served and served <= set(static.partition("=")[2].split(","))
+    [target] = [word.partition("=")[2] for word in runs.commands[build] if word.startswith("--targets=")]
+    assert built == source / "bin/default/source3" / target
+
+
+def test_the_smbd_cli_leaves_the_binary_in_its_new_work_directory(tmp_path, monkeypatch):
+    def build(url, ref, source, jobs, env):
+        assert (url, ref, jobs, env["PYTHONHASHSEED"]) == ("url", "ref", 4, "1")
+        source.mkdir()
+        (source / "smbd").write_bytes(b"built")
+        return source / "smbd"
+
+    monkeypatch.setattr(run, "samba_source", lambda: ("url", "ref"))
+    monkeypatch.setattr(run, "build_smbd", build)
+    work = tmp_path / "work"
+    monkeypatch.setattr(sys, "argv", ["run.py", "smbd", "--work", str(work), "--jobs", "4"])
+    run.main()
+    assert (work / "smbd").read_bytes() == b"built"
+
+    # An old tree would mix with this one.
+    with pytest.raises(FileExistsError):
+        run.main()
+
+
+def test_the_smbd_build_stops_when_the_series_does_not_apply(tmp_path, monkeypatch):
+    runs = RecordedRuns(monkeypatch, fail_on="patch_apply_series")
+    with pytest.raises(subprocess.CalledProcessError):
+        run.build_smbd("url", "ref", tmp_path / "source", 3, {})
+    assert not runs.indexes("./configure")
 
 
 def test_check_stock_sections_refuses_one_that_needs_a_later_patch(tmp_path):

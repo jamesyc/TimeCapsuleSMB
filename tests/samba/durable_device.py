@@ -1,7 +1,7 @@
 """Durable-handle, shutdown-close, short-WRITE and handle-time device suite
-(Samba patches 0019, 0024, 0029, 0062, 0072, 0074, 0078, NetBSD 4's futimens in
-0002, and the scavenger 0008 still forks), run from a Mac against a deployed
-device.
+(Samba patches 0019, 0024, 0029, 0062, 0072, 0074, 0078, 0089, NetBSD 4's
+futimens in 0002, and the scavenger 0008 still forks), run from a Mac against a
+deployed device.
 
     .venv/bin/python -m tests.samba.durable_device --env .env [--stall SECONDS]
         [--case NAME ...]
@@ -23,10 +23,25 @@ it from a new connection with the same client GUID:
 - half-open+previous: naming the old session in the new session setup makes
   the old smbd close it.
 - stopped+previous: as half-open+previous, with the old smbd stopped for
-  70 s. The session setup must be answered within macOS's 60 s (0074 waits
-  50 s; upstream waited for the old smbd with no limit); the reconnect is
-  deferred until the old smbd is resumed and closes the session, then takes
-  the open over.
+  130 s, as one stuck on the disk is, and a second client's with it. The first
+  client is a Mac: the session it made before the stopped one sent Apple's
+  create context, which smbd must pass on from session to session. 0074 gives
+  each kind of login the wait that client bears. A Mac's over SMB 3.1.1 must be
+  kept waiting until the old smbd runs again, with STATUS_PENDING often enough
+  for Windows too, and its reconnect then takes the open over. An old Mac's over
+  SMB 3.0.2 must be answered after 100 s, inside macOS's 120 s and without
+  STATUS_PENDING. The second client is no Mac: its login over SMB 3.0.2, as
+  Windows 8.1 makes it, must be answered after 50 s, inside Windows' 60, and its
+  reconnect must wait for the old smbd (0024) and then take its open over. The
+  smbd of a login whose client hangs up while it waits, seen by its first
+  STATUS_PENDING, must end while the old ones are still stopped.
+- killed+previous: the old smbd is killed while a login waits for it, which
+  must then go on at once (0089).
+- late-tree: no previous session; a client logs in 45 s after it connected and
+  connects its first tree 30 s later. smbd looks for connections without a tree
+  every 60 s and must spare it that once (0074), as a login can be answered
+  just before such a check. One that never connects a tree must still be ended
+  by the second check.
 - rst+ipc-tdis: before the reset, IPC$ is connected and disconnected, as a Mac
   listing shares does. That tree disconnect leaves smbd's working directory at
   "/", and the logoff that follows the reset closes the durable open from
@@ -164,7 +179,7 @@ DELETE_ON_CLOSE_MODES = ("drop", "drop+ipc-tdis", "logoff", "logoff+ipc-tdis")
 SETTIME_MODES = ("data", "attributes")
 RENAME_MODES = ("same", "unicode", "case", "other-client", "other-client-case", "other-client-save")
 ORPHAN_MODES = ("killed", "superseded", "failed-reconnect")
-CASES = (DROP_MODES + ("stopped+previous",) + WRITE_MODES + tuple(f"doc:{mode}" for mode in DELETE_ON_CLOSE_MODES)
+CASES = (DROP_MODES + ("stopped+previous", "killed+previous", "late-tree") + WRITE_MODES + tuple(f"doc:{mode}" for mode in DELETE_ON_CLOSE_MODES)
          + tuple(f"settime:{mode}" for mode in SETTIME_MODES) + ("timemachine", "expiry")
          + tuple(f"rename:{mode}" for mode in RENAME_MODES)
          + tuple(f"orphan:{mode}" for mode in ORPHAN_MODES) + ("lease:stale-break",))
@@ -190,12 +205,23 @@ REFUSED_RECONNECT_SECONDS = 20
 # A reset connection's smbd exits within this, even when closing its files
 # waits a minute for a slow disk.
 OLD_SMBD_EXIT_SECONDS = 120
-# macOS gives a session setup this long; 0074 answers one that names a
-# session its smbd has not closed after 50 s.
-SESSION_SETUP_SECONDS = 60
-# stopped+previous resumes the old smbd after this: past 0074's wait, and
-# late enough that a server waiting for the old session misses macOS's limit.
-OLD_SMBD_STOP_SECONDS = 70
+# stopped+previous resumes the old smbds after this: well past the 100 s after
+# which 0074 answers an old Mac's login, and notices a client that hung up after
+# its first STATUS_PENDING. Its Windows reconnect then waits less than 0024's 90 s.
+OLD_SMBD_STOP_SECONDS = 130
+# 0074 looks every 50 s whether a waiting login's client is still there, and
+# tells one that is with STATUS_PENDING.
+PREVIOUS_TICK_SECONDS = 50 + 15
+# A login waiting for a session goes on this soon once its smbd was killed:
+# 0089 looks every half second.
+OLD_SMBD_KILLED_SECONDS = 10
+# late-tree: smbd looks for a connection without a tree 60 s after it was made
+# and every 60 s from then on. The login and the tree connect stay 15 s clear of
+# the first look, and a second one that ends the connection has 30 s to do so.
+LATE_LOGIN_SECONDS = 45
+LATE_TREE_SECONDS = 75
+NO_TREE_ENDED_SECONDS = 150
+SMB_3_0_2, SMB_3_1_1 = 0x0302, 0x0311
 # An open that waits on a break waits out a timeout: an exclusive open
 # breaking a stale lease the break timeout (35 s), a deferred open's retry
 # OPLOCK_BREAK_TIMEOUT * 2 (70 s). One that finds the file free answers well
@@ -224,22 +250,37 @@ class DurableClient:
         self.create_guid = uuid.uuid4()
         self.lease_state = LEASE_RWH
 
-    def connect(self, previous_session_id: int = 0, encrypt: bool = True):
-        """A connection, session and tree. smbprotocol encrypts an SMB3
-        session unless told not to; macOS does not by default."""
-        from smbprotocol.connection import Connection
-        from smbprotocol.session import Session
-        from smbprotocol.tree import TreeConnect
+    def connect(self, previous_session_id: int = 0, encrypt: bool = True, dialect: int | None = None,
+                address: tuple[str, int] | None = None):
+        """A connection, session and tree."""
+        conn = self.negotiate(dialect, address)
+        sess = self.login(conn, previous_session_id, encrypt)
+        return conn, sess, self.connect_tree(sess)
 
-        conn = Connection(self.client_guid, self.device.host, 445)
-        conn.connect()
+    def negotiate(self, dialect: int | None = None, address: tuple[str, int] | None = None):
+        from smbprotocol.connection import Connection
+
+        conn = Connection(self.client_guid, *(address or (self.device.host, 445)))
+        conn.connect(dialect=dialect)
+        return conn
+
+    def login(self, conn, previous_session_id: int = 0, encrypt: bool = True):
+        """smbprotocol encrypts an SMB3 session unless told not to; macOS does
+        not by default."""
+        from smbprotocol.session import Session
+
         with _previous_session(previous_session_id):
             sess = Session(conn, self.device.env.get("TC_SAMBA_USER") or "root",
                            self.device.env["TC_PASSWORD"], require_encryption=encrypt)
             sess.connect()
+        return sess
+
+    def connect_tree(self, sess):
+        from smbprotocol.tree import TreeConnect
+
         tree = TreeConnect(sess, rf"\\{self.device.host}\{self.device.share}")
         tree.connect()
-        return conn, sess, tree
+        return tree
 
     def _contexts(self, durable):
         from smbprotocol.create_contexts import (CreateContextName, SMB2CreateContextRequest,
@@ -302,24 +343,31 @@ class DurableClient:
         return handle
 
 
+_previous = threading.local()
+
+
 @contextlib.contextmanager
 def _previous_session(session_id: int):
-    """Send PreviousSessionId in the session setups made inside this block;
-    smbprotocol always sends 0."""
+    """Send PreviousSessionId in the session setups this thread makes inside
+    this block; smbprotocol always sends 0. The library's class is replaced
+    once and for good: put back per block, two threads' blocks undo each other."""
     import smbprotocol.session as session_module
 
     original = session_module.SMB2SessionSetupRequest
+    if not hasattr(original, "tc_previous"):
+        class WithPrevious(original):
+            tc_previous = True
 
-    class WithPrevious(original):
-        def __init__(self):
-            super().__init__()
-            self["previous_session_id"] = session_id
+            def __init__(self):
+                super().__init__()
+                self["previous_session_id"] = getattr(_previous, "id", 0)
 
-    session_module.SMB2SessionSetupRequest = WithPrevious
+        session_module.SMB2SessionSetupRequest = WithPrevious
+    _previous.id = session_id
     try:
         yield
     finally:
-        session_module.SMB2SessionSetupRequest = original
+        _previous.id = 0
 
 
 # threading.__excepthook__ arrived only in Python 3.10.
@@ -443,52 +491,238 @@ def drop_case(r: Results, device: Device, mode: str) -> None:
                 conn1.disconnect()
 
 
+class WaitingLogin:
+    """A login naming a previous session, made in the background through a
+    relay that notes every answer to it."""
+
+    def __init__(self, client: DurableClient, previous_session_id: int, dialect: int = SMB_3_1_1) -> None:
+        from tests.samba.stall_clients import LoginTap, in_background
+
+        self.conn = self.tree = None
+        self.tap = LoginTap(445, client.device.host)
+        self._thread = in_background(self._run, client, previous_session_id, dialect)
+
+    def _run(self, client: DurableClient, previous_session_id: int, dialect: int) -> None:
+        self.conn, _, self.tree = client.connect(previous_session_id, dialect=dialect,
+                                                 address=("127.0.0.1", self.tap.port))
+
+    def finish(self, seconds: float) -> None:
+        self._thread.join(seconds)
+
+    def answered_at(self) -> float | None:
+        """When the login got its final answer, None if it has none."""
+        from tests.samba.stall_clients import SMB2_SESSION_SETUP, STATUS_PENDING
+
+        if not self.tap.replies or self.tap.replies[-1].status == STATUS_PENDING:
+            return None
+        return self.tap.sent[SMB2_SESSION_SETUP] + self.tap.replies[-1].seconds
+
+    def waits(self, seconds: float) -> bool:
+        """Whether smbd says within seconds, with STATUS_PENDING, that this
+        login is waiting."""
+        from tests.samba.stall_clients import STATUS_PENDING
+
+        return _poll(lambda: any(reply.status == STATUS_PENDING for reply in self.tap.replies), seconds)
+
+    def refused_by(self, client: str) -> str | None:
+        """Why this client (RULES) would have given the login up."""
+        from tests.samba.stall_clients import RULES, gives_up
+
+        return gives_up(RULES[client], self.tap.replies, 0)
+
+    def not_due_for(self, client: str) -> str | None:
+        """As refused_by, for a login that must be answered while the old smbd
+        is stopped: when 0074 does so for this client, neither sooner nor later."""
+        from tests.samba.stall_clients import RULES, not_answered_when_due
+
+        return self.refused_by(client) or not_answered_when_due(RULES[client], self.tap.replies)
+
+    def hang_up(self) -> None:
+        with contextlib.suppress(OSError):
+            self.tap.server.shutdown(socket.SHUT_RDWR)
+
+    def close(self) -> None:
+        if self.conn is not None:
+            with contextlib.suppress(Exception):
+                self.conn.disconnect()
+        self.hang_up()
+        self.tap.close()
+
+
+def _new_child(device: Device, before: set[int], seconds: float = 10) -> int | None:
+    """The one smbd child that is not in before, once there is one."""
+    deadline = time.monotonic() + seconds
+    while True:
+        new = set(_smbd_children(device)) - before
+        if len(new) == 1:
+            return new.pop()
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(1)
+
+
+def _ends(device: Device, pid: int, deadline: float) -> bool:
+    while pid in _smbd_children(device):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1)
+    return True
+
+
+def _require(problem: str | None) -> bool:
+    if problem is not None:
+        raise RuntimeError(problem)
+    return True
+
+
 def stopped_previous_case(r: Results, device: Device) -> None:
+    from tests.samba.stall_clients import say_it_is_a_mac
+
     mode = "stopped+previous"
-    client = DurableClient(device)
-    path = f"{TEST_DIR}\\stopped-previous.bin"
+    mac, windows = DurableClient(device), DurableClient(device)
+    mac_path, windows_path = (f"{TEST_DIR}\\stopped-previous-{name}.bin" for name in ("mac", "windows"))
     payload = b"durable payload stopped+previous\n"
-    before = set(_smbd_children(device))
-    conn1, sess1, tree1 = client.connect()
-    old = sorted(set(_smbd_children(device)) - before)
-    second: dict[str, object] = {}
+    conns, logins = [], []
     try:
-        handle, granted = client.open_durable(tree1, path)
-        r.check(f"{mode}: durable handle granted the requested timeout", lambda: granted)
-        handle.write(payload, 0)
-        r.check(f"{mode}: the connection has its own smbd", lambda: len(old) == 1)
-        if len(old) != 1 or not granted:
+        # Only the Mac's first session says it is a Mac.
+        conn, first_sess, tree = mac.connect()
+        conns.append(conn)
+        say_it_is_a_mac(tree)
+        before = set(_smbd_children(device))
+        conn, mac_sess, mac_tree = mac.connect(first_sess.session_id)
+        conns.append(conn)
+        mac_smbd = _new_child(device, before)
+        before = set(_smbd_children(device))
+        conn, windows_sess, windows_tree = windows.connect()
+        conns.append(conn)
+        windows_smbd = _new_child(device, before)
+        mac_handle, mac_granted = mac.open_durable(mac_tree, mac_path)
+        windows_handle, windows_granted = windows.open_durable(windows_tree, windows_path)
+        r.check(f"{mode}: durable handles granted the requested timeout", lambda: mac_granted and windows_granted)
+        mac_handle.write(payload, 0)
+        windows_handle.write(payload, 0)
+        r.check(f"{mode}: each connection has its own smbd", lambda: None not in (mac_smbd, windows_smbd))
+        if mac_smbd is None or windows_smbd is None or not (mac_granted and windows_granted):
             return
-        device.sh(f"kill -STOP {old[0]}")
-        stopped = time.monotonic()
-        resume = threading.Timer(OLD_SMBD_STOP_SECONDS, device.sh, (f"kill -CONT {old[0]}",))
-        resume.start()
+        resumed: list[float] = []
+
+        def resume() -> None:
+            resumed.append(time.monotonic())
+            device.sh(f"kill -CONT {mac_smbd} {windows_smbd}")
+
+        before = set(_smbd_children(device))
+        device.sh(f"kill -STOP {mac_smbd} {windows_smbd}")
+        timer = threading.Timer(OLD_SMBD_STOP_SECONDS, resume)
+        timer.start()
         try:
-            # A server that waits for the old smbd times the connect out; that
-            # fails this check and skips the next, not the cases after it.
-            def answered() -> bool:
-                second["conn"], _, second["tree"] = client.connect(sess1.session_id)
-                return time.monotonic() - stopped < SESSION_SETUP_SECONDS
+            gone = WaitingLogin(DurableClient(device), mac_sess.session_id)
+            logins.append(gone)
+            gone_smbd = _new_child(device, before)
+            new_mac = WaitingLogin(mac, mac_sess.session_id)
+            old_mac = WaitingLogin(DurableClient(device), mac_sess.session_id, SMB_3_0_2)
+            old_windows = WaitingLogin(windows, windows_sess.session_id, SMB_3_0_2)
+            logins += [new_mac, old_mac, old_windows]
 
-            r.check(f"{mode}: the session setup is answered while the old smbd is stopped", answered)
-            if "tree" not in second:
-                return
+            def ends_without_its_client() -> bool:
+                # Before the login waits, any smbd ends with its connection.
+                if gone_smbd is None or not gone.waits(PREVIOUS_TICK_SECONDS):
+                    return False
+                gone.hang_up()
+                return _ends(device, gone_smbd, time.monotonic() + PREVIOUS_TICK_SECONDS) and not resumed
 
-            def taken_over() -> bool:
-                again = client.reconnect(second["tree"], path, handle.file_id)
-                waited = time.monotonic() - stopped
+            r.check(f"{mode}: a waiting login's smbd ends once its client hangs up", ends_without_its_client)
+            old_windows.finish(30)
+
+            def taken_over(client: DurableClient, tree, path: str, handle) -> None:
+                again = client.reconnect(tree, path, handle.file_id)
                 data = again.read(0, len(payload))
                 again.close()
-                return data == payload and OLD_SMBD_STOP_SECONDS <= waited < LIVE_WAIT_SECONDS
+                if data != payload:
+                    raise RuntimeError(f"the open came back with {data!r}")
 
-            r.check(f"{mode}: the reconnect waits for the old smbd, then takes the open over", taken_over)
+            def after_its_smbd() -> bool:
+                taken_over(windows, old_windows.tree, windows_path, windows_handle)
+                return time.monotonic() >= resumed[0]
+
+            if r.check(f"{mode}: a Windows 8.1 login is answered while the old smbd is stopped",
+                       lambda: _require(old_windows.not_due_for("windows-old")) and not resumed):
+                r.check(f"{mode}: its reconnect waits for the old smbd, then takes the open over", after_its_smbd)
+            timer.join()
+            for login in (new_mac, old_mac):
+                login.finish(30)
+            r.check(f"{mode}: an old Mac's login is answered later, while the old smbd is stopped",
+                    lambda: _require(old_mac.not_due_for("mac-old")) and old_mac.answered_at() < resumed[0])
+            r.check(f"{mode}: a new Mac's login is kept waiting until the old smbd runs again",
+                    lambda: _require(new_mac.refused_by("windows")) and new_mac.answered_at() >= resumed[0])
+            if new_mac.tree is None:
+                return
+
+            def at_once() -> bool:
+                started = time.monotonic()
+                taken_over(mac, new_mac.tree, mac_path, mac_handle)
+                return time.monotonic() - started < FREE_OPEN_SECONDS
+
+            r.check(f"{mode}: its reconnect then takes the open over at once", at_once)
         finally:
-            resume.join()
-            device.sh(f"kill -CONT {old[0]}", check=False)
+            timer.cancel()
+            device.sh(f"kill -CONT {mac_smbd} {windows_smbd}", check=False)
     finally:
-        for conn in (second.get("conn"), conn1):
+        for login in logins:
+            login.close()
+        for conn in conns:
             with contextlib.suppress(Exception):
-                conn.disconnect()
+                conn.disconnect(close=False)  # its session is gone
+
+
+def killed_previous_case(r: Results, device: Device) -> None:
+    """The smbd a login waits for dies without closing the session, so nothing
+    changes the session's record; the login must notice all the same."""
+    mode = "killed+previous"
+    client = DurableClient(device)
+    before = set(_smbd_children(device))
+    conn1, sess1, _ = client.connect()
+    login = None
+    old = _new_child(device, before)
+    try:
+        r.check(f"{mode}: the connection has its own smbd", lambda: old is not None)
+        if old is None:
+            return
+        device.sh(f"kill -STOP {old}")
+        login = WaitingLogin(client, sess1.session_id)
+        login.finish(5)
+        r.check(f"{mode}: the login waits for the stopped smbd", lambda: login.answered_at() is None)
+        device.sh(f"kill -KILL {old}")
+        login.finish(OLD_SMBD_KILLED_SECONDS)
+        r.check(f"{mode}: the login goes on once that smbd is killed", lambda: login.tree is not None)
+    finally:
+        if old is not None:
+            device.sh(f"kill -CONT {old}", check=False)
+        if login is not None:
+            login.close()
+        with contextlib.suppress(Exception):
+            conn1.disconnect(close=False)  # its session is gone
+
+
+def late_tree_case(r: Results, device: Device) -> None:
+    mode = "late-tree"
+    started = time.monotonic()
+    clients = [DurableClient(device), DurableClient(device)]
+    conns = []
+    try:
+        for client in clients:
+            conns.append(client.negotiate())
+        time.sleep(started + LATE_LOGIN_SECONDS - time.monotonic())
+        sess, _ = [client.login(conn) for client, conn in zip(clients, conns)]
+        time.sleep(started + LATE_TREE_SECONDS - time.monotonic())
+        r.check(f"{mode}: a check between the login and its first tree connect spares the connection",
+                lambda: clients[0].connect_tree(sess) is not None)
+        spared = conns[1]._t_worker.is_alive()
+        r.check(f"{mode}: the next check ends a connection that still has no tree",
+                lambda: spared and _ended_within(conns[1], started, NO_TREE_ENDED_SECONDS) is not None)
+    finally:
+        for conn in conns:
+            with contextlib.suppress(Exception):
+                conn.disconnect(close=False)
 
 
 def time_machine_case(r: Results, device: Device) -> None:
@@ -1646,6 +1880,10 @@ def main() -> int:
                 drop_case(results, device, mode)
         if "stopped+previous" in wanted:
             stopped_previous_case(results, device)
+        if "killed+previous" in wanted:
+            killed_previous_case(results, device)
+        if "late-tree" in wanted:
+            late_tree_case(results, device)
         for mode in WRITE_MODES:
             if mode in wanted:
                 write_case(results, device, mode)

@@ -98,6 +98,14 @@
 # sorts them first, where the lease and write-lease checks above already ask
 # whether they are stale, as stock does.
 0078-smbd-open-stale-breaking-lease.patch|no wait on a breaking lease whose open is stale
+# A client that reconnects names its lost session in the new session setup, and
+# smb2srv_session_close_previous_send() waits, with no time limit, for a change
+# to that session's record. If the smbd that owns the session dies instead of
+# closing it (a crash, a kill, the OOM killer), nothing changes the record: the
+# session setup is never answered, and the client cannot log in until it stops
+# naming that session. Watch the owner as well, as the other dbwrap waiters
+# do; the check that runs when it dies already treats its record as free.
+0089-smbd-previous-session-smbd-died.patch|a login that waits for a previous session goes on once its smbd has died
 # A file with no xattr_tdb row has an empty attribute set: xattr_tdb_getattr()
 # reports ENOATTR for it, not EINVAL, to every caller of the library. Stock
 # vfs_xattr_tdb's fgetxattr already maps its errors to ENOATTR; EINVAL escapes
@@ -526,13 +534,30 @@
 # min receivefile size is set), and every WRITE when multichannel is on
 # (0072's state is one per smbd; logged at startup).
 0072-smbd-short-write-desync.patch|refuse a short macOS WRITE, answer what follows, then end the connection
-# A Mac reconnecting names its lost session in the new session setup and
-# gives that request 60 seconds. Upstream answers only once the old session's
-# smbd has closed it, with no time limit, so an smbd that cannot run (a long
-# HFS close, a wait for a lock) kept the Mac from connecting at all. Wait at
-# most 50 seconds, then answer; 0024 then defers the durable reconnects that
-# follow until the old smbd releases the opens.
-0074-smbd-session-close-previous-timeout.patch|answer session setup after 50 seconds while the previous session still closes
+# A client that reconnects names its lost session in the new session setup, and
+# upstream answers only once that session's smbd has closed it, silently and
+# with no time limit. An smbd stuck on the disk (a long HFS close, a drive that
+# stopped answering) then outlasts every client: Windows gives up after 60
+# seconds without an answer, macOS after 120, Linux after 180. So wait no longer
+# than the client does, and send STATUS_PENDING every 50 seconds to SMB 3.1.1
+# clients: Windows then waits 240 seconds, macOS as long as its whole reconnect
+# may take, 600, and Linux still 180. A Mac is answered only when it is about to
+# give up, because an earlier answer does not help it: the tree connect or the
+# first open then waits for the same disk, and macOS gives those 45 seconds and
+# drops the mount. Windows and Linux log in again by themselves, so they are
+# answered after 150 seconds: a share on another disk then works, as long as they
+# do not ask for the stuck one, which holds up the new smbd too. SMB 3.0.2
+# and older clients get no STATUS_PENDING: old macOS miscounted its credits after
+# one, for whose sake upstream stopped sending it for session setups. They are
+# answered after 100 seconds (a Mac) or 50 (Windows 8.1 and older, and others).
+# A Mac is known by the "AAPL" create context it sends with its first open; the
+# session record keeps that for the next login. The table of clients and states
+# is in smb2_sesssetup.c. A login answered with the old session still open
+# reconnects its durable opens, which 0024 defers. Every 60 seconds smbd ends a
+# connection that has no tree; it now spares one whose request is waiting, and
+# once more after any login was answered, or a check due just then ends it before
+# its tree connect is read.
+0074-smbd-session-close-previous-timeout.patch|keep a login waiting for the previous session as long as its client does
 
 # 7. Apple firmware coexistence.
 # Samba shares the disks with Apple's own servers and follows the firmware's

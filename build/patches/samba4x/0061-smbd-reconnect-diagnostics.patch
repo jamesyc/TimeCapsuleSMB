@@ -14,7 +14,7 @@ diff --git a/source3/smbd/close.c b/source3/smbd/close.c
 diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
 --- a/source3/smbd/smb2_create.c
 +++ b/source3/smbd/smb2_create.c
-@@ -1132,6 +1132,21 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
+@@ -1146,6 +1146,21 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
  		 */
  		SMB_ASSERT(state->op == NULL);
  
@@ -36,7 +36,7 @@ diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
  		if (state->lease_ptr != NULL) {
  			lease_key = &state->lease_ptr->lease_key;
  		}
-@@ -1238,10 +1253,16 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
+@@ -1252,10 +1267,16 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
  		status = smbd_smb2_create_durable_lease_check(
  			smb1req, state->fname, state->result, state->lease_ptr);
  		if (tevent_req_nterror(req, status)) {
@@ -74,7 +74,7 @@ diff --git a/source3/smbd/smb2_negprot.c b/source3/smbd/smb2_negprot.c
 diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
 --- a/source3/smbd/smb2_server.c
 +++ b/source3/smbd/smb2_server.c
-@@ -1807,6 +1807,9 @@ void smbd_server_connection_terminate_ex(struct smbXsrv_connection *xconn,
+@@ -1813,6 +1813,9 @@ void smbd_server_connection_terminate_ex(struct smbXsrv_connection *xconn,
  	}
  	xconn->transport.terminating = true;
  
@@ -87,7 +87,7 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
 diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
 --- a/source3/smbd/smb2_sesssetup.c
 +++ b/source3/smbd/smb2_sesssetup.c
-@@ -973,6 +973,13 @@ static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
+@@ -1091,6 +1091,13 @@ static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
  		return;
  	}
  
@@ -198,7 +198,7 @@ diff --git a/source3/smbd/smbXsrv_session.c b/source3/smbd/smbXsrv_session.c
  		tevent_req_done(req);
  		return;
  	}
-@@ -1166,6 +1194,16 @@ static void smb2srv_session_close_previous_check(struct tevent_req *req)
+@@ -1189,6 +1217,16 @@ static void smb2srv_session_close_previous_check(struct tevent_req *req)
  		return;
  	}
  
@@ -215,7 +215,7 @@ diff --git a/source3/smbd/smbXsrv_session.c b/source3/smbd/smbXsrv_session.c
  	status = messaging_send(conn->client->msg_ctx,
  				global->channels[0].server_id,
  				MSG_SMBXSRV_SESSION_CLOSE, &blob);
-@@ -1192,6 +1230,8 @@ static void smb2srv_session_close_previous_modified(struct tevent_req *subreq)
+@@ -1215,6 +1253,8 @@ static void smb2srv_session_close_previous_modified(struct tevent_req *subreq)
  
  	status = dbwrap_watched_watch_recv(subreq, &instance, NULL, NULL);
  	TALLOC_FREE(subreq);

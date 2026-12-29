@@ -1161,11 +1161,11 @@ static void apply_audit(struct manager *m, long long now) {
             timestamped_fprintf(stderr, "manager: %s%s pid %d (group %d) ignored SIGTERM for %lld ms; sending SIGKILL\n",
                                 signals[i].role == TC_PROC_STUCK_RELEASE ? "" : "foreign ", role_name(signals[i].role),
                                 (int)signals[i].pid, (int)signals[i].group, signals[i].waited_ms);
-        /* This TERM is worth a line: an ACPd that waited for the release did
-         * not answer its network port. Only as the count doubles, like the
-         * leftover clients' line (stop_leftover_dhcp6): each link-up can bring
-         * another. */
-        if (signals[i].role == TC_PROC_STUCK_RELEASE && !signals[i].waited_ms) {
+        /* The first signal is worth a line: an ACPd that waited for the
+         * release did not answer its network port. Only as the count doubles,
+         * like the leftover clients' line (stop_leftover_dhcp6): each link-up
+         * can bring another. */
+        if (signals[i].role == TC_PROC_STUCK_RELEASE && signals[i].first) {
             m->releases_stopped++;
             if (!(m->releases_stopped & (m->releases_stopped - 1)))
                 timestamped_fprintf(stderr, "manager: stopping Apple's dhclient -6 -r pid %d, which would never exit "

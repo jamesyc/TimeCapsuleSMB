@@ -44,10 +44,10 @@ size_t tc_stopper_step(struct tc_stopper *s, const struct tc_process_table *tabl
         for (j = 0; j < s->count; j++)
             if (s->entries[j].id.pid == p->pid && s->entries[j].id.born == p->born)
                 e = s->entries[j];
-        out[count] = (struct tc_stop_signal){p->pid, p->group, p->role, SIGTERM, 0, now - e.since};
+        out[count] = (struct tc_stop_signal){p->pid, p->group, p->role, SIGTERM, !e.sent, 0, now - e.since};
         if (now - e.since >= TC_STALE_KILL_MS) {
             out[count].sig = SIGKILL;
-            out[count].first_kill = !e.killed;
+            out[count].first_kill = e.sent != SIGKILL;
         }
         next[count++] = e;
         *blocked |= block;
@@ -58,9 +58,7 @@ size_t tc_stopper_step(struct tc_stopper *s, const struct tc_process_table *tabl
 }
 void tc_stopper_sent(struct tc_stopper *s, const struct tc_stop_signal *sent) {
     size_t i;
-    if (sent->sig != SIGKILL)
-        return;
     for (i = 0; i < s->count; i++)
         if (s->entries[i].id.pid == sent->pid)
-            s->entries[i].killed = 1;
+            s->entries[i].sent = sent->sig;
 }
