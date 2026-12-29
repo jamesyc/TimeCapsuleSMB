@@ -10,6 +10,7 @@ import contextlib
 import errno
 import io
 import logging
+import struct
 import subprocess
 import tempfile
 import threading
@@ -1249,6 +1250,179 @@ class StaleBreakCaseTest(unittest.TestCase):
     def test_a_failed_holder_open_closes_the_connection(self) -> None:
         with self.assertRaises(RuntimeError):
             self.run_case(holder_open=RuntimeError("refused"))
+
+
+def lease_break_notification(key: bytes, current: int, new: int) -> bytes:
+    """A lease break notification's body (MS-SMB2 2.2.23.2)."""
+    return struct.pack("<HHI16sII12x", 44, 0, 1, key, current, new)
+
+
+class LeaseBreakAcknowledgmentTest(unittest.TestCase):
+    def test_it_names_the_lease_and_accepts_the_new_state(self) -> None:
+        key = bytes(range(16))
+        accepted = durable_device.LeaseBreakAcknowledgment(lease_break_notification(key, 0x7, 0x5))
+
+        self.assertEqual(accepted.lease_state, 0x5)
+        body = accepted.pack()
+        # MS-SMB2 2.2.24.2: structure size, reserved, flags, lease key, lease
+        # state, lease duration.
+        self.assertEqual(len(body), 36)
+        self.assertEqual(struct.unpack("<HHI16sIQ", body), (36, 0, 0, key, 0x5, 0))
+
+
+class LeaseServer:
+    """One file on a server, with the lease rules refused_case checks: another
+    client's refused open breaks handle caching; a reset closes the holder's
+    open unless its lease still has something of kept_with; an open the server
+    kept yields to the next one."""
+
+    HANDLE, WRITE = 0x2, 0x4
+
+    def __init__(self, kept_with: int = HANDLE | WRITE, *, durable: bool = True, breaks_to_none: bool = False,
+                 frees_file: bool = True, forgets_holder: bool = True) -> None:
+        self.kept_with, self.durable, self.breaks_to_none = kept_with, durable, breaks_to_none
+        self.frees_file, self.forgets_holder = frees_file, forgets_holder
+        self.lease = self.file_id = self.resets = 0
+        self.held = self.connected = False
+        self.data = b""
+        self.acknowledged: list[int] = []
+        self.accesses: list[int] = []
+
+    def connect(self, conn):
+        conn.server = self
+        return conn, mock.Mock(session_id=5), mock.Mock(tree_connect_id=3)
+
+    def handle(self):
+        handle = mock.Mock(file_id=self.file_id)
+        handle.write.side_effect = lambda data, _offset: setattr(self, "data", data)
+        handle.read.side_effect = lambda _offset, _length: self.data
+        return handle
+
+    def open_durable(self, client):
+        self.accesses.append(client.share_access)
+        self.lease, self.held, self.connected, self.file_id = client.lease_state, True, True, 1
+        return self.handle(), self.durable
+
+    def refuse(self) -> bytes:
+        """The break that a refused open of the held file sends its holder."""
+        self.new_lease = 0 if self.breaks_to_none else self.lease & ~self.HANDLE
+        return lease_break_notification(b"k" * 16, self.lease, self.new_lease)
+
+    def reset(self) -> None:
+        self.resets += 1
+        self.connected = False
+        self.held = self.durable and bool(self.lease & self.kept_with)
+
+    def reconnect(self):
+        if not self.held or self.connected:
+            raise ResponseError(durable_device.STATUS_OBJECT_NAME_NOT_FOUND)
+        self.connected = True
+        self.file_id += 1
+        return self.handle()
+
+    def plain_open(self):
+        if self.held and (self.connected or not self.frees_file):
+            raise ResponseError(durable_device.STATUS_SHARING_VIOLATION)
+        self.held = self.held and not self.forgets_holder
+
+
+class RefusedCaseTest(unittest.TestCase):
+    def run_case(self, mode: str, server: LeaseServer) -> Results:
+        sent: dict[str, object] = {}
+        lease_break = mock.Mock(response=None)
+        lease_break.response_event.wait.side_effect = lambda _seconds: lease_break.response is not None
+        holder_conn, other_conn = mock.Mock(), mock.Mock()
+
+        def client(_device):
+            made = mock.Mock(lease_state=durable_device.LEASE_RWH, share_access=durable_device.SHARE_READ)
+            conn = holder_conn if not sent else other_conn
+            sent.setdefault("holder", made)
+            made.connect.side_effect = lambda _previous=0: server.connect(conn)
+            made.open_durable.side_effect = lambda _tree, _path: server.open_durable(made)
+            made.reconnect.side_effect = lambda _tree, _path, file_id: (
+                self.assertEqual(file_id, server.file_id), server.reconnect())[1]
+            return made
+
+        def holder_send(message, _session, _tree):
+            self.assertEqual(message.COMMAND, durable_device.SMB2_OPLOCK_BREAK)
+            server.lease = message.lease_state
+            server.acknowledged.append(message.lease_state)
+            return "acknowledgment"
+
+        def other_send(create, _session, _tree):
+            self.assertEqual(create, "create")
+            lease_break.response = {**answer(durable_device.SMB2_OPLOCK_BREAK),
+                                    "data": mock.Mock(get_value=lambda body=server.refuse(): body)}
+            return "create sent"
+
+        def other_receive(request, timeout):
+            # The server answers a refused open only once the holder accepted.
+            self.assertEqual((request, len(server.acknowledged)), ("create sent", 1))
+            server.plain_open()
+
+        def plain_open(_tree, _path, send=True, overwrite=True):
+            self.assertFalse(overwrite)
+            return server.plain_open() if send else ("handle", "create")
+
+        holder_conn.send.side_effect = holder_send
+        other_conn.send.side_effect = other_send
+        other_conn.receive.side_effect = other_receive
+        results = Results()
+        with mock.patch.object(durable_device, "time", FakeClock()), \
+                mock.patch.object(durable_device, "DurableClient", client), \
+                mock.patch.object(durable_device, "_awaited_break", lambda conn, _session: lease_break), \
+                mock.patch.object(durable_device, "_reset", lambda conn: server.reset()), \
+                mock.patch.object(durable_device, "_plain_open", plain_open), \
+                mock.patch("smbprotocol.exceptions.SMBException", ResponseError), \
+                mock.patch("smbprotocol.exceptions.SMBResponseException", ResponseError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            durable_device.refused_case(results, mock.Mock(), mode)
+        holder_conn.disconnect.assert_called()
+        return results
+
+    def failed(self, mode: str, server: LeaseServer) -> list[str]:
+        """What failed, by the words after the mode."""
+        return [name.split(": ", 1)[1] for name in self.run_case(mode, server).failed]
+
+    def test_a_server_that_keeps_opens_with_write_caching_passes(self) -> None:
+        for mode, access, left, passed, resets in (
+                ("exclusive", durable_device.SHARE_NONE, durable_device.LEASE_RW, 6, 3),
+                ("shared", durable_device.SHARE_READ, durable_device.LEASE_RW, 6, 3),
+                ("read-caching", durable_device.SHARE_READ, durable_device.LEASE_R, 3, 1)):
+            with self.subTest(mode):
+                server = LeaseServer()
+                results = self.run_case(mode, server)
+                self.assertEqual((results.failed, results.passed), ([], passed))
+                self.assertEqual((server.accesses, server.acknowledged, server.resets), ([access], [left], resets))
+
+    def test_a_server_that_asks_for_handle_caching_loses_the_open(self) -> None:
+        # Upstream's rule: the two modes 0090 is for fail, the third does not.
+        for mode in ("exclusive", "shared"):
+            with self.subTest(mode):
+                self.assertEqual(self.failed(mode, LeaseServer(LeaseServer.HANDLE)),
+                                 ["the holder gets its open back after a reset"])
+        self.assertEqual(self.failed("read-caching", LeaseServer(LeaseServer.HANDLE)), [])
+
+    def test_a_server_that_keeps_every_open_fails_read_caching(self) -> None:
+        self.assertEqual(self.failed("read-caching", LeaseServer(0x7)), ["the open is gone after a reset"])
+
+    def test_the_file_must_go_to_the_next_client_and_not_come_back(self) -> None:
+        self.assertEqual(self.failed("exclusive", LeaseServer(frees_file=False)),
+                         ["another client gets the file while the holder is away",
+                          "and the holder then cannot reconnect"])
+        self.assertEqual(self.failed("exclusive", LeaseServer(forgets_holder=False)),
+                         ["and the holder then cannot reconnect"])
+
+    def test_a_break_that_costs_more_than_handle_caching_stops_the_case(self) -> None:
+        server = LeaseServer(breaks_to_none=True)
+        self.assertEqual(self.failed("exclusive", server),
+                         ["another client's open is refused, and costs the holder its handle caching"])
+        self.assertEqual(server.resets, 0)
+
+    def test_an_open_that_is_not_durable_stops_the_case(self) -> None:
+        server = LeaseServer(durable=False)
+        self.assertEqual(self.failed("exclusive", server), ["the holder gets a durable open"])
+        self.assertEqual((server.resets, server.acknowledged), (0, []))
 
 
 class AwaitedBreakTest(unittest.TestCase):

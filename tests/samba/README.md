@@ -95,7 +95,8 @@ smbd never lets go, beside smbd's 60-second idle check. Each kind of client must
 get its STATUS_PENDINGs and its answer within its own limits, and wait as long
 as those allow; the wait must also end with the old session, with the client, and
 when there is no memory for its timer. `stall_clients.py` and
-`durable_device.py` check the same with real processes.
+`durable_device.py` check the same with real processes. `disconnect_leases` runs
+durable.c's own check of which opens outlive a lost connection (0090).
 
 Storage reload cases compile the production connection code and the unchanged
 parent/worker callback bodies from the source being built. They check revoked
@@ -503,9 +504,17 @@ the lease break reaches the holder, the holder resets its connection, and its
 open becomes a disconnected durable one while the lease is still breaking. The
 waiting open must then be granted within 15 s; before patch 0078 it waited out
 its 70 s timeout (smbtorture's `smb2.durable-open.open2-lease` when the open
-won that race). The
+won that race). The `refused:` cases have a second client's open of a held file
+refused, which costs the holder its lease's handle caching, and then reset the
+holder's connection (patch 0090). `refused:exclusive` holds the file as macOS
+does with O_EXLOCK, which is how Time Machine holds a sparsebundle's `lock`
+file, and `refused:shared` as it does with O_SHLOCK: both still have write
+caching and must get their open back. `refused:read-caching` has none left, and
+its open must be gone. Once the second client opens the file while the holder is
+away, the holder's reconnect must be refused. The
 macOS case stops the smbd serving a mount for `--stall` seconds (default 60; 0 skips it) while a write is pending
-and checks that the Mac's reconnect keeps the handle and its data. It works in a
+and checks that the Mac's reconnect keeps the handle and its data, and also a file
+locked with O_EXLOCK that another client was refused meanwhile (patch 0090). It works in a
 `__tc_durable_test__` folder and removes it at the end.
 
 The durable `rename:` cases negotiate AAPL, keep a band open through a parent

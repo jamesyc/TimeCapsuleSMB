@@ -53,6 +53,7 @@ DURABLE_CASES = (
     "brlock_reconnect", "brlock_reconnect_dropped", "brlock_reconnect_foreign",
     "brlock_reconnect_foreign_first",
     "login_waits", "login_released", "login_client_gone", "login_without_timer", "login_idle",
+    "disconnect_leases",
 )
 
 STREAM_CASES = ("hfs_windows_boundary", "charset_types", "root_delete", "nested_delete", "extent_delete", "missing_primary",

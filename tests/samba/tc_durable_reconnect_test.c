@@ -22,6 +22,9 @@
 #define smbXsrv_open_global_traverse regression_open_global_traverse
 #define smbXsrv_open_cleanup regression_open_cleanup
 #define smbXsrv_replay_cleanup regression_replay_cleanup
+#define vfs_default_durable_cookie regression_durable_cookie
+#define vfs_default_durable_disconnect regression_durable_disconnect
+#define vfs_default_durable_reconnect regression_durable_reconnect
 #define rename_open_files_below regression_rename_open_files_below
 #define msg_file_was_renamed regression_msg_file_was_renamed
 #include "includes.h"
@@ -691,6 +694,87 @@ static int rename_descendants(const char *which)
 }
 
 /*
+ * Which durable opens outlive their connection (patch 0090): durable.c itself,
+ * up to where it would mark the open disconnected.
+ */
+static uint32_t disconnect_lease;
+static bool disconnect_kept;
+
+static uint32_t disconnect_lease_type(struct files_struct *fsp)
+{
+	(void)fsp;
+	return disconnect_lease;
+}
+
+static NTSTATUS disconnect_do_locked(struct files_struct *fsp, share_mode_do_locked_brl_fn_t fn, void *data)
+{
+	CHECK(fsp != NULL && fn != NULL && data != NULL);
+	disconnect_kept = true;
+	return NT_STATUS_CANCELLED;
+}
+
+#define fsp_lease_type disconnect_lease_type
+#define share_mode_do_locked_brl disconnect_do_locked
+#include "../smbd/durable.c"
+#undef fsp_lease_type
+#undef share_mode_do_locked_brl
+
+static int disconnect_leases(void)
+{
+	const uint32_t r = SMB2_LEASE_READ, w = SMB2_LEASE_WRITE, h = SMB2_LEASE_HANDLE;
+	const struct {
+		const char *what;
+		uint32_t lease;
+		unsigned locks;
+		bool delete_on_close;
+		mode_t mode;
+		bool kept;
+	} opens[] = {
+		{"every caching", r|w|h, 0, false, S_IFREG, true},
+		{"no write caching", r|h, 0, false, S_IFREG, true},
+		/* Another client's open was refused: Time Machine's lock file. */
+		{"no handle caching", r|w, 0, false, S_IFREG, true},
+		{"no handle caching, byte lock held", r|w, 1, false, S_IFREG, true},
+		/* Another client may have the data open. */
+		{"read caching only", r, 0, false, S_IFREG, false},
+		{"no caching", 0, 0, false, S_IFREG, false},
+		/* As upstream, whatever the caching. */
+		{"byte lock held without write caching", r|h, 1, false, S_IFREG, false},
+		{"deleted on close", r|w|h, 0, true, S_IFREG, false},
+		{"no handle caching, deleted on close", r|w, 0, true, S_IFREG, false},
+		{"a folder", r|w, 0, false, S_IFDIR, false},
+	};
+	TALLOC_CTX *frame = talloc_stackframe();
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(opens); i++) {
+		struct smbXsrv_open_global global = {.durable = true};
+		struct smbXsrv_open op = {.global = &global};
+		struct smb_filename name = {.base_name = discard_const_p(char, "lock"),
+			.st = {.st_ex_nlink = 1, .st_ex_mode = opens[i].mode | 0600}};
+		struct connection_struct conn = {0};
+		struct files_struct fsp = {.op = &op, .conn = &conn, .fsp_name = &name,
+			.file_id = {.devid = 1, .inode = 2}, .current_lock_count = opens[i].locks};
+		struct vfs_default_durable_cookie cookie = {.id = fsp.file_id, .servicepath = "", .base_name = ""};
+		DATA_BLOB old = data_blob_null, new = data_blob_null;
+		NTSTATUS status;
+
+		CHECK(NDR_ERR_CODE_IS_SUCCESS(ndr_push_struct_blob(&old, frame, &cookie,
+			(ndr_push_flags_fn_t)ndr_push_vfs_default_durable_cookie)));
+		fsp.fsp_flags.delete_on_close = opens[i].delete_on_close;
+		disconnect_lease = opens[i].lease;
+		disconnect_kept = false;
+		status = vfs_default_durable_disconnect(&fsp, old, frame, &new);
+		printf("%s: %s\n", opens[i].what, disconnect_kept ? "kept" : "closed");
+		CHECK(disconnect_kept == opens[i].kept);
+		CHECK(NT_STATUS_EQUAL(status, disconnect_kept ? NT_STATUS_CANCELLED : NT_STATUS_NOT_SUPPORTED));
+	}
+	TALLOC_FREE(frame);
+	printf("PASS disconnect_leases\n");
+	return 0;
+}
+
+/*
  * A login that names a lost session whose smbd is stuck (patch 0074): from the
  * end of its authentication to its answer, cut from the patched
  * smb2_sesssetup.c (tests/samba/run.py stage), with the idle check from
@@ -1142,6 +1226,7 @@ int main(int argc, char **argv)
 	}
 	if (!strncmp(argv[1], "brlock_", 7)) return brlock_reconnect(argv[1]);
 	if (!strncmp(argv[1], "login_", 6)) return login_case(argv[1]);
+	if (!strcmp(argv[1], "disconnect_leases")) return disconnect_leases();
 	/* A v1 reconnect names no create GUID. */
 	if (strncmp(argv[1], "v1_", 3)) guid = &create_guid;
 	setup_logging(argv[0], DEBUG_STDERR);
