@@ -1,9 +1,9 @@
 """The host-side parts of tests/samba/durable_device.py: telling the smbd
 parent's forked scavenger from its client connections, judging a durable-v2
-grant, and the flows of the stopped+previous case around a session setup that
-is or is not answered, of the timemachine case around the timeout answers
-macOS accepts, and of the expiry case around a handle that outlives its grant
-or does not."""
+grant, and the flows of the stopped+previous, killed+previous and late-tree
+cases around what a server does with a login, of the timemachine case around the
+timeout answers macOS accepts, and of the expiry case around a handle that
+outlives its grant or does not."""
 from __future__ import annotations
 
 import contextlib
@@ -12,17 +12,20 @@ import io
 import logging
 import subprocess
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from tests.device_ps import ps_row
-from tests.samba import device_processes, durable_device, tdb_records
+from tests.samba import device_processes, durable_device, stall_clients, tdb_records
 from tests.samba.durable_device import (DURABLE_TIMEOUT_SECONDS, OLD_SMBD_EXIT_SECONDS,
                                         REFUSED_RECONNECT_SECONDS, REQUESTED_TIMEOUT_MSEC,
                                         STATUS_OBJECT_NAME_NOT_FOUND, _scavengers, serves_client)
 from tests.samba.links_device import Results
+from tests.samba.stall_clients import STATUS_PENDING, Reply
 
 HEADER = "USER     CMD          PID   FD MOUNT      INUM MODE         SZ|DV R/W"
 # Every child of the smbd parent inherits its listeners.
@@ -58,6 +61,37 @@ class ServesClientTest(unittest.TestCase):
 
     def test_a_process_that_exited_serves_no_client(self) -> None:
         self.assertFalse(serves_client(""))
+
+
+class PreviousSessionTest(unittest.TestCase):
+    def test_overlapping_threads_each_name_their_own_session(self) -> None:
+        # stall_clients.py plays two clients at once, each logged in for minutes.
+        import smbprotocol.session as session_module
+
+        def previous() -> int:
+            return session_module.SMB2SessionSetupRequest()["previous_session_id"].get_value()
+
+        seen: dict[int, list[int]] = {11: [], 22: []}
+        both_inside, first_left = threading.Barrier(2, timeout=60), threading.Event()
+
+        def client(session_id: int) -> None:
+            with durable_device._previous_session(session_id):
+                both_inside.wait()
+                seen[session_id].append(previous())
+                if session_id == 22:
+                    first_left.wait(60)
+                    seen[session_id].append(previous())
+            if session_id == 11:
+                first_left.set()
+            seen[session_id].append(previous())
+
+        threads = [threading.Thread(target=client, args=(session_id,)) for session_id in seen]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(120)
+        self.assertEqual(seen, {11: [11, 0], 22: [22, 22, 0]})
+        self.assertEqual(previous(), 0)
 
 
 class FakeDevice:
@@ -120,12 +154,18 @@ class ScavengersTest(unittest.TestCase):
 
 
 class StoppedDevice:
-    """The smbd parent gains child 3994 at the first connection; records the
-    signals sent to it."""
+    """The smbd parent has one child per connection still up, and records the
+    signals sent to them. A stopped one is resumed through sh()."""
 
     def __init__(self) -> None:
-        self.connected = False
+        self.children: list[int] = []
+        self.next_pid = 3994
         self.signals: list[str] = []
+
+    def fork(self) -> int:
+        self.children.append(self.next_pid)
+        self.next_pid += 1
+        return self.children[-1]
 
     def sh(self, command: str, *, check: bool = True) -> str:
         if command.startswith("kill "):
@@ -133,71 +173,309 @@ class StoppedDevice:
             return ""
         assert command == device_processes.COMMAND
         rows = [ps_row(146, "service", "service: role=manager", pgid=2), ps_row(457, "smbd", ppid=146)]
-        if self.connected:
-            rows.append(ps_row(3994, "smbd", ppid=457, pgid=457))
+        rows += [ps_row(pid, "smbd", ppid=457, pgid=457) for pid in self.children]
         return "\n".join(rows) + "\n"
 
 
+MAC, WINDOWS = "stopped-previous-mac.bin", "stopped-previous-windows.bin"
+
+
 class StoppedClient:
-    """DurableClient as stopped_previous_case uses it. The second connection
-    names the first session; `answer` is what its session setup does."""
+    """DurableClient as the cases of a stopped smbd use it: each connection has
+    a session of its own, numbered from 0x51."""
 
     PAYLOAD = b"durable payload stopped+previous\n"
+    # What a reconnect of an open whose smbd is still stopped does first.
+    waits = staticmethod(lambda: None)
 
-    def __init__(self, device: StoppedDevice, answer) -> None:
-        self.device, self.answer = device, answer
+    def __init__(self, device: StoppedDevice) -> None:
+        self.device = device
         self.conns: list[mock.Mock] = []
-        self.reconnects = 0
+        self.named: list[int] = []
+        self.reconnected: list[str] = []
 
-    def connect(self, previous=None):
-        if previous is not None:
-            self.answer(previous)
-        self.device.connected = True
-        conn = mock.Mock()
-        self.conns.append(conn)
-        return conn, mock.Mock(session_id=0x51), mock.Mock()
+    def connect(self, previous_session_id: int = 0):
+        self.device.fork()
+        self.conns.append(mock.Mock())
+        self.named.append(previous_session_id)
+        return self.conns[-1], mock.Mock(session_id=0x50 + len(self.conns)), mock.Mock()
 
     def open_durable(self, tree, path):
         return mock.Mock(file_id=b"id"), True
 
     def reconnect(self, tree, path, file_id):
-        self.reconnects += 1
+        name = path.rsplit("\\", 1)[-1]
+        self.reconnected.append(name)
+        if name == WINDOWS:
+            self.waits()
         return mock.Mock(read=mock.Mock(return_value=self.PAYLOAD))
 
 
+# What a server does with a login that names a session whose smbd is stopped:
+# what it sends (seconds, status), and whether the last answer comes before the
+# old smbd is resumed, after it, or not at all.
+PENDING_EVERY_50 = [Reply(50, STATUS_PENDING, 256), Reply(100, STATUS_PENDING, 0)]
+KEEPS_WAITING = ([*PENDING_EVERY_50, Reply(110, 0, 0)], "after")
+ANSWERS_AT_50 = ([Reply(50, 0, 256)], "before")
+ANSWERS_AT_100 = ([Reply(100, 0, 256)], "before")
+SILENT_UNTIL_CLOSED = ([Reply(110, 0, 256)], "after")
+NEVER_ANSWERS: tuple[list[Reply], str | None] = ([], None)
+# The sessions whose smbds stopped+previous stops.
+MAC_SESSION, WINDOWS_SESSION = 0x52, 0x53
+AS_BUILT = {(MAC_SESSION, durable_device.SMB_3_1_1): KEEPS_WAITING,
+            (MAC_SESSION, durable_device.SMB_3_0_2): ANSWERS_AT_100,
+            (WINDOWS_SESSION, durable_device.SMB_3_0_2): ANSWERS_AT_50}
+
+
+class PlayedLogin(durable_device.WaitingLogin):
+    """A WaitingLogin whose relay saw what `server` says for the session it
+    names and its dialect."""
+
+    server: dict[tuple[int, int], tuple[list[Reply], str | None]]
+    smbd_leaves = True
+    made: list[PlayedLogin]
+
+    def __init__(self, client, previous_session_id: int, dialect: int = durable_device.SMB_3_1_1) -> None:
+        self.device = client.device
+        self.pid = self.device.fork()
+        replies, self.when = self.server[previous_session_id, dialect]
+        self.tap = types.SimpleNamespace(replies=replies)
+        self.conn = self.tree = mock.Mock() if self.when else None
+        self.started = time.monotonic()
+        self.closed = False
+        self.made.append(self)
+
+    def finish(self, seconds: float) -> None:
+        self.finished = time.monotonic()
+
+    def answered_at(self) -> float | None:
+        return {None: None, "before": self.started - 1, "after": time.monotonic()}[self.when]
+
+    def hang_up(self) -> None:
+        if self.smbd_leaves:
+            self.device.children.remove(self.pid)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class ResumeWhenJoined:
+    """threading.Timer for a case that waits for its timer: no real time runs."""
+
+    def __init__(self, seconds: float, call) -> None:
+        self.call = call
+        StoppedClient.waits = staticmethod(self.join)
+
+    def start(self) -> None:
+        pass
+
+    def join(self) -> None:
+        call, self.call = self.call, lambda: None
+        call()
+
+    def cancel(self) -> None:
+        pass
+
+
 class StoppedPreviousTest(unittest.TestCase):
-    def run_case(self, answer) -> tuple[Results, StoppedDevice, StoppedClient]:
+    LEAVES = "stopped+previous: a waiting login's smbd ends once its client hangs up"
+    OLD_WINDOWS = "stopped+previous: a Windows 8.1 login is answered while the old smbd is stopped"
+    DEFERRED = "stopped+previous: its reconnect waits for the old smbd, then takes the open over"
+    OLD_MAC = "stopped+previous: an old Mac's login is answered later, while the old smbd is stopped"
+    NEW_MAC = "stopped+previous: a new Mac's login is kept waiting until the old smbd runs again"
+
+    def setUp(self) -> None:
+        self.addCleanup(setattr, StoppedClient, "waits", staticmethod(lambda: None))
+
+    def run_case(self, server=None, *, smbd_leaves: bool = True, defers: bool = True) -> tuple[list[str], StoppedClient]:
         device = StoppedDevice()
-        client = StoppedClient(device, answer)
+        client = StoppedClient(device)
+        if not defers:
+            client.waits = lambda: None
         results = Results()
+        logins: list[PlayedLogin] = []
+        login = type("Login", (PlayedLogin,), {"server": AS_BUILT | (server or {}), "smbd_leaves": smbd_leaves,
+                                               "made": logins})
+        said_mac: list[int] = []
         with mock.patch.object(durable_device, "DurableClient", lambda _device: client), \
-                mock.patch.object(durable_device, "OLD_SMBD_STOP_SECONDS", 0):
+                mock.patch.object(durable_device, "WaitingLogin", login), \
+                mock.patch.object(durable_device, "PREVIOUS_TICK_SECONDS", 0), \
+                mock.patch.object(stall_clients, "say_it_is_a_mac", lambda _tree: said_mac.append(len(client.conns))), \
+                mock.patch.object(durable_device, "threading", types.SimpleNamespace(Timer=ResumeWhenJoined)):
             durable_device.stopped_previous_case(results, device)
-        return results, device, client
-
-    def test_an_answered_session_setup_lets_the_reconnect_take_the_open_over(self) -> None:
-        results, device, client = self.run_case(lambda previous: self.assertEqual(previous, 0x51))
-
-        self.assertEqual(results.failed, [])
-        self.assertEqual(results.passed, 4)
-        self.assertEqual(client.reconnects, 1)
-        self.assertEqual(device.signals[0], "kill -STOP 3994")
-        self.assertIn("kill -CONT 3994", device.signals[1:])
+        # Only the first session says so; the one after it names that one.
+        self.assertEqual((said_mac, client.named), ([1], [0, 0x51, 0]))
+        self.assertEqual(device.signals[0], "kill -STOP 3995 3996")
+        self.assertIn("kill -CONT 3995 3996", device.signals[1:])
         for conn in client.conns:
-            conn.disconnect.assert_called()
+            conn.disconnect.assert_called_once_with(close=False)
+        self.assertEqual([login.closed for login in logins], [True] * 4)
+        self.assertEqual(results.passed + len(results.failed), 8 - (self.OLD_WINDOWS in results.failed)
+                         - (MAC not in client.reconnected))
+        return results.failed, client
 
-    def test_an_unanswered_session_setup_fails_its_check_and_lets_the_suite_go_on(self) -> None:
-        def times_out(previous) -> None:
-            raise TimeoutError("no session setup response")
+    def test_each_client_gets_the_wait_it_can_bear(self) -> None:
+        failed, client = self.run_case()
 
-        results, device, client = self.run_case(times_out)
+        self.assertEqual(failed, [])
+        self.assertEqual(client.reconnected, [WINDOWS, MAC])
 
-        self.assertEqual(results.failed, ["stopped+previous: the session setup is answered while the old smbd is stopped"])
-        self.assertEqual(results.passed, 2)
-        self.assertEqual(client.reconnects, 0)
-        # The old smbd is resumed and the first connection closed all the same.
-        self.assertIn("kill -CONT 3994", device.signals[1:])
-        client.conns[0].disconnect.assert_called()
+    def test_an_early_answer_fails_a_new_mac(self) -> None:
+        # Its tree connect or first open then waits for the same disk. The login
+        # that hangs up is made the same way: one that was never seen to wait
+        # proves nothing about the end of its smbd.
+        self.assertEqual(self.run_case({(MAC_SESSION, durable_device.SMB_3_1_1): ANSWERS_AT_50})[0],
+                         [self.LEAVES, self.NEW_MAC])
+
+    def test_silence_past_windows_limit_fails_a_new_mac(self) -> None:
+        self.assertEqual(self.run_case({(MAC_SESSION, durable_device.SMB_3_1_1): SILENT_UNTIL_CLOSED})[0],
+                         [self.LEAVES, self.NEW_MAC])
+
+    def test_an_old_mac_must_get_no_pending_and_an_answer_in_time(self) -> None:
+        for answer in (KEEPS_WAITING, SILENT_UNTIL_CLOSED):
+            self.assertEqual(self.run_case({(MAC_SESSION, durable_device.SMB_3_0_2): answer})[0], [self.OLD_MAC])
+
+    def test_an_old_mac_the_server_took_for_windows_fails(self) -> None:
+        # The mark of its first session did not reach the next login.
+        self.assertEqual(self.run_case({(MAC_SESSION, durable_device.SMB_3_0_2): ANSWERS_AT_50})[0], [self.OLD_MAC])
+
+    def test_an_old_windows_pc_kept_waiting_like_a_mac_fails(self) -> None:
+        failed, client = self.run_case({(WINDOWS_SESSION, durable_device.SMB_3_0_2): ANSWERS_AT_100})
+
+        self.assertEqual(failed, [self.OLD_WINDOWS])
+        self.assertEqual(client.reconnected, [MAC])
+
+    def test_a_reconnect_that_did_not_wait_for_the_old_smbd_fails(self) -> None:
+        self.assertEqual(self.run_case(defers=False)[0], [self.DEFERRED])
+
+    def test_logins_that_are_never_answered_fail_and_let_the_suite_go_on(self) -> None:
+        failed, client = self.run_case(dict.fromkeys(AS_BUILT, NEVER_ANSWERS))
+
+        self.assertEqual(failed, [self.LEAVES, self.OLD_WINDOWS, self.OLD_MAC, self.NEW_MAC])
+        self.assertEqual(client.reconnected, [])
+
+    def test_an_smbd_that_outlives_its_client_fails(self) -> None:
+        self.assertEqual(self.run_case(smbd_leaves=False)[0], [self.LEAVES])
+
+
+class KilledPreviousTest(unittest.TestCase):
+    def run_case(self, *, waits: bool, goes_on: bool) -> Results:
+        device = StoppedDevice()
+        client = StoppedClient(device)
+        results = Results()
+
+        class Login:
+            def __init__(self, _client, previous_session_id: int) -> None:
+                assert previous_session_id == 0x51
+                self.tree = None
+
+            def finish(self, seconds: float) -> None:
+                if not waits or (goes_on and "kill -KILL 3994" in device.signals):
+                    self.tree = mock.Mock()
+
+            def answered_at(self) -> float | None:
+                return None if self.tree is None else 1.0
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(durable_device, "DurableClient", lambda _device: client), \
+                mock.patch.object(durable_device, "WaitingLogin", Login):
+            durable_device.killed_previous_case(results, device)
+        self.assertEqual(device.signals[:2], ["kill -STOP 3994", "kill -KILL 3994"])
+        return results
+
+    def test_the_login_goes_on_when_the_smbd_it_waits_for_dies(self) -> None:
+        self.assertEqual(self.run_case(waits=True, goes_on=True).failed, [])
+
+    def test_a_login_that_does_not_notice_fails(self) -> None:
+        self.assertEqual(self.run_case(waits=True, goes_on=False).failed,
+                         ["killed+previous: the login goes on once that smbd is killed"])
+
+    def test_a_login_that_never_waited_proves_nothing(self) -> None:
+        self.assertEqual(self.run_case(waits=False, goes_on=True).failed,
+                         ["killed+previous: the login waits for the stopped smbd"])
+
+
+class SimulatedTime:
+    """The time module for a case that only waits."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        assert seconds >= 0
+        self.now += seconds
+
+
+class IdleCheckedConn:
+    """A connection to an smbd that looks for a tree every 60 s and ends the
+    connection if there is none, unless `spares` says to leave it this time."""
+
+    def __init__(self, clock: SimulatedTime, spares) -> None:
+        self.clock, self.spares, self.made = clock, spares, clock.now
+        self.login = self.tree = None
+        self._t_worker = types.SimpleNamespace(is_alive=self.up)
+        self.disconnect = mock.Mock()
+
+    def up(self) -> bool:
+        checks = int((self.clock.now - self.made) // 60)
+        for check in (self.made + 60 * n for n in range(1, checks + 1)):
+            has_tree = self.tree is not None and self.tree <= check
+            if not has_tree and not self.spares(self.login, check):
+                return False
+        return True
+
+
+class LateTreeTest(unittest.TestCase):
+    SPARED = "late-tree: a check between the login and its first tree connect spares the connection"
+    ENDED = "late-tree: the next check ends a connection that still has no tree"
+
+    def run_case(self, spares) -> Results:
+        clock = SimulatedTime()
+        conns: list[IdleCheckedConn] = []
+
+        class Client:
+            def __init__(self, _device) -> None:
+                pass
+
+            def negotiate(self):
+                conns.append(IdleCheckedConn(clock, spares))
+                return conns[-1]
+
+            def login(self, conn):
+                assert conn.up()
+                conn.login = clock.now
+                return conn
+
+            def connect_tree(self, conn):
+                if not conn.up():
+                    raise ConnectionError("the server closed the connection")
+                conn.tree = clock.now
+                return mock.Mock()
+
+        results = Results()
+        with mock.patch.object(durable_device, "DurableClient", Client), \
+                mock.patch.object(durable_device, "time", clock):
+            durable_device.late_tree_case(results, mock.Mock())
+        self.assertEqual(len(conns), 2)
+        for conn in conns:
+            conn.disconnect.assert_called_once_with(close=False)
+        return results
+
+    def test_one_check_after_a_login_is_skipped(self) -> None:
+        results = self.run_case(lambda login, check: login is not None and check - 60 <= login < check)
+
+        self.assertEqual((results.passed, results.failed), (2, []))
+
+    def test_a_server_that_spares_nobody_fails(self) -> None:
+        self.assertEqual(self.run_case(lambda login, check: False).failed, [self.SPARED, self.ENDED])
+
+    def test_a_server_that_keeps_idle_connections_for_good_fails(self) -> None:
+        self.assertEqual(self.run_case(lambda login, check: True).failed, [self.ENDED])
 
 
 class SMB2CreateDurableHandleResponseV2(dict):

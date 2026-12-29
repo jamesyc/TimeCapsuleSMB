@@ -1,50 +1,358 @@
+diff --git a/source3/librpc/idl/smbXsrv.idl b/source3/librpc/idl/smbXsrv.idl
+--- a/source3/librpc/idl/smbXsrv.idl
++++ b/source3/librpc/idl/smbXsrv.idl
+@@ -249,6 +249,11 @@ interface smbXsrv
+ 		auth_session_info			*auth_session_info;
+ 		uint16					connection_dialect;
+ 		GUID					client_guid;
++		/*
++		 * The client sent an "AAPL" create context, as only
++		 * Apple's do.
++		 */
++		boolean8				apple_client;
+ 		smbXsrv_signing_flags			signing_flags;
+ 		uint16					signing_algo;
+ 		smbXsrv_encryption_flags		encryption_flags;
+diff --git a/source3/smbd/globals.h b/source3/smbd/globals.h
+--- a/source3/smbd/globals.h
++++ b/source3/smbd/globals.h
+@@ -251,6 +251,7 @@ NTSTATUS smbd_smb2_send_lease_break(struct smbXsrv_client *client,
+ NTSTATUS smbd_smb2_request_pending_queue(struct smbd_smb2_request *req,
+ 					 struct tevent_req *subreq,
+ 					 uint32_t defer_time);
++void smbd_smb2_request_send_pending(struct smbd_smb2_request *req);
+ 
+ struct smb_request *smbd_smb2_fake_smb_request(struct smbd_smb2_request *req,
+ 					       struct files_struct *fsp);
+@@ -826,6 +827,9 @@ struct smbd_server_connection {
+ 	struct pthreadpool_tevent *pool;
+ 
+ 	struct smbXsrv_client *client;
++
++	/* A login was answered since deadtime_fn() last ran. */
++	bool login_answered;
+ };
+ 
+ extern struct smbXsrv_client *global_smbXsrv_client;
+diff --git a/source3/smbd/smb2_create.c b/source3/smbd/smb2_create.c
+--- a/source3/smbd/smb2_create.c
++++ b/source3/smbd/smb2_create.c
+@@ -23,6 +23,7 @@
+ #include "printing.h"
+ #include "smbd/smbd.h"
+ #include "smbd/globals.h"
++#include "source3/smbd/smbXsrv_session.h"
+ #include "smbd/smbXsrv_open.h"
+ #include "smbd/scavenger.h"
+ #include "../libcli/smb/smb_common.h"
+@@ -1029,6 +1030,19 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
+ 		return tevent_req_post(req, state->ev);
+ 	}
+ 
++	if (!smb2req->session->global->apple_client &&
++	    smb2_create_blob_find(&in_context_blobs,
++				  SMB2_CREATE_TAG_AAPL) != NULL)
++	{
++		/*
++		 * For smb2srv_session_close_previous_check(). Before the open
++		 * touches the disk, which may be what holds this smbd up. If it
++		 * cannot be stored, only a later login's wait is shorter.
++		 */
++		smb2req->session->global->apple_client = true;
++		(void)smbXsrv_session_update(smb2req->session);
++	}
++
+ 	if (IS_IPC(smb1req->conn)) {
+ 		const char *pipe_name = in_name;
+ 
+diff --git a/source3/smbd/smb2_process.c b/source3/smbd/smb2_process.c
+--- a/source3/smbd/smb2_process.c
++++ b/source3/smbd/smb2_process.c
+@@ -1610,6 +1610,26 @@ static bool deadtime_fn(const struct timeval *now, void *private_data)
+ {
+ 	struct smbd_server_connection *sconn =
+ 		(struct smbd_server_connection *)private_data;
++	struct smbXsrv_connection *xconn = NULL;
++	bool login_answered = sconn->login_answered;
++
++	sconn->login_answered = false;
++
++	if (sconn->client != NULL) {
++		xconn = sconn->client->connections;
++	}
++
++	/*
++	 * A login that waits for the client's previous session to close can
++	 * take longer than this check's interval, and has no tree yet. Nor has
++	 * one that was just answered: its client gets until the next check to
++	 * connect one.
++	 */
++	if (conn_num_open(sconn) == 0 && xconn != NULL &&
++	    NT_STATUS_IS_OK(xconn->transport.status) &&
++	    (login_answered || xconn->smb2.requests != NULL)) {
++		return True;
++	}
+ 
+ 	if ((conn_num_open(sconn) == 0)
+ 	    || (conn_idle_all(sconn, now->tv_sec))) {
+diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
+--- a/source3/smbd/smb2_server.c
++++ b/source3/smbd/smb2_server.c
+@@ -1004,8 +1004,14 @@ static void smb2_set_operation_credit(struct smbXsrv_connection *xconn,
+ 			 * Windows 2012 RC1 starts to grant
+ 			 * additional credits
+ 			 * with a successful session setup
++			 *
++			 * One that waits for the client's previous session
++			 * gets them with its STATUS_PENDING, as the final
++			 * response grants none then: old macOS clients went
++			 * on as if it had.
+ 			 */
+-			if (NT_STATUS_IS_OK(out_status)) {
++			if (NT_STATUS_IS_OK(out_status) ||
++			    NT_STATUS_EQUAL(out_status, NT_STATUS_PENDING)) {
+ 				additional_max = xconn->smb2.credits.max;
+ 			}
+ 			break;
+@@ -2494,6 +2500,15 @@ static void smbd_smb2_request_pending_timer(struct tevent_context *ev,
+ 	}
+ }
+ 
++/*
++ * Send an interim STATUS_PENDING now, for a request that is not part of a
++ * compound. Repeating it is fine: only the first one grants credits.
++ */
++void smbd_smb2_request_send_pending(struct smbd_smb2_request *req)
++{
++	smbd_smb2_request_pending_timer(NULL, NULL, timeval_zero(), req);
++}
++
+ static NTSTATUS smbd_smb2_request_process_cancel(struct smbd_smb2_request *req)
+ {
+ 	struct smbXsrv_connection *xconn = req->xconn;
 diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
 --- a/source3/smbd/smb2_sesssetup.c
 +++ b/source3/smbd/smb2_sesssetup.c
-@@ -928,6 +928,16 @@ auth:
+@@ -694,6 +694,7 @@ struct smbd_smb2_session_setup_state {
+ 	uint16_t out_session_flags;
+ 	DATA_BLOB out_security_buffer;
+ 	uint64_t out_session_id;
++	unsigned previous_ticks;
+ };
+ 
+ static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq);
+@@ -928,6 +929,168 @@ auth:
  	return req;
  }
  
 +/*
-+ * How long a session setup that names a previous session waits for the old
-+ * smbd to close it before answering anyway: macOS gives a session setup 60
-+ * seconds, and an smbd that cannot run its event loop (a long HFS close, a
-+ * wait for a lock) would otherwise keep the client from connecting at all.
-+ * The old smbd closes the session when it runs again, and a durable reconnect
-+ * that arrives meanwhile is deferred until the open is released (patch 0024).
++ * A client that reconnects names its lost session in the session setup that
++ * completes its login, and the answer waits until that session's smbd has
++ * closed it. That smbd can be stuck for minutes, in a call on a disk that has
++ * stopped answering or waiting for a lock. The wait is this machine; a tick is
++ * TC_PREVIOUS_TICK_SECONDS:
++ *
++ *   state      event                                next
++ *   silent     the old session closed, or its       answered
++ *              smbd died
++ *   silent     a tick                               announced (SMB 3.1.1),
++ *                                                   silent (older)
++ *   announced  a tick                               announced, once more
++ *   announced  the old session closed, or its       answered
++ *              smbd died
++ *   any        the client's last tick               answered
++ *   any        a tick that finds the client gone    ended, so that its smbd
++ *                                                   can exit
++ *
++ * To announce is to send an interim STATUS_PENDING. How long each client waits
++ * for its login decides its last tick (tc_previous_next()):
++ *
++ *   client                 gives up after                      last tick
++ *   macOS 11.3 and later   120 seconds without an answer;      600 seconds
++ *   (SMB 3.1.1)            each STATUS_PENDING starts them
++ *                          again. Its whole reconnect may
++ *                          take 600
++ *   macOS before that      120 seconds                         100 seconds
++ *   (SMB 3.0.2 or older)
++ *   Windows 10 and later   60 seconds, or 240 in all once it   150 seconds
++ *   (SMB 3.1.1)            got a STATUS_PENDING
++ *   Windows 8.1 and older  60 seconds                          50 seconds
++ *   Linux                  180 seconds in all, whatever it     150 seconds, or
++ *                          got meanwhile                       50 (SMB 3.0.2
++ *                                                              or older)
++ *
++ * A Mac is kept waiting for as long as it can, because an earlier answer does
++ * not help it: its next requests need the same disk, it gives them 35 to 45
++ * seconds, and it drops the mount when one fails. Windows and Linux log in
++ * again by themselves, so they are answered before they give up. That helps
++ * them only with a share on another disk: asking for the stuck one holds up the
++ * new smbd too. A Mac is known by the create context "AAPL", which only Apple's
++ * clients send: with the first open on a share, also after a reconnect.
++ * smbd_smb2_create_send() notes it in the session's record for the next login's
++ * smb2srv_session_close_previous_check(). Any other Mac waits like Windows.
++ *
++ * Samba sends no other session setup an interim answer (see
++ * smbd_smb2_request_process_sesssetup()): old macOS clients miscounted their
++ * credits after one. Those offer nothing newer than SMB 3.0.2, so only SMB
++ * 3.1.1 gets one, and it grants what a completed session setup does
++ * (smb2_set_operation_credit()).
++ *
++ * A client answered on its last tick reconnects its durable opens, which patch
++ * 0024 defers until the old smbd releases them.
 + */
-+#define TC_CLOSE_PREVIOUS_SECONDS 50
++#define TC_PREVIOUS_TICK_SECONDS 50
++
++enum tc_previous_state {
++	TC_PREVIOUS_SILENT,
++	TC_PREVIOUS_ANNOUNCED,
++	TC_PREVIOUS_ANSWERED,
++	TC_PREVIOUS_ENDED,
++};
++
++/* The state after a tick; the first one is 1. */
++static enum tc_previous_state tc_previous_next(unsigned tick,
++					       bool gone,
++					       bool announce,
++					       bool apple_client)
++{
++	unsigned last;
++
++	if (apple_client) {
++		last = announce ? 12 : 2;
++	} else {
++		last = announce ? 3 : 1;
++	}
++
++	if (gone) {
++		return TC_PREVIOUS_ENDED;
++	}
++	if (tick >= last) {
++		return TC_PREVIOUS_ANSWERED;
++	}
++	return announce ? TC_PREVIOUS_ANNOUNCED : TC_PREVIOUS_SILENT;
++}
++
++static void smbd_smb2_session_setup_previous_tick(struct tevent_context *ev,
++						  struct tevent_timer *te,
++						  struct timeval now,
++						  void *private_data);
++
++/* Wait for the next tick, or for the end of subreq, however that ends. */
++static void smbd_smb2_session_setup_previous_wait(struct tevent_context *ev,
++						  struct tevent_req *subreq)
++{
++	struct tevent_req *req =
++		tevent_req_callback_data(subreq,
++		struct tevent_req);
++	struct tevent_timer *te = NULL;
++
++	te = tevent_add_timer(ev, subreq,
++			      timeval_current_ofs(TC_PREVIOUS_TICK_SECONDS, 0),
++			      smbd_smb2_session_setup_previous_tick, subreq);
++	tevent_req_nomem(te, req);
++}
++
++static void smbd_smb2_session_setup_previous_tick(struct tevent_context *ev,
++						  struct tevent_timer *te,
++						  struct timeval now,
++						  void *private_data)
++{
++	struct tevent_req *subreq =
++		talloc_get_type_abort(private_data,
++		struct tevent_req);
++	struct tevent_req *req =
++		tevent_req_callback_data(subreq,
++		struct tevent_req);
++	struct smbd_smb2_session_setup_state *state =
++		tevent_req_data(req,
++		struct smbd_smb2_session_setup_state);
++	struct smbXsrv_connection *xconn = state->smb2req->xconn;
++	/* In a compound request only the last one may get an interim answer. */
++	bool announce = xconn->protocol >= PROTOCOL_SMB3_11 &&
++		state->smb2req->in.vector_count == 1 + SMBD_SMB2_NUM_IOV_PER_REQ;
++	bool gone = !NT_STATUS_IS_OK(xconn->transport.status);
++	/* A connection that is gone took the new session along. */
++	bool apple_client = !gone && state->session->global->apple_client;
++	enum tc_previous_state next;
++
++	TALLOC_FREE(te);
++
++	state->previous_ticks += 1;
++	next = tc_previous_next(state->previous_ticks, gone, announce,
++				apple_client);
++
++	DBG_ERR("previous session %#" PRIx64 " not closed after %u seconds; "
++		"%s%s\n",
++		state->in_previous_session_id,
++		state->previous_ticks * TC_PREVIOUS_TICK_SECONDS,
++		next == TC_PREVIOUS_ENDED ? "the client is gone" :
++		next == TC_PREVIOUS_ANSWERED ? "answering" : "waiting",
++		apple_client ? " (a Mac)" : "");
++
++	switch (next) {
++	case TC_PREVIOUS_ENDED:
++		TALLOC_FREE(subreq);
++		tevent_req_nterror(req, NT_STATUS_USER_SESSION_DELETED);
++		return;
++	case TC_PREVIOUS_ANSWERED:
++		TALLOC_FREE(subreq);
++		smbd_smb2_session_setup_auth_return(req);
++		return;
++	case TC_PREVIOUS_ANNOUNCED:
++		smbd_smb2_request_send_pending(state->smb2req);
++		break;
++	case TC_PREVIOUS_SILENT:
++		break;
++	}
++	smbd_smb2_session_setup_previous_wait(ev, subreq);
++}
 +
  static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
  {
  	struct tevent_req *req =
-@@ -975,6 +985,11 @@ static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
- 		if (tevent_req_nomem(subreq, req)) {
- 			return;
- 		}
-+		if (!tevent_req_set_endtime(subreq, state->ev,
-+				timeval_current_ofs(TC_CLOSE_PREVIOUS_SECONDS, 0))) {
-+			tevent_req_oom(req);
-+			return;
-+		}
+@@ -978,6 +1141,7 @@ static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
  		tevent_req_set_callback(subreq,
  					smbd_smb2_session_setup_previous_done,
  					req);
-@@ -993,6 +1008,17 @@ static void smbd_smb2_session_setup_previous_done(struct tevent_req *subreq)
- 
- 	status = smb2srv_session_close_previous_recv(subreq);
- 	TALLOC_FREE(subreq);
-+	if (NT_STATUS_EQUAL(status, NT_STATUS_IO_TIMEOUT)) {
-+		struct smbd_smb2_session_setup_state *state =
-+			tevent_req_data(req,
-+			struct smbd_smb2_session_setup_state);
-+
-+		DBG_ERR("previous session %#" PRIx64 " not closed "
-+			"after %d seconds; answering\n",
-+			state->in_previous_session_id,
-+			TC_CLOSE_PREVIOUS_SECONDS);
-+		status = NT_STATUS_OK;
-+	}
- 	if (tevent_req_nterror(req, status)) {
++		smbd_smb2_session_setup_previous_wait(state->ev, subreq);
  		return;
  	}
+ 
+@@ -1007,6 +1171,8 @@ static void smbd_smb2_session_setup_auth_return(struct tevent_req *req)
+ 		struct smbd_smb2_session_setup_state);
+ 	NTSTATUS status;
+ 
++	state->smb2req->sconn->login_answered = true;
++
+ 	if (state->in_flags & SMB2_SESSION_FLAG_BINDING) {
+ 		status = smbd_smb2_bind_auth_return(state->session,
+ 						    &state->auth,
+diff --git a/source3/smbd/smbXsrv_session.c b/source3/smbd/smbXsrv_session.c
+--- a/source3/smbd/smbXsrv_session.c
++++ b/source3/smbd/smbXsrv_session.c
+@@ -1110,6 +1110,25 @@ static void smb2srv_session_close_previous_check(struct tevent_req *req)
+ 		return;
+ 	}
+ 
++	if (global->apple_client) {
++		struct smbXsrv_session *current = NULL;
++		struct timeval now = timeval_current();
++
++		/*
++		 * The login that waits is a Mac's, too. Its session is stored
++		 * with this once it is answered, so that the next login knows
++		 * as well, even if this one is lost before the Mac could say
++		 * so again.
++		 */
++		smb2srv_session_lookup_conn(conn,
++					    state->current_session_id,
++					    timeval_to_nttime(&now),
++					    &current);
++		if (current != NULL) {
++			current->global->apple_client = true;
++		}
++	}
++
+ 	/*
+ 	 * If the record changed, but we are not happy with the change yet,
+ 	 * we better remove ourself from the waiter list

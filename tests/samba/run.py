@@ -52,6 +52,7 @@ DURABLE_CASES = (
     "cleanup_file_id", "cleanup_zero_file_id",
     "brlock_reconnect", "brlock_reconnect_dropped", "brlock_reconnect_foreign",
     "brlock_reconnect_foreign_first",
+    "login_waits", "login_released", "login_client_gone", "login_without_timer", "login_idle",
 )
 
 STREAM_CASES = ("hfs_windows_boundary", "charset_types", "root_delete", "nested_delete", "extent_delete", "missing_primary",
@@ -161,6 +162,17 @@ def stage(source: Path) -> None:
         cut(brlock, "bool brl_reconnect_disconnected(", "void brl_drop_reconnected("),
         cut(brlock, "struct share_mode_do_locked_brl_state {", "static void share_mode_do_locked_brl_fn("),
     )) + "\n")
+    # A login's wait for the session it names (patch 0074), with the state it
+    # keeps, and the idle check that must leave it alone.
+    setup = (source / "source3/smbd/smb2_sesssetup.c").read_text()
+    start = setup.index("struct smbd_smb2_session_setup_state {")
+    (modules / "tc_login_wait.inc").write_text(
+        setup[start:setup.index("static struct tevent_req *smbd_smb2_session_setup_send(", start)]
+        + cut(setup, "#define TC_PREVIOUS_TICK_SECONDS",
+              "static void smbd_smb2_session_setup_auth_return(struct tevent_req *req)\n{") + "\n")
+    process = (source / "source3/smbd/smb2_process.c").read_text()
+    head = "static bool deadtime_fn("
+    (modules / "tc_deadtime.inc").write_text(cut(process, head, head) + "\n")
     # Exercise the real descendant rename and its per-file bookkeeping.
     reply = (source / "source3/smbd/smb2_reply.c").read_text()
     (modules / "tc_rename_open_files.inc").write_text(
@@ -405,25 +417,56 @@ def check_stock_sections(source: Path, patches: Path = ROOT / "build/patches/sam
         subprocess.run(["git", "-C", str(source), "reset", "-q"], check=True)
 
 
+# configure's options for a host build, apart from which binaries it links.
+HOST_OPTIONS = (
+    *("--without-" + item for item in (
+        "ad-dc", "ads", "ldap", "acl-support", "pam", "json", "libarchive", "winbind",
+        "quotas", "utmp", "automount", "dmapi", "gettext", "syslog", "ldb-lmdb")),
+    *("--disable-" + item for item in (
+        "python", "pthread", "pthreadpool", "tdb-mutex-locking", "cups", "iprint", "avahi")),
+    "--bundled-libraries=ALL", "--with-shared-modules=!vfs_snapper")
+DEVICE_VFS_MODULES = ("catia", "fruit", "streams_xattr", "acl_xattr", "xattr_tdb", "aio_fork")
+
+
+def apply_series(source: Path) -> None:
+    subprocess.run(["sh", "-c", '. "$1"; patch_apply_series Samba "$2" "$3"', "sh",
+                    str(ROOT / "build/_patch_helpers.sh"),
+                    str(ROOT / "build/patches/samba4x/series"), str(source)], check=True)
+
+
 def build_host(url: str, ref: str, source: Path, jobs: int, env: dict[str, str]) -> None:
     subprocess.run(["git", "clone", "--depth", "1", "--branch", ref,
                     url, str(source)], check=True)
     check_stock_sections(source)
-    subprocess.run(["sh", "-c", '. "$1"; patch_apply_series Samba "$2" "$3"', "sh",
-                    str(ROOT / "build/_patch_helpers.sh"),
-                    str(ROOT / "build/patches/samba4x/series"), str(source)], check=True)
+    apply_series(source)
     stage(source)
-    options = ["--without-" + item for item in (
-        "ad-dc", "ads", "ldap", "acl-support", "pam", "json", "libarchive", "winbind",
-        "quotas", "utmp", "automount", "dmapi", "gettext", "syslog", "ldb-lmdb")]
-    options += ["--disable-" + item for item in (
-        "python", "pthread", "pthreadpool", "tdb-mutex-locking", "cups", "iprint", "avahi")]
-    options += ["--bundled-libraries=ALL", "--with-shared-modules=!vfs_snapper",
-                "--nonshared-binary=" + ",".join(BUILD_TARGETS)]
+    options = [*HOST_OPTIONS, "--nonshared-binary=" + ",".join(BUILD_TARGETS)]
     subprocess.run(["./configure", *options], cwd=source, env=env, check=True)
     host_flags(source)
     subprocess.run([sys.executable, "buildtools/bin/waf", "build", "-j" + str(jobs),
                     "--targets=" + ",".join(BUILD_TARGETS)], cwd=source, env=env, check=True)
+
+
+def build_smbd(url: str, ref: str, source: Path, jobs: int, env: dict[str, str]) -> Path:
+    """One smbd with the whole patch series and the device's VFS modules linked
+    in, to serve real clients (tests/samba/stall_clients.py). build_host()'s
+    keeps them as shared modules, whose second copy of Samba's libraries
+    cannot serve a share."""
+    subprocess.run(["git", "clone", "--depth", "1", "--branch", ref, url, str(source)], check=True)
+    apply_series(source)
+    options = [*HOST_OPTIONS, "--with-static-modules=" + ",".join("vfs_" + name for name in DEVICE_VFS_MODULES),
+               "--nonshared-binary=" + SMBD_TARGET]
+    subprocess.run(["./configure", *options], cwd=source, env=env, check=True)
+    host_flags(source)
+    subprocess.run([sys.executable, "buildtools/bin/waf", "build", "-j" + str(jobs), "--targets=" + SMBD_TARGET],
+                   cwd=source, env=env, check=True)
+    return source / "bin/default/source3" / SMBD_TARGET
+
+
+def smbd(work: Path, jobs: int) -> None:
+    work.mkdir(parents=True, exist_ok=False)
+    env = dict(os.environ, PYTHONHASHSEED="1", PYTHON=sys.executable)
+    shutil.copy2(build_smbd(*samba_source(), work / "source", jobs, env), work / "smbd")
 
 
 def build_stock(url: str, ref: str, source: Path, jobs: int, env: dict[str, str],
@@ -469,9 +512,11 @@ def main() -> None:
                          help="build without running drivers; run them separately with the run subcommand")
     command.add_argument("--tree-cache", type=Path,
                          help="keep the build here and reuse it while its inputs are unchanged")
-    command = commands.add_parser("stock", help="build sections 1 and 2 alone with --enable-developer")
-    command.add_argument("--work", required=True, type=Path)
-    command.add_argument("--jobs", default=2, type=int)
+    for name, text in (("stock", "build sections 1 and 2 alone with --enable-developer"),
+                       ("smbd", "build WORK/smbd, one binary with the device's modules, for stall_clients")):
+        command = commands.add_parser(name, help=text)
+        command.add_argument("--work", required=True, type=Path)
+        command.add_argument("--jobs", default=2, type=int)
     args = parser.parse_args()
     if args.command == "stage":
         stage(args.source.resolve())
@@ -479,6 +524,8 @@ def main() -> None:
         run_tests(args.source.resolve(), args.cross_exec)
     elif args.command == "stock":
         stock(args.work.resolve(), args.jobs)
+    elif args.command == "smbd":
+        smbd(args.work.resolve(), args.jobs)
     else:
         host(args.work.resolve(), args.jobs, args.sanitizers,
              args.tree_cache.resolve() if args.tree_cache else None,

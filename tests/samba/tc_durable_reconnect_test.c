@@ -690,6 +690,427 @@ static int rename_descendants(const char *which)
 	return 0;
 }
 
+/*
+ * A login that names a lost session whose smbd is stuck (patch 0074): from the
+ * end of its authentication to its answer, cut from the patched
+ * smb2_sesssetup.c (tests/samba/run.py stage), with the idle check from
+ * smb2_process.c that runs beside it. The clock is simulated, one second at a
+ * time. This stays the last cut: it replaces tevent_add_timer for good.
+ */
+#include "../auth/gensec/gensec.h"
+#include "lib/util/tevent_ntstatus.h"
+
+struct login_timer {
+	tevent_timer_handler_t handler;
+	void *private_data;
+	time_t due;
+};
+static struct login_timer *login_timer;
+static time_t login_clock;
+static bool login_no_memory, login_trees_idle;
+static struct tevent_req *login_previous;
+static NTSTATUS login_previous_status;
+
+static struct {
+	struct smbXsrv_session_global session_global;
+	struct smbXsrv_session session;
+	struct smbXsrv_session_auth auth;
+	struct smbXsrv_client client;
+	struct smbXsrv_connection xconn;
+	struct smbd_server_connection sconn;
+	struct smbd_smb2_request smb2req;
+	struct smbd_smb2_session_setup_state *state;
+	/* What the client saw. */
+	time_t last_reply, first_silence, later_silence;
+	unsigned pendings, answers;
+	NTSTATUS status;
+	bool done;
+	/* What the idle check did. */
+	unsigned shutdowns;
+} login;
+
+static int login_timer_gone(struct login_timer *timer)
+{
+	CHECK(login_timer == timer);
+	login_timer = NULL;
+	return 0;
+}
+
+static struct tevent_timer *login_add_timer(struct tevent_context *ev, TALLOC_CTX *mem_ctx,
+	struct timeval due, tevent_timer_handler_t handler, void *private_data)
+{
+	(void)ev;
+	if (login_no_memory) return NULL;
+	CHECK(login_timer == NULL);
+	login_timer = talloc(mem_ctx, struct login_timer);
+	CHECK(login_timer != NULL);
+	*login_timer = (struct login_timer){handler, private_data, due.tv_sec};
+	talloc_set_destructor(login_timer, login_timer_gone);
+	return (struct tevent_timer *)login_timer;
+}
+
+static struct timeval login_time_ofs(uint32_t secs, uint32_t usecs)
+{
+	return (struct timeval){.tv_sec = login_clock + secs, .tv_usec = usecs};
+}
+
+static void login_reply(void)
+{
+	time_t silence = login_clock - login.last_reply;
+
+	if (login.pendings == 0) login.first_silence = silence;
+	else login.later_silence = MAX(login.later_silence, silence);
+	login.last_reply = login_clock;
+}
+
+static void login_send_pending(struct smbd_smb2_request *req)
+{
+	CHECK(req == &login.smb2req && !login.done);
+	login_reply();
+	login.pendings++;
+}
+
+static NTSTATUS login_gensec_recv(struct tevent_req *req, TALLOC_CTX *mem_ctx, DATA_BLOB *out)
+{
+	(void)req; (void)mem_ctx; (void)out;
+	return NT_STATUS_OK;
+}
+
+static NTSTATUS login_session_info(struct gensec_security *gensec, TALLOC_CTX *mem_ctx,
+	struct auth_session_info **info)
+{
+	(void)gensec;
+	*info = talloc_zero(mem_ctx, struct auth_session_info);
+	CHECK(*info != NULL);
+	return NT_STATUS_OK;
+}
+
+struct login_request { uint8_t dummy; };
+
+static struct tevent_req *login_previous_send(TALLOC_CTX *mem_ctx, struct tevent_context *ev,
+	struct smbXsrv_connection *conn, struct auth_session_info *info, uint64_t previous, uint64_t current)
+{
+	struct login_request *state = NULL;
+
+	(void)ev;
+	CHECK(conn == &login.xconn && info != NULL && previous == 0x1234 && current == 0x5678);
+	login_previous = tevent_req_create(mem_ctx, &state, struct login_request);
+	CHECK(login_previous != NULL);
+	return login_previous;
+}
+
+static NTSTATUS login_previous_recv(struct tevent_req *req)
+{
+	CHECK(req == login_previous);
+	return login_previous_status;
+}
+
+static NTSTATUS smbd_smb2_auth_generic_return(struct smbXsrv_session *session, struct smbXsrv_session_auth **auth,
+	struct smbd_smb2_request *smb2req, uint8_t security_mode, struct auth_session_info *info,
+	uint16_t *flags, uint64_t *id)
+{
+	(void)auth; (void)security_mode; (void)flags; (void)id;
+	CHECK(session == &login.session && smb2req == &login.smb2req && info != NULL);
+	login.answers++;
+	return NT_STATUS_OK;
+}
+
+/* A new session's login neither binds a channel nor authenticates again. */
+static NTSTATUS login_unexpected(void)
+{
+	CHECK(!"a new session's login took another's path");
+	return NT_STATUS_INTERNAL_ERROR;
+}
+
+static NTSTATUS login_messaging_send(struct messaging_context *ctx, struct server_id id, uint32_t type,
+	const DATA_BLOB *data)
+{
+	(void)ctx; (void)data;
+	CHECK(type == MSG_SHUTDOWN && id.pid == current_process(ctx).pid);
+	login.shutdowns++;
+	return NT_STATUS_OK;
+}
+
+static bool login_all_idle(struct smbd_server_connection *sconn, time_t now)
+{
+	(void)sconn; (void)now;
+	return login_trees_idle;
+}
+
+#undef become_root
+#undef unbecome_root
+#undef tevent_add_timer
+#define become_root() do { } while (0)
+#define unbecome_root() do { } while (0)
+#define tevent_add_timer login_add_timer
+#define timeval_current_ofs login_time_ofs
+#define gensec_update_recv login_gensec_recv
+#define gensec_session_info login_session_info
+#define smb2srv_session_close_previous_send login_previous_send
+#define smb2srv_session_close_previous_recv login_previous_recv
+#define smbd_smb2_request_send_pending login_send_pending
+#define smbd_smb2_bind_auth_return(...) login_unexpected()
+#define smbd_smb2_reauth_generic_return(...) login_unexpected()
+#define messaging_send login_messaging_send
+#define messaging_server_id current_process
+#define conn_idle_all login_all_idle
+#include "tc_login_wait.inc"
+#include "tc_deadtime.inc"
+#undef messaging_send
+#undef messaging_server_id
+#undef conn_idle_all
+
+/* As the real caller does, this frees the request: a use of it, or of its
+ * state, after the answer fails under ASan. */
+static void login_finished(struct tevent_req *req)
+{
+	CHECK(!login.done);
+	login.status = tevent_req_simple_recv_ntstatus(req);
+	login.done = true;
+	login_reply();
+	login.xconn.smb2.requests = NULL;
+	TALLOC_FREE(req);
+}
+
+/* The client's last authentication message, one of `requests` compounded ones,
+ * is in and was right; it names a previous session unless `previous` is 0. */
+static void login_start(TALLOC_CTX *mem_ctx, enum protocol_types protocol, bool apple, unsigned requests,
+	uint64_t previous)
+{
+	struct smbd_smb2_session_setup_state *state = NULL;
+	struct login_request *gensec = NULL;
+	struct tevent_req *req = NULL, *subreq = NULL;
+
+	ZERO_STRUCT(login);
+	login_previous = NULL;
+	login_previous_status = NT_STATUS_OK;
+	login.last_reply = login_clock;
+	login.session_global.session_wire_id = 0x5678;
+	login.session_global.apple_client = apple;
+	login.session.global = &login.session_global;
+	login.client.connections = &login.xconn;
+	login.xconn.client = &login.client;
+	login.xconn.protocol = protocol;
+	login.xconn.transport.status = NT_STATUS_OK;
+	login.xconn.smb2.requests = &login.smb2req;
+	login.sconn.client = &login.client;
+	login.smb2req.sconn = &login.sconn;
+	login.smb2req.xconn = &login.xconn;
+	login.smb2req.in.vector_count = 1 + requests * SMBD_SMB2_NUM_IOV_PER_REQ;
+
+	req = tevent_req_create(mem_ctx, &state, struct smbd_smb2_session_setup_state);
+	CHECK(req != NULL);
+	tevent_req_set_callback(req, login_finished, NULL);
+	state->smb2req = &login.smb2req;
+	state->session = &login.session;
+	state->auth = &login.auth;
+	state->in_previous_session_id = previous;
+	login.state = state;
+	subreq = tevent_req_create(state, &gensec, struct login_request);
+	CHECK(subreq != NULL);
+	tevent_req_set_callback(subreq, smbd_smb2_session_setup_gensec_done, req);
+	tevent_req_done(subreq);
+}
+
+/* Whether smbd keeps the connection at its regular check. */
+static bool login_idle_check(void)
+{
+	struct timeval now = login_time_ofs(0, 0);
+	unsigned before = login.shutdowns;
+	bool kept = deadtime_fn(&now, &login.sconn);
+
+	CHECK(login.shutdowns == before + (kept ? 0 : 1));
+	return kept;
+}
+
+static void login_second(void)
+{
+	struct login_timer *timer = login_timer;
+
+	login_clock++;
+	if (timer != NULL && timer->due <= login_clock) {
+		timer->handler(NULL, (struct tevent_timer *)timer, login_time_ofs(0, 0), timer->private_data);
+	}
+}
+
+static void login_seconds(unsigned seconds)
+{
+	while (seconds-- > 0) login_second();
+}
+
+/* The same with smbd's check, every IDLE_CLOSED_TIMEOUT seconds. */
+static bool login_second_checked(void)
+{
+	login_second();
+	return login_clock % IDLE_CLOSED_TIMEOUT != 0 || login_idle_check();
+}
+
+/*
+ * No old smbd ever lets go here. How long each client waits for an answer, in
+ * seconds: for the first one, for the next after a STATUS_PENDING, and in all.
+ * smbd cannot tell Windows from Linux, so the one that gives up first `decides`
+ * how long both wait: as long as it can, to a tick.
+ */
+static void login_waits(TALLOC_CTX *mem_ctx)
+{
+	static const struct {
+		const char *name;
+		enum protocol_types protocol;
+		bool apple;
+		unsigned requests;
+		time_t first, later, all;
+		bool decides;
+	} clients[] = {
+		{"macOS 11.3 and later", PROTOCOL_SMB3_11, true, 1, 120, 120, 600, true},
+		{"macOS before that", PROTOCOL_SMB3_02, true, 1, 120, 0, 120, true},
+		{"Windows 10 and later", PROTOCOL_SMB3_11, false, 1, 60, 240, 240, false},
+		{"Linux", PROTOCOL_SMB3_11, false, 1, 180, 180, 180, true},
+		{"Windows 8.1", PROTOCOL_SMB3_02, false, 1, 60, 0, 60, true},
+		{"Windows 7", PROTOCOL_SMB2_10, false, 1, 60, 0, 60, true},
+		/* Only the last request of a compound may get STATUS_PENDING. */
+		{"a Mac's compound", PROTOCOL_SMB3_11, true, 2, 120, 0, 120, true},
+		{"another client's compound", PROTOCOL_SMB3_11, false, 2, 60, 0, 60, true},
+	};
+	size_t i;
+	time_t phase, began, took;
+
+	for (i = 0; i < ARRAY_SIZE(clients); i++) {
+		/* smbd's check can fall anywhere in the wait. */
+		for (phase = 0; phase < IDLE_CLOSED_TIMEOUT; phase++) {
+			login_clock = began = phase;
+			login_start(mem_ctx, clients[i].protocol, clients[i].apple, clients[i].requests, 0x1234);
+			while (!login.done && login_clock - began <= clients[i].all) {
+				CHECK(login_second_checked());
+			}
+			took = login_clock - began;
+			if (phase == 0) {
+				printf("%s: %u STATUS_PENDING, answered after %u s\n",
+				       clients[i].name, login.pendings, (unsigned)took);
+			}
+			CHECK(login.done && NT_STATUS_IS_OK(login.status) && login.answers == 1);
+			CHECK(login.first_silence <= clients[i].first);
+			CHECK(login.later_silence <= clients[i].later);
+			CHECK(took <= clients[i].all);
+			CHECK(!clients[i].decides || took + TC_PREVIOUS_TICK_SECONDS > clients[i].all);
+			/* Old macOS miscounts its credits after one. */
+			CHECK((login.pendings != 0) ==
+			      (clients[i].protocol >= PROTOCOL_SMB3_11 && clients[i].requests == 1));
+			CHECK(login_timer == NULL);
+			/* A client that connects no share is then closed, but has
+			 * had a minute to do it. */
+			began = login_clock;
+			while (login_second_checked()) {
+				CHECK(login_clock - began < 2 * IDLE_CLOSED_TIMEOUT);
+			}
+			CHECK(login_clock - began >= IDLE_CLOSED_TIMEOUT);
+		}
+	}
+}
+
+/* The old session closes, before the first tick or between two. */
+static void login_released(TALLOC_CTX *mem_ctx)
+{
+	unsigned after;
+
+	for (after = 10; after <= 130; after += 60) {
+		login_start(mem_ctx, PROTOCOL_SMB3_11, true, 1, 0x1234);
+		login_seconds(after);
+		CHECK(!login.done && login.pendings == after / TC_PREVIOUS_TICK_SECONDS);
+		tevent_req_done(login_previous);
+		CHECK(login.done && NT_STATUS_IS_OK(login.status) && login.answers == 1);
+		CHECK(login_timer == NULL);
+
+		/* It could not be closed: the login fails with it. */
+		login_start(mem_ctx, PROTOCOL_SMB3_11, true, 1, 0x1234);
+		login_seconds(after);
+		login_previous_status = NT_STATUS_NO_MEMORY;
+		tevent_req_done(login_previous);
+		CHECK(login.done && NT_STATUS_EQUAL(login.status, NT_STATUS_NO_MEMORY) && login.answers == 0);
+		CHECK(login_timer == NULL);
+	}
+	/* A first login, or one that names its own session, waits for nothing. */
+	for (after = 0; after < 2; after++) {
+		login_start(mem_ctx, PROTOCOL_SMB3_11, true, 1, after ? 0x5678 : 0);
+		CHECK(login.done && NT_STATUS_IS_OK(login.status) && login.answers == 1);
+		CHECK(login_previous == NULL && login_timer == NULL && login.pendings == 0);
+	}
+}
+
+/* The client hangs up: its smbd must not stay for the rest of the wait. */
+static void login_client_gone(TALLOC_CTX *mem_ctx)
+{
+	unsigned apple;
+
+	for (apple = 0; apple < 2; apple++) {
+		login_start(mem_ctx, PROTOCOL_SMB3_11, apple != 0, 1, 0x1234);
+		login_seconds(TC_PREVIOUS_TICK_SECONDS + 1);
+		CHECK(!login.done && login.pendings == 1 && login_idle_check());
+		login.xconn.transport.status = NT_STATUS_CONNECTION_RESET;
+		/* The connection took the new session along. */
+		login.state->session = NULL;
+		CHECK(!login_idle_check());
+		login_seconds(TC_PREVIOUS_TICK_SECONDS);
+		CHECK(login.done && NT_STATUS_EQUAL(login.status, NT_STATUS_USER_SESSION_DELETED));
+		CHECK(login.pendings == 1 && login.answers == 0 && login_timer == NULL);
+	}
+}
+
+/* Without its timer a wait has no end, so the login fails instead. */
+static void login_without_timer(TALLOC_CTX *mem_ctx)
+{
+	unsigned ticks;
+
+	for (ticks = 0; ticks < 2; ticks++) {
+		login_no_memory = ticks == 0;
+		login_start(mem_ctx, PROTOCOL_SMB3_11, true, 1, 0x1234);
+		login_no_memory = true;
+		login_seconds(ticks * TC_PREVIOUS_TICK_SECONDS);
+		login_no_memory = false;
+		CHECK(login.done && NT_STATUS_EQUAL(login.status, NT_STATUS_NO_MEMORY));
+		CHECK(login.answers == 0 && login_timer == NULL);
+	}
+}
+
+/* Apart from such a login, smbd's check decides as upstream's. */
+static void login_idle(TALLOC_CTX *mem_ctx)
+{
+	(void)mem_ctx;
+	/* No share and nothing asked: closed, also before SMB2 starts. */
+	ZERO_STRUCT(login);
+	CHECK(!login_idle_check());
+	login.sconn.client = &login.client;
+	CHECK(!login_idle_check());
+	login.client.connections = &login.xconn;
+	CHECK(!login_idle_check());
+	/* With a share, only its use counts. */
+	login.sconn.num_connections = 1;
+	CHECK(login_idle_check());
+	login_trees_idle = true;
+	login.xconn.smb2.requests = &login.smb2req;
+	login.sconn.login_answered = true;
+	CHECK(!login_idle_check());
+}
+
+static int login_case(const char *name)
+{
+	TALLOC_CTX *frame = talloc_stackframe();
+
+	setup_logging(name, DEBUG_STDERR);
+	/* The wait logs each tick; login_waits has thousands. */
+	debuglevel_set(-1);
+	if (!strcmp(name, "login_waits")) login_waits(frame);
+	else if (!strcmp(name, "login_released")) login_released(frame);
+	else if (!strcmp(name, "login_client_gone")) login_client_gone(frame);
+	else if (!strcmp(name, "login_without_timer")) login_without_timer(frame);
+	else {
+		CHECK(!strcmp(name, "login_idle"));
+		login_idle(frame);
+	}
+	TALLOC_FREE(frame);
+	printf("PASS %s\n", name);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	TALLOC_CTX *frame = talloc_stackframe();
@@ -720,6 +1141,7 @@ int main(int argc, char **argv)
 		return rescan_case(argv[1]);
 	}
 	if (!strncmp(argv[1], "brlock_", 7)) return brlock_reconnect(argv[1]);
+	if (!strncmp(argv[1], "login_", 6)) return login_case(argv[1]);
 	/* A v1 reconnect names no create GUID. */
 	if (strncmp(argv[1], "v1_", 3)) guid = &create_guid;
 	setup_logging(argv[0], DEBUG_STDERR);

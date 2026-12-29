@@ -143,6 +143,14 @@ class Samba4XBuildScriptTests(unittest.TestCase):
                        "#ifndef SCAVENGER_HELLO_TIMEOUT_SECONDS\n#endif\n\nstatic bool scavenger_wait_hello(void)\n{\n}\n\n"
                        "static bool scavenger_cleanup(const struct scavenger_message *msg)\n{\n}\n\n"
                        "struct scavenger_rescan_rec {\n};\n\nstatic size_t scavenger_rescan(void)\n{\n}\n")
+        # A login's wait for the session it names, and the idle check beside it.
+        self.make_file(src_dir / "source3/smbd/smb2_sesssetup.c",
+                       "struct smbd_smb2_session_setup_state {\n};\n\n"
+                       "static struct tevent_req *smbd_smb2_session_setup_send(void)\n{\n}\n\n"
+                       "#define TC_PREVIOUS_TICK_SECONDS 50\n\n"
+                       "static void smbd_smb2_session_setup_auth_return(struct tevent_req *req)\n{\n}\n")
+        with (src_dir / "source3/smbd/smb2_process.c").open("a") as stream:
+            stream.write("\nstatic bool deadtime_fn(void)\n{\n}\n")
         # The durable driver also compiles the production rename helpers.
         self.make_file(src_dir / "source3/smbd/smb2_reply.c",
                        "static void rename_open_files(void)\n{\n}\n\n"

@@ -89,7 +89,13 @@ stores and frees the lock record, with brlock.c's own record format: the
 handle's disconnected lock is taken over; taken over and given up again when a
 later step fails (`brl_drop_reconnected()`); or, with another open's lock before
 or after the handle's own, the reconnect fails without freeing the record twice
-and stores nothing.
+and stores nothing. The `login_*` cases run the end of a session setup on a
+simulated clock: its wait for the session it names (0074) while that session's
+smbd never lets go, beside smbd's 60-second idle check. Each kind of client must
+get its STATUS_PENDINGs and its answer within its own limits, and wait as long
+as those allow; the wait must also end with the old session, with the client, and
+when there is no memory for its timer. `stall_clients.py` and
+`durable_device.py` check the same with real processes.
 
 Storage reload cases compile the production connection code and the unchanged
 parent/worker callback bodies from the source being built. They check revoked
@@ -396,10 +402,23 @@ connection's open is refused with OBJECT_NAME_NOT_FOUND once 0024's 90 s
 deferral runs out (the case checks the full wait too, as an immediate refusal
 has the same status) unless the new session names the old one;
 `half-open+reset` resets the old connection after 15 s (past the old 10 s
-limit), which must then take the open over. `stopped+previous` names the old
-session from a new one while the old smbd is stopped for 70 s: 0074 must answer
-the session setup within macOS's 60 s (it waits 50 s for the old session), and
-the reconnect must wait until the old smbd is resumed, then take the open over.
+limit), which must then take the open over. `stopped+previous` stops two
+old smbds for 130 s, as ones stuck on the disk are, a Mac's and another client's,
+while four clients name their sessions in new logins. 0074 gives each kind of
+client the wait it can bear. A Mac's SMB 3.1.1 login must be kept waiting, with
+STATUS_PENDING within the limits Windows documents, until its old smbd runs again,
+and then take the open over at once. An old Mac's SMB 3.0.2 login must be answered
+after 100 s, inside macOS's 120, and without STATUS_PENDING. Windows 8.1's must be
+answered after 50 s, inside Windows' 60, and its reconnect must then wait for the
+old smbd (0024) and take the open over. The fourth client hangs up after its first
+STATUS_PENDING, and its smbd must end although the old ones are still stopped. Only the session before the
+Mac's stopped one sent Apple's create context, so smbd must also pass that on from
+session to session. `killed+previous`
+kills the old smbd while a login waits for it; the login must go on within
+seconds (0089). `late-tree` logs in 45 s after connecting and connects its first
+tree 30 s later: smbd's 60 s check for connections without a tree falls between
+the two and must spare it (0074), while one that never connects a tree must be
+ended by the second check.
 A durable-v2 request is granted the timeout it asks for, at most 300 s, and
 60 s when it asks for none, since macOS's Time Machine setting fails on any
 other answer; every handle still lives 300 s. `timemachine` asks for the
@@ -748,6 +767,41 @@ after any change to rsync's staging, once
 with the disk-root option on and once off (set live, as AGENTS.md
 describes).
 
+`stall_clients.py` needs no device. It answers what each kind of client does
+when the disk under smbd stops answering: the old smbd stays blocked in it with
+the client's files open, and the client's next login has to wait for that smbd.
+A Linux build of the patched smbd (`tests.samba.run smbd`, built first unless
+`--smbd` names one) serves a share in a Docker container of its own per case,
+with `stall_disk.c` preloaded, so the share's disk can be frozen under every
+smbd at once. This Mac's SMB client (with and without the `timemachine` mount
+option) and the Linux kernel's then work through the stall, and must end with
+their open file written, a folder listed and a new file made. A Time Machine
+mount only writes and looks a file up: macOS gives such a mount up, whatever the
+server does, when a request it cannot repeat was in flight. No old Mac or
+Windows PC is involved: for those a login is played and its answers are held
+against their published limits (`RULES`), so a pass there means the server
+stayed inside the limits, not that such a client was seen to work.
+
+Last, the disk stops for good (`--dead`, 11 minutes; also part of a run without
+options). Only played clients meet that: each login must be answered at the time
+0074 sets for its client, 600 s for a new Mac, 150 for Windows 10 and later and
+for Linux, 100 for an old Mac and 50 for Windows 8.1, and the clients that are
+still there must then get to a share on another disk. They ask for that share
+only. A real Linux client with both shares mounted asks for the stuck one too,
+which holds up its new smbd, and gets neither back. A case that cannot start its
+server is a failure.
+
+```sh
+.venv/bin/python -m tests.samba.stall_clients
+.venv/bin/python -m tests.samba.stall_clients --smbd FILE --stall 150 --client timemachine
+.venv/bin/python -m tests.samba.stall_clients --smbd FILE --dead
+```
+
+0074 decides these: it keeps the login waiting until the old smbd has closed the
+session, or until the client is about to give up. For a Mac an earlier answer
+fails the longer stalls: the share step then waits for the same disk under
+shorter limits. Its comment in `smb2_sesssetup.c` lists the limits of each client.
+
 ## Test tiers and tooling
 
 AGENTS.md ("Test tiers") defines a quick tier (every iteration, about 25
@@ -765,7 +819,9 @@ tier), `srvsvc_device.py`, in the full tier also `durable_device.py` and
 missing from `smbtorture/known_failures.txt`. Every `*_device.py` tool runs on a Mac against
 a device and needs that device's lock row; `cut_device.py` is the one
 `check.py` does not run, since it mounts the share on the Mac itself, through
-its own proxy: run it by hand after a change to 0072. On a device that serves several
+its own proxy: run it by hand after a change to 0072. `stall_clients.py`
+is not in either tier: run it by hand after a change to 0074 or to anything a
+login waits for. On a device that serves several
 shares, `--share6 NAME` or `--share4le NAME` picks the share those suites
 test; the drivers and `swap_smbd.py` need no share and use the disk the
 runtime runs smbd from. `locks.py` claims and releases

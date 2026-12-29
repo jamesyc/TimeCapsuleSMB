@@ -1064,8 +1064,11 @@ def deploy_checksum(root,rsync=False,disk='dk2'):
 def name_payload(root,volume):
     """The config of an install that put the same binaries on this volume."""
     config=root/'config'
-    config.write_text(re.sub('TC_PAYLOAD_DISK=.*',f"TC_PAYLOAD_DISK={'internal' if volume=='dk2' else 'usb'}",
+    # Replaced atomically: the manager may read it at any moment, and half a
+    # config names no volume, which stops Samba and rsync.
+    (root/'config.new').write_text(re.sub('TC_PAYLOAD_DISK=.*',f"TC_PAYLOAD_DISK={'internal' if volume=='dk2' else 'usb'}",
         re.sub('TC_PAYLOAD_VOLUME=.*',f'TC_PAYLOAD_VOLUME={VOLUMES.get(volume,volume)}',config.read_text())))
+    os.replace(root/'config.new',config)
 
 
 def install_on_usb(root):
@@ -2424,15 +2427,17 @@ def test_rsync_modules_follow_the_shares_and_the_running_rsync_keeps_serving(man
 def test_a_new_copy_of_rsync_restarts_the_running_one(manager):
     # Unlike new modules, a new copy of rsync, here from the payload's new
     # disk, reaches clients only through a restart: rsync_prepare kept the old
-    # copy running while the new one was written.
-    root,start,events,wait,inventory,volumes=manager
+    # copy running while the new one was written. The old disk stays: were it
+    # gone before the manager read the new config, rsync would stop with it and
+    # the new copy would find none running.
+    root,start,events,wait,_,_=manager
     deploy_checksum(root,rsync=True)
     shutil.copytree(root/'dk2/.samba4',root/'dk3/.samba4')
     process=start()
     rows=wait(lambda rows:rsync_starts(rows) and serving(rows),40)
     old=rsync_starts(rows)[0]
     count=len(rsync_deliveries(root))
-    inventory(volumes[1:]);name_payload(root,'dk3');(root/'mounts').write_text(f'{root}/dk3 dk3 1\n')
+    name_payload(root,'dk3')
     process.send_signal(signal.SIGHUP)
     rows=wait(lambda rows:len(rsync_starts(rows))==2,40)
     assert rsync_deliveries(root)[count:]==['rsync delivered: restart']

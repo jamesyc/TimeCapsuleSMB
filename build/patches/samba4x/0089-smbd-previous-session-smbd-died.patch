@@ -1,0 +1,18 @@
+diff --git a/source3/smbd/smbXsrv_session.c b/source3/smbd/smbXsrv_session.c
+--- a/source3/smbd/smbXsrv_session.c
++++ b/source3/smbd/smbXsrv_session.c
+@@ -1131,9 +1131,13 @@ static void smb2srv_session_close_previous_check(struct tevent_req *req)
+ 			dbwrap_watched_watch_add_instance(state->db_rec);
+ 	}
+ 
++	/*
++	 * An smbd that dies does not touch its record, so watch it as well:
++	 * smbXsrv_session_global_verify_record() then finds the record free.
++	 */
+ 	subreq = dbwrap_watched_watch_send(state, state->ev, state->db_rec,
+ 					   state->watch_instance,
+-					   (struct server_id){0});
++					   global->channels[0].server_id);
+ 	if (tevent_req_nomem(subreq, req)) {
+ 		return;
+ 	}

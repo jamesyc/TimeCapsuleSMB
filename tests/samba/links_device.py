@@ -64,7 +64,7 @@ class Results:
         self.skipped.append(name)
         print(f"SKIP {name}: {reason}", flush=True)
 
-    def check(self, name: str, fn) -> None:
+    def check(self, name: str, fn) -> bool:
         try:
             ok = fn()
             detail = ""
@@ -76,6 +76,7 @@ class Results:
         else:
             self.failed.append(name)
             print(f"FAIL {name}{': ' + detail if detail else ''}", flush=True)
+        return bool(ok)
 
 
 class Remote:

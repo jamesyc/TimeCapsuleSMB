@@ -79,7 +79,7 @@ static void a_kill_not_sent_is_logged_when_it_is(void) {
     const struct tc_process_info p[] = {proc(904, 1, 904, TC_PROC_RSYNC), proc(903, 1, 903, TC_PROC_SMBD)};
     rows(p, 2);
     assert(tc_stopper_step(&s, &table, &OURS, 0, out, &blocked) == 2);
-    /* A TERM sent marks nothing. */
+    /* A TERM sent does not count as the SIGKILL. */
     tc_stopper_sent(&s, &out[0]);
     assert(tc_stopper_step(&s, &table, &OURS, TC_STALE_KILL_MS, out, &blocked) == 2);
     assert(out[0].sig == SIGKILL && out[0].first_kill && out[1].sig == SIGKILL && out[1].first_kill);
@@ -88,9 +88,27 @@ static void a_kill_not_sent_is_logged_when_it_is(void) {
     assert(tc_stopper_step(&s, &table, &OURS, TC_STALE_KILL_MS + 1000, out, &blocked) == 2);
     assert(out[0].pid == 904 && out[0].first_kill && out[1].pid == 903 && !out[1].first_kill);
     /* A target already gone from the table is ignored. */
-    const struct tc_stop_signal gone = {999, 999, TC_PROC_RSYNC, SIGKILL, 1, TC_STALE_KILL_MS};
+    const struct tc_stop_signal gone = {.pid = 999, .group = 999, .role = TC_PROC_RSYNC, .sig = SIGKILL};
     tc_stopper_sent(&s, &gone);
-    assert(s.count == 2 && !s.entries[0].killed && s.entries[1].killed);
+    assert(s.count == 2 && s.entries[0].sent == SIGTERM && s.entries[1].sent == SIGKILL);
+}
+static void the_first_signal_is_the_first_one_sent(void) {
+    /* The manager counts a stuck release at its first signal. Two audits can
+     * fall in one millisecond, and one can skip the signal it was given. */
+    struct tc_stopper s = {0};
+    struct tc_process_info p = proc(277, 181, 16, TC_PROC_STUCK_RELEASE);
+    rows(&p, 1);
+    assert(tc_stopper_step(&s, &table, &OURS, 5, out, &blocked) == 1 && out[0].first);
+    /* Skipped: whenever the next one goes, it is the first. */
+    assert(tc_stopper_step(&s, &table, &OURS, 1000, out, &blocked) == 1 && out[0].first);
+    tc_stopper_sent(&s, &out[0]);
+    assert(tc_stopper_step(&s, &table, &OURS, 1000, out, &blocked) == 1 && out[0].sig == SIGTERM && !out[0].first);
+    assert(tc_stopper_step(&s, &table, &OURS, 5 + TC_STALE_KILL_MS, out, &blocked) == 1);
+    assert(out[0].sig == SIGKILL && !out[0].first && out[0].first_kill);
+    /* Another process with its PID is counted on its own. */
+    p.born += 1;
+    rows(&p, 1);
+    assert(tc_stopper_step(&s, &table, &OURS, 5 + TC_STALE_KILL_MS, out, &blocked) == 1 && out[0].first);
 }
 static void foreign_telemetry_is_killed_after_its_grace(void) {
     /* Another generation's telemetry daemon holds nothing worth draining:
@@ -145,6 +163,7 @@ int main(void) {
     each_role_blocks_its_own();
     term_then_kill_logged_once();
     a_kill_not_sent_is_logged_when_it_is();
+    the_first_signal_is_the_first_one_sent();
     foreign_telemetry_is_killed_after_its_grace();
     a_stuck_release_is_stopped_and_blocks_nothing();
     reused_pid_is_a_new_target();
