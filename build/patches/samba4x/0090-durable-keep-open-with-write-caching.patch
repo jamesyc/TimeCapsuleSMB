@@ -1,0 +1,22 @@
+diff --git a/source3/smbd/durable.c b/source3/smbd/durable.c
+--- a/source3/smbd/durable.c
++++ b/source3/smbd/durable.c
+@@ -227,7 +227,17 @@ NTSTATUS vfs_default_durable_disconnect(struct files_struct *fsp,
+ 		goto do_close;
+ 	}
+ 
+-	if ((fsp_lease_type(fsp) & SMB2_LEASE_HANDLE) == 0) {
++	/*
++	 * MS-SMB2 3.3.7.1 asks for handle caching. An open loses that as soon
++	 * as another client's open of the file is refused, but keeps its write
++	 * caching, which alone shows that no other client has the data open.
++	 * macOS cannot open a file again that it opened with O_EXLOCK or
++	 * O_SHLOCK, and gives up a whole Time Machine mount for one, so keep
++	 * such an open too. The next open of the data still gets the file.
++	 */
++	if ((fsp_lease_type(fsp) &
++	     (SMB2_LEASE_HANDLE | SMB2_LEASE_WRITE)) == 0)
++	{
+ 		return NT_STATUS_NOT_SUPPORTED;
+ 	}
+ 

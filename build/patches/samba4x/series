@@ -558,6 +558,20 @@
 # once more after any login was answered, or a check due just then ends it before
 # its tree connect is read.
 0074-smbd-session-close-previous-timeout.patch|keep a login waiting for the previous session as long as its client does
+# macOS cannot open a file again that it opened with O_EXLOCK or O_SHLOCK: if
+# such an open does not survive a lost connection, the file is lost, and on a
+# Time Machine mount the whole reconnect with it. Time Machine holds a
+# sparsebundle's "lock" file open so for the whole backup. MS-SMB2 3.3.7.1, and
+# so upstream, lets a durable open survive only while its lease has handle
+# caching, and that goes as soon as another client's open of the file is
+# refused; one attempt to read it is enough. Let an open with write caching
+# survive as well. Only such a refusal leaves an open with that alone, and it
+# shows that no other client has the file's data open: every open granted to
+# one breaks it first, unless it is for attributes only, and a rename or delete
+# needs more. As with handle caching, the next open of the data takes the file
+# from an open whose client is gone, whose reconnect is then refused. An open
+# left with read caching only is still closed.
+0090-durable-keep-open-with-write-caching.patch|keep a lost connection's durable open while it has write caching
 
 # 7. Apple firmware coexistence.
 # Samba shares the disks with Apple's own servers and follows the firmware's
