@@ -1,17 +1,18 @@
 diff --git a/source3/lib/dumpcore.c b/source3/lib/dumpcore.c
 --- a/source3/lib/dumpcore.c
 +++ b/source3/lib/dumpcore.c
-@@ -56,11 +56,26 @@ static char *get_default_corepath(const char *logbase, const char *progname)
+@@ -56,11 +56,27 @@ static char *get_default_corepath(const char *logbase, const char *progname)
  		return NULL;
  	}
  
 +#ifdef TC_SAMBA4X_APPLIANCE
 +	/*
-+	 * The logs live on the device's HFS, which reports a directory root
-+	 * created as owned by uid 4294967295, and the firmware has no chown:
-+	 * the strict owner check would leave smbd with no core path. The
-+	 * non-strict create still asks mkdir for 0700 but skips the owner and
-+	 * mode checks on an existing directory.
++	 * The cores go beside the log, which is on the device's HFS with debug
++	 * logging on and in RAM otherwise. HFS reports a directory root created
++	 * as owned by uid 4294967295, and the firmware has no chown: the strict
++	 * owner check would leave smbd with no core path. The non-strict create
++	 * still asks mkdir for 0700 but skips the owner and mode checks on an
++	 * existing directory.
 +	 */
 +	if (!directory_create_or_exist(tmp_corepath, mode)) {
 +		DEBUG(0, ("Failed to create %s with mode 0%o\n",

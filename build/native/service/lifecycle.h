@@ -50,14 +50,13 @@
  * changes nothing. */
 
 /* How long a started smbd or rsync first has to bind its listeners, and how
- * long a lost one is waited for. smbd writes its log to the data disk as it
- * starts, and on an HFS volume with under about 2 GiB free each new block
- * takes 10 s (2 TB, NetBSD 4) to 29 s (4 TB, NetBSD 6), apparently a scan of
- * the whole allocation bitmap. A start with debug logging off allocates one
- * or two blocks; one with it on took 31-49 s on that 2 TB disk. Deploy and
- * Activate wait 200 s and doctor 180 s for smbd, so keep this below both: a
- * fresh manager starts with no count, and only later starts get the longer
- * windows. */
+ * long a lost one is waited for. With debug logging on, smbd writes its log to
+ * the data disk as it starts, and on an HFS volume with under about 2 GiB free
+ * each new block takes 10 s (2 TB, NetBSD 4) to 29 s (4 TB, NetBSD 6),
+ * apparently a scan of the whole allocation bitmap: such a start took 31-49 s
+ * on that 2 TB disk. With it off the log is in RAM. Deploy and Activate wait
+ * 200 s and doctor 180 s for smbd, so keep this below both: a fresh manager
+ * starts with no count, and only later starts get the longer windows. */
 #ifndef TC_ROLE_READY_MS
 #define TC_ROLE_READY_MS 120000
 #endif

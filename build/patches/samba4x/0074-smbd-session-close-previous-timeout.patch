@@ -133,7 +133,17 @@ diff --git a/source3/smbd/smb2_server.c b/source3/smbd/smb2_server.c
 diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
 --- a/source3/smbd/smb2_sesssetup.c
 +++ b/source3/smbd/smb2_sesssetup.c
-@@ -694,6 +694,7 @@ struct smbd_smb2_session_setup_state {
+@@ -118,6 +118,9 @@ NTSTATUS smbd_smb2_request_process_sesssetup(struct smbd_smb2_request *smb2req)
+ 	 * Even after 90 seconds a Windows Server doesn't return
+ 	 * STATUS_PENDING if using NTLMSSP against a non reachable
+ 	 * trusted domain.
++	 *
++	 * Only a login that waits for the client's previous session
++	 * may send one: see TC_PREVIOUS_TICK_SECONDS.
+ 	 */
+ 	return smbd_smb2_request_pending_queue(smb2req, subreq, 0);
+ }
+@@ -694,6 +697,7 @@ struct smbd_smb2_session_setup_state {
  	uint16_t out_session_flags;
  	DATA_BLOB out_security_buffer;
  	uint64_t out_session_id;
@@ -141,7 +151,7 @@ diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
  };
  
  static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq);
-@@ -928,6 +929,168 @@ auth:
+@@ -928,6 +932,167 @@ auth:
  	return req;
  }
  
@@ -161,7 +171,7 @@ diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
 + *   announced  the old session closed, or its       answered
 + *              smbd died
 + *   any        the client's last tick               answered
-+ *   any        a tick that finds the client gone    ended, so that its smbd
++ *   any        any of these, with the client gone   ended, so that its smbd
 + *                                                   can exit
 + *
 + * To announce is to send an interim STATUS_PENDING. How long each client waits
@@ -271,8 +281,7 @@ diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
 +	bool announce = xconn->protocol >= PROTOCOL_SMB3_11 &&
 +		state->smb2req->in.vector_count == 1 + SMBD_SMB2_NUM_IOV_PER_REQ;
 +	bool gone = !NT_STATUS_IS_OK(xconn->transport.status);
-+	/* A connection that is gone took the new session along. */
-+	bool apple_client = !gone && state->session->global->apple_client;
++	bool apple_client = state->session->global->apple_client;
 +	enum tc_previous_state next;
 +
 +	TALLOC_FREE(te);
@@ -310,7 +319,7 @@ diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
  static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
  {
  	struct tevent_req *req =
-@@ -978,6 +1141,7 @@ static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
+@@ -978,6 +1143,7 @@ static void smbd_smb2_session_setup_gensec_done(struct tevent_req *subreq)
  		tevent_req_set_callback(subreq,
  					smbd_smb2_session_setup_previous_done,
  					req);
@@ -318,7 +327,34 @@ diff --git a/source3/smbd/smb2_sesssetup.c b/source3/smbd/smb2_sesssetup.c
  		return;
  	}
  
-@@ -1007,6 +1171,8 @@ static void smbd_smb2_session_setup_auth_return(struct tevent_req *req)
+@@ -989,6 +1155,9 @@ static void smbd_smb2_session_setup_previous_done(struct tevent_req *subreq)
+ 	struct tevent_req *req =
+ 		tevent_req_callback_data(subreq,
+ 		struct tevent_req);
++	struct smbd_smb2_session_setup_state *state =
++		tevent_req_data(req,
++		struct smbd_smb2_session_setup_state);
+ 	NTSTATUS status;
+ 
+ 	status = smb2srv_session_close_previous_recv(subreq);
+@@ -997,6 +1166,16 @@ static void smbd_smb2_session_setup_previous_done(struct tevent_req *subreq)
+ 		return;
+ 	}
+ 
++	if (!NT_STATUS_IS_OK(state->smb2req->xconn->transport.status)) {
++		/*
++		 * The end of its connection has deleted the new session, which
++		 * is freed once this request is. An answer would bring it back
++		 * for a client that is gone.
++		 */
++		tevent_req_nterror(req, NT_STATUS_USER_SESSION_DELETED);
++		return;
++	}
++
+ 	smbd_smb2_session_setup_auth_return(req);
+ }
+ 
+@@ -1007,6 +1186,8 @@ static void smbd_smb2_session_setup_auth_return(struct tevent_req *req)
  		struct smbd_smb2_session_setup_state);
  	NTSTATUS status;
  

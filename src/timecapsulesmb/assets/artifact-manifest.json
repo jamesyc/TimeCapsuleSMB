@@ -14,15 +14,15 @@
     },
     "smbd": {
       "path": "bin/samba4/smbd",
-      "sha256": "d664c78206071fda9bca34b3ccd6323c3261b2ede73b42a04952dd8f337e9490"
+      "sha256": "6345e2d8c2431a2fdcbbbf59578bbb748f4cdbe0edf30f9974401c37a23d4c0a"
     },
     "smbd-netbsd4le": {
       "path": "bin/samba4-netbsd4le/smbd",
-      "sha256": "8693085e33c2464fc9391d9efcf71f5c18e540f03898b721029ee69280a772e0"
+      "sha256": "d4a1a05fd7c4a6aad2060527b0fee8c5dbf879dfb873d78e6e5fca2c088ddb34"
     },
     "smbd-netbsd4be": {
       "path": "bin/samba4-netbsd4be/smbd",
-      "sha256": "9651c12f2ffe102c2d320fa33ac959912ce0fd49d565fc54499f246537e1bf1b"
+      "sha256": "e5dbf3685730318dbe48e7ae5498e52ce54c66638a2f93d7391b9d4d27afed45"
     },
     "xattr-migrator": {
       "path": "bin/xattr-migrate/xattr-hfs-migrate",

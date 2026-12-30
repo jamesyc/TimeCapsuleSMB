@@ -22,7 +22,7 @@ diff --git a/source3/smbd/scavenger.c b/source3/smbd/scavenger.c
 + * expiry that started it is lost: that handle stays disconnected until
 + * another open of its file finds it stale. Later expiries start another
 + * scavenger. The child opens its log file before its hello, so this allows
-+ * for a disk spinning up.
++ * for a log on a disk that has to spin up.
 + */
 +#define SCAVENGER_HELLO_TIMEOUT_SECONDS 30
 +#endif

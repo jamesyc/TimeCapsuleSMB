@@ -4351,10 +4351,10 @@ describe_managed_smbd_status "" ""
 
     def test_every_wait_for_the_runtime_outlasts_a_full_disk_start_and_the_ready_deadline(self) -> None:
         # The manager restarts an smbd without listeners after this long. On a
-        # nearly full 4 TB disk a new block took 29 s, and a start with debug
-        # logging off allocates up to two. The deadline keeps twice that.
+        # nearly full 2 TB disk a start with debug logging on, which writes its
+        # log there, took up to 49 s. The deadline keeps twice that.
         ready = header_define("service/lifecycle.h", "TC_ROLE_READY_MS") / 1000
-        self.assertGreaterEqual(ready, 2 * 2 * 29)
+        self.assertGreaterEqual(ready, 2 * 49)
         # A wait no longer than the deadline would report a failure while
         # smbd is still starting, or before the manager could restart it.
         self.assertGreater(DOCTOR_STARTUP_WINDOW_SECONDS, ready)

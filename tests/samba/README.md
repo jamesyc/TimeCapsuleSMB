@@ -776,8 +776,9 @@ after any change to rsync's staging, once
 with the disk-root option on and once off (set live, as AGENTS.md
 describes).
 
-`stall_clients.py` needs no device. It answers what each kind of client does
-when the disk under smbd stops answering: the old smbd stays blocked in it with
+`stall_clients.py` needs no device, but Docker 27 or newer with IPv6 not turned
+off in its settings, as each case makes an IPv6 network. It answers what each
+kind of client does when the disk under smbd stops answering: the old smbd stays blocked in it with
 the client's files open, and the client's next login has to wait for that smbd.
 A Linux build of the patched smbd (`tests.samba.run smbd`, built first unless
 `--smbd` names one) serves a share in a Docker container of its own per case,
@@ -789,7 +790,9 @@ mount only writes and looks a file up: macOS gives such a mount up, whatever the
 server does, when a request it cannot repeat was in flight. No old Mac or
 Windows PC is involved: for those a login is played and its answers are held
 against their published limits (`RULES`), so a pass there means the server
-stayed inside the limits, not that such a client was seen to work.
+stayed inside the limits, not that such a client was seen to work. Two of those,
+Windows 10 and an old Mac, reach smbd over IPv6, and all other clients over IPv4.
+A case of those two fails if it did not get to smbd over IPv6.
 
 Last, the disk stops for good (`--dead`, 11 minutes; also part of a run without
 options). Only played clients meet that: each login must be answered at the time
@@ -798,7 +801,9 @@ for Linux, 100 for an old Mac and 50 for Windows 8.1, and the clients that are
 still there must then get to a share on another disk. They ask for that share
 only. A real Linux client with both shares mounted asks for the stuck one too,
 which holds up its new smbd, and gets neither back. A case that cannot start its
-server is a failure.
+server is a failure. In the same round, `gone` hangs up while its login waits. Its
+smbd must wait on, and once the disk is back and the old session closes it must
+end within 10 s, well before the login's first 50-second look at its client.
 
 ```sh
 .venv/bin/python -m tests.samba.stall_clients

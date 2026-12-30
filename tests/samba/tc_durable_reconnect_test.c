@@ -803,7 +803,6 @@ static struct {
 	struct smbXsrv_connection xconn;
 	struct smbd_server_connection sconn;
 	struct smbd_smb2_request smb2req;
-	struct smbd_smb2_session_setup_state *state;
 	/* What the client saw. */
 	time_t last_reply, first_silence, later_silence;
 	unsigned pendings, answers;
@@ -989,7 +988,6 @@ static void login_start(TALLOC_CTX *mem_ctx, enum protocol_types protocol, bool 
 	state->session = &login.session;
 	state->auth = &login.auth;
 	state->in_previous_session_id = previous;
-	login.state = state;
 	subreq = tevent_req_create(state, &gensec, struct login_request);
 	CHECK(subreq != NULL);
 	tevent_req_set_callback(subreq, smbd_smb2_session_setup_gensec_done, req);
@@ -1120,22 +1118,33 @@ static void login_released(TALLOC_CTX *mem_ctx)
 	}
 }
 
-/* The client hangs up: its smbd must not stay for the rest of the wait. */
+/*
+ * The client hangs up: its smbd must not stay for the rest of the wait. The end
+ * of the connection marks the new session deleted, but it is freed only after
+ * this request, so a login answered now would bring it back.
+ */
 static void login_client_gone(TALLOC_CTX *mem_ctx)
 {
-	unsigned apple;
+	unsigned apple, closes;
 
 	for (apple = 0; apple < 2; apple++) {
-		login_start(mem_ctx, PROTOCOL_SMB3_11, apple != 0, 1, 0x1234);
-		login_seconds(TC_PREVIOUS_TICK_SECONDS + 1);
-		CHECK(!login.done && login.pendings == 1 && login_idle_check());
-		login.xconn.transport.status = NT_STATUS_CONNECTION_RESET;
-		/* The connection took the new session along. */
-		login.state->session = NULL;
-		CHECK(!login_idle_check());
-		login_seconds(TC_PREVIOUS_TICK_SECONDS);
-		CHECK(login.done && NT_STATUS_EQUAL(login.status, NT_STATUS_USER_SESSION_DELETED));
-		CHECK(login.pendings == 1 && login.answers == 0 && login_timer == NULL);
+		for (closes = 0; closes < 2; closes++) {
+			login_start(mem_ctx, PROTOCOL_SMB3_11, apple != 0, 1, 0x1234);
+			login_seconds(TC_PREVIOUS_TICK_SECONDS + 1);
+			CHECK(!login.done && login.pendings == 1 && login_idle_check());
+			login.xconn.transport.status = NT_STATUS_CONNECTION_RESET;
+			login.session.status = NT_STATUS_USER_SESSION_DELETED;
+			CHECK(!login_idle_check());
+			if (closes) {
+				/* The old session closes before the next tick. */
+				tevent_req_done(login_previous);
+			} else {
+				login_seconds(TC_PREVIOUS_TICK_SECONDS);
+			}
+			CHECK(login.done && NT_STATUS_EQUAL(login.status, NT_STATUS_USER_SESSION_DELETED));
+			CHECK(login.pendings == 1 && login.answers == 0 && login_timer == NULL);
+			CHECK(!login.sconn.login_answered);
+		}
 	}
 }
 

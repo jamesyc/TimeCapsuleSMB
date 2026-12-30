@@ -3,7 +3,8 @@
     .venv/bin/python -m tests.samba.stall_clients [--smbd FILE] [--stall SECONDS ...]
         [--dead] [--client NAME ...]
 
-Needs a Mac with Docker and the .venv's smbprotocol; no device. Each case runs
+Needs a Mac with the .venv's smbprotocol and Docker 27 or newer, with IPv6 not
+turned off in its settings (each case makes an IPv6 network); no device. Each case runs
 the patched smbd (a Linux build of the same series, `tests.samba.run smbd`) in a
 container of its own, with a share on a disk that can be frozen: every smbd,
 old and new, then waits in its next call on a file there (stall_disk.c lists
@@ -20,7 +21,11 @@ and a new file must appear. Slow is fine; a lost mount or a failed file is not.
 - linux: the Linux kernel's client, in a container.
 - windows, windows-old, mac-old, mac-new: no such client here, or none that can
   be made to do this, so a login that names the old session is sent as they send
-  it, and what comes back is held against their limits (RULES).
+  it, and what comes back is held against their limits (RULES). windows and
+  mac-old reach smbd over IPv6, every other client over IPv4.
+- gone: a client that hangs up while its login waits for the old session. Its
+  smbd must wait on, then end as soon as the disk is back and that session
+  closes. It meets only the disk that stops for good, which thaws for it.
 
 With --dead, or with neither option, the disk also stops for good, for the
 played clients only: each must have its login answered when RULES says, and
@@ -68,8 +73,15 @@ RECOVERY_SECONDS = 60
 STALLS_SECONDS = (30, 100, 150, 300)
 # A login is answered at most this long after the tick that decides it.
 ANSWER_SLACK_SECONDS = 10
+# The "gone" client's login is waiting this long after it was sent, and an smbd
+# that does not wait has ended this long after its client hung up.
+GONE_STEP_SECONDS = 5
+# With both steps done, the disk back and this over, the login's first tick (50 s)
+# is still to come: that would end its smbd as well.
+GONE_ENDS_SECONDS = 10
 LINUX_DOCKERFILE = ("FROM debian:bookworm-slim\nRUN apt-get update -qq && apt-get install -y -qq "
                     "--no-install-recommends cifs-utils python3-minimal >/dev/null\n")
+IPV4, IPV6 = "127.0.0.1", "::1"  # where a server's port is published
 STATUS_PENDING = 0x103
 SMB2_SESSION_SETUP, SMB2_TREE_CONNECT = 1, 3
 
@@ -190,6 +202,7 @@ class Rule:
     pending: float | None  # in all once STATUS_PENDING came; None: it must not be sent one
     share: float
     answer: float
+    host: str = IPV4  # the server's address for it
     apple: bool = False  # it sends the "AAPL" create context
     restarts: bool = False  # each STATUS_PENDING starts silence again
 
@@ -198,7 +211,7 @@ RULES = {
     # SessTimeout and ExtendedSessTimeout's default, "SMB 2.x and SMB 3.0
     # Timeouts in Windows" on Microsoft's openspecification blog. Linux 3.1.1
     # clients look the same to smbd, and wait 180 s whatever they get.
-    "windows": Rule(dialect=0x0311, silence=60, pending=240, share=60, answer=150),
+    "windows": Rule(dialect=0x0311, silence=60, pending=240, share=60, answer=150, host=IPV6),
     # Windows 8.1 and older.
     "windows-old": Rule(dialect=0x0302, silence=60, pending=240, share=60, answer=50),
     # Apple's SMBClient sources: macOS 11.1's offers nothing newer than 3.0.2,
@@ -206,7 +219,8 @@ RULES = {
     # read of the share gets; the share step just before it may get more. No
     # older source is published, but Samba stopped sending STATUS_PENDING for
     # logins in 2019 because macOS of the time miscounted its credits.
-    "mac-old": Rule(dialect=0x0302, silence=120, pending=None, share=35, answer=100, apple=True),
+    "mac-old": Rule(dialect=0x0302, silence=120, pending=None, share=35, answer=100, host=IPV6,
+                    apple=True),
     # From macOS 11.3 on; a whole reconnect may take 600 s. What it does with a
     # stall is seen on this Mac ("mac"); it is played for the disk that stops
     # for good, which would leave the Mac with a dead mount.
@@ -236,11 +250,14 @@ def gives_up(rule: Rule, replies: list[Reply], share: float | None) -> str | Non
 
 def not_answered_when_due(rule: Rule, replies: list[Reply]) -> str | None:
     """What is wrong with the answer to a login whose old session never
-    closes, or None if it came at this client's last tick."""
+    closes, or None if it came at this client's last tick, which smbd's own
+    clock times."""
+    from tests.samba.durable_device import DEVICE_CLOCK_SLEW
+
     if not replies or replies[-1].status == STATUS_PENDING:
         return f"no login answer by {rule.answer + ANSWER_SLACK_SECONDS:.0f} s"
-    if not rule.answer <= replies[-1].seconds < rule.answer + ANSWER_SLACK_SECONDS:
-        return f"the login was answered after {replies[-1].seconds:.0f} s, not {rule.answer:.0f}"
+    if not rule.answer * (1 - DEVICE_CLOCK_SLEW) <= replies[-1].seconds < rule.answer + ANSWER_SLACK_SECONDS:
+        return f"the login was answered after {round(replies[-1].seconds, 1):g} s, not {rule.answer:.0f}"
     return None
 
 
@@ -251,8 +268,14 @@ def missing_credits(replies: list[Reply], normal: int) -> int:
     return max(0, normal - sum(reply.credits for reply in replies))
 
 
+class DockerError(RuntimeError):
+    """A docker command failed; says why, in Docker's words."""
+
+
 class Server:
-    """smbd in a container of its own, on a disk that freeze() stops."""
+    """smbd in a container of its own, on a disk that freeze() stops. Its network
+    is its own too: on Docker's default one, a connection to the port published
+    on ::1 reaches smbd over IPv4."""
 
     def __init__(self, smbd: Path, image: str, work: Path) -> None:
         self.name = f"tc-stall-{uuid.uuid4().hex[:12]}"
@@ -262,18 +285,26 @@ class Server:
         (inputs / "smbpasswd").write_text(SMBPASSWD)
         (inputs / "stall_disk.c").write_bytes((HERE / "stall_disk.c").read_bytes())
         os.link(smbd, inputs / "smbd")
-        self.inputs, self.image, self.port = inputs, image, 0
+        self.inputs, self.image = inputs, image
+        self.ports: dict[str, int] = {}
 
     def start(self) -> None:
-        self.sh("run", "-d", "--rm", "--name", self.name, "-v", f"{self.inputs}:/in:ro", "-p", "127.0.0.1::445",
-                self.image, "sh", "-c", START)
-        self.port = int(self.sh("port", self.name, "445/tcp").splitlines()[0].rsplit(":", 1)[1])
+        self.sh("network", "create", "--ipv6", self.name)
+        self.sh("run", "-d", "--rm", "--name", self.name, "--network", self.name, "-v", f"{self.inputs}:/in:ro",
+                "-p", f"{IPV4}::445", "-p", f"[{IPV6}]::445", self.image, "sh", "-c", START)
+        for line in self.sh("port", self.name, "445/tcp").split():
+            host, port = line.rsplit(":", 1)
+            self.ports[host.strip("[]")] = int(port)
         # Docker accepts for a container that does not listen yet; ask inside.
-        self.wait_until("smbd listening", "grep -q ':01BD 0*:0000 0A' /proc/net/tcp /proc/net/tcp6")
+        self.wait_until("smbd listening", " && ".join(
+            f"grep -q ':01BD 0*:0000 0A' /proc/net/{table}" for table in ("tcp", "tcp6")))
 
     @staticmethod
     def sh(*args: str) -> str:
-        return subprocess.run(["docker", *args], check=True, capture_output=True, text=True).stdout
+        done = subprocess.run(["docker", *args], capture_output=True, text=True)
+        if done.returncode != 0:
+            raise DockerError(f"docker {args[0]} failed: {done.stderr.strip()}")
+        return done.stdout
 
     def wait_until(self, what: str, probe: str, seconds: int = 60) -> None:
         loop = f"for i in $(seq {seconds * 5}); do {probe} && exit 0; sleep 0.2; done; exit 1"
@@ -282,6 +313,22 @@ class Server:
 
     def wait_stuck(self) -> None:
         self.wait_until("an smbd waiting for the disk", "[ -e /run/stuck ]", seconds=20)
+
+    def require_ipv6(self) -> None:
+        """That a client is connected to smbd over IPv6. Without IPv6 in the
+        container, Docker passes a connection to ::1 on over IPv4."""
+        # State 01 is ESTABLISHED; an IPv4 peer of an IPv6 socket is ::ffff:a.b.c.d.
+        self.wait_until("a connection to smbd over IPv6",
+                        "grep ':01BD [0-9A-F:]* 01 ' /proc/net/tcp6 | grep -qv ' 0000000000000000FFFF0000'", seconds=5)
+
+    def smbds(self) -> set[str]:
+        return set(self.sh("exec", self.name, "sh", "-c", "for p in /proc/[0-9]*; do "
+                           "case $(readlink $p/exe) in */smbd) echo ${p#/proc/};; esac; done").split())
+
+    def crash(self) -> str:
+        """The line smbd logged when it crashed, or none."""
+        return self.sh("exec", self.name, "sh", "-c",
+                       "grep -m 1 -E 'PANIC|INTERNAL ERROR' /ram/var/log.smbd || true").strip()
 
     def freeze(self, on: bool) -> None:
         self.sh("exec", self.name, "sh", "-c", "rm -f /run/stuck; echo 1 > /run/frozen" if on else ": > /run/frozen")
@@ -292,6 +339,7 @@ class Server:
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         log.write_bytes(tail.stdout or b"")
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
+        subprocess.run(["docker", "network", "rm", self.name], capture_output=True)
         shutil.rmtree(self.inputs, ignore_errors=True)
 
 
@@ -305,7 +353,7 @@ def frozen_for(server: Server, seconds: float):
         yield
     finally:
         timer.cancel()
-        with contextlib.suppress(subprocess.CalledProcessError):
+        with contextlib.suppress(DockerError):
             server.freeze(False)
 
 
@@ -342,7 +390,7 @@ def work_through(command: list[str], server: Server, stall: float) -> dict:
 
 def mac_client(server: Server, stall: float, work: Path, client: str) -> str | None:
     mount_dir = Path(tempfile.mkdtemp(prefix="mount-", dir=work))
-    url = f"//{USER}:{PASSWORD}@127.0.0.1:{server.port}/{SHARE}"
+    url = f"//{USER}:{PASSWORD}@{IPV4}:{server.ports[IPV4]}/{SHARE}"
     options = "nobrowse,forcenewsession" + (",timemachine" if client == "timemachine" else "")
     jobs = jobs_for(client)
     mounted = subprocess.run(["mount_smbfs", "-N", "-o", options, url, str(mount_dir)], capture_output=True)
@@ -361,7 +409,7 @@ def mac_client(server: Server, stall: float, work: Path, client: str) -> str | N
 def linux_client(server: Server, stall: float, image: str) -> str | None:
     name, jobs = server.name + "-linux", jobs_for("linux")
     options = f"username={USER},password={PASSWORD},vers=3.1.1,nosharesock"
-    script = (f"mkdir /m && mount -t cifs //127.0.0.1/{SHARE} /m -o {options} && "
+    script = (f"mkdir /m && mount -t cifs //{IPV4}/{SHARE} /m -o {options} && "
               f"exec python3 -c {shlex.quote(WORKER)} /m {stall + RECOVERY_SECONDS} {','.join(jobs)}")
     try:
         return judge(work_through(["docker", "run", "--rm", "-i", "--privileged", "--name", name, "--network",
@@ -374,8 +422,8 @@ class LoginTap:
     """A relay in front of one connection that notes each reply to its last
     session setup and the time its share took."""
 
-    def __init__(self, port: int, host: str = "127.0.0.1") -> None:
-        self.listener = socket.create_server(("127.0.0.1", 0))
+    def __init__(self, port: int, host: str = IPV4) -> None:
+        self.listener = socket.create_server((IPV4, 0))
         self.port = self.listener.getsockname()[1]
         self.server = socket.create_connection((host, port))
         self.sent: dict[int, float] = {}
@@ -384,7 +432,10 @@ class LoginTap:
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self) -> None:
-        client, _ = self.listener.accept()
+        try:
+            client, _ = self.listener.accept()
+        except OSError:
+            return  # closed before a client came
         threading.Thread(target=self._pump, args=(client, self.server, self.request), daemon=True).start()
         self._pump(self.server, client, self.reply)
 
@@ -428,12 +479,12 @@ def connect(port: int, guid: uuid.UUID, dialect: int, previous: int = 0, share: 
 
     from tests.samba.durable_device import _previous_session
 
-    connection = Connection(guid, "127.0.0.1", port)
+    connection = Connection(guid, IPV4, port)
     connection.connect(dialect=dialect)
     with _previous_session(previous):
         session = Session(connection, USER, PASSWORD, require_encryption=False)
         session.connect()
-    tree = TreeConnect(session, rf"\\127.0.0.1\{share}")
+    tree = TreeConnect(session, rf"\\{IPV4}\{share}")
     tree.connect()
     return connection, session, tree
 
@@ -470,11 +521,14 @@ def played_client(server: Server, stall: float | None, rule: Rule) -> str | None
     comes back against rule. With no stall the disk stops for good, and the
     login's share is the one on another disk."""
     guid = uuid.uuid4()
-    first, second = LoginTap(server.port), LoginTap(server.port)
+    # The relays listen on IPv4; what smbd sees is their own connection to it.
+    first, second = (LoginTap(server.ports[rule.host], rule.host) for _ in range(2))
     # Past the thaw, so that the whole exchange is seen; for good is until then.
     seconds = RECOVERY_SECONDS + (rule.answer if stall is None else stall)
     try:
         _, session, tree = connect(first.port, guid, rule.dialect)
+        if rule.host == IPV6:
+            server.require_ipv6()
         normal = sum(reply.credits for reply in first.replies)
         if rule.apple:
             say_it_is_a_mac(tree)
@@ -495,12 +549,46 @@ def played_client(server: Server, stall: float | None, rule: Rule) -> str | None
         second.close()
 
 
-CLIENTS = ("timemachine", "mac", "linux", *RULES)
+def gone_client(server: Server) -> str | None:
+    """Hang up while the login waits for the old session, and let that session
+    close before the login's next look at its client."""
+    guid, dialect, port = uuid.uuid4(), RULES["windows"].dialect, server.ports[IPV4]
+    taps = [LoginTap(port)]
+    try:
+        _, session, tree = connect(taps[0].port, guid, dialect)
+        others = server.smbds()
+        with frozen_for(server, RECOVERY_SECONDS):
+            in_background(open_folder, tree)
+            server.wait_stuck()
+            taps.append(LoginTap(port))
+            in_background(connect, taps[1].port, guid, dialect, session.session_id)
+            time.sleep(GONE_STEP_SECONDS)
+            if SMB2_SESSION_SETUP not in taps[1].sent or taps[1].replies:
+                return "the login did not wait for the old session"
+            taps[1].server.shutdown(socket.SHUT_RDWR)
+            time.sleep(GONE_STEP_SECONDS)
+            waiting = server.smbds() - others
+            if not waiting:
+                return "the login's smbd did not wait for the old session"
+        thawed = time.monotonic()
+        while waiting & server.smbds():
+            if time.monotonic() - thawed >= GONE_ENDS_SECONDS:
+                return f"the login's smbd was still there {GONE_ENDS_SECONDS} s after the disk was back"
+            time.sleep(0.2)
+        return server.crash() or None
+    finally:
+        for tap in taps:
+            tap.close()
+
+
+CLIENTS = ("timemachine", "mac", "linux", *RULES, "gone")
 
 
 def run_client(client: str, server: Server, stall: float | None, work: Path, linux_image: str) -> str | None:
     if client in RULES:
         return played_client(server, stall, RULES[client])
+    if client == "gone":
+        return gone_client(server)
     if client == "linux":
         return linux_client(server, stall, linux_image)
     return mac_client(server, stall, work, client)
@@ -509,6 +597,8 @@ def run_client(client: str, server: Server, stall: float | None, work: Path, lin
 def cannot_pass(client: str, stall: float | None) -> str | None:
     """Why there is nothing to learn from this case."""
     rule = RULES.get(client)
+    if client == "gone":
+        return None if stall is None else "it hangs up at once, whatever the stall"
     if stall is None:
         return None if rule else "only played clients can meet a disk that stops for good"
     if client == "mac-new":

@@ -1183,8 +1183,8 @@ cite them by number. ([DETAIL.md](../../DETAIL.md) has the user-facing side.)
   again. To reproduce it, extend a file past its end from a process that keeps
   it open (`(printf x; exec sleep 100000) | dd of=fill bs=1 seek=N`), which
   allocates at once; `rm` it while open, then end the `sleep`, and it is freed
-  at once with no zero-fill. smbd must hold out through this as it starts
-  (`TC_ROLE_READY_MS`).
+  at once with no zero-fill. With debug logging on, smbd must hold out through
+  this as it starts (`TC_ROLE_READY_MS`).
 - `fsck_hfs` holds its output until exit on a pipe; on a terminal (`ssh -tt`)
   each `** Checking …` line arrives as the step starts. It has crashed with
   SIGBUS (status 138) repeatably on one volume.

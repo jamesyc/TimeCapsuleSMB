@@ -17,8 +17,8 @@ from unittest import mock
 import pytest
 
 from tests.samba import check, stall_clients
-from tests.samba.stall_clients import (RECOVERY_SECONDS, RULES, STATUS_PENDING, WORKER, LoginTap, Reply, cannot_pass,
-                                       gives_up, jobs_for, judge, missing_credits, not_answered_when_due)
+from tests.samba.stall_clients import (IPV4, IPV6, RECOVERY_SECONDS, RULES, STATUS_PENDING, WORKER, LoginTap, Reply,
+                                       cannot_pass, gives_up, jobs_for, judge, missing_credits, not_answered_when_due)
 
 WINDOWS, OLD_WINDOWS, OLD_MAC, NEW_MAC = (RULES[name] for name in ("windows", "windows-old", "mac-old", "mac-new"))
 
@@ -79,7 +79,8 @@ def test_this_mac_plays_itself_and_only_played_clients_meet_a_dead_disk():
         assert cannot_pass(real, 10_000) is None
         assert cannot_pass(real, None) == "only played clients can meet a disk that stops for good"
     assert cannot_pass("mac-new", 30) == "this Mac's own client is tried instead"
-    assert [cannot_pass(client, None) for client in RULES] == [None] * len(RULES)
+    assert [cannot_pass(client, None) for client in (*RULES, "gone")] == [None] * (len(RULES) + 1)
+    assert cannot_pass("gone", 30) == "it hangs up at once, whatever the stall"
 
 
 @pytest.mark.parametrize("rule, replies, problem", [
@@ -88,6 +89,9 @@ def test_this_mac_plays_itself_and_only_played_clients_meet_a_dead_disk():
     # The Mac's wait: Windows and Linux are long gone when the answer comes.
     (WINDOWS, [*pending(*range(50, 600, 50)), Reply(600, 0, 0)], "the login was answered after 600 s, not 150"),
     (OLD_WINDOWS, [Reply(100, 0, 256)], "the login was answered after 100 s, not 50"),
+    # A device's clock can run 0.5 % fast.
+    (OLD_WINDOWS, [Reply(49.8, 0, 256)], None),
+    (OLD_WINDOWS, [Reply(49.7, 0, 256)], "the login was answered after 49.7 s, not 50"),
     (OLD_MAC, [Reply(50, 0, 256)], "the login was answered after 50 s, not 100"),
     (NEW_MAC, [*pending(*range(50, 600, 50)), Reply(600, 0, 0)], None),
     # The last tick must answer, not wait on.
@@ -216,7 +220,8 @@ class FakeDocker:
     names the ones that fail."""
 
     def __init__(self, monkeypatch, *refuses: str) -> None:
-        self.refuses, self.commands = refuses, []
+        self.refuses, self.commands, self.networks = refuses, [], {}
+        self.joined: list[str] = []
         monkeypatch.setattr(stall_clients.subprocess, "run", self)
         monkeypatch.setattr(check, "ensure_host_image", lambda out: True)
 
@@ -226,7 +231,16 @@ class FakeDocker:
         failed = subcommand in self.refuses
         if failed and check:
             raise subprocess.CalledProcessError(125, command)
-        return subprocess.CompletedProcess(command, 125 if failed else 0, "127.0.0.1:50445\n" if text else b"log\n")
+        if failed:
+            return subprocess.CompletedProcess(command, 125, "" if text else b"log\n", "no such pool\n")
+        if subcommand == "network" and command[2] == "create":
+            self.networks[command[-1]] = command[3:-1]
+        elif subcommand == "network":
+            del self.networks[command[-1]]
+        elif subcommand == "run":
+            assert self.networks[command[command.index("--network") + 1]] == ["--ipv6"]
+            self.joined.append(command[command.index("--name") + 1])
+        return subprocess.CompletedProcess(command, 0, "127.0.0.1:50445\n[::1]:50446\n" if text else b"log\n")
 
 
 def run_main(monkeypatch, tmp_path, *arguments: str) -> int:
@@ -239,8 +253,9 @@ def run_main(monkeypatch, tmp_path, *arguments: str) -> int:
 
 
 @pytest.mark.parametrize("refused, problem", [
-    ("run", "CalledProcessError"),  # no container at all
-    ("port", "CalledProcessError"),
+    ("network", "docker network failed: no such pool"),
+    ("run", "docker run failed: no such pool"),  # no container at all
+    ("port", "docker port failed: no such pool"),
     ("exec", "smbd listening did not happen within 60 s"),
 ])
 def test_a_case_whose_server_does_not_start_fails_the_run(monkeypatch, tmp_path, capsys, refused, problem):
@@ -253,19 +268,21 @@ def test_a_case_whose_server_does_not_start_fails_the_run(monkeypatch, tmp_path,
     assert printed.count("FAIL ") == 2 and problem in printed
     assert "RESULT pass=0 fail=2 skip=0" in printed
     # Whatever did start is not left behind, nor are the copies of smbd.
-    assert docker.commands.count("rm") == 2
+    assert docker.commands.count("rm") == 2 and not docker.networks
     assert sorted(path.name for path in (tmp_path / "work").rglob("*")) == ["linux-30-s.log", "mac-30-s.log"]
 
 
 def test_every_chosen_client_meets_every_chosen_stall(monkeypatch, tmp_path, capsys):
-    FakeDocker(monkeypatch)
+    docker = FakeDocker(monkeypatch)
     met = []
     monkeypatch.setattr(stall_clients, "run_client",
-                        lambda client, server, stall, work, image: met.append((client, stall, server.port)))
+                        lambda client, server, stall, work, image: met.append((client, stall, server.ports)))
 
     assert run_main(monkeypatch, tmp_path, "--stall", "30", "--dead", "--client", "windows", "--client", "linux") == 0
 
-    assert sorted(met, key=str) == [("linux", 30, 50445), ("windows", 30, 50445), ("windows", None, 50445)]
+    ports = {IPV4: 50445, IPV6: 50446}
+    assert sorted(met, key=str) == [("linux", 30, ports), ("windows", 30, ports), ("windows", None, ports)]
+    assert len(set(docker.joined)) == 3 and not docker.networks
     assert "RESULT pass=3 fail=0 skip=1" in capsys.readouterr().out
     assert (tmp_path / "work/windows-a-dead-disk.log").read_bytes() == b"log\n"
 
@@ -312,10 +329,18 @@ class PlayedServer(FakeServer):
     """What played_client() sees of a server: each relay's replies, and the
     share the second login asked for."""
 
-    port = 445
+    ports = {IPV4: 445, IPV6: 446}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ipv6_seen = 0
 
     def wait_stuck(self) -> None:
         assert self.frozen == [True]
+
+    def require_ipv6(self) -> None:
+        assert self.frozen == []  # while its first connection is up
+        self.ipv6_seen += 1
 
 
 @pytest.mark.parametrize("client, stall, replies, share, problem", [
@@ -333,8 +358,8 @@ def test_a_played_login_is_held_against_its_clients_limits(monkeypatch, client, 
     server, rule = PlayedServer(), RULES[client]
     taps = [mock.Mock(port=1, replies=[Reply(0, 0, 0)]), mock.Mock(port=2, replies=replies, share=share)]
     waiting = iter(taps)
-    said_mac, asked = [], []
-    monkeypatch.setattr(stall_clients, "LoginTap", lambda port: next(waiting))
+    said_mac, asked, reached = [], [], []
+    monkeypatch.setattr(stall_clients, "LoginTap", lambda port, host: reached.append((host, port)) or next(waiting))
     monkeypatch.setattr(stall_clients, "connect",
                         lambda port, guid, dialect: (None, mock.Mock(session_id=7), "tree"))
     monkeypatch.setattr(stall_clients, "say_it_is_a_mac", said_mac.append)
@@ -342,7 +367,93 @@ def test_a_played_login_is_held_against_its_clients_limits(monkeypatch, client, 
 
     assert stall_clients.played_client(server, stall, rule) == problem
 
+    over_ipv6 = client in ("windows", "mac-old")
+    assert reached == [(IPV6, 446) if over_ipv6 else (IPV4, 445)] * 2
+    assert server.ipv6_seen == over_ipv6
     assert said_mac == (["tree"] if client.startswith("mac") else [])
     assert [login[2:] for login in asked[1:]] == [(rule.dialect, 7, "disk" if stall else "spare")]
+    assert server.frozen == [True, False]
+    assert all(tap.close.called for tap in taps)
+
+
+# Lines of /proc/net/tcp6 in a container, addresses as the kernel prints them.
+LISTENING = "0: 00000000000000000000000000000000:01BD 00000000000000000000000000000000:0000 0A 0:0"
+OVER_IPV6 = "1: 25E6CAFD5A6F0B1C0000000002000000:01BD 25E6CAFD5A6F0B1C0000000001000000:C2F0 01 0:0"
+OVER_IPV4 = "1: 0000000000000000FFFF0000020011AC:01BD 0000000000000000FFFF0000010011AC:C2F0 01 0:0"
+CLOSED = OVER_IPV6.replace(" 01 ", " 06 ")
+ANOTHER_PORT = OVER_IPV6.replace(":01BD", ":0050")
+
+
+@pytest.mark.parametrize("table, seen", [
+    ([LISTENING, OVER_IPV6], True),
+    ([LISTENING, OVER_IPV4, OVER_IPV6], True),
+    # What Docker does when the container has no IPv6.
+    ([LISTENING, OVER_IPV4], False),
+    ([LISTENING, CLOSED], False),
+    ([LISTENING, ANOTHER_PORT], False),
+    ([LISTENING], False),
+])
+def test_only_a_connection_from_an_ipv6_address_counts_as_ipv6(monkeypatch, tmp_path, table, seen):
+    (tmp_path / "tcp6").write_text("\n".join(table) + "\n")
+    server = object.__new__(stall_clients.Server)
+
+    def look(what: str, probe: str, seconds: int) -> None:
+        probe = probe.replace("/proc/net/tcp6", str(tmp_path / "tcp6"))
+        assert (subprocess.run(["sh", "-c", probe]).returncode == 0) == seen
+
+    monkeypatch.setattr(server, "wait_until", look)
+    server.require_ipv6()
+
+
+class GoneServer(PlayedServer):
+    """smbd 7 serves the old session and 8 the login that waits for it, which
+    ends `ends` seconds after the disk is back, or `early`, with its client."""
+
+    def __init__(self, clock: list[float], ends: float, early: bool, crash: str) -> None:
+        super().__init__()
+        self.clock, self.ends, self.early, self.crashed = clock, ends, early, crash
+        self.hung_up = mock.Mock()
+        self.thawed = 0.0
+
+    def freeze(self, on: bool) -> None:
+        super().freeze(on)
+        self.thawed = self.clock[0]
+
+    def smbds(self) -> set[str]:
+        if not self.frozen:
+            return {"7"}
+        if self.frozen == [True]:
+            assert self.hung_up.shutdown.called
+            return {"7"} if self.early else {"7", "8"}
+        return {"8"} if self.clock[0] < self.thawed + self.ends else set()
+
+    def crash(self) -> str:
+        return self.crashed
+
+
+@pytest.mark.parametrize("ends, early, crash, replies, problem", [
+    (0.1, False, "", [], None),
+    (9, False, "", [], None),
+    # Its next look at the client would end it at 50 s, seen or not.
+    (38, False, "", [], "the login's smbd was still there 10 s after the disk was back"),
+    (0.1, True, "", [], "the login's smbd did not wait for the old session"),
+    (0.1, False, "PANIC (pid 8)", [], "PANIC (pid 8)"),
+    # Answered, or refused before its last step: nothing waited.
+    (0.1, False, "", [Reply(0, 0, 1)], "the login did not wait for the old session"),
+])
+def test_a_login_without_a_client_ends_with_the_old_session(monkeypatch, ends, early, crash, replies, problem):
+    clock = [0.0]
+    server = GoneServer(clock, ends, early, crash)
+    monkeypatch.setattr(stall_clients, "time", mock.Mock(
+        monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    taps = [mock.Mock(port=1), mock.Mock(port=2, replies=replies, server=server.hung_up,
+                                         sent={stall_clients.SMB2_SESSION_SETUP: 0.0})]
+    waiting = iter(taps)
+    monkeypatch.setattr(stall_clients, "LoginTap", lambda port: next(waiting))
+    monkeypatch.setattr(stall_clients, "connect", lambda *_: (None, mock.Mock(session_id=7), "tree"))
+    monkeypatch.setattr(stall_clients, "in_background", lambda *_: mock.Mock())
+
+    assert stall_clients.run_client("gone", server, None, Path(), "") == problem
+
     assert server.frozen == [True, False]
     assert all(tap.close.called for tap in taps)
