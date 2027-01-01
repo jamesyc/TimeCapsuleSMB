@@ -56,7 +56,7 @@ The macOS app translates helper results through a summary key, never by matching
 
 Changes under `build/` may require rebuilding the affected artifact on the NetBSD VM before the work is complete. Do not rebuild the NetBSD toolchains unless that is explicitly required; they are already prebuilt and take hours to recreate.
 
-If you change Samba source patches or build scripts, add a short explanatory comment for non-obvious compatibility work. The target devices are old and constrained, so future readers need to know whether a line is working around NetBSD 4, NetBSD 6, static linking, missing pthread support, ramdisk limits, or tiny userspace constraints.
+If you change Samba source patches or build scripts, add a short explanatory comment for non-obvious compatibility work. The target devices are old and constrained, so future readers need to know whether a line is working around NetBSD 4, NetBSD 6, static linking, pthread ABI compatibility, ramdisk limits, or tiny userspace constraints.
 
 Checked-in binaries under `bin/` are used directly by deploy flows. If a binary changes, update the artifact manifest and run the artifact tests:
 
@@ -66,7 +66,7 @@ Checked-in binaries under `bin/` are used directly by deploy flows. If a binary 
 
 ## Device-Specific Notes
 
-- Time Capsule targets do not support pthread.
+- On the latest-generation ARM AirPort Extreme, the NetBSD 6 kernel supports lightweight process (LWP) syscalls, and stock binaries use threads. The project’s NetBSD 7 SDK expects different `ucontext_t` and `mcontext_t` layouts and a different LWP park syscall interface. Keep the current no-pthread build patches because of this userspace ABI mismatch. Patching the SDK to match the device ABI is a possible follow-up. See [issue #472](https://github.com/jamesyc/TimeCapsuleSMB/issues/472).
 - NetBSD 4 devices have a very small userspace; avoid assuming tools like `awk`, `grep`, `tr`, `cut`, or `wc` exist on-device.
 - Runtime shell helpers must explicitly check critical commands with `|| return 1`; NetBSD 4 `/bin/sh` does not reliably enforce `set -e` inside functions called from conditional contexts.
 - Avoid adding runtime state files unless they are truly required across process boundaries and the reason is documented.
